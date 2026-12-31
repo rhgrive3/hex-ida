@@ -2423,3 +2423,133 @@ test('REG-NOTES-OWN-SEED-SUCCESSOR ordinary name caller-wins is unchanged',async
    assert.equal((await db.loadStore(id)).entries.names.get('42'),'local');
  }finally{notes.dispose();await db.close();}
 });
+
+for (const peer of [false,true]) for (const laterKind of ['memo','name']) for (const failure of [false,true]) for (const deletion of [false,true]) {
+ test('REG-NOTES-OWN-SEED-QUEUED peer='+peer+' later='+laterKind+' failed='+failure+' deleted='+deletion,async()=>{
+  const {db,id,notes}=seedTestSetup(),seed=db.seedIfMissing.bind(db),replace=db.replaceStore.bind(db),entered=seedTestDelay(),release=seedTestDelay();
+  try {
+    await notes.hydrateFromIdb(); notes.setName('42','first'); await notes.flush();
+    const finalName=deletion?'':'own-successor';
+    db.seedIfMissing=async(...args)=>{const receipt=await seed(...args);notes.setName('42',finalName);await notes.flush();return receipt;};
+    assert.equal((await notes.restoreNotesFromMirror(seedTestBackup)).refreshed,true);db.seedIfMissing=seed;
+    let count=0;
+    db.replaceStore=async(...args)=>{
+      if(++count===1){const saved=failure?null:await replace(...args);entered.resolve();await release.promise;if(failure)throw Error('injected first-save failure');return saved;}
+      return replace(...args);
+    };
+    const first=notes.saveAsync();await entered.promise;
+    if(laterKind==='memo') notes.setComment('43','independent latest',{save:false});
+    else notes.setName('43','independent latest',{save:false});
+    const second=notes.saveAsync();
+    if(peer)await db.putDelta(id,'names','42','peer');
+    release.resolve();await first;
+    const canRetry=!(failure&&peer);
+    assert.equal(await second,canRetry,'second full save receipt');
+    const primary=await db.loadStore(id),kind=laterKind==='memo'?'comments':'names';
+    assert.equal(primary.entries[kind].get('43'),canRetry?'independent latest':undefined);
+    assert.equal(primary.entries.names.get('42'),peer?'peer':finalName||undefined);
+    assert.equal(primary.entries.comments.get('7'),'backup memo');
+    if (canRetry) {
+      notes.setComment('44','third independent',{save:false});
+      assert.equal(await notes.saveAsync(),true);
+      const third=await db.loadStore(id);
+      assert.equal(third.entries.comments.get('44'),'third independent');
+      assert.equal(third.entries.names.get('42'),peer?'peer':finalName||undefined);
+    }
+  }finally{release.resolve();db.replaceStore=replace;db.seedIfMissing=seed;notes.dispose();await db.close();}
+ });
+}
+for (const mode of ['same-key','same-key-peer','replace']) test('REG-NOTES-OWN-SEED-QUEUED '+mode,async()=>{
+ const {db,id,notes}=seedTestSetup(),seed=db.seedIfMissing.bind(db),replace=db.replaceStore.bind(db),entered=seedTestDelay(),release=seedTestDelay();
+ try {
+  await notes.hydrateFromIdb();notes.setName('42','first');await notes.flush();
+  db.seedIfMissing=async(...args)=>{const receipt=await seed(...args);notes.setName('42','own-successor');await notes.flush();return receipt;};
+  assert.equal((await notes.restoreNotesFromMirror(seedTestBackup)).refreshed,true);db.seedIfMissing=seed;
+  let calls=0;db.replaceStore=async(...args)=>{const receipt=await replace(...args);if(++calls===1){entered.resolve();await release.promise;}return receipt;};
+  const first=notes.saveAsync();await entered.promise;
+  if(mode==='replace')notes.setName('43','independent',{save:false});else notes.setName('42','third',{save:false});
+  const second=notes.saveAsync({replace:mode==='replace'});
+  if(mode==='same-key-peer')await db.putDelta(id,'names','42','peer');
+  release.resolve();await first;assert.equal(await second,true);
+  const actual=await db.loadStore(id);assert.equal(actual.entries.names.get('42'),mode==='replace'?'own-successor':'third');
+  if(mode==='replace')assert.equal(actual.entries.names.get('43'),'independent');
+ }finally{release.resolve();db.replaceStore=replace;db.seedIfMissing=seed;notes.dispose();await db.close();}
+});
+
+for (const route of ['replace','single','chunked']) for (const field of ['meta','entries']) for (const timing of ['async','sync']) {
+  test('REG-NOTES-REPLACE-READ-ERROR '+route+'/'+field+'/'+timing, async()=>{
+    const {factory}=createMockIndexedDB(), backend=new NotesIdbBackend({indexedDB:factory}), id='synthetic-notes';
+    await backend.putDelta(id,'comments','7','prior note');
+    const db=await backend.open(), original=db.transaction;
+    const cause=new Error('synthetic '+timing+' read failure '+route+'/'+field);
+    let aborts=0;
+    db.transaction=()=>{
+      const tx={error:cause,onerror:null,onabort:null,oncomplete:null,abort(){aborts++;throw new Error('abort already happened');},objectStore(name){
+        const read=()=>{
+          const bad=(name===NOTES_STORE_META)===(field==='meta');
+          if(bad&&timing==='sync'){queueMicrotask(()=>tx.onabort?.());throw cause;}
+          const req={};
+          queueMicrotask(()=>{
+            if(bad){req.error=cause;req.onerror?.();tx.onabort?.();}
+            else{req.result=name===NOTES_STORE_META?undefined:[];req.onsuccess?.();}
+          }); return req;
+        };
+        return {get:read,index(){return {getAll:read}}};
+      }}; return tx;
+    };
+    const options=route==='replace'?{replace:true,chunkSize:1}:route==='chunked'?{chunkSize:1}:{chunkSize:3};
+    const snapshot={comments:{'7':'edited','8':'another'}};
+    try {
+      await assert.rejects(backend.replaceStore(id,snapshot,options),e=>e.code==='IDB_ERROR'&&e.message===cause.message);
+      // Node test runner fails on an escaped second transaction rejection.
+      await new Promise(resolve=>setImmediate(resolve));
+      if(route==='single')assert.equal(aborts,1);
+    } finally {db.transaction=original;}
+    try {
+      assert.equal((await backend.loadStore(id)).entries.comments.get('7'),'prior note');
+      assert.equal((await backend.replaceStore(id,snapshot,options)).revision,2);
+      assert.equal((await backend.loadStore(id)).entries.comments.get('7'),'edited');
+      assert.equal((await backend.loadStore(id)).entries.comments.get('8'),'another');
+    } finally {await backend.close();}
+  });
+}
+test('REG-NOTES-REPLACE-READ-ERROR synchronous second put rolls back first', async()=>{
+  const backend=new NotesIdbBackend({indexedDB:{}}),id='mock';
+  const persisted=new Map([['7','prior']]),staged=[];
+  const cause=new Error('synchronous synthetic second put failed');
+  let aborted=false,puts=0;
+  backend.open=async()=>({transaction(){
+    const tx={error:null,abort(){aborted=true;tx.error=new Error('rollback abort');tx.onabort?.();},objectStore(name){
+      const reqFor=result=>{const req={result};queueMicrotask(()=>req.onsuccess?.());return req;};
+      if(name===NOTES_STORE_META)return{get:()=>reqFor({storeId:id,revision:1}),put:()=>{}};
+      return {index:()=>({getAll:()=>reqFor([{storeId:id,kind:'comments',key:'7',value:'prior',rev:1}])}),put(rec){if(++puts===2)throw cause;staged.push(rec);}};
+    }};
+    setImmediate(()=>{if(!aborted){for(const row of staged)persisted.set(row.key,row.value);tx.oncomplete?.();}});
+    return tx;
+  }});
+  await assert.rejects(backend.replaceStore(id,{comments:{'7':'edited','8':'new'}},{chunkSize:3}),e=>e.code==='IDB_ERROR'&&e.message===cause.message);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(puts,2);assert.equal(aborted,true);assert.equal(persisted.get('7'),'prior');
+});
+
+for(const post of ['hydrate','clear','dispose','replace']) test('REG-NOTES-OWN-SEED-QUEUED lifecycle '+post,async()=>{
+ const {db,id,notes}=seedTestSetup(),seed=db.seedIfMissing.bind(db);
+ try{
+  await notes.hydrateFromIdb();notes.setName('42','first');await notes.flush();
+  db.seedIfMissing=async(...args)=>{const receipt=await seed(...args);notes.setName('42','own-successor');await notes.flush();return receipt;};
+  assert.equal((await notes.restoreNotesFromMirror(seedTestBackup)).refreshed,true);db.seedIfMissing=seed;
+  assert.equal(await notes.saveAsync(),true);
+  await db.putDelta(id,'names','42','peer');
+  if(post==='hydrate'){
+    assert.equal((await notes.hydrateFromIdb()).found,true);assert.equal(notes.nameOf('42'),'peer');
+    notes.setComment('44','new memo',{save:false});assert.equal(await notes.saveAsync(),true);assert.equal((await db.loadStore(id)).entries.names.get('42'),'peer');
+    notes.setName('42','explicit',{save:false});await db.putDelta(id,'names','42','later-peer');assert.equal(await notes.saveAsync(),true);assert.equal((await db.loadStore(id)).entries.names.get('42'),'explicit');
+  }else if(post==='clear'){
+    assert.equal(await notes.clear({durable:true}),true);notes.setName('42','fresh',{save:false});assert.equal(await notes.saveAsync(),true);const r=await db.loadStore(id);assert.equal(r.entries.names.get('42'),'fresh');assert.equal(r.entries.comments.has('7'),false);
+  }else if(post==='dispose'){
+    notes.dispose();const reopened=new NoteStore(id,[],{idb:db,storage:null,enableSync:false});try{assert.equal((await reopened.hydrateFromIdb()).found,true);assert.equal(reopened.nameOf('42'),'peer');reopened.setComment('44','new memo',{save:false});assert.equal(await reopened.saveAsync(),true);assert.equal((await db.loadStore(id)).entries.names.get('42'),'peer');}finally{reopened.dispose();}
+  }else{
+    notes.setName('43','independent',{save:false});assert.equal(await notes.saveAsync({replace:true}),true);const r=await db.loadStore(id);assert.equal(r.entries.names.get('42'),'own-successor');assert.equal(r.entries.names.get('43'),'independent');
+  }
+ }finally{db.seedIfMissing=seed;notes.dispose();await db.close();}
+});

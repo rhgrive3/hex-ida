@@ -338,6 +338,7 @@ export class NoteStore {
     this._authoritativeNotes = false;
     this._restoringMirror = false;
     this._ownSeedReceipt = null;
+    this._durableOwnSeedNames = new Set();
     this._deferredSnapshot = 0;
     this._fullNoteReadFailed = false;
     this._mirrorRefreshRequired = false;
@@ -439,6 +440,7 @@ export class NoteStore {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    this._durableOwnSeedNames.clear();
     this._ownSeedReceipt = null;
     if (this._windowObj && this._onStorage && typeof this._windowObj.removeEventListener === 'function') {
       try { this._windowObj.removeEventListener('storage', this._onStorage); } catch { recordFallback('names:catch_L394'); /* ignore */ }
@@ -919,6 +921,7 @@ export class NoteStore {
         await this._idbQueue;
         if (this._disposed || seq !== this._hydrateSeq || !guard()) return { found:false, migrated:false };
       }
+      this._durableOwnSeedNames.clear();
       this._notifyChange('remote-sync', { source: 'idb-hydrate' });
       return { found: true, migrated: false };
     }
@@ -1903,6 +1906,11 @@ export class NoteStore {
         return this._saveFailure('INVALID_SNAPSHOT', error);
       }
       const dirtySnapshot = new Map(this._localDirty);
+      // Preserve this omission even if a later complete hydration retires
+      // the live suppression set before this captured save executes.
+      if (!replace) for (const name of this._durableOwnSeedNames) {
+        if (!dirtySnapshot.has('names:' + name)) delete snapshot.names[name];
+      }
       // REG-HISTORY-SNAPSHOT (tests/a3-type-var-edit-undo.test.mjs):
       // a full save queued behind fixed → delete must include delete only
       // if that write committed. Preserve edits made after this save request.
@@ -1922,6 +1930,18 @@ export class NoteStore {
           }
           for(const [key, edit] of dirtySnapshot) {
             if(edit.kind==='comments'&&Number.isSafeInteger(edit.committedRevision))dirtySnapshot.delete(key);
+            // REG-NOTES-OWN-SEED-QUEUED (tests/notes-idb.test.mjs): this exact
+            // name edit committed in an earlier queued save. Do not replay
+            // its stale captured value as a dirty or passive row.
+            if (!replace && edit.kind === 'names' && Number.isSafeInteger(edit.ownSeedCommittedRevision)) {
+              dirtySnapshot.delete(key);
+              delete snapshot.names[edit.key];
+            }
+          }
+          // REG-NOTES-OWN-SEED-QUEUED: these names are already durable;
+          // a later disjoint save must not replay stale passive values.
+          if (!replace) for (const name of this._durableOwnSeedNames) {
+            if (!dirtySnapshot.has('names:' + name)) delete snapshot.names[name];
           }
           for(const edit of dirtySnapshot.values()) if(edit.commentBasis) {
             const basis=edit.commentBasis;
@@ -1958,6 +1978,10 @@ export class NoteStore {
           let commentsCommitted=false;
           for (const [k, meta] of dirtySnapshot) {
             const cur = this._localDirty.get(k);
+            if (meta.kind === 'names' && meta.ownSeedWitness && Number.isSafeInteger(result?.revision)) {
+              meta.ownSeedCommittedRevision = result.revision;
+              this._durableOwnSeedNames.add(meta.key);
+            }
             if(meta.kind==='comments'&&Number.isSafeInteger(result?.revision)){
               meta.committedRevision=result.revision;
               commentsCommitted=true;

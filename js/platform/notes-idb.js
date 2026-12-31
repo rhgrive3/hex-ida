@@ -689,11 +689,13 @@ export class NotesIdbBackend {
           // then delete stale keys in chunks, and commit meta last.
           const readTx = db.transaction([NOTES_STORE_META, NOTES_STORE_ENTRIES], 'readonly');
           const readDone = txDone(readTx);
+          // REG-NOTES-REPLACE-READ-ERROR: observe the receipt before issuing requests.
+          void Promise.allSettled([readDone]);
+          const metaReq = readTx.objectStore(NOTES_STORE_META).get(id);
+          const rowsReq = readTx.objectStore(NOTES_STORE_ENTRIES).index(NOTES_INDEX_BY_STORE).getAll(id);
           const [existingMeta, existingRows] = await Promise.all([
-            requestToPromise(readTx.objectStore(NOTES_STORE_META).get(id)),
-            requestToPromise(readTx.objectStore(NOTES_STORE_ENTRIES).index(NOTES_INDEX_BY_STORE).getAll(id)),
+            requestToPromise(metaReq), requestToPromise(rowsReq), readDone,
           ]);
-          await readDone;
 
           const currentRev = Number.isFinite(existingMeta?.revision) ? existingMeta.revision : 0;
           const requestedRev = Number.isFinite(snapshot?.revision)
@@ -963,28 +965,44 @@ export class NotesIdbBackend {
         if (estimatedWork <= batchSize) {
           const tx = db.transaction([NOTES_STORE_META, NOTES_STORE_ENTRIES], 'readwrite');
           const done = txDone(tx);
-          const metaStore = tx.objectStore(NOTES_STORE_META);
-          const entryStore = tx.objectStore(NOTES_STORE_ENTRIES);
-          const [existingMeta, existingRows] = await Promise.all([
-            requestToPromise(metaStore.get(id)),
-            requestToPromise(entryStore.index(NOTES_INDEX_BY_STORE).getAll(id)),
-          ]);
-          const { nextRevision, recordsToPut, nextMeta, commentConflict } = buildMergedRecords(existingMeta, existingRows);
-          if (commentConflict) { await done; return { revision:nextRevision, commentConflict:true }; }
-          for (const rec of recordsToPut) entryStore.put(rec);
-          metaStore.put(nextMeta);
+          // REG-NOTES-REPLACE-READ-ERROR (tests/notes-idb.test.mjs): observe
+          // failure now, but schedule writes before awaiting the transaction.
+          const settled = Promise.allSettled([done]);
+          let result;
+          try {
+            const metaStore = tx.objectStore(NOTES_STORE_META);
+            const entryStore = tx.objectStore(NOTES_STORE_ENTRIES);
+            const metaReq = metaStore.get(id);
+            const rowsReq = entryStore.index(NOTES_INDEX_BY_STORE).getAll(id);
+            const [existingMeta, existingRows] = await Promise.all([
+              requestToPromise(metaReq), requestToPromise(rowsReq),
+            ]);
+            const { nextRevision, recordsToPut, nextMeta, commentConflict } = buildMergedRecords(existingMeta, existingRows);
+            if (commentConflict) result = { revision:nextRevision, commentConflict:true };
+            else {
+              for (const rec of recordsToPut) entryStore.put(rec);
+              metaStore.put(nextMeta);
+              result = { revision:nextRevision, commentFenceRevision:commentFence(nextMeta), commentKeys:recordsToPut.filter(row=>row.kind==='comments').map(row=>row.key) };
+            }
+          } catch (error) {
+            try { tx.abort?.(); } catch { recordFallback('notes-idb:merge-abort-failed'); }
+            await settled;
+            throw error;
+          }
           await done;
-          return { revision: nextRevision, commentFenceRevision:commentFence(nextMeta), commentKeys:recordsToPut.filter(row=>row.kind==='comments').map(row=>row.key) };
+          return result;
         }
 
         // Chunked path for large snapshots (> batchSize).
         const readTx = db.transaction([NOTES_STORE_META, NOTES_STORE_ENTRIES], 'readonly');
         const readDone = txDone(readTx);
+        // REG-NOTES-REPLACE-READ-ERROR: observe the receipt before issuing requests.
+        void Promise.allSettled([readDone]);
+        const metaReq = readTx.objectStore(NOTES_STORE_META).get(id);
+        const rowsReq = readTx.objectStore(NOTES_STORE_ENTRIES).index(NOTES_INDEX_BY_STORE).getAll(id);
         const [existingMeta, existingRows] = await Promise.all([
-          requestToPromise(readTx.objectStore(NOTES_STORE_META).get(id)),
-          requestToPromise(readTx.objectStore(NOTES_STORE_ENTRIES).index(NOTES_INDEX_BY_STORE).getAll(id)),
+          requestToPromise(metaReq), requestToPromise(rowsReq), readDone,
         ]);
-        await readDone;
 
         const { nextRevision, recordsToPut, nextMeta, commentConflict } = buildMergedRecords(existingMeta, existingRows);
         if (commentConflict) return { revision:nextRevision, commentConflict:true };

@@ -377,23 +377,30 @@ test('REG-BOOKMARK-NOTE-SAVE-FEEDBACK: no saved toast before autosave is confirm
     for(const locale of ['ja','en']) for(const ephemeral of [false,true]){
       setLang(locale);
       const addr=17n;
-      let observerCalls=0, previousSaved='prior', pendingNote;
-      const bookmarks=new BookmarkStore({onChange:event=>{
+      // Controlled persistence adapter: the observer stages writes, and only
+      // the simulated storage confirmation below changes the durable map.
+      const durable=new Map([[addr,'prior']]),pendingWrites=[];
+      let observerCalls=0;
+      const bookmarks=new BookmarkStore();
+      bookmarks.setNote(addr,{note:durable.get(addr)});
+      bookmarks.onChange=event=>{
         observerCalls++;
-        if(!ephemeral)pendingNote=event.item?.note;
-      }});
-      bookmarks.setNote(addr,{note:previousSaved});
-      observerCalls=0;pendingNote=undefined;
+        if(!ephemeral)pendingWrites.push({addr:event.addr,note:event.item?.note});
+      };
       editBookmarkNote({bookmarks,_isEphemeralMode:()=>ephemeral},addr,'example');
       const input=overlay.querySelector('input'),save=overlay.querySelector('.chip');
       input.value='edited';
       save.click();
       assert.equal(bookmarks.get(addr).note,'edited');
       assert.equal(observerCalls,1);
-      assert.equal(previousSaved,'prior','no durable receipt');
-      assert.equal(pendingNote,ephemeral?undefined:'edited');
+      assert.equal(durable.get(addr),'prior','storage has not confirmed the staged write');
+      assert.deepEqual(pendingWrites,ephemeral?[]:[{addr,note:'edited'}]);
       const toast=overlay.querySelector('.toast').textContent;
       results.push({locale,ephemeral,toast});
+      // Simulate a successful persistence receipt after the UI feedback.
+      // Ephemeral mode must have no staged write and must still retain prior data.
+      for(const write of pendingWrites)durable.set(write.addr,write.note);
+      assert.equal(durable.get(addr),ephemeral?'prior':'edited');
       await new Promise(resolve=>setTimeout(resolve,0));
     }
     for(const {locale,ephemeral,toast} of results) {
