@@ -337,6 +337,7 @@ export class NoteStore {
     this._confirmedMissingPrimary = false;
     this._authoritativeNotes = false;
     this._restoringMirror = false;
+    this._fullNoteReadFailed = false;
     this._mirrorRefreshRequired = false;
     this._mirrorSeedFailed = false;
     this._mirrorSaveError = null;
@@ -495,10 +496,11 @@ export class NoteStore {
     return { rev, updatedAt, ...(commentBasis?{commentBasis}:{}) };
   }
 
-  get hasAuthoritativeNoteSnapshot() { return this._useIdb && this._authoritativeNotes && !this._mirrorRefreshRequired; }
+  get hasAuthoritativeNoteSnapshot() { return this._useIdb && this._authoritativeNotes && !this._fullNoteReadFailed && !this._mirrorRefreshRequired; }
+  get needsMirrorSeedRecovery() { return this._fullNoteReadFailed || this._mirrorSeedFailed || this._mirrorRefreshRequired; }
   get requiresAtomicMirrorSeed() { return this._useIdb; }
   get canCaptureNotesMirror() {
-    return !this._useIdb || (!this._restoringMirror && !this._mirrorRefreshRequired && !this._mirrorSeedFailed
+    return !this._useIdb || (!this._restoringMirror && !this._fullNoteReadFailed && !this._mirrorRefreshRequired && !this._mirrorSeedFailed
       && !this._commentClearTicket && !this._noteReplacePending && (this._authoritativeNotes || this._confirmedMissingPrimary));
   }
 
@@ -543,7 +545,10 @@ export class NoteStore {
     // treat a stale miss as proof of emptiness after a known receipt.
     const loaded = await this.hydrateFromIdb({ migrate:false });
     if (this._disposed || !guard()) return { ...result, detached:true, refreshed:false };
-    const refreshed = loaded.found === true && !this._mirrorRefreshRequired;
+    // A valid empty mirror needs no insert, but cancellation and incomplete
+    // reads can also return "not found"; require the current confirmed miss.
+    const refreshed = (loaded.found === true && !this._mirrorRefreshRequired)
+      || (result.empty === true && current() && !loaded.error && this.canRestoreNotesFromMirror);
     return { ...result, refreshed, ...(loaded.error ? { error:loaded.error } : {}) };
   }
 
@@ -707,6 +712,8 @@ export class NoteStore {
       loaded = await this._idb.loadStore(this.id);
     } catch (error) {
       if (this._disposed || seq !== this._hydrateSeq) return { found: false, migrated: false };
+      // A later point-save receipt cannot tell us which other rows we failed to read.
+      this._fullNoteReadFailed = true;
       this.lastSaveError = normalizeSaveError(error);
       if (this._mirrorRefreshRequired || this._mirrorSeedFailed) this._mirrorSaveError=this.lastSaveError;
       this.onSaveError?.(this.lastSaveError);
@@ -718,6 +725,7 @@ export class NoteStore {
     }
     const loadedRev = Number.isFinite(loaded?.meta?.revision) ? loaded.meta.revision : 0;
     if (loadedRev < this._idbRevision) return { found:false, migrated:false };
+    if (loaded?.found === true || loaded?.found === false) this._fullNoteReadFailed = false;
     this._confirmedMissingPrimary = loaded?.found === false;
     if(recovering()&&!loaded?.found){
       this._commentClearTicket=null;
@@ -2169,7 +2177,19 @@ export class NoteStore {
           ticket.revision=idbRev;
           this._commentFenceRevision=idbRev;
           this._commentViewRevision=idbRev;
-          if(this._commentClearTicket===ticket)this._commentClearTicket=null;
+          if(this._commentClearTicket===ticket) {
+            this._commentClearTicket=null;
+            // Atomic clear returns a complete empty primary, not a point
+            // receipt. Retire the failed-read fence only for this clear,
+            // and discard reads that began before its commit.
+            if(Number.isSafeInteger(result?.revision) && idbRev>0 && idbRev===this._idbRevision) {
+              this._fullNoteReadFailed=false;
+              this._mirrorRefreshRequired=false;
+              this._mirrorSeedFailed=false;
+              this._mirrorSaveError=null;
+              this._hydrateSeq++;
+            }
+          }
           this._broadcastSync({ op: 'clear', generation, rev, idbRev });
           this._writePing(rev, idbRev);
         },

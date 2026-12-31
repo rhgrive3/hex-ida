@@ -866,3 +866,30 @@ it('confirmed peer overwrite earns history despite another queued comment',async
     assert.match(child.textContent,/保存できていません/);
   }finally{notes.dispose();}
 });
+
+for (const mode of ['standalone','delete','rename-note','rename-both']) {
+  it('does not overwrite another edit that arrived while the memo sheet was open: '+mode, () => {
+    env=installMiniDom();
+    const addr=7n,notes=new NoteStore('draft-race',[],{memoryOnly:true});
+    const history=[],app={notes,backend:{gen:1},symbols:{nameAt:()=>null,rename(){}},viewer:{setSymbols(){}},recordUndo:r=>history.push(r)};
+    try {
+      notes.setComment(addr,'first');
+      if(mode.startsWith('rename-'))showRename(app,addr);else showComment(app,addr);
+      const sheet=env.overlays.querySelector('.sheet'),memo=sheet.querySelector('textarea');
+      memo.value='my pending edit';
+      if(mode==='rename-both')sheet.querySelector('input').value='my_name';
+      notes.setComment(addr,'other saved edit');
+      const label=({'standalone':'保存','delete':'削除','rename-note':'メモを保存','rename-both':'決定'})[mode];
+      const button=sheet.querySelectorAll('button').find(b=>b.textContent===label);
+      button.click();
+      assert.equal(notes.comment(addr),'other saved edit');
+      assert.equal(memo.value,'my pending edit');
+      assert.equal(notes.nameOf(addr)||'','');
+      assert.equal(history.length,0);
+      assert.match(sheet.textContent,/他の編集/);
+      button.click();
+      assert.equal(notes.comment(addr)||'',mode==='delete'?'':'my pending edit');
+      assert.equal(history.find(e=>e.type==='comment')?.before,'other saved edit');
+    } finally { notes.dispose(); }
+  });
+}

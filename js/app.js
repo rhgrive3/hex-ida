@@ -21,7 +21,7 @@ if (typeof window !== 'undefined' && typeof setTimeout === 'function') {
 import { Backend } from './backend.js';
 import { CodeViewer } from './viewer.js';
 import { addrHex, addrText, sizeText } from './format.js';
-import { alertDialog, toast, measuredBar, measuredFraction, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
+import { alertDialog, toast, reportAppearanceSave, measuredBar, measuredFraction, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
 import { t, setLang, detectLang, lang, isJa, pick, groupedWarningTexts, plainWarningText, warningEffectText } from './i18n.js';
 import { SymbolIndex, EMPTY_INDEX, deferLargeDiscovery } from './symbols.js';
@@ -959,7 +959,7 @@ export class App {
       if (b) this.setMode(b.dataset.mode);
     }, listenerOpts);
 
-    this.dom.explain.addEventListener('click', () => this.setExplain(!this.prefs.explain), listenerOpts);
+    this.dom.explain.addEventListener('click', () => reportAppearanceSave(this.setExplain(!this.prefs.explain)), listenerOpts);
     this.dom.sections.addEventListener('click', () => showSections(this), listenerOpts);
     this.dom.investigate.addEventListener('click', () => showInvestigate(this), listenerOpts);
     this.dom.tools.addEventListener('click', () => showTools(this), listenerOpts);
@@ -1152,7 +1152,7 @@ export class App {
       case '/':
         if (uiRoot()?.classList.contains('product-ui-ready')) return;
         e.preventDefault(); showSearch(this); break;
-      case 'e': case 'E': e.preventDefault(); this.setExplain(!this.prefs.explain); break;
+      case 'e': case 'E': e.preventDefault(); reportAppearanceSave(this.setExplain(!this.prefs.explain)); break;
       case 'Enter': {
         // 選んである行の「この 1 行の意味」を開く。
         const sel = v.selectedRow;
@@ -1795,21 +1795,21 @@ export class App {
     this.store.set({ hexJoined: on });
     this.viewer.setHexJoined(on);
     this.prefs.hexJoined = on;
-    this.saveSettings('hexJoined');
+    return this.saveSettings('hexJoined');
   }
 
   setExplain(on) {
     this.prefs.explain = !!on;
     this.viewer.setNotes(!!on, this.prefs.noteStyle || 'ja');
     this.dom.explain.setAttribute('aria-pressed', String(!!on));
-    this.saveSettings('explain');
+    return this.saveSettings('explain');
   }
 
   setNoteStyle(style) {
     if (!APP_NOTE_STYLES.includes(style)) return;
     this.prefs.noteStyle = style;
     this.viewer.setNotes(this.prefs.explain, style);
-    this.saveSettings('noteStyle');
+    return this.saveSettings('noteStyle');
   }
 
   setLanguage(l) {
@@ -4938,6 +4938,7 @@ export class App {
     const deltaKey = this._currentDeltaKey();
     if (!deltaKey) return null;
     let saveRawChoice = false;
+    let retryNotes = false;
     try {
       const saved = await this.deltaSession.load(deltaKey);
       if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex || this._isDeltaReady()) return null;
@@ -4956,11 +4957,25 @@ export class App {
       let record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
         ? saved : { ...saved, resume: { ...saved.resume, stagedAutoAnalysis } };
       const notes = this.notes;
-      if (notes?.requiresAtomicMirrorSeed && notes.canRestoreNotesFromMirror) {
+      if (notes?.requiresAtomicMirrorSeed && (notes.canRestoreNotesFromMirror || notes.needsMirrorSeedRecovery || !notes.hasAuthoritativeNoteSnapshot)) {
         const guard = () => notes === this.notes && epoch === this.backend.gen
           && sliceIndex === this.store.get('sliceIndex') && info === this.store.get('fileInfo');
-        await notes.restoreNotesFromMirror(record.delta, { guard });
-        if (!guard()) return null;
+        // A previous write may have failed or another tab may have populated
+        // the primary. Read it before trying the atomic insert again.
+        retryNotes = true;
+        if (notes.needsMirrorSeedRecovery || (!notes.canRestoreNotesFromMirror && !notes.hasAuthoritativeNoteSnapshot)) {
+          const loaded = await notes.hydrateFromIdb({ migrate:false });
+          if (!guard()) return null;
+          if (loaded.error) throw loaded.error;
+        }
+        if (notes.canRestoreNotesFromMirror) {
+          const result = await notes.restoreNotesFromMirror(record.delta, { guard });
+          if (!guard()) return null;
+          if (!result.refreshed) throw result.error || new Error('Memo backup could not be restored.');
+        } else if (!notes.hasAuthoritativeNoteSnapshot) {
+          throw new Error('Memo backup restoration is pending.');
+        }
+        retryNotes = false;
       }
       this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true, automaticNotes: true });
       if (opened && this._analysisRestore.restored) {
@@ -4985,7 +5000,7 @@ export class App {
       this._reportRestoreError(error);
       return null;
     } finally {
-      if (epoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
+      if (!retryNotes && epoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
         this._deltaReadyEpoch = epoch;
         this._deltaReadySlice = sliceIndex;
         if (saveRawChoice) this.scheduleDeltaSave();

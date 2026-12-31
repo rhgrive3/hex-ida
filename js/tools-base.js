@@ -1788,6 +1788,23 @@ function notifyCommentReceipt(app, after, receipt, savedMessage = undefined) {
   else toast(pick('メモを削除しました', 'Comment deleted'));
 }
 
+// The store can receive another edit while a sheet still shows the old value.
+// Keep the draft and require a second, explicit save against the new value.
+function memoEditorGuard(notes, addr) {
+  let observed = notes.comment(addr) || '';
+  return {
+    accepts(after, feedback) {
+      const current = notes.comment(addr) || '';
+      if (current === observed || current === after) return true;
+      observed = current;
+      feedback.textContent = pick('他の編集でメモが変わりました。下書きは残っています。上書きするにはもう一度保存してください。',
+        'The memo changed in another editor. Your draft is still here. Save again to replace the newer memo.');
+      return false;
+    },
+    wrote() { observed = notes.comment(addr) || ''; },
+  };
+}
+
 /** `suggested` fills an empty name field, for example with an inferred name; nothing is saved before 決定. */
 export function showRename(app, addr, { suggested = '' } = {}) {
   const sourceCurrent = captureNoteEditorScope(app);
@@ -1797,6 +1814,7 @@ export function showRename(app, addr, { suggested = '' } = {}) {
   const cur = app.symbols.nameAt(addr);
   let initialName = app.notes.nameOf(addr) || '';
   let initialComment = app.notes.comment(addr) || '';
+  const memoGuard = memoEditorGuard(app.notes, addr);
   sheet.body.append(el('div', 'hint',
     addrHex(addr) + '\n' +
     noteScopeHint(app, pick(
@@ -1841,8 +1859,10 @@ export function showRename(app, addr, { suggested = '' } = {}) {
   sheet.body.append(field(null, pick('メモを保存', 'Save comment'), () => {
     if (savingRename || !currentEditor()) return;
     const nextComment = cleanComment(memo.value);
+    if (!memoGuard.accepts(nextComment, feedback)) return;
     const history = planCommentHistory(app, addr, nextComment, pendingMemoHistory);
     if (!app.notes.setComment(addr, memo.value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
+    memoGuard.wrote();
     pendingMemoHistory = history.deferred;
     if (!history.deferred && nextComment !== history.prior) {
       app.recordUndo?.({ type: 'comment', addr, before: history.prior, after: nextComment });
@@ -1853,6 +1873,7 @@ export function showRename(app, addr, { suggested = '' } = {}) {
     confirmCommentReceipt(app, sheet, addr, () => sourceCurrent() && (app.notes.comment(addr) || '') === nextComment, feedback, () => {
       savingRename = false;
       nameIn.disabled = memo.disabled = false;
+      memoGuard.wrote(); // settle reports an intervening edit before a retry
     }, receipt => notifyCommentReceipt(app, nextComment, receipt), () => {
       recordConfirmedCommentHistory(app, pendingMemoHistory);
       pendingMemoHistory = null;
@@ -1914,18 +1935,21 @@ export function showRename(app, addr, { suggested = '' } = {}) {
         return;
       }
     }
+    const nextComment = cleanComment(memo.value);
+    const commentChanged = nextComment !== initialComment;
+    if (commentChanged && !memoGuard.accepts(nextComment, feedback)) return;
+    const priorComment = app.notes.comment(addr) || '';
     const savedName = app.notes.setName(addr, v);
     app.symbols.rename(addr, v);
     if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
       try { document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { addr } })); } catch { recordFallback('tools-base:catch_L1384'); /* ignore */ }
     }
     app.viewer.setSymbols(app.symbols);
-    const nextComment = cleanComment(memo.value);
-    const commentChanged = nextComment !== initialComment;
     let savedComment = true;
     if (commentChanged) {
       savedComment = app.notes.setComment(addr, memo.value);
-      app.recordUndo?.({ type: 'comment', addr, before: initialComment, after: nextComment });
+      memoGuard.wrote();
+      if (priorComment !== nextComment) app.recordUndo?.({ type: 'comment', addr, before: priorComment, after: nextComment });
       initialComment = nextComment;
     }
     app.updateChrome?.();
@@ -1978,6 +2002,7 @@ export function showComment(app, addr) {
   const sheet = new Sheet(pick('メモ', 'Comment'));
   sheet.root.classList.add('sheet-form');
   const before = app.notes.comment(addr) || '';
+  const memoGuard = memoEditorGuard(app.notes, addr);
   sheet.body.append(el('div', 'hint', addrHex(addr) + '\n' + noteScopeHint(app, pick('この行についてのメモを残します。', 'Attach a note to this address.'))));
   const memo = textArea(before, 5);
   const feedback = el('div', 'hint');
@@ -1987,8 +2012,10 @@ export function showComment(app, addr) {
   const saveValue = (value) => {
     if (saving || !guardEdit()) return;
     const after = cleanComment(value);
+    if (!memoGuard.accepts(after, feedback)) return;
     const history = planCommentHistory(app, addr, after, pendingMemoHistory);
     if (!app.notes.setComment(addr, value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
+    memoGuard.wrote();
     memo.value = value;
     pendingMemoHistory = history.deferred;
     if (!history.deferred && after !== history.prior) {
@@ -1999,6 +2026,7 @@ export function showComment(app, addr) {
     confirmCommentReceipt(app, sheet, addr, () => sourceCurrent() && (app.notes.comment(addr) || '') === after, feedback, () => {
       saving = false;
       memo.disabled = false;
+      memoGuard.wrote(); // settle reports an intervening edit before a retry
     }, receipt => {
       sheet.close();
       notifyCommentReceipt(app, after, receipt, pick('保存しました', 'Comment saved'));

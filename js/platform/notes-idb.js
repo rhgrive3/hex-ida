@@ -492,9 +492,13 @@ export class NotesIdbBackend {
           await done;
           return { seeded:false, primaryPresent:true, revision:existing?.revision ?? null };
         }
-        if (!guard() || (!rows.size && !meta.structs.length)) {
+        if (!guard()) {
           await done;
           return { seeded:false, primaryPresent:false, revision:0 };
+        }
+        if (!rows.size && !meta.structs.length) {
+          await done;
+          return { seeded:false, primaryPresent:false, revision:0, empty:true };
         }
         // Do not publish metadata or any prefix unless every row commits.
         for (const row of rows.values()) entries.put(row);
