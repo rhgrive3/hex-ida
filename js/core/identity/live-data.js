@@ -67,7 +67,11 @@ const MAX_PROJECTION_BIGINT = 1n << 1024n;
 const MIN_PROJECTION_BIGINT = -MAX_PROJECTION_BIGINT;
 
 export function ownDataEntries(value, maxEntries = 40000) {
-  return readOwnData(value, maxEntries, null);
+  const { entryKeys, entryValues } = readOwnData(value, maxEntries, null);
+  // Only callers of this public API consume tuples. Reuse the private
+  // values array so no second result array needs to be allocated.
+  for (let i = 0; i < entryKeys.length; i++) entryValues[i] = [entryKeys[i], entryValues[i]];
+  return entryValues;
 }
 
 // REG-PROJECTION-KEYS (proof-projection-origin.test.mjs). The public helper
@@ -100,19 +104,15 @@ function readOwnData(value, maxEntries, check) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (!descriptor || !Object.hasOwn(descriptor, 'value')) throw new TypeError('accessor-data');
     if (!descriptor.enumerable) throw new TypeError('non-enumerable-data');
-    if (check) {
-      keys[count] = key; // A proxy may enumerate 'length' before array elements.
-      entries[count] = descriptor.value;
-    } else {
-      entries[count] = [key, descriptor.value];
-    }
+    keys[count] = key; // A proxy may enumerate 'length' before array elements.
+    entries[count] = descriptor.value;
     count++;
   }
   if (array && count !== arrLen) throw new TypeError('sparse-data-array');
   entries.length = count;
-  if (!check) return entries;
   keys.length = count;
-  return { entryKeys:keys, entryValues:entries };
+  // The descriptor scan rejected symbol keys before writing each slot.
+  return { entryKeys:/** @type {string[]} */ (keys), entryValues:entries };
 }
 
 export const PROJECTION_LIMITS = Object.freeze({nodes:10000,edges:100000,depth:96,expandedUnits:2000000,string:65536});
