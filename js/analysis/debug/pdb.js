@@ -54,6 +54,7 @@ const LF_ENUM = 0x1507;
 const LF_ENUMERATE = 0x1502;
 const LF_ARRAY = 0x1503;
 const LF_MEMBER = 0x150d;
+const LF_STMEMBER = 0x150e;
 
 /** CodeView LF_MODIFIER flags. These are independent bits, not an enum. */
 const MODIFIER_CONST = 0x0001;
@@ -653,7 +654,8 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
       if (fieldList.malformedLink) countFieldListIssue(fieldListIssues, 'malformed');
       if (fieldList.next != null) continuations.set(index, fieldList.next);
       types.set(index, {
-        leaf, kind: 'field-list', members: fieldList.members, enumerators: fieldList.enumerators, complete: fieldList.complete,
+        leaf, kind: 'field-list', members: fieldList.members, statics: fieldList.statics,
+        enumerators: fieldList.enumerators, complete: fieldList.complete,
       });
     } else if (leaf === LF_ARGLIST) {
       // Historical fixtures contain a leaf-only LF_ARGLIST. Preserve the
@@ -695,6 +697,7 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
       fields?.kind === 'field-list'
       && fields.complete === true
       && fieldListCount(fields, 'members') === 0
+      && fieldListCount(fields, 'statics') === 0
       && fieldListCount(fields, 'enumerators') === record.memberCount
     );
     if (!fieldListMatches) {
@@ -778,14 +781,16 @@ function readNumeric(view, bytes, offset, end = bytes.length) {
 
 /**
  * Parses the field-list children whose shapes this provider can validate.
- * LF_MEMBER supplies aggregate layout facts; LF_ENUMERATE supplies enum member
- * authority. LF_INDEX names the list that holds the rest (linkFieldLists). Any
- * other valid subrecord — LF_STMEMBER, LF_BCLASS, LF_METHOD, ... — cannot be
+ * LF_MEMBER supplies aggregate layout facts, LF_STMEMBER a static member that
+ * has no offset; LF_ENUMERATE supplies enum member authority. LF_INDEX names the
+ * list that holds the rest (linkFieldLists). Any other valid subrecord —
+ * LF_BCLASS, LF_NESTTYPE, LF_METHOD, ... — cannot be
  * skipped reliably here, so the list is incomplete instead of publishing a
  * partial child set as exact evidence (#5773/#4058).
  */
 function parseFieldList(view, bytes, start, end, unmodelled) {
   const members = [];
+  const statics = [];
   const enumerators = [];
   let offset = start;
   let complete = true;
@@ -829,6 +834,8 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
       nameEntry = cstringWithNext(bytes, numeric.next, end);
       if (!nameEntry) { complete = false; break; }
       enumerators.push({ name: nameEntry.value, value: numeric.value, attributes });
+    } else if (leaf === LF_STMEMBER && (nameEntry = staticMemberName(bytes, offset, start, end))) {
+      statics.push({ name: nameEntry.value, typeIndex: view.getUint32(offset + 4, true) });
     } else {
       // PDB-CLASS (tests/metadata-engine-bindings.test.mjs): USerialCom
       // starts with LF_BCLASS, then methods before its LF_MEMBER entries.
@@ -840,7 +847,7 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
         const base = readNumeric(view, bytes, offset + 8, end);
         if (!base || base.value < 0) break;
         nameEntry = { next: base.next };
-      } else if ([0x150e, 0x150f, 0x1510, 0x1511].includes(leaf)) {
+      } else if ([LF_STMEMBER, 0x150f, 0x1510, 0x1511].includes(leaf)) {
         // LF_STMEMBER, LF_METHOD, LF_NESTTYPE, LF_ONEMETHOD.
         const property = (view.getUint16(offset + 2, true) >> 2) & 7;
         const introducing = leaf === 0x1511 && (property === 4 || property === 6);
@@ -864,7 +871,24 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
     if (cursor <= offset) { complete = false; break; }
     offset = cursor;
   }
-  return { members, enumerators, complete: complete && offset === end, next, malformedLink };
+  return { members, statics, enumerators, complete: complete && offset === end, next, malformedLink };
+}
+
+/**
+ * REG-PDB-STATIC-MEMBER (issue-5773 test): LF_STMEMBER is { u16 leaf, u16
+ * attributes, u32 type, name } and the name is filled up to 4 bytes. In #5773 a
+ * record cut to `0e 15 00 00` before an LF_MEMBER reads as a static member "t"
+ * of type 0x150d; the missing filler is what gives it away.
+ */
+function staticMemberName(bytes, offset, start, end) {
+  if (offset + 8 > end) return null;
+  const name = cstringWithNext(bytes, offset + 8, end);
+  if (!name) return null;
+  const filler = -(name.next - start) & 3;
+  for (let i = 0; i < filler; i += 1) {
+    if (name.next + i >= end || bytes[name.next + i] !== 0xf0 + filler - i) return null;
+  }
+  return name;
 }
 
 function countFieldListIssue(issues, reason) {
@@ -914,6 +938,7 @@ function linkFieldLists(types, continuations, issues, signal) {
         record.continuation = {
           fieldList: target,
           members: fieldListCount(rest, 'members'),
+          statics: fieldListCount(rest, 'statics'),
           enumerators: fieldListCount(rest, 'enumerators'),
         };
         if (!rest.complete) {
@@ -926,7 +951,7 @@ function linkFieldLists(types, continuations, issues, signal) {
   return allComplete;
 }
 
-/** Members or enumerators of a list, with those behind its LF_INDEX. */
+/** Members, statics or enumerators of a list, with those behind its LF_INDEX. */
 function fieldListCount(fields, key) {
   return fields[key].length + (fields.continuation?.[key] ?? 0);
 }
@@ -948,7 +973,8 @@ function completeAggregateFields(record, fields) {
     fields?.kind === 'field-list'
     && fields.complete === true
     && fieldListCount(fields, 'enumerators') === 0
-    && fieldListCount(fields, 'members') === record.memberCount
+    // struct Plain { static int count; int first; } declares 2, not 1.
+    && fieldListCount(fields, 'members') + fieldListCount(fields, 'statics') === record.memberCount
   );
 }
 
@@ -1679,13 +1705,19 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
       // REG-PDB-LF-INDEX: 2000 types on one 20000-part chain would copy it 2000
       // times. Past the type budget every member is `unknown`, so stop there.
       if (fields.continuation && renderContext.exhaustedReason != null) continue;
+      const segments = [...fieldListSegments(parsed.tpi.types, fields)];
       out.push({
         typeIndex: index,
         name: record.name,
         sizeBytes: record.sizeBytes,
-        members: [...fieldListSegments(parsed.tpi.types, fields)].flatMap((segment) => segment.members.map((member) => ({
+        members: segments.flatMap((segment) => segment.members.map((member) => ({
           name: member.name,
           offset: member.offset,
+          type: renderTypeIndex(member.typeIndex, parsed.tpi.types, 0, renderContext),
+        }))),
+        // Not part of the object: they have a type but no offset.
+        staticMembers: segments.flatMap((segment) => segment.statics.map((member) => ({
+          name: member.name,
           type: renderTypeIndex(member.typeIndex, parsed.tpi.types, 0, renderContext),
         }))),
       });

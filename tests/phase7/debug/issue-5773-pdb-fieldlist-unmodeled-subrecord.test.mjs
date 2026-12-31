@@ -300,3 +300,51 @@ test('REG-PDB-LF-INDEX: long shared chains need no recursion and are not expande
   assert.deepEqual([...closed.fieldListIssues], [['cycle', depth]]);
   assert.deepEqual(names(closed, 0x1000 + depth - 1), ['m']);
 });
+
+// REG-PDB-STATIC-MEMBER: LF_STMEMBER has a type and a name but no offset. It
+// counts towards the declared members, so `struct Plain` (2 of each) was never
+// complete although every member had been read.
+const statics = (name, type = 0x74) => padded([...u16(0x150e), 3, 0, ...u32(type), ...text(name)]);
+
+test('REG-PDB-STATIC-MEMBER: the clang layout keeps static and instance members apart', () => {
+  // struct Plain { static int count; int first; static double label; double second; };
+  // The first child as clang 18.1.3 writes it:
+  assert.equal(Buffer.from(statics('count')).toString('hex'), '0e15030074000000636f756e7400f2f1');
+  const fields = list(statics('count'), member('first', 0), statics('label', 0x41), member('second', 8, 0x41));
+  const parsed = parseTpiStream(stream(fields, struct('Plain', 4, 0x1000, 16)));
+  assert.equal(parsed.complete, true);
+  assert.equal(parsed.unmodelled.size, 0);
+  const [plain] = layouts(parsed);
+  assert.deepEqual(plain.members.map(({ name, offset, type }) => [name, offset, type.name]), [['first', 0, 'int'], ['second', 8, 'double']]);
+  assert.deepEqual(plain.staticMembers.map(({ type, ...rest }) => [rest, type.name]), [[{ name: 'count' }, 'int'], [{ name: 'label' }, 'double']]);
+  assert.equal(describeTypeIndex(0x1001, parsed.types).complete, true);
+});
+
+test('REG-PDB-STATIC-MEMBER: statics are counted across a split list, and never as anything else', () => {
+  const parts = [list(member('b', 4), statics('t')), list(statics('s'), member('a', 0), link(0x1000))];
+  for (const [count, published] of [[2, 0], [3, 0], [4, 1], [5, 0]]) {
+    assert.equal(layouts(parseTpiStream(stream(...parts, struct('S', count, 0x1001)))).length, published, `declared ${count}`);
+  }
+  const [whole] = layouts(parseTpiStream(stream(...parts, struct('S', 4, 0x1001))));
+  assert.deepEqual([whole.members.map((m) => m.name), whole.staticMembers.map((m) => m.name)], [['a', 'b'], ['s', 't']]);
+  const only = parseTpiStream(stream(list(statics('z')), struct('OnlyStatic', 1, 0x1000, 1)));
+  assert.deepEqual(layouts(only).map(({ members, staticMembers }) => [members.length, staticMembers.length]), [[0, 1]]);
+  for (const [records, at] of [
+    [[list(enumerate('A', 0), statics('s')), enumeration('E', 1, 0x1000)], 0x1001],
+    [[list(statics('s')), list(enumerate('A', 0), link(0x1000)), enumeration('E', 1, 0x1001)], 0x1002],
+  ]) assert.equal(parseTpiStream(stream(...records)).types.get(at).complete, false, 'an enum has no static member');
+});
+
+test('REG-PDB-STATIC-MEMBER: a record that is not whole proves nothing', () => {
+  const s = statics('s');
+  for (const [label, child] of [
+    ['no name', s.slice(0, 8)], ['name not ended', [...s.slice(0, 8), 0x73]],
+    ['no filler', [...u16(0x150e), 3, 0, ...u32(0x74), 0x73, 0]],
+  ]) {
+    const parsed = parseTpiStream(stream(list(member('a', 0), child, label === 'no filler' ? member('b', 4) : []), struct('S', 2, 0x1000)));
+    assert.equal(parsed.types.get(0x1000).complete, false, label);
+    assert.ok(parsed.unmodelled.has(0x150e), label);
+    assert.deepEqual(parsed.types.get(0x1000).members[0], { name: 'a', typeIndex: 0x74, offset: 0 }, label);
+    assert.deepEqual(layouts(parsed), [], label);
+  }
+});
