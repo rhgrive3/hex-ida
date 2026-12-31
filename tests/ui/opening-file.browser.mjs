@@ -189,6 +189,27 @@ for (const [name, width, height] of [['iPad', 1180, 820], ['iPad upright', 820, 
     await page.evaluate(() => window.__hexUi.router.navigate('/code'));
     await paint(page);
   });
+  if (name === 'phone') await check(`${name}: REG-TOAST-FOOT: a message that comes while the foot slides never lies over it`, async () => {
+    for (const early of [true, false]) {
+      const gaps = await page.evaluate(async (first) => {
+        const { toast } = await import('/js/ui.js');
+        const pane = document.querySelector('.nt-inspector'), hud = document.querySelector('.auto-hud');
+        document.querySelector('.toast')?.getAnimations().forEach((move) => move.finish());
+        hud.hidden = false;
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        if (first) toast('before the line goes');
+        window.__app._autoHudLeaves();
+        if (!first) toast('while the foot slides');
+        const seen = [];
+        for (const end = performance.now() + 600; performance.now() < end;) {
+          seen.push(Math.round(pane.getBoundingClientRect().top - document.querySelector('.toast').getBoundingClientRect().bottom));
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+        return { seen, left: document.documentElement.style.getPropertyValue('--nt-foot-moves') };
+      }, early);
+      assert.ok(Math.min(...gaps.seen) >= 0 && gaps.seen.at(-1) === 10 && gaps.left === '', JSON.stringify([early, gaps]));
+    }
+  });
   await check(`${name}: REG-ONE-TOAST: a new message takes the place of one that is still fading`, async () => {
     const texts = await page.evaluate(async () => {
       const { toast } = await import('/js/ui.js');
