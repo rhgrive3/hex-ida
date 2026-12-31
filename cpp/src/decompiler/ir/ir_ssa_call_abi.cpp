@@ -3228,7 +3228,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                    static_cast<uint32_t>(r->proven_gp_argc) + static_cast<uint32_t>(r->proven_vec_argc) <= 16u &&
                    !(r->proven_gp_returns_x0 && r->proven_vec_ret != 0u)) {
           bool ret_used = false;
-          if (ins.op == OP_CALL && !r->proven_gp_returns_x0 && !r->proven_noreturn) {
+          if (ins.op == OP_CALL && !r->proven_gp_returns_x0) {
             for (uint32_t ui = 0u; ui < fn.num_insts && !ret_used; ++ui) {
               const auto& u = fn.insts[ui];
               if (u.dead != 0u || u.op == OP_CALL_CLOBBER) continue;
@@ -3317,16 +3317,25 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             }
             s.proven_gp_contract = true;
           }
-        } else if (ins.op == OP_CALL && r->proven_sret_x8 && r->proven_gp_argc <= 8u &&
+        } else if ((ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u)) &&
+                   r->proven_sret_x8 && r->proven_gp_argc <= 8u &&
                    r->proven_vec_argc <= 8u &&
                    static_cast<uint32_t>(r->proven_gp_argc) + static_cast<uint32_t>(r->proven_vec_argc) <= 15u) {
           const SsaCallRegSnapshot* snap =
               scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
           const bool inframe_x8 =
-              snap && scratch.sp_table.has_offset(snap->gp[8]) && scratch.sp_table.has_offset(snap->sp) &&
+              ins.op == OP_CALL && snap && scratch.sp_table.has_offset(snap->gp[8]) &&
+              scratch.sp_table.has_offset(snap->sp) &&
               scratch.sp_table.offset_of(snap->gp[8]) >= scratch.sp_table.offset_of(snap->sp) &&
               scratch.sp_table.offset_of(snap->gp[8]) < 0;
-          if (snap && (inframe_x8 || reads_indirect_result(fn, scratch, *snap, i))) {
+          const bool forwarded_param_x8 =
+              ins.op == OP_TAILCALL && snap && snap->gp[8] < fn.num_insts &&
+              fn.insts[snap->gp[8]].op == OP_PARAM && fn.insts[snap->gp[8]].reg_class == REG_CLASS_GP &&
+              fn.insts[snap->gp[8]].imm == 8u;
+          const bool valid_x8 =
+              ins.op == OP_TAILCALL ? forwarded_param_x8
+                                    : (inframe_x8 || reads_indirect_result(fn, scratch, *snap, i));
+          if (snap && valid_x8) {
             bool ret_used = false;
             uint32_t v0_clobber_id = kNoVal;
             for (uint32_t ci = i + 1u; ci < fn.num_insts; ++ci) {

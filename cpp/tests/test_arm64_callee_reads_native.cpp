@@ -1661,6 +1661,74 @@ static void test_wave13_chkstk_sret_noreturn_and_neg_off() {
   }
 }
 
+void test_wave14_soundness_and_fp_v0_passthrough() {
+  using namespace hex::decompiler::ir;
+  // 1. Inexact store invalidates callee-save spill slot (HIGH 1 fix).
+  {
+    const uint64_t kCallee = 0x100009000ULL;
+    const uint32_t body[] = {
+        0xD10103FFu, // sub sp, sp, #64
+        0xF90007F3u, // str x19, [sp, #8]   (spill x19 at -56)
+        0x910003E9u, // add x9, sp, #0      (off[9] = -64)
+        0xB4000040u, // cbz x0, +8
+        0x910043E9u, // add x9, sp, #16     (off[9] = -48 -> join off[9]=-48, inexact)
+        0xF900013Fu, // str xzr, [x9]       (inexact store <= -48 -> must invalidate spill at -56!)
+        0xF94007F3u, // ldr x19, [sp, #8]   (reload clobbered slot -> x19 not safely restored)
+        0x910103FFu, // add sp, sp, #64
+        0xD65F03C0u, // ret
+    };
+    const Arm64CodeRegion regions[] = {{kCallee, body, 9u}};
+    const uint64_t query[1] = {kCallee};
+    Arm64CalleeReads reads[1]{};
+    std::vector<uint8_t> buf(4u * 1024u * 1024u);
+    hex::Arena arena;
+    arena.init_fixed(buf.data(), buf.size());
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, query, 1u, reads, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(!reads[0].proven_gp_contract);
+  }
+
+  // 2. Infinite loop without trap or noreturn callee must NOT be proven_noreturn (HIGH 3 fix).
+  {
+    const uint64_t kCallee = 0x100009100ULL;
+    const uint32_t body[] = {
+        0xAA0003E1u, // mov x1, x0
+        0x14000000u, // b .  (infinite loop, no trap/noreturn exit)
+    };
+    const Arm64CodeRegion regions[] = {{kCallee, body, 2u}};
+    const uint64_t query[1] = {kCallee};
+    Arm64CalleeReads reads[1]{};
+    std::vector<uint8_t> buf(4u * 1024u * 1024u);
+    hex::Arena arena;
+    arena.init_fixed(buf.data(), buf.size());
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, query, 1u, reads, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(!reads[0].proven_noreturn);
+    CHECK(!reads[0].proven_gp_contract);
+  }
+
+  // 3. Known callee with v0_ret_bits=2 (double) propagates exact proven_vec_ret == 64 (Mechanism 2).
+  {
+    const uint64_t kCallee = 0x100009200ULL;
+    const uint64_t kHelper = 0x100009280ULL;
+    const uint32_t body[] = {
+        0xA9BF7BFDu, // stp x29, x30, [sp, #-16]!
+        0x9400001Fu, // bl +0x7c (0x100009280)
+        0xA8C17BFDu, // ldp x29, x30, [sp], #16
+        0xD65F03C0u, // ret
+    };
+    const Arm64CodeRegion regions[] = {{kCallee, body, 4u}};
+    const Arm64KnownCallee known[] = {{kHelper, (1ULL << 32u), (1ULL << 32u), false, 2u}};
+    const uint64_t query[1] = {kCallee};
+    Arm64CalleeReads reads[1]{};
+    std::vector<uint8_t> buf(4u * 1024u * 1024u);
+    hex::Arena arena;
+    arena.init_fixed(buf.data(), buf.size());
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, query, 1u, reads, nullptr, 0u, nullptr, known, 1u) == HEX_OK);
+    CHECK(reads[0].proven_gp_contract);
+    CHECK(reads[0].proven_vec_argc == 1u);
+    CHECK(reads[0].proven_vec_ret == 64u);
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -1685,6 +1753,7 @@ int main() {
   test_pac_hint_effects_and_bcond_tail_contract();
   test_transitive_noreturn_bl_stops_fallthrough();
   test_wave13_chkstk_sret_noreturn_and_neg_off();
+  test_wave14_soundness_and_fp_v0_passthrough();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

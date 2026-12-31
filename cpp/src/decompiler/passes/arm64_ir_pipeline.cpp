@@ -645,15 +645,19 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
             const char* sym_name = ctx.lookup_name(pe.addr);
             const bool is_nr = sym_name && hex::decompiler::ir::is_known_noreturn_symbol(sym_name, 0u);
             uint64_t wmask = 0u;
+            uint8_t v0_bits = 0u;
             if (!is_nr && pe.ret_kind != hex_known_sigs::RET_VOID) {
-              if (pe.ret_kind == hex_known_sigs::RET_DOUBLE ||
-                  pe.ret_kind == hex_known_sigs::RET_FLOAT) {
+              if (pe.ret_kind == hex_known_sigs::RET_FLOAT) {
                 wmask = 1ULL << 32u;
+                v0_bits = 1u;
+              } else if (pe.ret_kind == hex_known_sigs::RET_DOUBLE) {
+                wmask = 1ULL << 32u;
+                v0_bits = 2u;
               } else {
                 wmask = 1ULL;
               }
             }
-            known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask, is_nr};
+            known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask, is_nr, v0_bits};
           }
           if (extra_cnt > 0u) {
             const auto* extras = static_cast<const hex::decompiler::ir::Arm64KnownCallee*>(ctx.extra_known_callees);
@@ -1154,16 +1158,14 @@ bool resolve_known_library_call_proto(
         fixed("___cxa_atexit", RET_INT, PK_PTR, PK_PTR, PK_PTR),
         fixed("__Unwind_Resume", RET_VOID, PK_PTR),
         fixed("__ZSt9terminatev", RET_VOID),
-        fixed("___dynamic_cast", RET_PTR, PK_PTR, PK_PTR, PK_PTR, PK_LONG),
         fixed("___cxa_demangle", RET_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR),
         fixed("_digittoint", RET_INT, PK_INT),
         fixed("___maskrune", RET_INT, PK_INT, PK_UINT64),
         fixed("__ZNSt3__16thread20hardware_concurrencyEv", RET_UINT),
-        fixed("__ZNSt11logic_errorC2EPKc", RET_PTR, PK_PTR, PK_PTR),
-        fixed("__ZNSt13runtime_errorC1EPKc", RET_PTR, PK_PTR, PK_PTR),
+        fixed("__ZNSt13runtime_errorC1EPKc", RET_VOID, PK_PTR, PK_PTR),
         fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc", RET_VOID, PK_PTR, PK_CHAR),
         fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc", RET_PTR, PK_PTR, PK_SIZE, PK_CHAR),
-        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_", RET_PTR, PK_PTR, PK_PTR),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_", RET_VOID, PK_PTR, PK_PTR),
         fixed("__ZNSt3__112__next_primeEm", RET_SIZE, PK_SIZE),
         fixed("__ZNSt3__16chrono12system_clock3nowEv", RET_LONG),
         fixed("__ZnwmSt11align_val_t", RET_PTR, PK_SIZE, PK_SIZE),

@@ -3621,7 +3621,8 @@ struct LoweringCtx {
       const bool ret_handled_by_plan =
           (call_ret_plans && call_ret_plans->get(idx).kind != kRetPlanNone);
       const bool sret_lowered =
-          (ins.op == OP_CALL || ins.op == OP_ICALL) &&
+          (ins.op == OP_CALL || ins.op == OP_ICALL ||
+           (ins.op == OP_TAILCALL && site->proven_sret_x8 && display_abi_gaps)) &&
           site->abi.uses_x8_sret && site->sret_value_id != kNoVal &&
           site->sret_value_id < inst_count;
       if (((site->abi.uses_x8_sret || site->abi.ret.kind == RetKind::SRET_X8) && !sret_lowered) ||

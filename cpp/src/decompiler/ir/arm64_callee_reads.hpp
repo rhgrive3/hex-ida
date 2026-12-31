@@ -36,8 +36,8 @@ struct Arm64CalleeReads {
   // regs and SP preserved, and consistent return definition across all
   // reachable conforming RETs.
   bool proven_gp_contract = false;
-  bool proven_sret_x8 = false;
-  bool proven_noreturn = false;       // Display-only pure leaf X8 indirect-result contract.
+  bool proven_sret_x8 = false;        // Display-only X8 indirect-result contract.
+  bool proven_noreturn = false;       // Verified noreturn contract (all paths reach trap/noreturn).
   uint8_t proven_gp_argc = 0u;
   bool proven_gp_returns_x0 = false;
   uint8_t proven_vec_argc = 0u;
@@ -55,6 +55,7 @@ struct Arm64KnownCallee {
   uint64_t reads = 0u;
   uint64_t written = 0u;  // Bit 0: GP/pointer return in X0; bit 32: FP return in V0.
   bool noreturn = false;
+  uint8_t v0_ret_bits = 0u;  // 0=unknown/128/poison, 1=float(32), 2=double(64)
 };
 
 // Architectural register effects of one decoded instruction. `reads` is a

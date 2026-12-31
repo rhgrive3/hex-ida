@@ -1124,8 +1124,15 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       for (uint32_t ri = 0u; ri < cc.count && chkstk_count < 256u; ++ri) {
         const auto& reg = cc.regions[ri];
         if (!reg.words || !reg.count) continue;
-        chkstk_count += imports.collect_got_chkstk_blr(
-            {reg.words, reg.count, reg.va}, chkstk_pcs + chkstk_count, 256u - chkstk_count);
+        uint64_t tmp_pcs[64]{};
+        const uint32_t added_n = imports.collect_got_chkstk_blr({reg.words, reg.count, reg.va}, tmp_pcs, 64u);
+        for (uint32_t ai = 0u; ai < added_n && chkstk_count < 256u; ++ai) {
+          bool dup = false;
+          for (uint32_t ci = 0u; ci < chkstk_count; ++ci) {
+            if (chkstk_pcs[ci] == tmp_pcs[ai]) { dup = true; break; }
+          }
+          if (!dup) chkstk_pcs[chkstk_count++] = tmp_pcs[ai];
+        }
       }
     }
     const uint64_t* prev_chkstk_pcs = ctx.chkstk_blr_pcs;
@@ -1198,16 +1205,18 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           }
           if (!ok) continue;
           uint64_t wmask = 0u;
+          uint8_t v0_bits = 0u;
           if (!is_nr && proto.ret.type_name) {
             const hex::StringView rn(proto.ret.type_name);
-            if (rn == "double" || rn == "float") wmask = 1ULL << 32u;
+            if (rn == "float") { wmask = 1ULL << 32u; v0_bits = 1u; }
+            else if (rn == "double") { wmask = 1ULL << 32u; v0_bits = 2u; }
             else if (proto.ret.is_hfa == hex::abi::TriBool::TRUE_VAL &&
                      proto.ret.member_count >= 1u && proto.ret.member_count <= 4u) {
               wmask = ((1ULL << proto.ret.member_count) - 1ULL) << 32u;
             }
             else if (rn != "void") wmask = 1ULL;
           }
-          extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr};
+          extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits};
         }
       }
     }
@@ -1533,9 +1542,10 @@ uint32_t hex_engine_callee_code_missing(
   const uint32_t extra_cnt = (ctx.extra_known_callees && ctx.extra_known_callee_count)
                                  ? ctx.extra_known_callee_count
                                  : 0u;
-  if (ctx.call_proto_count > 0u || extra_cnt > 0u) {
+  if (ctx.call_proto_count > 0u || extra_cnt > 0u || ctx.name_count > 0u) {
     constexpr uint8_t kCallProtoInferred = 2u;
-    known = g_scratch_arena.alloc<hex::decompiler::ir::Arm64KnownCallee>(ctx.call_proto_count + extra_cnt);
+    known = g_scratch_arena.alloc<hex::decompiler::ir::Arm64KnownCallee>(
+        ctx.call_proto_count + extra_cnt + ctx.name_count);
     if (known) {
       for (uint32_t pi = 0u; pi < ctx.call_proto_count; ++pi) {
         const auto& pe = ctx.call_protos[pi];
@@ -1562,14 +1572,19 @@ uint32_t hex_engine_callee_code_missing(
         const char* sym_name = ctx.lookup_name(pe.addr);
         const bool is_nr = sym_name && hex::decompiler::ir::is_known_noreturn_symbol(sym_name, 0u);
         uint64_t wmask = 0u;
+        uint8_t v0_bits = 0u;
         if (!is_nr) {
-          if (pe.ret_kind == hex_known_sigs::RET_DOUBLE || pe.ret_kind == hex_known_sigs::RET_FLOAT) {
+          if (pe.ret_kind == hex_known_sigs::RET_FLOAT) {
             wmask = 1ULL << 32u;
+            v0_bits = 1u;
+          } else if (pe.ret_kind == hex_known_sigs::RET_DOUBLE) {
+            wmask = 1ULL << 32u;
+            v0_bits = 2u;
           } else if (pe.ret_kind != hex_known_sigs::RET_VOID) {
             wmask = 1ULL;
           }
         }
-        known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask, is_nr};
+        known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask, is_nr, v0_bits};
       }
       if (extra_cnt > 0u) {
         const auto* extras = static_cast<const hex::decompiler::ir::Arm64KnownCallee*>(ctx.extra_known_callees);
@@ -1581,6 +1596,37 @@ uint32_t hex_engine_callee_code_missing(
           }
           if (!dup) known[known_count++] = extras[ei];
         }
+      }
+      for (uint32_t ni = 0u; ni < ctx.name_count; ++ni) {
+        const auto& ne = ctx.names[ni];
+        if (!ne.addr || !ne.name[0]) continue;
+        if (!hex::decompiler::ir::is_known_noreturn_symbol(ne.name, 0u)) continue;
+        bool dup = false;
+        for (uint32_t ki = 0u; ki < known_count; ++ki) {
+          if (known[ki].target == ne.addr) { dup = true; break; }
+        }
+        if (dup) continue;
+        hex::abi::CallPrototype np{};
+        hex::abi::TypeDesc nargs[8]{};
+        if (!hex::decompiler::passes::resolve_known_library_call_proto(ne.name, &np, nargs, 8u, true)) continue;
+        if (np.variadic || np.ret.indirect_result || (!np.has_args && np.arg_count > 0u) || np.arg_count > 8u) continue;
+        uint64_t rmask = 0u;
+        uint32_t gp_i = 0u, fp_i = 0u;
+        bool ok = true;
+        for (uint32_t a = 0u; a < np.arg_count; ++a) {
+          const auto& ad = np.args[a];
+          if (!ad.type_name || !ad.type_name[0] || ad.swift_role != hex::abi::SwiftParamRole::NONE) { ok = false; break; }
+          const hex::StringView tn(ad.type_name);
+          if (tn == "double" || tn == "float") {
+            if (fp_i >= 8u) { ok = false; break; }
+            rmask |= 1ULL << (32u + fp_i++);
+          } else {
+            if (gp_i >= 8u) { ok = false; break; }
+            rmask |= 1ULL << gp_i++;
+          }
+        }
+        if (!ok) continue;
+        known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, 0u, true, 0u};
       }
     }
   }

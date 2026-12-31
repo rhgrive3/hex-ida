@@ -9185,8 +9185,8 @@ function arm64DisplayText(file, sections, base, words) {
 
 // REG-CALLEE-DISPLAY-RANGES (wasm-first-migration): a CBZ beyond the
 // 64-word leaf probe left the X1 read on entry unverified. Supply one
-// 256-word chunk per target, then one batch requested by the native CFG
-// analysis. Both batches borrow at most 64 KiB together until decompile.
+// 1024-word chunk per target, then batches requested by the native CFG
+// analysis (up to 128 chunks / 512 KiB out of the 8 MiB scratch arena).
 function mapArm64DisplayCode(ex, file, text, targets, leafBodies, wordsPtr, count, base) {
   if (!text || file.buffer === ex.memory.buffer) return;
   const mapped = new Set();
@@ -9195,7 +9195,7 @@ function mapArm64DisplayCode(ex, file, text, targets, leafBodies, wordsPtr, coun
     if (mapped.has(target)) return true;
     if (mapped.size >= maxMapped) return false;
     if (target < text.start || target + 8n > text.end || (target & 3n)) return true;
-    const size = Math.min(2048, Number(text.end - target)) & ~3;
+    const size = Math.min(4096, Number(text.end - target)) & ~3;
     const ptr = allocEngineScratch(ex, size);
     if (!ptr) return false;
     const offset = file.byteOffset + Number(text.foff + target - text.start);

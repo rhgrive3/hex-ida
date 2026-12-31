@@ -46,6 +46,7 @@ struct Node {
   bool has_calls = false;
   bool x8_stored_to = false;
   bool x8_bad_use = false;
+  bool verified_noreturn = false;
 };
 
 struct Edge {
@@ -290,6 +291,7 @@ struct BodyWalk {
   bool has_calls = false;
   bool x8_stored_to = false;
   bool x8_bad_use = false;
+  bool saw_noreturn_exit = false;
   bool failed = false;
 
   uint32_t find(uint64_t pc, bool add) {
@@ -472,7 +474,10 @@ struct BodyWalk {
     else if (n.sp_exit != kNoExit) s.sp = shifted(s.sp, n.sp_exit);
     for (uint32_t r = 0u; r < 31u; ++r) {
       const uint64_t b = 1ULL << r;
-      if (((b & kCalleeSaved) ? n.clobbers : n.written) & b) s.off[r] = kNotStack;
+      if (((b & kCalleeSaved) ? n.clobbers : n.written) & b) {
+        s.off[r] = kNotStack;
+        s.off_inexact &= ~(1u << r);
+      }
     }
   }
 
@@ -488,14 +493,19 @@ struct BodyWalk {
     }
     s.written |= k.written;
     // AAPCS64: a known callee that does not return in X0/V0 clobbers them (8u),
-    // never preserves caller entry passthrough (1u).
+    // never preserves caller entry passthrough (1u). Preserve exact scalar FP
+    // return width (float=1u, double=2u) when proven by the known signature.
     s.x0_state = (k.written & 1ULL) ? 2u : 8u;
-    s.v0_state = (k.written & vec(0u)) ? 4u : 8u;
-    s.v0_bits = (k.written & vec(0u)) ? 4u : 0u;
+    const bool scalar_v0 = (k.written & vec(0u)) && (k.v0_ret_bits == 1u || k.v0_ret_bits == 2u);
+    s.v0_state = (k.written & vec(0u)) ? (scalar_v0 ? 2u : 4u) : 8u;
+    s.v0_bits = (k.written & vec(0u)) ? (scalar_v0 ? k.v0_ret_bits : 4u) : 0u;
     s.flags_defined = false;
     for (uint32_t r = 0u; r < 31u; ++r) {
       const uint64_t b = 1ULL << r;
-      if (r < 19u || (k.written & b) != 0u) s.off[r] = kNotStack;
+      if (r < 19u || (k.written & b) != 0u) {
+        s.off[r] = kNotStack;
+        s.off_inexact &= ~(1u << r);
+      }
     }
   }
 
@@ -504,7 +514,7 @@ struct BodyWalk {
   // them too, so with a proper return only blocks leading to it or to a trap
   // are asked.
   uint64_t unpassed_reads() {
-    if (exit_conforms) {
+    if (exit_conforms || saw_noreturn_exit) {
       for (bool changed = true; changed;) {
         changed = false;
         for (uint32_t l = leader_count; l-- > 0u;) {
@@ -557,6 +567,13 @@ struct BodyWalk {
     for (int64_t i = end < 0 ? -end / 8 : 0; at < 0 && i <= (-static_cast<int64_t>(at) - 1) / 8 && i < kSlots; ++i)
       slot_owner[i] = slot_owner[i] == 0u || slot_owner[i] == owner ? owner : kManyOwners;
   }
+  // When base offset is an upper bound (!rn_exact), a store may overwrite any
+  // callee-saved spill slot at or below upper_at + bytes.
+  void stored_inexact(int32_t upper_at, uint32_t bytes) {
+    if (upper_at == kNotStack || bytes == 0u) return;
+    const int64_t end = upper_at == kUnknownStack ? 0 : static_cast<int64_t>(upper_at) + bytes;
+    for (int64_t i = end < 0 ? -end / 8 : 0; i < kSlots; ++i) slot_owner[i] = kManyOwners;
+  }
   uint64_t lost_saves() const {
     uint64_t lost = 0u;
     for (uint32_t r = 19u; r < 48u; ++r) {
@@ -604,18 +621,22 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
     const bool post = d.addr_mode == ADDR_POST_INDEX;
     const uint32_t regs[2] = {rd, (w >> 10u) & 31u};
     uint64_t saved = 0u, restored = 0u;
+    const bool rn_exact = (rn == 31u) || ((s.off_inexact & (1u << rn)) == 0u);
     for (uint32_t k = 0u; k < (pair ? 2u : 1u); ++k) {
       const uint32_t reg = regs[k] + (fp ? 32u : 0u);
       if (!load) {
         // A register that was reloaded holds its entry value again and can be
         // spilled again, for example on a second path with its own frame.
-        const bool spill = bytes == 8u && ((kCalleeSaved & ~s.clobbers) >> reg) & 1u;
-        bw.stored(shifted(rn == 31u ? s.sp : s.off[rn], (post ? 0 : d.imm_s) + bytes * static_cast<int64_t>(k)), bytes,
-                  spill ? static_cast<uint8_t>(reg + 1u) : BodyWalk::kManyOwners);
+        const int32_t store_at = shifted(rn == 31u ? s.sp : s.off[rn], (post ? 0 : d.imm_s) + bytes * static_cast<int64_t>(k));
+        if (!rn_exact) {
+          bw.stored_inexact(store_at, bytes);
+        } else {
+          const bool spill = bytes == 8u && ((kCalleeSaved & ~s.clobbers) >> reg) & 1u;
+          bw.stored(store_at, bytes, spill ? static_cast<uint8_t>(reg + 1u) : BodyWalk::kManyOwners);
+        }
       }
       if (!fp && regs[k] == 31u) continue;
       // AAPCS64 preserves only D8-D15, so an 8-byte slot is complete.
-      const bool rn_exact = (rn == 31u) || ((s.off_inexact & (1u << rn)) == 0u);
       const int32_t at = (bytes == 8u && rn_exact)
           ? shifted(rn == 31u ? s.sp : s.off[rn], (post ? 0 : d.imm_s) + 8 * static_cast<int64_t>(k)) : kNotStack;
       const uint64_t bit = bw.spill_or_reload(s, reg, at, load);
@@ -726,12 +747,17 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
         store_data(rd);
         if (pair) store_data((w >> 10u) & 31u);
       }
-      for (uint32_t r = 0u; r < 31u; ++r)
-        if ((e.writes >> r) & 1ULL) s.off[r] = kNotStack;
+      const bool rn_inex = rn != 31u && ((s.off_inexact & (1u << rn)) != 0u);
+      for (uint32_t r = 0u; r < 31u; ++r) {
+        if ((e.writes >> r) & 1ULL) {
+          s.off[r] = kNotStack;
+          s.off_inexact &= ~(1u << r);
+        }
+      }
       if (post || pre) {
         const int32_t v = shifted(base, d.imm_s);
         if (rn == 31u) s.sp = v;
-        else set_reg(rn, v, false);
+        else set_reg(rn, v, false, rn_inex);
       }
       break;
     }
@@ -750,7 +776,11 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       if (simd_struct) {
         // LD1..LD4/ST1..ST4 access at most 64 bytes from the base.
         bw.touch(base_of(rn), 0, 64u);
-        if (((w >> 22u) & 1u) == 0u) bw.stored(base_of(rn), 64u, BodyWalk::kManyOwners);
+        const bool rn_inex = rn != 31u && ((s.off_inexact & (1u << rn)) != 0u);
+        if (((w >> 22u) & 1u) == 0u) {
+          if (rn_inex) bw.stored_inexact(base_of(rn), 64u);
+          else bw.stored(base_of(rn), 64u, BodyWalk::kManyOwners);
+        }
         if (((w >> 23u) & 1u) != 0u && base_of(rn) != kNotStack) {
           if (rn == 31u) s.sp = kUnknownStack;
           else set_reg(rn, kUnknownStack, false);
@@ -759,7 +789,9 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       }
       if (atomic) {
         bw.touch(base_of(rn), 0, 16u);
-        bw.stored(base_of(rn), 16u, BodyWalk::kManyOwners);
+        const bool rn_inex = rn != 31u && ((s.off_inexact & (1u << rn)) != 0u);
+        if (rn_inex) bw.stored_inexact(base_of(rn), 16u);
+        else bw.stored(base_of(rn), 16u, BodyWalk::kManyOwners);
         // STLR, STXP, SWP and CAS store Rt, Rt2 or Rs. Loads count as well.
         store_data(rd);
         store_data(rm);
@@ -770,8 +802,13 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       // A definite destination is not a frame address any more. A possible
       // one may still be. `movi v29.16b,#1` leaves X29 alone.
       for (uint32_t r = 0u; r < 31u; ++r) {
-        if ((e.writes >> r) & 1ULL) s.off[r] = kNotStack;
-        else if (((e.may_write >> r) & 1ULL) && s.off[r] != kNotStack) s.off[r] = kUnknownStack;
+        if ((e.writes >> r) & 1ULL) {
+          s.off[r] = kNotStack;
+          s.off_inexact &= ~(1u << r);
+        } else if (((e.may_write >> r) & 1ULL) && s.off[r] != kNotStack) {
+          s.off[r] = kUnknownStack;
+          s.off_inexact |= (1u << r);
+        }
       }
       break;
     }
@@ -1029,6 +1066,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         // X20 from its caller. So does `bl g; str w1,[x20]; brk`: an earlier
         // call in the block is no proof that the trap is not reached.
         bw.leaders[l].returns = true;
+        bw.saw_noreturn_exit = true;
         break;
       }
       if (is_return(d)) {
@@ -1056,6 +1094,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         bw.reads |= chk_reads & ~s.written;
         s.flags_defined = false;
         s.off[10] = s.off[11] = s.off[16] = s.off[17] = kNotStack;
+        s.off_inexact &= ~((1u << 10u) | (1u << 11u) | (1u << 16u) | (1u << 17u));
         s.x8_regs &= ~((1u << 10u) | (1u << 11u) | (1u << 16u) | (1u << 17u));
         continue;
       }
@@ -1080,6 +1119,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
           s.x8_regs &= ~0x4007FFFFu;
           if (k->noreturn) {
             bw.leaders[l].returns = true;
+            bw.saw_noreturn_exit = true;
             break;
           }
           continue;
@@ -1098,7 +1138,10 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         bw.apply_callee(s, c.nodes[n]);
         s.x8_regs &= ~static_cast<uint32_t>((0x4007FFFFULL | c.nodes[n].clobbers | c.nodes[n].written) & 0x7FFFFFFFULL);
         if (c.nodes[n].sp_exit == kNoExit) {
-          bw.leaders[l].returns = true;
+          if (c.nodes[n].verified_noreturn) {
+            bw.leaders[l].returns = true;
+            bw.saw_noreturn_exit = true;
+          }
           break;
         }
         continue;
@@ -1106,11 +1149,12 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       if (d.kind == DEC_B || d.kind == DEC_B_TAIL) {
         if (const Arm64KnownCallee* k = find_known(c, d.target_addr)) {
           bw.has_calls = true;
-          if ((k->reads & static_cast<uint64_t>(s.x8_regs)) != 0u) bw.x8_bad_use = true;
+          if (!k->noreturn && (k->reads & static_cast<uint64_t>(s.x8_regs)) != 0u) bw.x8_bad_use = true;
           bw.apply_known_callee(s, *k);
           s.x8_regs &= ~0x4007FFFFu;
           if (k->noreturn) {
             bw.leaders[l].returns = true;
+            bw.saw_noreturn_exit = true;
           } else {
             bw.leave(s);
           }
@@ -1181,6 +1225,16 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   result->has_calls = bw.has_calls;
   result->x8_stored_to = bw.x8_stored_to;
   result->x8_bad_use = bw.x8_bad_use;
+  bool v_nr = (bw.exit_sp == kNoExit && bw.exit_x0_ret == 0u && bw.saw_noreturn_exit);
+  if (v_nr) {
+    for (uint32_t l = 0u; l < bw.leader_count; ++l) {
+      if (bw.leaders[l].reached && !bw.leaders[l].returns) {
+        v_nr = false;
+        break;
+      }
+    }
+  }
+  result->verified_noreturn = v_nr;
   return true;
 }
 
@@ -1563,7 +1617,8 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
         next.uses_incoming_flags == cur.uses_incoming_flags &&
         next.has_calls == cur.has_calls &&
         next.x8_stored_to == cur.x8_stored_to &&
-        next.x8_bad_use == cur.x8_bad_use) continue;
+        next.x8_bad_use == cur.x8_bad_use &&
+        next.verified_noreturn == cur.verified_noreturn) continue;
     cur.reads = next.reads;
     cur.written = next.written;
     cur.clobbers = next.clobbers;
@@ -1578,6 +1633,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     cur.has_calls = next.has_calls;
     cur.x8_stored_to = next.x8_stored_to;
     cur.x8_bad_use = next.x8_bad_use;
+    cur.verified_noreturn = next.verified_noreturn;
     for (uint32_t k = 0u; k < c.edge_count; ++k)
       if (c.edges[k].callee == n) enqueue(c, c.edges[k].caller);
   }
@@ -1637,8 +1693,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
                                (f.v0_ret == 2u || (!out[i].stack && f.v0_ret == 3u && vec_mask != 0u)) &&
                                (f.v0_ret_bits == 1u || f.v0_ret_bits == 2u);
     const bool v0_ok = (vec_mask == 0u) || (!v0_poisoned && (v0_void_only || v0_scalar_ret));
-    const bool exit_ok = (f.sp_exit == 0 && x0_ok && v0_ok) ||
-                         (f.sp_exit == kNoExit && f.x0_ret == 0u);
+    const bool exit_ok = (f.sp_exit == 0 && x0_ok && v0_ok) || f.verified_noreturn;
     if (!out[i].stack && !f.uses_incoming_flags && exit_ok && out[i].never_reads_gp(8u) &&
         contiguous_gp && contiguous_vec) {
       uint8_t argc = 0u;
@@ -1646,7 +1701,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       uint8_t vec_argc = 0u;
       for (uint32_t m = vec_mask; m != 0u; m >>= 1u) ++vec_argc;
       out[i].proven_gp_contract = true;
-      out[i].proven_noreturn = (f.sp_exit == kNoExit && f.x0_ret == 0u);
+      out[i].proven_noreturn = f.verified_noreturn;
       out[i].proven_gp_argc = argc;
       out[i].proven_gp_returns_x0 = (f.x0_ret == 2u) || (f.x0_ret == 3u && !x0_poisoned);
       out[i].proven_vec_argc = vec_argc;
