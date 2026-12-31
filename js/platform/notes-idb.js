@@ -105,8 +105,13 @@ function clearRevision(meta) {
 // REG-NOTES-CLEAR-STRUCTS (#10282, tests/notes-idb.test.mjs): structures
 // have no per-key localDirty records. Replay only edits since the last local
 // snapshot, rejecting ambiguous legacy names or concurrent edits before I/O.
-function mergeClearedStructs(base, local, remote) {
-  if (!Array.isArray(base) || !Array.isArray(local)) return remote;
+function mergeConcurrentStructs(base, local, remote, remotelyCleared) {
+  if (!Array.isArray(local)) return remote;
+  if (!Array.isArray(base)) return remotelyCleared ? remote : local;
+  // REG-NOTES-STRUCT-SYNC (#10282, tests/notes-idb.test.mjs): an
+  // ordinary remote save can race notification just like a clear.
+  // Preserve local ordering if nobody changed the stored structures.
+  if (!remotelyCleared && JSON.stringify(remote) === JSON.stringify(base)) return local;
   const byName = rows => {
     const groups = new Map();
     for (const row of rows) {
@@ -740,9 +745,10 @@ export class NotesIdbBackend {
           // are untouched entries from another tab and are deliberately preserved!
 
           const remoteStructs = Array.isArray(existingMeta?.structs) ? existingMeta.structs : [];
-          const structs = remotelyCleared
-            ? mergeClearedStructs(snapshot?.baseStructs, snapshot?.structs, remoteStructs)
-            : (Array.isArray(snapshot?.structs) ? snapshot.structs : remoteStructs);
+          // REG-NOTES-STRUCT-SYNC: a failed first migration has no stored
+          // base. Only an existing metadata row can represent a deletion.
+          const baseStructs = existingMeta ? snapshot?.baseStructs : undefined;
+          const structs = mergeConcurrentStructs(baseStructs, snapshot?.structs, remoteStructs, remotelyCleared);
           const hasLiveWrite = structs.length > 0 || recordsToPut.some((rec) => !rec.deleted);
           const nextCleared = snapshot?.cleared === true
             ? true

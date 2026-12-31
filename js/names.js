@@ -637,8 +637,15 @@ export class NoteStore {
           map.delete(tKey.slice(kind.length + 1));
         }
       }
-      if (!this._idbSnapshot.error && Array.isArray(loaded.meta?.structs) && (!this.dirty || this.structs.length === 0)) {
-        this.structs = copyStructs(loaded.meta.structs);
+      // REG-NOTES-STRUCT-SYNC (#10282, tests/notes-idb.test.mjs): dirty
+      // can mean an unrelated signature. Compare nested members against
+      // their own base, including a deletion that leaves the list empty.
+      if (!this._idbSnapshot.error && Array.isArray(loaded.meta?.structs)
+          && JSON.stringify(this.structs) === JSON.stringify(this._idbSnapshot.structs)) {
+        const incoming = copyStructs(loaded.meta.structs);
+        // TypeStore retains this array while an editor is open.
+        this.structs.length = 0;
+        for (const row of incoming) this.structs.push(row);
         this._idbSnapshot = { revision: loadedRev, structs: loaded.meta.structs };
       }
       if (typeof loaded.meta?.generation === 'string' && loaded.meta.generation) {
@@ -816,7 +823,8 @@ export class NoteStore {
       this.types.clear();
       this._localDirty.clear();
       if (!this._idbSnapshot.error) {
-        this.structs = [];
+        // REG-NOTES-STRUCT-SYNC: invalidate the open editor's rows too.
+        this.structs.length = 0;
         this.dirty = false;
         this._idbSnapshot = { revision: msg.idbRev ?? 0, structs: [] };
       }
@@ -1794,7 +1802,8 @@ export class NoteStore {
 
   clear({durable = false} = {}) {
     this.names.clear(); this.comments.clear(); this.vars.clear(); this.types.clear();
-    this.structs = [];
+    // REG-NOTES-STRUCT-SYNC: TypeStore.add retains this array across clear.
+    this.structs.length = 0;
     this._localDirty.clear();
     this.dirty = true;
     if (!this.id) {

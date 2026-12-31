@@ -1132,3 +1132,104 @@ test('a conflicting structure deletion survives hydrate until explicit discard',
   assert.equal(notes.lastSaveError, null);
   assert.deepEqual((await remote.loadStore(id)).meta.structs, []);
 });
+
+// REG-NOTES-STRUCT-SYNC (#10282): a pending signature is unrelated to
+// structures. The open TypeStore and its diff base must both follow hydration.
+test('a pending signature does not mask structures synchronized from another tab', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { TypeStore } = await import('../js/types-legacy.js');
+  const { factory } = createMockIndexedDB();
+  const remote = new NotesIdbBackend({indexedDB:factory}), id = 'pending-signature';
+  const notes = new NoteStore(id, [], {idb:new NotesIdbBackend({indexedDB:factory}), enableSync:false, storage:null});
+  const a = {name:'A', members:[]}, b = {name:'B', members:[]};
+  await remote.replaceStore(id, {structs:[a]});
+  await notes.hydrateFromIdb();
+  const editor = new TypeStore(notes);
+  notes.types.set('0x10', 'int sig(void)');
+  notes.markTypeEdited('0x10');
+  await remote.replaceStore(id, {structs:[a,b]});
+  await notes.hydrateFromIdb();
+  assert.deepEqual(notes.structs, [a,b]);
+  assert.deepEqual(editor.list(), [a,b]);
+  assert.equal(notes.dirty, true);
+  assert.equal(await notes.saveAsync(), true);
+  const loaded = await remote.loadStore(id);
+  assert.deepEqual(loaded.meta.structs, [a,b]);
+  assert.equal(loaded.entries.types.get('0x10'), 'int sig(void)');
+  // An unsaved deletion, even of every structure, is a real local edit.
+  notes.structs.length = 0;
+  notes.dirty = true;
+  await notes.hydrateFromIdb();
+  assert.deepEqual(notes.structs, []);
+  assert.equal(await notes.saveAsync(), true);
+  assert.deepEqual((await remote.loadStore(id)).meta.structs, []);
+});
+
+// REG-NOTES-STRUCT-SYNC: a remote commit can also beat its notification.
+// A retry must preserve disjoint changes and reject competing member edits.
+test('ordinary saves merge unsynchronized structure edits against the last local snapshot', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const remote = new NotesIdbBackend({indexedDB:factory}), id = 'ordinary-merge';
+  const notes = new NoteStore(id, [], {idb:new NotesIdbBackend({indexedDB:factory}), enableSync:false, storage:null});
+  const a = {name:'A', members:[]}, b = {name:'B', members:[]};
+  await remote.replaceStore(id, {structs:[a]});
+  await notes.hydrateFromIdb();
+  const local = {name:'A', members:[{name:'local'}]};
+  notes.structs[0].members.push({name:'local'});
+  await remote.replaceStore(id, {structs:[a,b]});
+  await notes.hydrateFromIdb();
+  assert.deepEqual(notes.structs[0], local);
+  assert.equal(await notes.saveAsync(), true);
+  assert.equal(await notes.saveAsync(), true);
+  assert.deepEqual((await remote.loadStore(id)).meta.structs, [local,b]);
+  const other = {name:'A', members:[{name:'other'}]};
+  await remote.replaceStore(id, {structs:[other,b]});
+  notes.structs[0].members.push({name:'more'});
+  assert.equal(await notes.saveAsync(), false);
+  assert.match(notes.lastSaveError.message, /notes-structure-conflict/);
+  assert.deepEqual((await remote.loadStore(id)).meta.structs, [other,b]);
+});
+
+// REG-NOTES-STRUCT-SYNC: TypeStore.add() writes back its retained array.
+test('an open structure editor cannot restore the old array after clear', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { TypeStore } = await import('../js/types-legacy.js');
+  for (const external of [false, true]) {
+    const { factory } = createMockIndexedDB();
+    const remote = new NotesIdbBackend({indexedDB:factory}), id = 'open-editor';
+    const notes = new NoteStore(id, [], {idb:new NotesIdbBackend({indexedDB:factory}), enableSync:false, storage:null});
+    await remote.replaceStore(id, {structs:[{name:'Retired', members:[]}]});
+    await notes.hydrateFromIdb();
+    const editor = new TypeStore(notes);
+    if (external) {
+      const { revision } = await remote.clearStore(id);
+      notes._handleBroadcastMessage({tabId:'other', storeId:id, op:'clear', idbRev:revision});
+    } else {
+      assert.equal(await notes.clear({durable:true}), true);
+    }
+    editor.add('New', []);
+    await notes.flush();
+    assert.deepEqual((await remote.loadStore(id)).meta.structs.map(s => s.name), ['New']);
+  }
+});
+
+// REG-NOTES-STRUCT-SYNC: an empty database is not a deletion of the
+// localStorage structures whose first migration failed.
+test('retrying a failed initial migration keeps legacy structures', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const idb = new NotesIdbBackend({indexedDB:factory}), id = 'legacy-struct';
+  const structs = [{name:'Original', members:[]}];
+  const storage = {length:0, getItem:key => key === 'hex.notes.' + id ? JSON.stringify({v:2,structs}) : null};
+  const notes = new NoteStore(id, [], {idb, storage, enableSync:false});
+  assert.deepEqual(notes.structs, structs);
+  const write = idb.replaceStore.bind(idb);
+  idb.replaceStore = async () => { throw new Error('migration failed'); };
+  assert.match((await notes.hydrateFromIdb()).error.message, /migration failed/);
+  idb.replaceStore = write;
+  assert.equal(await notes.saveAsync(), true);
+  assert.deepEqual((await idb.loadStore(id)).meta.structs, structs);
+  await notes.hydrateFromIdb();
+  assert.deepEqual(notes.structs, structs);
+});
