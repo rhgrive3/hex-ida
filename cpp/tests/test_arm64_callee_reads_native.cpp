@@ -2080,6 +2080,24 @@ static void test_wave18_vreg_fallback_and_gp2_return() {
     CHECK(out[0].proven_gp_returns_x0);
     CHECK(!out[0].proven_gp_returns_x0_x1);
   }
+  // Positive 5: SUBHN2 (opc=6, Q=1) preserves lower 64 bits of Vd -> must read vec(rd).
+  {
+    const uint32_t code[] = {
+      0x4e216002u,  // subhn2 v2.16b, v0.8h, v1.8h (reads v0, v1, and lower half of v2)
+      0xd2800020u,  // mov x0, #1
+      kRet,
+    };
+    const Arm64CodeRegion regions[] = {{kBase, code, 3u}};
+    const uint64_t targets[] = {kBase};
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, targets, 1u, out, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(out[0].proven_gp_contract);
+    CHECK(out[0].proven_gp_argc == 0u);
+    CHECK(out[0].proven_vec_argc == 3u);
+    CHECK(out[0].proven_gp_returns_x0);
+  }
 }
 
 int main() {

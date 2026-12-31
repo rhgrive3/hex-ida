@@ -1245,8 +1245,13 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             }
             else if (rn != "void") wmask = 1ULL;
           } else if (arg_only_lib && !is_nr && !proto.ret.indirect_result) {
-            const bool swift_meta_pair = (sym == "_swift_getSingletonMetadata" || sym == "_$sSaMa");
-            wmask = swift_meta_pair ? 3ULL : 1ULL;
+            if (sym == "_swift_getSingletonMetadata" || sym == "_$sSaMa") {
+              wmask = 3ULL;
+            } else if (sym == "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") {
+              wmask = 1ULL;
+            } else {
+              continue;
+            }
           }
           extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits};
         }

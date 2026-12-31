@@ -996,15 +996,17 @@ bool decode_vreg_only_fallback(uint32_t w, Arm64RegEffects* out) {
   const uint32_t rn = (w >> 5u) & 31u;
   const uint32_t rm = (w >> 16u) & 31u;
   // AdvSIMD scalar pairwise (FADDP, ADDP, FMAXP, FMINP, FMAXNMP, FMINNMP).
-  if ((w & 0x5f3e0c00u) == 0x5e300800u) {
+  if ((w & 0xdf3e0c00u) == 0x5e300800u) {
     out->reads = vec(rn);
     out->writes = out->may_write = vec(rd);
     return true;
   }
-  // AdvSIMD three different (UMLSL, UMLAL, SMLSL, SMLAL, UMULL, SMULL, etc.).
+  // AdvSIMD three different (UMLSL, UMLAL, SMLSL, SMLAL, UMULL, SMULL, SUBHN2, etc.).
   if ((w & 0x9f200c00u) == 0x0e200000u) {
     const uint32_t opc = (w >> 12u) & 0xfu;
-    const bool accum = (opc == 4u || opc == 5u || opc == 8u || opc == 9u || opc == 10u || opc == 11u);
+    const bool high_half = ((w >> 30u) & 1u) != 0u;
+    const bool accum = (opc == 4u || opc == 5u || opc == 8u || opc == 9u ||
+                        opc == 10u || opc == 11u || (opc == 6u && high_half));
     out->reads = vec(rn) | vec(rm) | (accum ? vec(rd) : 0ULL);
     out->writes = out->may_write = vec(rd);
     return true;
