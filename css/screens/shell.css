@@ -75,10 +75,10 @@
 
   /* Hidden, the column cannot hold the progress of background work: a line of
      its own below the content does, on every screen. */
-  .product-ui-ready.nt-side-hidden:has(.auto-hud:not([hidden])) .app { padding-bottom: 34px; }
+  .product-ui-ready.nt-side-hidden:not(.ui-keyboard-open):has(.auto-hud:not([hidden])) .app { padding-bottom: 34px; }
   .product-ui-ready.nt-side-hidden .auto-hud.auto-hud:not([hidden]) { left: 0; right: 0; width: auto; border-top: 1px solid var(--nt-line); background: var(--nt-bar); }
 }
-@media (min-width: 1000px) and (pointer: coarse), (min-width: 744px) and (min-height: 500px) and (pointer: coarse) {
+@media (min-width: 1000px) and (any-pointer: coarse), (min-width: 744px) and (min-height: 500px) and (any-pointer: coarse) {
   /* The boxes are 44px and touch each other; the plate leaves a gap. */
   .app .nt-source :is(.ui-nav-item, .nt-source-row, .ui-function-list-row) { border: 0 solid transparent; border-block-width: 3px; border-radius: 8px / 11px; background-clip: padding-box; }
   .app .nt-source-row { height: 44px; font-size: 15px; }
@@ -138,8 +138,11 @@
    that cannot be seen; what must stay reachable ends above it, everything else
    simply goes on behind the keyboard. */
 html.product-ui-ready, html.product-ui-ready body { background: var(--nt-window); }
-:root { --ui-covered: max(0px, calc(100dvh - var(--ui-visual-height, 100dvh))); }
-.product-ui-ready .app { height: 100dvh; min-height: 0; }
+:root { --ui-layout-height: 100vh; --ui-covered: max(0px, calc(var(--ui-layout-height) - var(--ui-visual-height, var(--ui-layout-height)))); }
+@supports (height: 100dvh) {
+  :root { --ui-layout-height: 100dvh; }
+}
+.product-ui-ready .app { height: 100vh; height: var(--ui-layout-height); min-height: 0; }
 .product-ui-ready.ui-keyboard-open .app { position: relative; top: var(--ui-visual-top, 0px); }
 
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
@@ -155,11 +158,11 @@ html.product-ui-ready, html.product-ui-ready body { background: var(--nt-window)
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
   /* Typing in the column or the toolbar changes nothing beside it: heights
      taken from the visible part are taken from the whole window instead. */
-  .product-ui-ready .app { --ui-visual-height: 100dvh; }
-  .product-ui-ready .app .ui-command-center { --ui-visual-height: calc(100dvh - var(--ui-covered)); }
+  .product-ui-ready .app { --ui-visual-height: var(--ui-layout-height); }
+  .product-ui-ready .app .ui-command-center { --ui-visual-height: calc(var(--ui-layout-height) - var(--ui-covered)); }
   .product-ui-ready.ui-keyboard-open .app > .nt-source { padding-bottom: var(--ui-covered); }
   /* Typing in the content: that part ends above the keyboard. */
-  .product-ui-ready.ui-keyboard-open .app:has(> .ui-route-host :focus) { --ui-visual-height: calc(100dvh - var(--ui-covered)); }
+  .product-ui-ready.ui-keyboard-open .app:has(> .ui-route-host :focus) { --ui-visual-height: calc(var(--ui-layout-height) - var(--ui-covered)); }
   .product-ui-ready.ui-keyboard-open .app > .ui-route-host:has(:focus) { box-sizing: border-box; padding-bottom: 0; border-bottom: var(--ui-covered) solid transparent; }
 }
 /* While the filter has the keyboard its results are what matters: the places

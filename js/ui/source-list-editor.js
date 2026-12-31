@@ -5,6 +5,7 @@
  * confirm and nothing to lose by closing.
  */
 import { pick } from '../i18n.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { Sheet, menu } from '../ui.js';
 import { h, uiButton } from './primitives.js';
 import { icon } from './icons.js';
@@ -21,7 +22,9 @@ const SLOP = 5;
  * }} options
  */
 export function openSourceListEditor({ read, change, reset }) {
-  const sheet = new Sheet(pick('サイドバーを編集', 'Edit sidebar'), { size: 'inspector', dim: 'light' });
+  const pendingDrags = new Set();
+  const cancelDrags = () => { for (const cancel of pendingDrags) cancel(); };
+  const sheet = new Sheet(pick('サイドバーを編集', 'Edit sidebar'), { size: 'inspector', dim: 'light', onClose: cancelDrags, onPark: cancelDrags });
   sheet.root.classList.add('nt-side-editor');
   sheet.body.dataset.focus = 'start'; // nothing to type here: the dialog itself is focused
   const said = h('p', 'nt-edit-said');
@@ -58,6 +61,8 @@ export function openSourceListEditor({ read, change, reset }) {
       /** @type {HTMLElement | null} */ (items.querySelector(`[data-id="${id}"] .nt-edit-handle`))?.focus({ preventScroll: true });
       items.querySelector(`[data-id="${id}"]`)?.scrollIntoView({ block: 'nearest' });
     };
+    /** @type {(() => void) | null} */
+    let activeDrag = null; // A list can own only one reorder gesture.
     const handleFor = (id) => {
       const handle = h('button', 'nt-edit-handle');
       handle.type = 'button';
@@ -83,15 +88,23 @@ export function openSourceListEditor({ read, change, reset }) {
         ], box.left, box.bottom);
       });
       handle.addEventListener('pointerdown', (event) => {
-        if (event.button !== 0) return;
+        if (event.button !== 0 || activeDrag) return;
         dragged = false;
         const rows = /** @type {HTMLElement[]} */ ([...items.children]);
         const from = rows.findIndex((row) => row.dataset.id === id);
         const own = rows[from];
-        const height = own.offsetHeight;
+        // REG-SOURCE-LIST-POINTER-LIFETIME (#10280): a hidden row has no drag geometry,
+        // and synthetic/expired pointer IDs cannot be captured.
+        const height = own?.offsetHeight || 0;
+        if (!height) return;
+        try { handle.setPointerCapture(event.pointerId); }
+        catch {
+          recordFallback('ui:source-list-editor:set-pointer-capture-failed', { isWasmTrap: false });
+          return;
+        }
         let to = from;
-        handle.setPointerCapture(event.pointerId);
         const onMove = (next) => {
+          if (next.pointerId !== event.pointerId) return;
           const by = next.clientY - event.clientY;
           if (!dragged) {
             if (Math.abs(by) < SLOP) return;
@@ -108,24 +121,37 @@ export function openSourceListEditor({ read, change, reset }) {
             row.style.transform = shift ? `translateY(${shift}px)` : '';
           });
         };
-        const onEnd = (end) => {
+        const cleanup = () => {
           handle.removeEventListener('pointermove', onMove);
           handle.removeEventListener('pointerup', onEnd);
           handle.removeEventListener('pointercancel', onEnd);
+          handle.removeEventListener('lostpointercapture', onEnd);
+          pendingDrags.delete(cancel);
+          activeDrag = null;
+          try { if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId); } catch { recordFallback('ui:source-list-editor:release-pointer-capture-failed', { isWasmTrap: false }); }
           items.classList.remove('is-moving');
           own.classList.remove('is-held');
           for (const row of rows) row.style.transform = '';
+        };
+        const cancel = () => { cleanup(); dragged = false; };
+        const onEnd = (end) => {
+          if (end.pointerId !== event.pointerId) return;
+          cleanup();
           if (dragged && end.type === 'pointerup' && to !== from) move(id, to - from);
           // The click after this belongs to the drag. A cancelled one sends none.
-          if (end.type === 'pointercancel') dragged = false;
+          if (end.type !== 'pointerup') dragged = false;
         };
+        pendingDrags.add(cancel);
+        activeDrag = cancel;
         handle.addEventListener('pointermove', onMove);
         handle.addEventListener('pointerup', onEnd);
         handle.addEventListener('pointercancel', onEnd);
+        handle.addEventListener('lostpointercapture', onEnd);
       });
       return handle;
     };
     const draw = () => {
+      activeDrag?.();
       items.replaceChildren(...read()[key].map(({ id }) => {
         const item = catalog.find((entry) => entry.id === id);
         const node = h('li');
@@ -142,6 +168,7 @@ export function openSourceListEditor({ read, change, reset }) {
   const stored = (key) => (id) => read()[key].find((item) => item.id === id)?.on === true;
 
   const draw = () => {
+    cancelDrags();
     const list = read();
     const map = h('ul', 'nt-edit-list');
     const mapRow = h('li');
