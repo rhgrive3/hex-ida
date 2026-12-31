@@ -24,8 +24,12 @@ function fakeApp() {
       get: (addr) => bookmarks.find((b) => BigInt(b.addr) === BigInt(addr)) || null,
       toggle: (addr, { name } = {}) => { bookmarks.push({ addr: BigInt(addr), name, note: '' }); },
       setNote: (addr, { note, name } = {}) => {
-        const entry = bookmarks.find((b) => BigInt(b.addr) === BigInt(addr));
-        if (entry) { entry.note = note; if (name) entry.name = name; }
+        // Match BookmarkStore.setNote: the update also creates a missing entry.
+        let entry = bookmarks.find((b) => BigInt(b.addr) === BigInt(addr));
+        if (!entry) { entry = { addr: BigInt(addr), name, note: '' }; bookmarks.push(entry); }
+        entry.note = note;
+        if (name) entry.name = name;
+        return { ...entry };
       },
     },
     setFile(next) { info = next; },
