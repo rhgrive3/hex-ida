@@ -5,6 +5,7 @@ import { isMappedRegion } from '../binary/region-lookup.js';
 import { isGlobalDataSection } from '../linkage.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { questionGateFor } from '../analysis/producer-wait.js';
+import { prepareFunctionSearch, functionSearchCandidates } from './function-search-client.js';
 import { nextTurn } from '../core/steps.js';
 import { inferredNameAt, inferredSearchNames } from './inferred-name.js';
 const stringCache = new WeakMap();
@@ -582,12 +583,42 @@ async function getFunctionSearchIndex(app, signal, word) {
   const regions = sizeRegions(app);
   const index = { gen, entries, regions, funcs, length:n, ends, lastMatches:null };
   functionSearchCache.set(symbols, index);
+  prepareFunctionSearch(app, index);
   return index;
 }
 
 function ensureAddressLabel(entry) {
   entry.hexLower ??= entry.addr.toString(16);
   entry.nameLower ??= 'sub_' + entry.hexLower;
+}
+
+// REG-FUNCTION-SEARCH-WORKER (tests/ui/explorer-query-regressions.mjs):
+// The worker sees a snapshot of displayed labels. Edits and engine-suggested
+// names can add matches. Merge those rows in index order and recheck all
+// candidates with the current ranking and filters. Never truncate a result.
+function textCandidates(index, q, inferred, signal) {
+  const rows = functionSearchCandidates(index, q, signal);
+  if (!rows) return null;
+  let positions = rows;
+  if (inferred || index.edits?.size) {
+    const extra = new Set(index.edits);
+    if (inferred) {
+      if (index.suggestions?.source !== inferred) {
+        const ids = [];
+        for (let i = 0; i < inferred.length && ids.length <= MAX_REUSED_MATCHES; i++) {
+          if (inferred[i]) ids.push(i);
+        }
+        index.suggestions = { source:inferred, ids };
+      }
+      if (index.suggestions.ids.length > MAX_REUSED_MATCHES) return null;
+      for (const i of index.suggestions.ids) extra.add(i);
+    }
+    if (extra.size) {
+      for (const i of rows) extra.add(i);
+      positions = Uint32Array.from(extra).sort();
+    }
+  }
+  return Array.from(positions, i => index.entries[i]);
 }
 
 function normalizeAddrMap(map) {
@@ -818,7 +849,9 @@ export async function queryFunctionsFast(
   } else {
     // setPosterImage only matches three of 153,492 entries. Recheck the
     // current library predicate even on a hit, including hidden totals.
-    const candidates = hits ?? entries;
+    const narrowed = !hits && reusable && !searchAddresses && !index.word
+      ? textCandidates(index, q, inferred, signal) : null;
+    const candidates = hits ?? narrowed ?? entries;
     let remember = reusable && !hits && !normFilter ? [] : null;
     matched = [];
     for (let i = 0; i < candidates.length; i++) {
