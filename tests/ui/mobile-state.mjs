@@ -231,7 +231,13 @@ async function testTablet(browser, baseUrl) {
       }), selectors);
       check('WebKit iPad ' + label, sizes.every(([,w,h]) => w >= 44 && h >= 44), JSON.stringify(sizes));
     };
-    await measure('portrait targets', ['.ui-global-command', '.ui-more-button', '.ui-nav-item', '.viewport .row']);
+    await measure('portrait targets', ['.ui-global-command', '.ui-more-button', '.ui-nav-item']);
+    // REG-LISTING-DENSITY (tests/ui/listing-density.browser.mjs): this asked for 44px
+    // of a line of code too, which showed 13 instructions on an iPad. A line is 28–32px,
+    // reaches across the listing, and leaves no gap to the next where a tap is lost.
+    const lines = await page.evaluate(() => [...document.querySelectorAll('.viewport .row')].map((node) => node.getBoundingClientRect())
+      .filter((box) => box.height && box.bottom > 0).sort((a, b) => a.top - b.top).slice(0, 8).map((box) => [box.top, box.width, box.height]));
+    check('WebKit iPad a line of code is 28–32px without gaps', lines.length === 8 && lines.every(([top, w, h], i) => w >= 44 && h >= 28 && h <= 32 && (!i || Math.abs(top - lines[i - 1][0] - lines[i - 1][2]) < 1)), JSON.stringify(lines));
     const view = await page.evaluate(resumeViews);
     check('#10239 paged flow restores manual zoom', view.original !== view.changed && view.changed === view.restored, JSON.stringify(view));
     check('#10239 sidebar restores top and row identity', view.top === 0 && !!view.before && view.before === view.after, JSON.stringify(view));

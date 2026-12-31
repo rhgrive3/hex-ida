@@ -27,6 +27,7 @@ async function show(page, header, count, fn) {
       { kind: comment ? 'sig' : 'ctrl', text: '{' },
       ...names.map((name, i) => ({ kind: 'decl', indent: 1, text: `uint8_t ${name}[${i + 2}];` })),
       { kind: 'stmt', indent: 1, text: 'consume(' + names.slice(3, 9).join(', ') + ', application, launchOptions, initialURL);' },
+      { kind: 'stmt', indent: 6, text: 'nested(application, launchOptions, initialURL, inputBuffer, fallback, result);' },
       { kind: 'ctrl', text: '}' },
     ];
     app.analysisQueries = Object.create(app.analysisQueries, {
@@ -137,6 +138,23 @@ async function exercise(width, height, lang, theme) {
     assert.ok(await code.evaluate(pane => pane.classList.contains('wrap')));
     await checkLayout(code);
   }
+  // REG-PSEUDO-CONTINUATION: on phones a wrapped argument used to jump
+  // left of the statement, back to the column of the function header.
+  if (width === 390) {
+    const layout = await code.evaluate(pane => ['consume(', 'nested('].map(name => {
+      const call = [...pane.querySelectorAll('.ui-pseudocode-line')].find(r => r.textContent.includes(name));
+      const first = call.querySelector('.tok-fn').getBoundingClientRect();
+      const rest = [...call.querySelectorAll('.tok-id')].flatMap(el => [...el.getClientRects()])
+        .filter(r => r.top > first.top + first.height / 2);
+      const gutter = getComputedStyle(call, '::before');
+      return { first: first.x, continuation: Math.min(...rest.map(r => r.x)), wraps: rest.length > 0, numberIndent: gutter.textIndent };
+    }));
+    for (const line of layout) {
+      assert.ok(line.wraps && line.continuation > line.first, JSON.stringify(line));
+      assert.equal(line.numberIndent, '0px');
+    }
+    assert.ok(layout[1].first > layout[0].first && layout[1].first < width / 3, JSON.stringify(layout));
+  }
   const toggle = code.locator('.ui-decl-fold');
   const rows = code.locator('.is-decl');
   const showLabel = lang === 'ja' ? '▸ ローカル変数宣言（40 行）を表示' : '▸ Show local declarations (40 lines)';
@@ -194,6 +212,14 @@ async function exercise(width, height, lang, theme) {
       .getByRole('button', { name: /^(Cをコピー|Copy C)$/ }).click();
     assert.equal(await page.evaluate(() => window.copiedText), source);
     await page.setViewportSize({ width, height });
+  }
+  // REG-READER-ONE-HINT: the compact inspector already explains JS mode.
+  if (width === 390) {
+    const hint = page.locator('.ui-reading-hint');
+    const note = page.locator('.nt-inspector.is-function .nt-ins-note');
+    await note.waitFor();
+    assert.equal(await note.innerText(), await hint.textContent());
+    assert.equal(await hint.isVisible(), false);
   }
   // REG-READER-FRAME: the explicit copy action includes hidden locals,
   // and a second function remembers the mode until the user switches back.

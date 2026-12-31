@@ -3218,7 +3218,21 @@ export class App {
     hud.hidden = true;
     for (const { node, top } of foot) {
       const by = top - node.getBoundingClientRect().top;
-      if (by < -1 && by > -80) node.animate([{ translate: `0 ${by}px` }, { translate: '0 0' }], { duration: 200, easing: 'cubic-bezier(.2, .8, .2, 1)' });
+      if (by >= -1 || by <= -80) continue;
+      const move = node.animate([{ translate: `0 ${by}px` }, { translate: '0 0' }], { duration: 200, easing: 'cubic-bezier(.2, .8, .2, 1)' });
+      if (!node.classList.contains('nt-inspector')) continue;
+      // REG-TOAST-FOOT (tests/ui/opening-file.browser.mjs): a message that came
+      // while the pane was on its way lay 30px over it. It waits above, then follows.
+      const root = document.documentElement;
+      root.style.setProperty('--nt-foot-moves', `${-by}px`);
+      const rest = () => {
+        const toast = document.querySelector('.toast');
+        const from = toast?.getBoundingClientRect().top ?? 0;
+        root.style.removeProperty('--nt-foot-moves');
+        const drop = toast ? from - toast.getBoundingClientRect().top : 0;
+        if (drop) toast.animate([{ translate: `0 ${drop}px` }, { translate: '0 0' }], { duration: 120, easing: 'ease-out' });
+      };
+      move.finished.then(rest, rest);
     }
   }
 
