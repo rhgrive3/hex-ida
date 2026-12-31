@@ -484,8 +484,12 @@ test('appearance setters report whether their current-tab choice reached durable
   t.after(() => descriptor ? Object.defineProperty(globalThis, 'localStorage', descriptor) : delete globalThis.localStorage);
   app.applyTextSize = app.applyTheme = app.applyLabels = () => {};
   app.prefs = {};
+  app.viewer = {setHexJoined(){}, setNotes(){}, setSymbols(){}};
+  app.dom.explain = {setAttribute(){}};
   const setters = [['theme', 'light', 'dark', x => app.setTheme(x)],
-    ['textSize', 's', 'xl', x => app.setTextSize(x)], ['lang', 'en', 'ja', x => app.setLanguage(x)]];
+    ['textSize', 's', 'xl', x => app.setTextSize(x)], ['lang', 'en', 'ja', x => app.setLanguage(x)],
+    ['explain', true, false, x => app.setExplain(x)], ['noteStyle', 'ja', 'both', x => app.setNoteStyle(x)],
+    ['hexJoined', false, true, x => app.setHexJoined(x)]];
   for (const [, first,, set] of setters) assert.equal(set(first), true);
   const original = s.getItem('hexviewer.prefs.v1');
   s.setItem = () => { throw new DOMException('Storage quota reached', 'QuotaExceededError'); };

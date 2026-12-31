@@ -1234,6 +1234,75 @@ test('retrying a failed initial migration keeps legacy structures', async () => 
   assert.deepEqual(notes.structs, structs);
 });
 
+// #10290: recovering a failed automatic migration must not seed a partial
+// delta over the older format's complete note set and Original structure.
+for (const scenario of ['seed-failed', 'read-only-miss', 'peer-won', 'empty-legacy']) {
+  test('delta restore gives unfinished localStorage migration priority: ' + scenario, async () => {
+    const [{ NoteStore }, { App }] = await Promise.all([import('../js/names.js'), import('../js/app.js')]);
+    const { factory } = createMockIndexedDB();
+    const idb = new NotesIdbBackend({ indexedDB: factory }), id = 'legacy-retry-' + scenario;
+    const structs = [{ name: 'Original', members: [] }];
+    const legacy = scenario === 'empty-legacy' ? { v: 2 } : { v: 2, comments: { 7: 'original memo' }, structs };
+    const storage = { length: 0, getItem: key => key === 'hex.notes.' + id ? JSON.stringify(legacy) : null };
+    const notes = new NoteStore(id, [], { idb, storage, enableSync: false }), info = {};
+    const seed = idb.seedIfMissing.bind(idb), load = idb.loadStore.bind(idb);
+    const errors = [];
+    const app = Object.assign(Object.create(App.prototype), {
+      backend: { gen: 1 }, store: { get: k => k === 'fileInfo' ? info : 0, set() {} }, notes,
+      _currentDeltaKey: () => id, _isEphemeralMode: () => false,
+      deltaSession: { load: async () => ({ savedCount: 1, delta: { comments: { 7: 'older backup' } } }) },
+      _applyDeltaRecord() {}, _reportRestoreError: error => errors.push(error),
+    });
+    try {
+      if (scenario === 'read-only-miss') {
+        idb.loadStore = async () => { throw new Error('temporary read failure'); };
+        assert.ok((await notes.hydrateFromIdb()).error);
+        idb.loadStore = load;
+        await notes.hydrateFromIdb({ migrate: false });
+        assert.equal(notes.canRestoreNotesFromMirror, false);
+        assert.equal(notes.canCaptureNotesMirror, false);
+      } else {
+        idb.seedIfMissing = async () => { throw new Error('temporary migration failure'); };
+        assert.ok((await notes.hydrateFromIdb()).error);
+        idb.seedIfMissing = seed;
+      }
+      if (scenario === 'peer-won') await idb.putDelta(id, 'comments', '7', 'peer');
+      assert.ok(await app.restoreDeltaSession());
+      assert.deepEqual(errors, []);
+      const stored = await load(id);
+      const expected = scenario === 'peer-won' ? 'peer' : scenario === 'empty-legacy' ? 'older backup' : 'original memo';
+      assert.equal(notes.comment('7'), expected);
+      assert.equal(stored.entries.comments.get('7'), expected);
+      assert.deepEqual(stored.meta.structs, expected === 'original memo' ? structs : []);
+      assert.deepEqual(notes.structs, stored.meta.structs);
+      assert.equal(notes.canCaptureNotesMirror, true);
+    } finally {
+      idb.seedIfMissing = seed;
+      idb.loadStore = load;
+      notes.dispose();
+      await idb.close();
+    }
+  });
+}
+
+test('a recovered full read signals even an empty primary, not ordinary misses', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB(), idb = new NotesIdbBackend({ indexedDB: factory });
+  const notes = new NoteStore('read-recovered', [], { idb, storage: null, enableSync: false });
+  const load = idb.loadStore.bind(idb), events = [];
+  notes.onChange = e => events.push([e.kind, e.detail.source]);
+  try {
+    await notes.hydrateFromIdb();
+    assert.deepEqual(events, []);
+    idb.loadStore = async () => { throw new Error('temporary read failure'); };
+    assert.ok((await notes.hydrateFromIdb()).error);
+    idb.loadStore = load;
+    await notes.hydrateFromIdb({ migrate: false });
+    await notes.hydrateFromIdb({ migrate: false });
+    assert.deepEqual(events, [['remote-sync', 'idb-hydrate']]);
+  } finally { notes.dispose(); await idb.close(); }
+});
+
 // REG-MEMO-CAS / REG-MEMO-PASSIVE. Authored text only: never let a
 // point receipt on a different key certify a stale snapshot or a peer edit.
 test('ordinary note drafts retain text on same-key peer update or delete',async()=>{
@@ -1501,3 +1570,400 @@ test('comment confirmation rejects a same-key successor but ignores other queued
     notes.dispose();await idb.close();
   }
 });
+
+// #10290: the first edit can also precede the very first delta load.
+for (const withBackup of [true, false]) {
+  test('a point edit between attach and the first delta load survives, backup=' + withBackup, async () => {
+    const { App } = await import('../js/app.js');
+    const db = new NotesIdbBackend({ indexedDB:createMockIndexedDB().factory });
+    const file = Object.assign(new Blob(['test']), { name:'attach.bin' });
+    const info = { name:file.name, size:4, slices:[] };
+    const state = { file, fileInfo:info, sliceIndex:0 };
+    const app = Object.assign(Object.create(App.prototype), {
+      backend:{gen:1, ensureBinaryId:async ()=>'bin_sha256_' + '2'.repeat(64)},
+      store:{get:k=>state[k],set:patch=>Object.assign(state,patch)}, notesIdb:db,
+      _currentDeltaKey:()=> 'key', _isEphemeralMode:()=>false, updateChrome(){},
+      scheduleDeltaSave(){}, _clearSaveError(){}, _reportRestoreError:assert.fail,
+      deltaSession:{load:async()=>withBackup ? {delta:{comments:{7:'original'}}} : null},
+    });
+    const notes = await app.attachNotes(file,info,0,1);
+    try {
+      assert.equal(notes.setName('42','new'),true);
+      await notes.flush();
+      assert.equal((await db.loadStore(notes.id)).found,false);
+      await app.restoreDeltaSession();
+      assert.equal(app._isDeltaReady(),true);
+      const primary = await db.loadStore(notes.id);
+      assert.equal(primary.entries.names.get('42'),'new');
+      assert.equal(primary.entries.comments.get('7'),withBackup ? 'original' : undefined);
+      assert.equal(notes.canCaptureNotesMirror,true);
+    } finally { notes.dispose(); await db.close(); }
+  });
+}
+
+// #10290: a point write between a failed mirror seed and its retry must
+// not become the only durable record in a previously empty primary.
+for (const scenario of ['delta', 'project', 'initial-read', 'offline', 'peer', 'peer-clear', 'clear', 'legacy', 'retry', 'batch', 'replace']) {
+  test('point save during mirror recovery: ' + scenario, async () => {
+    const [{ NoteStore }, { App }] = await Promise.all([import('../js/names.js'), import('../js/app.js')]);
+    const { factory } = createMockIndexedDB(), db = new NotesIdbBackend({ indexedDB: factory });
+    const id = 'pending-point-' + scenario, info = {};
+    const structs = [{ name: 'Original', members: [] }];
+    const legacy = { v: 2, comments: { 7: 'localStorage' }, structs };
+    const storage = scenario === 'legacy' ? { length: 0, getItem: key => key === 'hex.notes.' + id ? JSON.stringify(legacy) : null } : null;
+    const notes = new NoteStore(id, [], { idb: db, storage, enableSync: false });
+    const seed = db.seedIfMissing.bind(db), load = db.loadStore.bind(db);
+    const app = Object.assign(Object.create(App.prototype), {
+      backend: { gen: 1 }, store: { get: k => k === 'fileInfo' ? info : 0, set() {} }, notes,
+      _currentDeltaKey: () => id, _isEphemeralMode: () => false,
+      deltaSession: { load: async () => ({ savedCount: 1, delta: { comments: { 7: 'delta' }, structs } }) },
+      _applyDeltaRecord() {}, _reportRestoreError() {}, _captureDeltaRecord: () => ({}), scheduleDeltaSave() {},
+    });
+    try {
+      db.seedIfMissing = async () => { throw new Error('temporary failure'); };
+      if (scenario === 'initial-read') db.loadStore = async () => { throw new Error('temporary read failure'); };
+      await notes.hydrateFromIdb();
+      if (scenario === 'project') await notes.restoreNotesFromMirror({ comments: [['7', 'project']], structs }, { project: true });
+      assert.equal(await app.restoreDeltaSession(), null);
+      const put = db.putDelta.bind(db);
+      if (scenario === 'offline') db.putDelta = async () => { throw new Error('still offline'); };
+      if (scenario === 'batch') {
+        notes.transaction(() => {
+          assert.equal(notes.setName('42', 'renamed'), true);
+          assert.equal(notes.setComment('43', 'batch memo'), true);
+        });
+      } else assert.equal(notes.setName('42', 'renamed'), true);
+      await notes.flush();
+      if (scenario === 'retry') {
+        assert.equal(notes.save(), false, 'manual save cannot commit a partial primary');
+        assert.equal(await notes.saveAsync(), false);
+        assert.equal(notes.dirty, true);
+      }
+      db.putDelta = put;
+      assert.equal((await load(id)).found, false, 'a point receipt cannot establish this unknown primary');
+      assert.equal(await notes.confirmPrimarySave(), false);
+      assert.equal(notes.canCaptureNotesMirror, false);
+      assert.equal(notes.nameOf('42'), 'renamed');
+      if (scenario === 'delta') {
+        notes.setComment('43', 'pending memo');
+        notes.setName('42', 'newer');
+        await notes.flush();
+        assert.equal((await load(id)).found, false);
+      }
+      db.loadStore = load;
+      db.seedIfMissing = seed;
+      if (scenario === 'replace') {
+        assert.equal(await notes.saveAsync({replace:true}), true);
+        assert.ok(await app.restoreDeltaSession());
+        const replaced = await load(id);
+        assert.equal(replaced.entries.names.get('42'), 'renamed');
+        assert.equal(replaced.entries.comments.has('7'), false);
+        return;
+      }
+      if (scenario === 'peer') await db.putDelta(id, 'comments', '7', 'peer');
+      if (scenario === 'clear') assert.equal(await notes.clear({ durable: true }), true);
+      if (scenario === 'peer-clear') await db.clearStore(id);
+      assert.ok(await app.restoreDeltaSession());
+      await notes.flush();
+      const primary = await load(id);
+      const cleared = scenario === 'clear' || scenario === 'peer-clear';
+      if (scenario === 'peer-clear') {
+        assert.equal(await notes.saveAsync(), false);
+        assert.equal((await load(id)).entries.names.has('42'), false, 'do not resurrect a cleared row');
+      }
+      assert.equal(primary.entries.names.get('42'), cleared ? undefined : scenario === 'delta' ? 'newer' : 'renamed');
+      const text = ({ legacy: 'localStorage', project: 'project', peer: 'peer' })[scenario] || 'delta';
+      assert.equal(primary.entries.comments.get('7'), cleared ? undefined : text);
+      assert.equal(notes.comment('7'), cleared ? null : text);
+      assert.deepEqual(primary.meta.structs, cleared || scenario === 'peer' ? [] : structs);
+      assert.deepEqual(notes.structs, primary.meta.structs);
+      if (scenario === 'batch') assert.equal(primary.entries.comments.get('43'), 'batch memo');
+      if (scenario === 'retry') assert.equal(await notes.saveAsync(), true, 'full saves resume after restoration');
+      if (scenario === 'delta') assert.equal(notes.confirmedComment('43'), 'pending memo');
+      if (scenario !== 'peer-clear') {
+        assert.equal(notes.canCaptureNotesMirror, true);
+        assert.equal(await notes.confirmPrimarySave(), true);
+      }
+    } finally { notes.dispose(); await db.close(); }
+  });
+}
+
+test('a full save of a new structure cannot impersonate a legacy migration', async () => {
+  const [{NoteStore},{App}] = await Promise.all([import('../js/names.js'),import('../js/app.js')]);
+  const db = new NotesIdbBackend({indexedDB:createMockIndexedDB().factory});
+  const id = 'pending-structure', info = {};
+  const notes = new NoteStore(id,[],{idb:db,storage:null,enableSync:false});
+  const app = Object.assign(Object.create(App.prototype), {
+    backend:{gen:1},store:{get:k=>k==='fileInfo'?info:0,set(){}},notes,
+    _currentDeltaKey:()=>id,_isEphemeralMode:()=>false,
+    deltaSession:{load:async()=>({delta:{comments:{7:'backup'},structs:[{name:'Original'}]}})},
+    _applyDeltaRecord(){},_reportRestoreError(){},_captureDeltaRecord:()=>({}),scheduleDeltaSave(){},
+  });
+  try {
+    const seed = db.seedIfMissing.bind(db);
+    await notes.hydrateFromIdb();
+    db.seedIfMissing = async()=>{throw new Error('offline');};
+    assert.equal(await app.restoreDeltaSession(),null);
+    notes.structs.push({name:'New'});
+    assert.equal(notes.save(),false);
+    db.seedIfMissing = seed;
+    assert.ok(await app.restoreDeltaSession());
+    const primary = await db.loadStore(id);
+    assert.equal(primary.entries.comments.get('7'),'backup');
+    assert.deepEqual(primary.meta.structs,[{name:'Original'},{name:'New'}]);
+    assert.deepEqual(notes.structs,primary.meta.structs);
+    assert.equal(await notes.confirmPrimarySave(),true);
+  } finally { notes.dispose(); await db.close(); }
+});
+
+// #10290: saving a structure edits the shared array in place. A seed
+// snapshot taken before that edit cannot acknowledge it, even if it commits.
+for (const timing of ['before insert', 'after insert']) {
+  test('a newer structure edit stays dirty across a pending seed ' + timing, async () => {
+    const {NoteStore} = await import('../js/names.js');
+    const db = new NotesIdbBackend({indexedDB:createMockIndexedDB().factory});
+    const id = 'structure-race', notes = new NoteStore(id,[],{idb:db,storage:null,enableSync:false});
+    const seed = db.seedIfMissing.bind(db);
+    const backup = {comments:{7:'backup'},structs:[{name:'Original'}]};
+    try {
+      await notes.hydrateFromIdb();
+      db.seedIfMissing = async()=>{throw new Error('offline');};
+      assert.equal((await notes.restoreNotesFromMirror(backup)).refreshed,false);
+      notes.structs.push({name:'First'});
+      assert.equal(notes.save(),false);
+      await notes.hydrateFromIdb();
+      const edit = () => {
+        notes.structs.push({name:'Later'});
+        assert.equal(notes.save(),false);
+      };
+      db.seedIfMissing = async (...args) => {
+        if (timing === 'before insert') edit();
+        const result = await seed(...args);
+        if (timing === 'after insert') edit();
+        return result;
+      };
+      await notes.restoreNotesFromMirror(backup);
+      assert.equal(notes.dirty,true);
+      assert.equal(await notes.confirmPrimarySave(),false);
+      db.seedIfMissing = seed;
+      if (timing === 'before insert') {
+        assert.equal((await db.loadStore(id)).found,false);
+        assert.equal((await notes.restoreNotesFromMirror(backup)).refreshed,true);
+      } else {
+        assert.equal(await notes.saveAsync(),true);
+        await notes.hydrateFromIdb();
+      }
+      const stored = await db.loadStore(id);
+      assert.equal(stored.entries.comments.get('7'),'backup');
+      assert.deepEqual(stored.meta.structs.map(s=>s.name),['Original','First','Later']);
+      assert.deepEqual(notes.structs,stored.meta.structs);
+    } finally { notes.dispose(); await db.close(); }
+  });
+}
+
+test('failed full read plus successful single memo save cannot replace the complete mirror', async () => {
+  const {NoteStore} = await import('../js/names.js');
+  const {factory} = createMockIndexedDB();
+  const db = new NotesIdbBackend({indexedDB: factory}), id = 'mirror-incomplete-read';
+  await db.putDelta(id, 'comments', '41', 'keep this memo');
+  const load = db.loadStore.bind(db);
+  const notes = new NoteStore(id, [], {idb: db, storage: null, enableSync: false});
+  try {
+    db.loadStore = async () => { throw new Error('temporary read failure'); };
+    assert.ok((await notes.hydrateFromIdb()).error);
+    assert.equal(notes.setComment('42', 'new memo'), true);
+    await notes.flush();
+    assert.equal(await notes.confirmPrimarySave({commentAddr: '42'}), true);
+    assert.equal(notes.comment('41') || '', '');
+    assert.equal(notes.canCaptureNotesMirror, false, 'one saved memo is not a complete backup');
+    assert.equal(notes.hasAuthoritativeNoteSnapshot, false);
+    db.loadStore = load;
+    assert.equal((await notes.hydrateFromIdb({migrate: false})).found, true);
+    assert.equal(notes.comment('41'), 'keep this memo');
+    assert.equal(notes.comment('42'), 'new memo');
+    assert.equal(notes.canCaptureNotesMirror, true);
+  } finally {
+    db.loadStore = load;
+    notes.dispose();
+    await db.close();
+  }
+});
+
+for (const peerWon of [false,true]) test('automatic backup restore retries without false success; competing primary = '+peerWon, async () => {
+  const [{NoteStore},{App}] = await Promise.all([import('../js/names.js'), import('../js/app.js')]);
+  const {factory} = createMockIndexedDB(), db = new NotesIdbBackend({indexedDB:factory}), id='restore-retry';
+  const notes = new NoteStore(id,[],{idb:db,storage:null,enableSync:false}), info={};
+  const original = db.seedIfMissing.bind(db), events=[], writes=[], errors=[];
+  const app = Object.assign(Object.create(App.prototype), {
+    backend:{gen:1}, store:{get:k=>k==='fileInfo'?info:0,set:e=>events.push(e)},
+    notes,_currentDeltaKey:()=>id,_isEphemeralMode:()=>false,
+    deltaSession:{load:async()=>({savedCount:1,delta:{comments:{'7':'remember this'}}})},
+    _applyDeltaRecord:r=>writes.push(r),_reportRestoreError:e=>errors.push(e),
+  });
+  try {
+    await notes.hydrateFromIdb({migrate:false});
+    db.seedIfMissing=async()=>{throw new Error('temporary seed failure')};
+    assert.equal(await app.restoreDeltaSession(),null);
+    assert.equal(events.length,0);
+    assert.equal(writes.length,0);
+    assert.ok(errors.length);
+    assert.equal(app._isDeltaReady(),false);
+    assert.equal(notes.comment('7'),null);
+    db.seedIfMissing=original;
+    if(peerWon) await db.putDelta(id,'comments','7','new peer note');
+    assert.equal((await app.restoreDeltaSession()).savedCount,1);
+    assert.equal(notes.comment('7'),peerWon?'new peer note':'remember this');
+    assert.equal((await db.loadStore(id)).entries.comments.get('7'),peerWon?'new peer note':'remember this');
+    assert.equal(app._isDeltaReady(),true);
+    assert.equal(events.length,1);
+    assert.equal(writes.length,1);
+  } finally { notes.dispose();await db.close(); }
+});
+
+for (const scenario of ['committed','rejected','newer-clear','old-read']) {
+  test('full-read failure fence survives until current full clear: '+scenario, async()=>{
+    const {NoteStore}=await import('../js/names.js');
+    const {factory}=createMockIndexedDB(), db=new NotesIdbBackend({indexedDB:factory}), id='clear-read-fence-'+scenario;
+    const notes=new NoteStore(id,[],{idb:db,storage:null,enableSync:false});
+    const load=db.loadStore.bind(db), clear=db.clearStore.bind(db);
+    try {
+      await db.putDelta(id,'comments','11','original');
+      db.loadStore=async()=>{throw new Error('temporary read failure')};
+      assert.ok((await notes.hydrateFromIdb()).error);
+      notes.setComment('22','new memo');await notes.flush();
+      assert.equal(notes.canCaptureNotesMirror,false);
+      assert.equal(notes.hasAuthoritativeNoteSnapshot,false);
+      if(scenario==='rejected'){
+        db.clearStore=async()=>{throw new Error('temporary clear failure')};
+        assert.equal(await notes.clear({durable:true}),false);
+        assert.equal(notes.canCaptureNotesMirror,false);
+        assert.equal(notes.hasAuthoritativeNoteSnapshot,false);
+        const primary=await load(id);
+        assert.equal(primary.entries.comments.get('11'),'original');
+        assert.equal(primary.entries.comments.get('22'),'new memo');
+      } else if(scenario==='newer-clear'){
+        let release,started;const entered=new Promise(r=>started=r),gate=new Promise(r=>release=r);let n=0;
+        db.clearStore=async(...args)=>{
+          if(++n===1){const result=await clear(...args);started();await gate;return result}
+          throw new Error('newer clear failed');
+        };
+        const older=notes.clear({durable:true});await entered;
+        const newer=notes.clear({durable:true});release();
+        assert.equal(await older,true);
+        assert.equal(await newer,false);
+        assert.equal(notes.hasAuthoritativeNoteSnapshot,false,'older generation must not certify newer failed clear');
+        assert.equal(notes.canCaptureNotesMirror,false);
+      } else {
+        let rejectRead, lateRead;
+        if(scenario==='old-read'){
+          db.loadStore=()=>new Promise((_,reject)=>{rejectRead=reject});
+          lateRead=notes.hydrateFromIdb();
+        }
+        assert.equal(await notes.clear({durable:true}),true);
+        if(lateRead){rejectRead(new Error('obsolete read failure'));await lateRead;}
+        assert.equal(notes.count,0);
+        assert.equal(notes.hasAuthoritativeNoteSnapshot,true);
+        assert.equal(notes.canCaptureNotesMirror,true);
+        assert.equal((await load(id)).entries.comments.size,0);
+      }
+    } finally {db.loadStore=load;db.clearStore=clear;notes.dispose();await db.close();}
+  });
+}
+
+for (const scenario of ['initial-read','superseded-seed-read']) {
+  test('restore waits for complete primary proof: '+scenario, async () => {
+    const [{NoteStore},{App}] = await Promise.all([import('../js/names.js'), import('../js/app.js')]);
+    const {factory}=createMockIndexedDB(), db=new NotesIdbBackend({indexedDB:factory}), id='restore-proof-'+scenario;
+    const notes=new NoteStore(id,[],{idb:db,storage:null,enableSync:false}), info={};
+    const load=db.loadStore.bind(db),events=[],errors=[];
+    const app=Object.assign(Object.create(App.prototype),{
+      notes,backend:{gen:1},store:{get:k=>k==='fileInfo'?info:0,set:e=>events.push(e)},
+      _currentDeltaKey:()=>id,_isEphemeralMode:()=>false,deltaSession:{load:async()=>({savedCount:1,delta:{comments:{'7':'backup memo'}}})},
+      _applyDeltaRecord(){},_reportRestoreError:e=>errors.push(e),
+    });
+    try {
+      if(scenario==='initial-read'){
+        db.loadStore=async()=>{throw new Error('temporary full read failure')};
+        assert.ok((await notes.hydrateFromIdb()).error);
+        assert.equal(await app.restoreDeltaSession(),null);
+      } else {
+        await notes.hydrateFromIdb({migrate:false});
+        const releases=[],starts=[];
+        db.loadStore=async()=>{let release;const gate=new Promise(r=>release=r);releases.push(release);starts[releases.length-1]?.();await gate;return load(id)};
+        const reached=n=>releases.length>n?Promise.resolve():new Promise(r=>{starts[n]=r});
+        const first=app.restoreDeltaSession();await reached(0);
+        const competing=notes.hydrateFromIdb({migrate:false});await reached(1);
+        releases[0]();
+        assert.equal(await first,null);
+        assert.equal(app._isDeltaReady(),false);
+        const retry=app.restoreDeltaSession();
+        // If retry consults the primary it must not announce success before
+        // the new read arrives. Supersede that read once, then allow recovery.
+        await Promise.race([reached(2),retry]);
+        assert.equal(app._isDeltaReady(),false);
+        assert.equal(events.length,0);
+        assert.equal(releases.length,3);
+        // Make the newly-started read yield no authoritative result: start
+        // one more, making it stale. The next attempt must still retry.
+        const last=notes.hydrateFromIdb({migrate:false});await reached(3);
+        releases[2]();assert.equal(await retry,null);
+        releases[1]();await competing;
+        releases[3]();await last;
+        assert.equal(notes.comment('7'),'backup memo');
+      }
+      assert.equal(app._isDeltaReady(),false);
+      assert.equal(events.length,0);
+      assert.ok(errors.length);
+      db.loadStore=load;
+      assert.equal((await app.restoreDeltaSession()).savedCount,1);
+      assert.equal(notes.comment('7'),'backup memo');
+      assert.equal(app._isDeltaReady(),true);
+      assert.equal(events.length,1);
+    } finally {db.loadStore=load;notes.dispose();await db.close();}
+  });
+}
+
+for (const scenario of ['empty','peer','failed-read','cancelled-guard','superseded-read']) {
+  test('empty backup restoration distinguishes a valid empty primary: '+scenario, async () => {
+    const [{NoteStore},{App}] = await Promise.all([import('../js/names.js'), import('../js/app.js')]);
+    const {factory}=createMockIndexedDB(), db=new NotesIdbBackend({indexedDB:factory}), id='empty-backup-'+scenario;
+    const notes=new NoteStore(id,[],{idb:db,storage:null,enableSync:false}), info={};
+    const load=db.loadStore.bind(db),seed=db.seedIfMissing.bind(db),events=[],errors=[],applied=[];
+    const app=Object.assign(Object.create(App.prototype),{
+      notes,backend:{gen:1},store:{get:k=>k==='fileInfo'?info:0,set:e=>events.push(e)},
+      _currentDeltaKey:()=>id,_isEphemeralMode:()=>false,
+      deltaSession:{load:async()=>({savedCount:0,delta:{comments:{}},resume:{lastAddress:'17'}})},
+      _applyDeltaRecord:r=>applied.push(r.resume.lastAddress),_reportRestoreError:e=>errors.push(e),
+    });
+    try {
+      await notes.hydrateFromIdb({migrate:false});
+      if(scenario==='peer') await db.putDelta(id,'comments','7','peer memo');
+      if(scenario==='failed-read') db.loadStore=async()=>{throw new Error('read failed after empty receipt')};
+      if(scenario==='cancelled-guard') db.seedIfMissing=(store,snapshot)=>seed(store,snapshot,{guard:()=>false});
+      if(scenario==='superseded-read'){
+        const release=[],start=[];
+        db.loadStore=async()=>{let go;const gate=new Promise(r=>go=r);release.push(go);start[release.length-1]?.();await gate;return load(id)};
+        const reached=n=>release.length>n?Promise.resolve():new Promise(r=>{start[n]=r});
+        const first=app.restoreDeltaSession();await reached(0);
+        const competing=notes.hydrateFromIdb({migrate:false});await reached(1);
+        release[0]();assert.equal(await first,null);
+        assert.equal(app._isDeltaReady(),false);
+        assert.equal(events.length,0);
+        release[1]();await competing;
+      } else if(['failed-read','cancelled-guard'].includes(scenario)){
+        assert.equal(await app.restoreDeltaSession(),null);
+        assert.equal(app._isDeltaReady(),false);
+        assert.ok(errors.length);
+        assert.equal(events.length,0);
+      }
+      db.loadStore=load;db.seedIfMissing=seed;
+      const restored=await app.restoreDeltaSession();
+      assert.ok(restored,'empty backup must not prevent normal view restoration');
+      assert.deepEqual(applied,['17']);
+      assert.equal(app._isDeltaReady(),true);
+      assert.equal(events.length,1);
+      assert.equal((await load(id)).found,scenario==='peer','normal empty backup need not create a new primary row');
+      assert.equal(notes.comment('7'),scenario==='peer'?'peer memo':null);
+    } finally {db.loadStore=load;db.seedIfMissing=seed;notes.dispose();await db.close();}
+  });
+}

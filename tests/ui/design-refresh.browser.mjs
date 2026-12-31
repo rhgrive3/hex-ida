@@ -178,7 +178,96 @@ if (!pw) {
         await opened('false');
         await fixture.keyboard.press('Escape');
         assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 1, 'Escape must reach sheet shortcuts after the note closes');
+        // #10283: Escape belongs to the IME or a higher dialog before the note.
+        for (const fallback of [false, true]) {
+          await setup(fallback);
+          await button.click();
+          await opened('true');
+          for (const init of [{isComposing:true}, {keyCode:229}]) {
+            await button.evaluate((el, init) => el.dispatchEvent(new KeyboardEvent('keydown',
+              {key:'Escape', bubbles:true, cancelable:true, ...init})), init);
+            assert.equal(await button.getAttribute('aria-expanded'), 'true', 'IME Escape closed the note');
+          }
+          assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 2, 'IME events must reach the document');
+          await fixture.evaluate(() => {
+            const dialog = document.createElement('div');
+            dialog.setAttribute('role','dialog');
+            dialog.setAttribute('aria-modal','true');
+            const ok = document.createElement('button');
+            ok.id = 'upper-ok';
+            dialog.append(ok);
+            document.body.append(dialog);
+            // A dialog may be mounted now but focus only in the next frame.
+            // Escape in that interval must already belong to the dialog.
+            document.querySelector('.ui-note-button').dispatchEvent(
+              new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+          });
+          assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 3, 'dialog must receive Escape before its delayed focus');
+          assert.equal(await button.getAttribute('aria-expanded'), 'true');
+          await fixture.locator('#upper-ok').focus();
+          await fixture.keyboard.press('Escape');
+          assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 4, 'upper dialog must receive Escape');
+          assert.equal(await button.getAttribute('aria-expanded'), 'true');
+          // A nested foreground dialog can be rendered inside the popover, too.
+          await fixture.evaluate(() => {
+            const ok = document.getElementById('upper-ok');
+            document.querySelector('.ui-note-popover').append(ok.parentElement);
+            ok.focus();
+          });
+          await fixture.keyboard.press('Escape');
+          assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 5, 'nested foreground dialog must receive Escape');
+          assert.equal(await button.getAttribute('aria-expanded'), 'true');
+          await fixture.evaluate(()=>document.getElementById('upper-ok').parentElement.remove());
+          await button.focus();
+          await fixture.keyboard.press('Escape');
+          await opened('false');
+          assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 5, 'focused note must still own normal Escape');
+        }
       } finally { await fixture.close(); }
+    });
+    // #10283: use the product's actual capture shortcut and alertDialog, not
+    // just a test listener, to prove that Escape dismisses one layer at a time.
+    await check('note, confirmation, and sheet: Escape order before and after deferred focus', async () => {
+      for (const fallback of [false, true]) {
+        const page = await browser.newPage({viewport:{width:390,height:844}});
+        try {
+          await page.goto(`http://127.0.0.1:${server.address().port}/`);
+          await page.waitForFunction(()=>!!window.__hexUi);
+          const open = async immediate => page.evaluate(async ({fallback,immediate}) => {
+            if (fallback) Object.defineProperty(HTMLElement.prototype,'showPopover',{value:undefined,configurable:true});
+            const {noteButton} = await import('/js/ui/primitives.js');
+            const {Sheet,alertDialog} = await import('/js/ui.js');
+            const sheet = new Sheet('Escape regression');
+            sheet.body.append(noteButton('General help'));
+            const note = sheet.body.querySelector('.ui-note-button');
+            note.click();
+            note.focus();
+            alertDialog('Confirmation','Demo',{onCancel:()=>{window.noteDialogCancelled=true;}});
+            if (immediate) note.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+          },{fallback,immediate});
+          const state = () => page.evaluate(() => [
+            !!document.querySelector('.sheet:not(.parked)'),
+            !!document.querySelector('.ui-note-button[aria-expanded="true"]'),
+            !!document.querySelector('.dialog'),
+            !!window.noteDialogCancelled,
+          ]);
+          await open(true);
+          assert.deepEqual(await state(), [true,true,false,true]);
+          await page.keyboard.press('Escape');
+          assert.deepEqual(await state(), [true,false,false,true]);
+          await page.keyboard.press('Escape');
+          assert.deepEqual(await state(), [false,false,false,true]);
+          await page.evaluate(()=>{window.noteDialogCancelled=false;});
+          await open(false);
+          await page.waitForFunction(()=>!!document.activeElement.closest('.dialog'));
+          await page.keyboard.press('Escape');
+          assert.deepEqual(await state(), [true,true,false,true]);
+          await page.keyboard.press('Escape');
+          assert.deepEqual(await state(), [true,false,false,true]);
+          await page.keyboard.press('Escape');
+          assert.deepEqual(await state(), [false,false,false,true]);
+        } finally { await page.close(); }
+      }
     });
     // #10172: exercise the scroll owner and initial focus in a real layout.
     const review = await browser.newPage({ viewport: { width: 1200, height: 800 }, colorScheme: 'dark', locale: 'en-US' });

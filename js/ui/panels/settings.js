@@ -19,7 +19,7 @@ export function showSettings(app) {
     ul.append(tapRow(t("settings.explainOn"), {
       sub: app.prefs.explain && styleHint ? styleHint : t("settings.explainOnSub"),
       right: app.prefs.explain ? "✓" : "",
-      onTap: () => { app.setExplain(!app.prefs.explain); render(); },
+      onTap: () => { reportAppearanceSave(app.setExplain(!app.prefs.explain)); render(); },
     }));
     if (app.prefs.explain && !styleHint) {
       for (const [key, label, sub] of [
@@ -30,7 +30,7 @@ export function showSettings(app) {
         ul.append(tapRow(label, {
           indent: true, sub,
           right: (app.prefs.noteStyle || "ja") === key ? "✓" : "",
-          onTap: () => { app.setNoteStyle(key); render(); },
+          onTap: () => { reportAppearanceSave(app.setNoteStyle(key)); render(); },
         }));
       }
     }
@@ -63,12 +63,12 @@ export function showSettings(app) {
     ul.append(tapRow(t("settings.hexSpaced"), {
       sub: "F6 57 BD A9",
       right: app.store.get("hexJoined") ? "" : "✓",
-      onTap: () => { app.setHexJoined(false); render(); },
+      onTap: () => { reportAppearanceSave(app.setHexJoined(false)); render(); },
     }));
     ul.append(tapRow(t("settings.hexJoined"), {
       sub: "F657BDA9",
       right: app.store.get("hexJoined") ? "✓" : "",
-      onTap: () => { app.setHexJoined(true); render(); },
+      onTap: () => { reportAppearanceSave(app.setHexJoined(true)); render(); },
     }));
 
     ul.append(groupRow(t("settings.group.lang")));

@@ -18,7 +18,7 @@ import { MAX_BOOKMARK_NOTE_UNITS } from './cache/delta-session.js';
 import { attachTouchLongPress } from './ui/primitives.js';
 import { regionContainingAddress, isUnmappedFileRegion, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import {
-  Sheet, tagOpenSheet, el, button, list, groupRow, kvRow, tapRow, toast, copyText, alertDialog, menu,
+  Sheet, tagOpenSheet, el, button, list, groupRow, kvRow, tapRow, toast, reportAppearanceSave, copyText, alertDialog, menu,
   heading, para, codeBlock, noteBox, bullets, termChips, block, bigValue, disclosure, userError,
 } from './ui.js';
 import { addrHex, addrText, sizeText, parseAddress, parseHexPattern } from './format.js';
@@ -6144,8 +6144,8 @@ function runTryAction(app, action) {
     case 'sections': showSections(app); break;
     case 'struct': showStructure(app); break;
     case 'explain':
-      app.setExplain(true);
-      toast(pick('解説の表示をオンにしました。', 'Explanations are on.'));
+      if (app.setExplain(true) === false) reportAppearanceSave(false);
+      else toast(pick('解説の表示をオンにしました。', 'Explanations are on.'));
       break;
     default: break;
   }

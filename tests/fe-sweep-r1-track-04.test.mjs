@@ -479,6 +479,15 @@ test('T4-07: alertDialog traps Tab and Escape closes only the topmost dialog', (
   assert.equal(tabEv.defaultPrevented, true);
   assert.equal(document.activeElement, d2Buttons[0]);
 
+  // IME cancellation belongs to the composition, not a pending decision.
+  for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
+    const composing = makeEvent('keydown', { key: 'Escape', ...init });
+    document.dispatchEvent(composing);
+    assert.equal(composing.defaultPrevented, false);
+    assert.equal(c2, 0, 'composition Escape must not cancel the foreground decision');
+    assert.equal(d2.isConnected, true);
+    assert.equal(d1.isConnected, true);
+  }
   const esc1 = makeEvent('keydown', { key: 'Escape' });
   document.dispatchEvent(esc1);
   assert.equal(c2, 1);
