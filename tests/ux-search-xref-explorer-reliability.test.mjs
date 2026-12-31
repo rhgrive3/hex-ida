@@ -498,3 +498,23 @@ test('REG-SPARSE-NAME-PAGE: spare the 1,604 non-function names, compare full-wid
   controller.abort();
   await assert.rejects(pending, { name:'AbortError' });
 });
+
+test('REG-RETURN-TO-QUERY: returning to an earlier word reuses raw hits, never hidden counts or pages', async () => {
+  let comparisons = 0;
+  class Counted extends String {
+    toLowerCase() { return this; }
+    includes(q) { comparisons++; return super.includes(q); }
+  }
+  const funcs = [1n, 2n, 3n];
+  const app = { symbols:{ funcs, addrs:funcs, names:['first', 'next', new Counted('unused')] } };
+  const find = (q, options) => queryFunctionsFast(app, q, options);
+  assert.equal((await find('first', { excludeSet:[1n] })).excludedCount, 1);
+  assert.equal((await find('next')).total, 1);
+  const before = comparisons;
+  assert.deepEqual((await find('first')).items.map(r => r.addr), [1n]);
+  assert.equal(comparisons, before);
+  for (let i=0; i<9; i++) await find('absent' + i);
+  const after = comparisons;
+  await find('first');
+  assert.ok(comparisons > after, 'the oldest query was evicted');
+});

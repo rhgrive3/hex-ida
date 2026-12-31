@@ -11,8 +11,8 @@ import { inferredNameAt, inferredSearchNames } from './inferred-name.js';
 const stringCache = new WeakMap();
 const functionSearchCache = new WeakMap();
 // REG-REPEAT-FUNCTION-QUERY (tests/ux-search-xref-explorer-reliability.test.mjs):
-// keep one small text match list per index, before filters, ranking order
-// and pagination. Rebuilding the index also drops its previous matches.
+// Keep unfiltered matches before ranking and pagination. Returning to a
+// previous word should not require another scan. Bound both misses and rows.
 const MAX_REUSED_MATCHES = 4096;
 const YIELD_EVERY = 4096;
 
@@ -434,7 +434,7 @@ function refreshNames(index, symbols) {
     index.edits.add(i);
   }
   index.gen = symbols.gen;
-  index.lastMatches = null;
+  index.matches = null;
   return true;
 }
 
@@ -511,7 +511,7 @@ async function getFunctionSearchIndex(app, signal, word) {
     if (signal?.aborted || app.symbols !== symbols) throw abortError();
     if (changed()) return getFunctionSearchIndex(app, signal);
     if (sparse && !app.v6Workbench?.getSemanticNames?.()) {
-      const index = { gen, entries:sparse, regions:sizeRegions(app), funcs, length:n, ends, word, lastMatches:null };
+      const index = { gen, entries:sparse, regions:sizeRegions(app), funcs, length:n, ends, word, matches:null };
       if (!functionSearchCache.has(symbols)) functionSearchCache.set(symbols, index);
       return index;
     }
@@ -579,7 +579,7 @@ async function getFunctionSearchIndex(app, signal, word) {
     for (let i = 0; i < entries.length; i++) entries[i].position = i;
   }
   const regions = sizeRegions(app);
-  const index = { gen, entries, regions, funcs, length:n, ends, lastMatches:null };
+  const index = { gen, entries, regions, funcs, length:n, ends, matches:null };
   functionSearchCache.set(symbols, index);
   prepareFunctionSearch(app, index);
   return index;
@@ -837,9 +837,10 @@ export async function queryFunctionsFast(
   };
   checkCurrent();
   const reusable = q && q.length <= 256 && entries === indexed;
-  const previous = reusable && index.lastMatches;
-  if (previous && previous.inferred !== inferred) index.lastMatches = null;
-  const hits = previous && previous.q === q && previous.inferred === inferred ? previous.hits : null;
+  // REG-RETURN-TO-QUERY (tests/ux-search-xref-explorer-reliability.test.mjs).
+  // An inference refresh changes membership even if no real label changed.
+  if (reusable && index.matches?.inferred !== inferred) index.matches = null;
+  const hits = reusable ? index.matches?.byWord.get(q) : null;
   let matched;
   let excludedCount = 0;
   if (!q && !normFilter && !excluded && !dataEnd) {
@@ -879,7 +880,16 @@ export async function queryFunctionsFast(
     }
     if (signal?.aborted) throw abortError();
     checkCurrent();
-    if (remember) index.lastMatches = { q, inferred, hits:remember };
+    if (remember) {
+      const memo = index.matches ??= { inferred, byWord:new Map(), retained:0 };
+      while (memo.byWord.size >= 8 || memo.retained + remember.length > MAX_REUSED_MATCHES) {
+        const first = memo.byWord.keys().next().value;
+        memo.retained -= memo.byWord.get(first).length;
+        memo.byWord.delete(first);
+      }
+      memo.byWord.set(q, remember);
+      memo.retained += remember.length;
+    }
   }
 
   // The default address sort only needs sizes for the returned page.
