@@ -939,6 +939,64 @@ test('reading syntax keeps width, signedness, evaluation order and ambiguous C e
   ]) assert.equal(readingLine(c), c);
 });
 
+test('REG-READER-TYPES: preserve return evidence and group only same-type locals in JS rows and copy', () => {
+  const restore = installFakeDom();
+  try {
+    const header = '/* unresolved GP/FP return */ uint64_t sub_10056AB64(uint64_t a1)';
+    const body = [
+      'unsigned __int128 t3, t4, t5, t7, t10, t11;',
+      'unsigned int v1, t1, t2, t6, t8, t9;',
+      'struct stack_frame {', 'unsigned __int64 * local_c8;', 'unsigned int local_d8;',
+      'double local_b0;', 'uint64_t saved_regs[4];', '} frame;',
+      'unsigned int x = mix((uint32_t)a1, (uint8_t)t1);', 'return x;',
+    ];
+    const lines = [{ kind: 'decl', text: header }, { kind: 'sig', text: '{' },
+      ...body.map(text => ({ kind: 'stmt', indent: 1, text })), BODY.at(-1)];
+    const view = createDecompilerProvenanceView({ value: { lines } }, {
+      hostViewMenu: true, text: ja => ja, cleanView: false, idaStyle: false, lineNotes: false,
+    });
+    const c = view.getCompilableText();
+    view.viewMenuItems().find(item => item.label === 'JS風に読む').action();
+    const expected = [
+      '/* unresolved GP/FP return */ function sub_10056AB64(a1: uint64): uint64', '{',
+      '    let (t3, t4, t5, t7, t10, t11): uint128;',
+      '    let (v1, t1, t2, t6, t8, t9): uint32;',
+      '    type stack_frame = {', '    local_c8: Pointer<uint64>;', '    local_d8: uint32;',
+      '    local_b0: double;', '    saved_regs: uint64[4];', '    }; let frame: stack_frame;',
+      '    let x: uint32 = mix(uint32(a1), uint8(t1));', '    return x;', '}',
+    ].join('\n');
+    assert.equal(view.getReadingText(), expected);
+    assert.equal(view.code.textContent, expected);
+    assert.equal(view.code.querySelectorAll('.ui-pseudocode-line').length, lines.length);
+    assert.equal(view.getCompilableText(), c);
+    view.destroy();
+  } finally { restore(); }
+});
+
+test('REG-READER-OPERANDS: casts stay on their own operands and ambiguous arguments stay in C', async () => {
+  const { readingLine, createReadingProjector } = await import('../../js/decompiler/reading-view.js');
+  assert.equal(readingLine('return (uint64_t)a+(uint32_t)b;'), 'return uint64(a) + uint32(b);');
+  assert.equal(readingLine('if (x<(int32_t)limit) {'), 'if (x < int32(limit)) {');
+  assert.equal(readingLine('    mix(a,(unsigned __int8)b); // tag'), '    mix(a, uint8(b)); // tag');
+  assert.equal(readingLine('*p = (uint16_t)x;'), 'memory.write(p, uint16(x));');
+  assert.equal(readingLine('return (uint8_t)x >> (uint32_t)y;'), 'return uint8(x) >> uint32(y);');
+  assert.equal(readingLine('int f(int a,int b){', true), 'function f(a: int32, b: int32): int32 {');
+  assert.equal(readingLine('if ((uint8_t)x&&ok){'), 'if (uint8(x) && ok) {');
+  assert.equal(readingLine('return *(uint32_t*)(p+4);'), 'return memory.readUint32(p + 4);');
+  for (const c of [
+    'int a, *b, c;', 'int a = first(x), b = second(y);', 'int a = (x, y);',
+    'int v = mix(x, next(y, z));', 'int x = mix(a, (uint32_t)b++);',
+    'return x + (uint16_t)f();', 'if (x < (int32_t)p[i]) {', '*p = (int32_t)x, y;',
+    'mix((uint8_t)x, (y, z));', 'mix((uint8_t)x, foo[1]);',
+    'while (x);', 'int (foo);', 'int n = sizeof((uint8_t)x,y);', 'return((unsigned int)x,y);',
+  ]) assert.equal(readingLine(c), c);
+  const frame = ['struct stack_frame {', 'double local_b0;', 'int *local_c8, local_d8;', '} frame;'];
+  const project = createReadingProjector(i => frame[i] ?? '');
+  assert.deepEqual(frame.map((line, i) => project(line, i, false)), frame);
+  const bad = '/* unresolved GP/FP return */ uint64_t f(/* unknown */)';
+  assert.equal(readingLine(bad, true), bad);
+});
+
 test('only reader-generated tokens lose navigation on a reformatted line', async () => {
   const restore = installFakeDom();
   try {

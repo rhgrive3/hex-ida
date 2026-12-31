@@ -16,7 +16,7 @@ import { h, noteButton, uiButton, plainTextInput } from './primitives.js';
 import { glideTo } from './view-sync.js';
 import { createDeclarationFold } from './pseudocode-decl-fold.js';
 import { decompilerUncertainty, unknownResult } from './unknown-result-display.js';
-import { emptyBodyEnd, repeatedLossNote } from './pseudocode-quiet.js';
+import { emptyBodyEnd, markPseudocodeLayout, repeatedLossNote } from './pseudocode-quiet.js';
 import { WIDE_WINDOW } from './window-size.js';
 
 export { isPseudocodeVarName };
@@ -113,6 +113,8 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
 export function appendHighlighted(row, content, opts = {}) {
   const { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, resolveString = null, onOpenString = null, text = null, commentState = null } = (opts && typeof opts === 'object') ? opts : {};
   const txt = typeof text === 'function' ? text : ((_ja, en) => en);
+  const indent = commentState && !row.classList.contains('prelude')
+    ? markPseudocodeLayout(row, content, commentState) : 0;
   const original = content;
   let memoryAt = -1;
   let keywordAt = -1;
@@ -127,14 +129,21 @@ export function appendHighlighted(row, content, opts = {}) {
       // access, so only a newly introduced memory. denotes a helper.
       if (!original.split('//', 1)[0].includes('memory.')) memoryAt = content.indexOf('memory.');
       if (content.trimStart().startsWith('}; let frame: stack_frame;')) keywordAt = content.indexOf('let');
-      if (isSig || /^\s*(?:let \w+: |type stack_frame = )/.test(content)) {
-        keywordAt = content.search(/\S/);
+      // REG-READER-KEYWORDS (pseudocode-quiet.test.mjs): keep the warning
+      // before "function" a comment, and never link "let (x, y, z)" as a call.
+      if (isSig || /^\s*(?:let (?:\w+: |\()|type stack_frame = )/.test(content)) {
+        keywordAt = isSig ? content.indexOf('function ') : content.search(/\S/);
         typeEnd = content.indexOf('=');
         if (typeEnd < 0) typeEnd = content.length;
+      } else if (/^\s*\w+: Pointer</.test(content)) {
+        typeEnd = content.indexOf('<');
       }
     }
   }
-  let last = 0;
+  // REG-PSEUDO-CONTINUATION: preserve the literal spaces for selection
+  // and Copy. Wrapped panes set their visual width independently of the text.
+  if (indent) row.append(h('span', 'ui-code-indent', content.slice(0, indent)));
+  let last = indent;
   if (commentState?.inBlockComment) {
     const closeIdx = content.indexOf('*/');
     if (closeIdx < 0) {
@@ -2227,6 +2236,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
         if (group && group.childElementCount) {
           group.style.setProperty('--chunk-rows', String(group.childElementCount));
+          const gaps = group.querySelectorAll('.is-group-start').length;
+          if (gaps) group.style.setProperty('--chunk-gaps', String(gaps));
           frag.append(group);
         }
         if (frag) {

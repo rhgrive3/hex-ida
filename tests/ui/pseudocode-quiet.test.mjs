@@ -244,3 +244,40 @@ test('REG-DECLINED-CASTS: a body that the whole pass formats is untouched by the
   assert.equal(pass.styleSkipped ?? null, null);
   shown({ lines }, view => assert.deepEqual(rowsOf(view).filter(Boolean), pass.lines.map(l => l.text.trim()).filter(Boolean)), { cleanView: true, idaStyle: true });
 });
+
+test('REG-PSEUDO-GROUPS: separate changes in control flow without padding every statement', () => {
+  const body = [
+    '    a = load();', '    b = a + 1;', '    if (b)', '    {', '        use(b);',
+    '    }', '    else', '    {', '        return 0;', '    }', '    save(b);',
+    '', '    switch (a)', '    {', '    case 0:', '    case 1:', '        break;',
+    '    default:', '        break;', '    }', '    return b;',
+  ];
+  const lines = fn('int f(void)', body);
+  shown({ lines }, view => {
+    const rows = view.code.querySelectorAll('.ui-pseudocode-line');
+    assert.deepEqual(rows.filter(r => r.classList.contains('is-group-start')).map(r => r.textContent.trim()),
+      ['if (b)', 'save(b);', 'default:', 'return b;']);
+    assert.equal(rows.length, lines.length);
+    assert.equal(view.code.textContent, lines.map(l => l.text).join('\n'));
+    assert.equal(view.getCompilableText(), view.code.textContent);
+  });
+  shown({ lines: fn('void f(void)', [
+    '    run();', '    /* note', '    if (comment)', '    */', '    do', '    {',
+    '        work();', '    }', '    while (more);', '    if (ok)', '        if (ready)', '            done();',
+  ]) }, view => {
+    assert.deepEqual(view.code.querySelectorAll('.is-group-start').map(r => r.textContent.trim()), ['if (ok)']);
+  });
+});
+
+test('REG-READER-KEYWORDS: the return warning stays a comment and grouped let is not a call', () => {
+  const lines = fn('/* unresolved GP/FP return */ uint64_t f(uint64_t a1)', [
+    '    uint32_t x, y, z;', '    struct stack_frame {', '        void * local_c8;', '    } frame;', '    return a1;',
+  ]);
+  shown({ lines }, view => {
+    view.viewMenuItems().find(item => item.label === 'JS風に読む').action();
+    assert.deepEqual(view.code.querySelectorAll('.tok-cmt').map(n => n.textContent), ['/* unresolved GP/FP return */']);
+    assert.deepEqual(view.code.querySelectorAll('.tok-kw').map(n => n.textContent), ['function', 'let', 'type', 'let', 'return']);
+    assert.deepEqual(view.code.querySelectorAll('.tok-fn').map(n => n.textContent), ['f']);
+    assert.ok(view.code.querySelectorAll('.tok-type').some(n => n.textContent === 'Pointer'));
+  }, { hostViewMenu: true, text: ja => ja });
+});
