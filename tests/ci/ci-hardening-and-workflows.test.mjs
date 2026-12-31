@@ -1193,6 +1193,9 @@ test('cached browser repair requires a second live probe and preserves the insta
   const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
   const block = gate.split('      - name: Provision browsers only on the x86 closure shard')[1].split('\n      - name:')[0];
   assert.match(block, /BROWSER_CACHE_HIT: \$\{\{ steps\.browser-cache\.outputs\.cache-hit \}\}/);
+  // #10281, run 52882342578: after libevent, WPE still could not load
+  // libwayland-server.so.0 and the full installer fetched another 203 MB.
+  assert.match(block, /\blibwayland-server0\b/);
   assert.ok(block.includes('UBUNTU_SOURCE: ${{ steps.native-tools.outputs.source }}'));
   const script = block.split('        run: |\n')[1].replace(/^          /gm, '');
   const cases = [
@@ -1208,7 +1211,7 @@ test('cached browser repair requires a second live probe and preserves the insta
     const r = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', [
       'attempt=0',
       'node() { cat >/dev/null; echo probe; (( ++attempt >= ' + ready + ' )); }',
-      'sudo() { echo apt; [[ "$*" == *libevent-2.1-7t64* && "$*" == *Dir::Etc::sourcelist=/tmp/official.list* ]] || exit 7; return ' + apt + '; }',
+      'sudo() { echo apt; [[ "$*" == *libevent-2.1-7t64* && "$*" == *libwayland-server0* && "$*" == *Dir::Etc::sourcelist=/tmp/official.list* ]] || exit 7; return ' + apt + '; }',
       'npx() { [[ "$*" == "--no-install playwright install --with-deps chromium webkit" ]] || exit 8; echo full; }',
       script,
     ].join('\n')], { env: { ...process.env, BROWSER_CACHE_HIT: hit, UBUNTU_SOURCE: source }, encoding: 'utf8' });

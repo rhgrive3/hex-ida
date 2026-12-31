@@ -445,8 +445,8 @@ jobs:
                  -o "Dir::Etc::sourcelist=$UBUNTU_SOURCE" -o Dir::Etc::sourceparts=- \
                  install -y -qq --no-install-recommends --no-upgrade libevent-2.1-7t64 libavif16 libgles2 \
                  libgstreamer-gl1.0-0 libgstreamer-plugins-bad1.0-0 libgtk-4-1 libharfbuzz-icu0 libhyphen0 \
-                 libmanette-0.2-0 libopus0 libsecret-1-0 libvpx9 libwoff1 libx264-164 libjxl0.7 \
-                 libsoup-3.0-0 glib-networking gstreamer1.0-plugins-base ||
+                 libmanette-0.2-0 libopus0 libsecret-1-0 libwayland-server0 libx264-164 \
+                 glib-networking gstreamer1.0-plugins-base ||
                ! probe_browsers; then
               npx --no-install playwright install --with-deps chromium webkit
             fi
