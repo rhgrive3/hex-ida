@@ -1967,3 +1967,77 @@ for (const scenario of ['empty','peer','failed-read','cancelled-guard','supersed
     } finally {db.loadStore=load;db.seedIfMissing=seed;notes.dispose();await db.close();}
   });
 }
+
+// REG-TYPE-PRIMARY-SAVE: "0x10" → "int sig(void)" was only marked as edited.
+// #10285 then read a primary receipt that nothing had written: Apply said
+// "has not been saved", and the type was gone when the file was opened again.
+test('a workbench signature, its undo and an import reach the primary store',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  const {ProductWorkspace}=await import('../js/workspace.js');
+  const {V6Workbench}=await import('../js/ui/v6-workbench-bridge.js');
+  const {factory}=createMockIndexedDB(), idb=new NotesIdbBackend({indexedDB:factory});
+  const id='signature-receipt', notes=new NoteStore(id,[],{idb,storage:null,enableSync:false});
+  const app={notes}, workspace=Object.assign(Object.create(ProductWorkspace.prototype),{
+    app,isBoundForReset:()=>true,autosave:()=>true,
+  });
+  app.workspace=workspace;
+  const wb=new V6Workbench(app), stored=async()=>[...(await idb.loadStore(id)).entries.types].sort();
+  const put=idb.putDelta.bind(idb);
+  let writes=0;
+  idb.putDelta=(...args)=>{writes++;return put(...args);};
+  const apply=(va,type)=>{
+    wb.typeEditController.openForTarget({kind:'function',va,currentType:notes.types.get(va)??''});
+    wb.typeEditController.setDraft(type);
+    assert.equal(wb.typeEditController.commit().ok,true);
+  };
+  try{
+    await notes.hydrateFromIdb();
+    apply('0x10','int sig(void)');
+    assert.equal(await workspace.confirmEditSave(),'saved');
+    assert.deepEqual(await stored(),[['0x10','int sig(void)']]);
+    assert.equal(writes,1,'confirming reads the receipt of the write under way');
+    assert.equal(notes.dirty,false);
+
+    assert.equal(wb.undoTypeEdit().ok,true);
+    await notes.flush(); // nobody asks for a receipt after an undo
+    assert.deepEqual(await stored(),[],'an undone signature must not come back');
+    assert.equal(wb.redoTypeEdit().ok,true);
+    await notes.flush();
+    assert.deepEqual(await stored(),[['0x10','int sig(void)']]);
+
+    wb.exportInteropController.open({format:'interop-json',model:{functions:[],structs:[],globals:[]}});
+    assert.equal(wb.exportInteropController.applyImport(JSON.stringify({schema:'hex-ida-interop/v1',
+      functions:[{va:'0x20',name:'imported',sig:'long imported(void)'}],structs:[],globals:[]})).ok,true);
+    await notes.flush();
+    assert.deepEqual(await stored(),[['0x10','int sig(void)'],['0x20','long imported(void)']]);
+
+    // #10292 review: the first of two imported rows fails, the second is
+    // stored and clears the store's own error. The import must still say so.
+    const importTwo=(one,two)=>wb.exportInteropController.applyImport(JSON.stringify({schema:'hex-ida-interop/v1',
+      functions:[{va:'0x21',name:'one',sig:one},{va:'0x22',name:'two',sig:two}],structs:[],globals:[]}));
+    const settled=()=>new Promise(r=>setTimeout(r,20));
+    const reported=[];
+    app._reportSaveError=error=>reported.push(error);
+    idb.putDelta=async(...args)=>{if(args[2]==='0x21')throw new Error('disk full');return put(...args);};
+    assert.equal(importTwo('int one(void)','int two(void)').ok,true);
+    await notes.flush();await settled();
+    assert.equal(notes.lastSaveError,null,'the second row cleared the error of the first');
+    assert.equal(reported.length,1);
+    assert.equal(reported[0].code,'STORAGE_ERROR');
+    idb.putDelta=put;
+    assert.equal(importTwo('int one(int)','int two(int)').ok,true);
+    await notes.flush();await settled();
+    assert.equal(reported.length,1,'a saved import reports nothing');
+    assert.deepEqual((await stored()).slice(-2),[['0x21','int one(int)'],['0x22','int two(int)']]);
+
+    // A real failure stays a failure, and Apply again sends the same row.
+    idb.putDelta=async()=>{throw new Error('disk full');};
+    apply('0x30','void retried(void)');
+    await notes.flush();
+    assert.equal(await workspace.confirmEditSave(),'failed');
+    assert.equal(notes.dirty,true);
+    idb.putDelta=put;
+    assert.equal(await workspace.confirmEditSave(),'saved');
+    assert.deepEqual((await stored()).at(-1),['0x30','void retried(void)']);
+  }finally{wb.dispose();notes.dispose();await idb.close();}
+});
