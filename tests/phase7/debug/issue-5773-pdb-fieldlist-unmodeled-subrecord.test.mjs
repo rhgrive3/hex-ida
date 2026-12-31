@@ -1076,3 +1076,51 @@ test('REG-PDB-VECTOR: an array that may be one of vectors keeps both readings', 
   assert.deepEqual(see(array(0x1001, 32), array(0x74, 10)), ['int[][]', false, undefined]);
   assert.deepEqual(see(array(0x1001, 0), array(0x1002, 48), array(0x40, 12)), ['float[][4][3]', false, undefined]);
 });
+
+test('REG-PDB-ARRAY-DEPTH: every array and qualifier shares the caller depth limit', () => {
+  const array = (element, size) => [...u16(0x1503), ...u32(element), ...u32(0x23), ...u16(size), 0, 0xf1];
+  const qualified = (type) => [...u16(0x1001), ...u32(type), ...u16(1), 0xf2, 0xf1];
+  for (const [records, depth] of [
+    [[array(0x1001, 24), array(0x74, 12)], 2],
+    [[qualified(0x1001), array(0x1002, 24), qualified(0x1003), array(0x74, 12)], 4],
+  ]) {
+    const tpi = parseTpiStream(stream(...records, list(member('a', 0, 0x1000)), struct('S', 1, 0x1000 + records.length)));
+    assert.equal(describeTypeIndex(0x1000, tpi.types, 0, depth - 1).complete, false);
+    const exact = describeTypeIndex(0x1000, tpi.types, 0, depth);
+    assert.deepEqual([exact.complete, exact.dims], [true, [2, 3]]);
+    const page = new PdbDebugInfoProvider().aggregates({ parsed: { tpi, maxDepth: depth - 1 } });
+    assert.equal(page[0].members[0].type.complete, false);
+    assert.ok(page.typeRender.reasons.includes('type-render-depth-limit'));
+  }
+});
+
+test('REG-PDB-FORWARD-EXTENT: an unread definition can change the size of F', () => {
+  const tag = (size) => padded([...u16(0x1505), ...u16(size ? 1 : 0), ...u16(size ? 0x200 : 0x280),
+    ...u32(size ? 0x1001 : 0), ...u32(0), ...u32(0), ...u16(size), ...text('F'), ...text('.?AUF@@')]);
+  const records = [tag(0), list(member('v', 0)), tag(4), [...u16(0x1503), ...u32(0x1000), ...u32(0x23), 8, 0, 0, 0xf1]];
+  const see = (bytes, maxRecords) => {
+    const { types } = parseTpiStream(bytes, { maxRecords });
+    const a = describeTypeIndex(0x1003, types);
+    return [a.name, a.complete, describeTypeIndex(0x1000, types).sizeBytes];
+  };
+  const ambiguous = stream(...records, tag(8));
+  assert.deepEqual(see(stream(...records), 4), ['struct F[2]', true, 4]);
+  for (const limit of [4, 5]) assert.deepEqual(see(ambiguous, limit), ['struct F[]', false, 0]);
+  const broken = ambiguous.slice();
+  new DataView(broken.buffer, broken.byteOffset).setUint16(stream(...records).length, 1, true);
+  assert.deepEqual(see(broken, 5), ['struct F[]', false, 0]);
+});
+
+test('REG-PDB-SHARED-COPIES: repeated unsplit layouts cannot multiply child copies without limit', () => {
+  const tpi = parseTpiStream(stream(struct('Base', 0, 0, 4), list(statics('a'), statics('b')),
+    struct('First', 2, 0x1001), struct('Second', 2, 0x1001), struct('Third', 2, 0x1001),
+    list(base(0x1000)), struct('Derived', 1, 0x1005), struct('Other', 1, 0x1005),
+    list(member('v', 0)), struct('Plain', 1, 0x1008)));
+  const publish = (maxRecords) => new PdbDebugInfoProvider().aggregates({ parsed: { tpi, maxRecords } });
+  const low = publish(2);
+  assert.deepEqual(low.map((x) => x.name), ['First', 'Derived', 'Other', 'Plain']);
+  assert.equal(low.status.stopReason, 'budget-exhausted');
+  assert.ok(low.typeRender.reasons.includes('shared-field-list-budget'));
+  assert.equal(publish(3)[1].staticMembers.length, 2);
+  assert.equal(publish(8).length, 6);
+});

@@ -802,6 +802,11 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
     }
   }
 
+  // REG-PDB-FORWARD-EXTENT (#10294): an unread suffix can hold a second
+  // definition of F. Only a complete record walk can prove uniqueness.
+  const scanned = offset === typeDataEnd && index - firstIndex === expectedCount;
+  if (!scanned) definitionsByTypes.set(types, null);
+
   // An incomplete field-list child (unsupported subrecord) fails the stream
   // closed (#5773). Complete also only when the declared record extent was
   // fully consumed and the parsed record count matches TypeIndexEnd -
@@ -811,8 +816,7 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
     types,
     unmodelled,
     fieldListIssues,
-    complete: fieldListsComplete && enumFieldListsComplete
-      && expectedCount >= 0 && offset >= typeDataEnd && index - firstIndex === expectedCount,
+    complete: scanned && fieldListsComplete && enumFieldListsComplete,
     firstIndex,
   };
 }
@@ -1629,16 +1633,16 @@ function spanMembers(record, members, shown, fields, broken, sizeBits) {
 }
 
 /** The array a type is, with the qualifiers of its LF_MODIFIER records, or null. */
-function arrayBehind(types, typeIndex, context) {
+function arrayBehind(types, typeIndex, context, depth = 0) {
   let record = types.get(typeIndex);
   let prefix = '';
-  for (let depth = 0; record?.kind === 'modifier'; depth += 1) {
+  for (; record?.kind === 'modifier'; depth += 1) {
     const { modifiers } = record;
     if (depth >= context.maxDepth || !Number.isSafeInteger(modifiers) || (modifiers & ~MODIFIER_KNOWN_MASK) !== 0) return null;
     prefix += `${modifiers & MODIFIER_CONST ? 'const ' : ''}${modifiers & MODIFIER_VOLATILE ? 'volatile ' : ''}${modifiers & MODIFIER_UNALIGNED ? 'unaligned ' : ''}`;
     record = types.get(record.underlying);
   }
-  return record?.kind === 'array' ? { record, prefix } : null;
+  return record?.kind === 'array' ? { record, prefix, depth } : null;
 }
 
 /**
@@ -1649,7 +1653,7 @@ function arrayBehind(types, typeIndex, context) {
  * `typedef int Row[4]; const Row x[5];` has a modifier between its arrays. The
  * outer bound is still the first one: `const int[5][4]`.
  */
-function renderArray({ record, prefix }, types, context) {
+function renderArray({ record, prefix, depth }, types, context) {
   const open = { name: 'unknown', sizeBytes: record.sizeBytes, class: 'array', dims: [], complete: false };
   const count = (size, unit) => (size > 0 && unit > 0 && size % unit === 0 ? size / unit : null);
   const dims = [];
@@ -1658,16 +1662,22 @@ function renderArray({ record, prefix }, types, context) {
   let last = record;
   // Free of charge: the walk is as short as a type may be deep, and its cost took
   // 277 names from a structure of 1300 members like `int m[N][2][3]`.
-  for (let inner; (inner = arrayBehind(types, last.elementType, context)); last = inner.record) {
-    if (dims.length >= context.maxDepth) {
+  // REG-PDB-ARRAY-DEPTH (#10294): int[2][3] needs two edges to int.
+  // Charge each array and intervening modifier against the same depth.
+  for (;;) {
+    if (depth >= context.maxDepth) {
       context.addReason(TYPE_RENDER_DEPTH_REASON);
       return open;
     }
+    const inner = arrayBehind(types, last.elementType, context, depth + 1);
+    if (!inner) break;
+    depth = inner.depth;
     dims.push(count(last.sizeBytes, inner.record.sizeBytes));
     qualifiers += inner.prefix;
     outer = last;
+    last = inner.record;
   }
-  const element = renderTypeIndex(last.elementType, types, 1, context);
+  const element = renderTypeIndex(last.elementType, types, depth + 1, context);
   if (context.exhaustedReason != null) return unknownTypeDescriptor();
   dims.push(count(last.sizeBytes, element.widthBits ? element.widthBits / 8 : element.sizeBytes));
   const known = dims.every((dim) => dim != null);
@@ -1718,7 +1728,9 @@ const isDeclaration = (type) => type.forwardReference === true || ((type.propert
 function definitionOf(types, record) {
   if (!types || !isDeclaration(record)) return null;
   if (!definitionsByTypes.has(types)) definitionsByTypes.set(types, indexDefinitions(types));
-  const { unique, named, declared } = definitionsByTypes.get(types);
+  const definitions = definitionsByTypes.get(types);
+  if (!definitions) return null;
+  const { unique, named, declared } = definitions;
   if (!declared.has(record)) {
     const definition = findDefinition(record, unique, named);
     declared.set(record, definition && { definition, proven: provenDefinition(types, record, definition) });
@@ -2272,17 +2284,26 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
       passes[!direct ? 3 : fields.continuation ? 2 : fields.statics.length ? 1 : 0].push(entry);
     }
     let copies = parsed.maxRecords ?? DEBUG_DEFAULT_BUDGET.maxRecords;
-    let skipped = false;
+    // REG-PDB-SHARED-COPIES (#10294): a single unsplit field list can
+    // back thousands of classes. Its first layout is bounded by the input;
+    // charge subsequent copies even after the type renderer runs out of work.
+    const copied = new Set();
+    const skipped = new Set();
     for (const entry of passes.flat()) {
       const { fields } = entry;
-      if (fields.continuation) {
-        const cost = fieldListCount(fields, 'direct') + fieldListCount(fields, 'inherited') + 1 + fields.continuation.records;
-        if (cost > copies) { skipped = true; continue; }
+      if (fields.continuation || copied.has(fields)) {
+        const cost = fieldListCount(fields, 'direct') + fieldListCount(fields, 'inherited') + 1 + (fields.continuation?.records ?? 0);
+        if (cost > copies) {
+          skipped.add(fields.continuation ? SPLIT_FIELD_LIST_REASON : 'shared-field-list-budget');
+          continue;
+        }
         copies -= cost;
+      } else {
+        copied.add(fields);
       }
       entry.layout = describe(entry);
     }
-    if (skipped) renderContext.exhaust(SPLIT_FIELD_LIST_REASON);
+    for (const reason of skipped) renderContext.exhaust(reason);
     const out = whole.filter((entry) => entry.layout).map((entry) => entry.layout);
     return attachTypeRenderOutcome(out, result, renderContext);
   }
