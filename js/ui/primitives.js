@@ -905,9 +905,10 @@ function cappedMetrics(length, rowHeight, height, spacerHeight = MAX_SPACER_HEIG
 let nextVirtualListId = 0;
 
 export class VirtualList {
-  /** @param {{ items?: any, rowHeight?: number, overscan?: number, dense?: boolean, renderRow?: (item: any, index: number) => any, ariaLabel?: string }} [options] */
-  constructor({ items = [], rowHeight = 60, overscan = 6, dense = false, renderRow, ariaLabel = isJa() ? '一覧' : 'List' } = {}) {
+  /** @param {{ items?: any, rowHeight?: number, measureRowHeight?: () => number, overscan?: number, dense?: boolean, renderRow?: (item: any, index: number) => any, ariaLabel?: string }} [options] */
+  constructor({ items = [], rowHeight = 60, measureRowHeight, overscan = 6, dense = false, renderRow, ariaLabel = isJa() ? '一覧' : 'List' } = {}) {
     this.items = items;
+    this.measureRowHeight = measureRowHeight;
     // `dense` is for lists that only a mouse reaches (see dense-rows.js);
     // every other row stays a full touch target.
     const minimum = dense ? 20 : 44;
@@ -931,12 +932,26 @@ export class VirtualList {
     this.setItems(items);
     // The viewport can grow (e.g. after rotation) without a scroll event.
     this.resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
-      if (this.resizeObserver && this.root.isConnected && this.root.clientHeight !== this._renderedHeight) {
+      if (!this.resizeObserver || !this.root.isConnected || this.syncRowHeight()) return;
+      if (this.root.clientHeight !== this._renderedHeight) {
         this._syncScrollForResize(this._renderedHeight, this.root.clientHeight);
         this.render();
       }
     }) : null;
     this.resizeObserver?.observe(this.root);
+  }
+
+  // REG-INDEX-RESIZE (tests/ui/index-table.browser.mjs): 1440 → 412px
+  // makes a 24px row 44px tall even when the viewport height stays fixed.
+  // Reuse the current source and keep the top row, also for capped lists.
+  syncRowHeight() {
+    const next = this.measureRowHeight?.();
+    if (next == null || !Number.isFinite(next) || next < 20 || next === this.rowHeight) return false;
+    const anchor = this._renderedAnchorRow ?? this.root.scrollTop / this.rowHeight;
+    const index = Math.floor(anchor);
+    this.rowHeight = next;
+    this.setItems(this.items, { index, offset: (index - anchor) * next });
+    return true;
   }
 
   _syncScrollForResize(prevHeight, nextHeight) {

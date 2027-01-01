@@ -92,6 +92,16 @@ for (const [name, width, height, colorScheme] of [['iPad', 1180, 820, 'light'], 
     assert.ok(seen.rows.length >= 3 && Math.min(...seen.rows) >= 44, JSON.stringify(seen.rows));
     assert.deepEqual(seen.cut, []);
   });
+  await check(`${name}: REG-OVERVIEW-RELATIONS: use two columns only in a wide workspace`, async () => {
+    const parts = await page.locator('.ui-overview-relations > .ui-related').evaluateAll(rows => rows.map(el => {
+      const r = el.getBoundingClientRect(); return { left:r.left, right:r.right, top:r.top, bottom:r.bottom };
+    }));
+    assert.equal(parts.length, 3);
+    if (width >= 1000) {
+      assert.ok(parts[0].right <= parts[1].left && Math.abs(parts[0].top - parts[1].top) < 1);
+      assert.equal(parts[1].left, parts[2].left);
+    } else assert.ok(parts[0].bottom <= parts[1].top);
+  });
   await check(`${name}: a caller known by its call opens there`, async () => {
     await page.locator('.ui-related button.ui-list-row').filter({ hasText:'_main+0x48' }).click();
     await page.waitForFunction(() => /\/code\/4294968616/.test(location.hash));
@@ -118,6 +128,18 @@ for (const [name, width, height, colorScheme] of [['iPad', 1180, 820, 'light'], 
       const host = box('.ui-route-host');
       return { host:host.bottom, shell:box('.ui-graph-shell').bottom, map:document.querySelector('.ui-file-map')?.getClientRects().length ? box('.ui-file-map').top : innerHeight, legend:box('.graph-legend').bottom, tools:box('.graph-tools').bottom, graph:box('.graphwrap'), overflow:document.documentElement.scrollHeight - innerHeight };
     });
+    if (tab === 'calls') {
+      // REG-CALLS-NAMES: an inferred remark must not crowd out the address.
+      const fits = await page.locator('.ui-call-summary .ui-list-row-main').first().evaluate(main => {
+        const label = main.querySelector('.ui-list-row-title');
+        const sub = main.querySelector('.ui-list-row-subtitle') || main.appendChild(document.createElement('span'));
+        sub.className = 'ui-list-row-subtitle';
+        label.textContent = 'sub_1000BA330';
+        sub.textContent = '推定 relatedToLongFunctionNameThatNeedsEllipsis';
+        return label.clientWidth >= label.scrollWidth - 1 && main.scrollWidth <= main.clientWidth + 1;
+      });
+      assert.ok(fits);
+    }
     assert.ok(seen.shell <= seen.map + 1 && seen.shell >= seen.map - 2, JSON.stringify(seen));
     assert.ok(seen.legend <= seen.shell + 1 && seen.tools <= seen.legend && seen.graph.height > 300 && seen.overflow <= 0, JSON.stringify(seen));
   });

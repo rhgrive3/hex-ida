@@ -114,6 +114,13 @@
 /* REG-PHONE-COUNT-CUT (tests/ui/phone-mode-switch.browser.mjs): the count of methods and fields was cut off at 393px. */
 @media (max-width: 743.98px) { .app .ui-screen[data-screen="explorer"][data-scope="classes"] .ui-index-row [data-cell="kind"].ui-list-row-subtitle { font-size: 12px; line-height: 16px; white-space: normal; } }
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row [data-cell="address"] { grid-area: 2 / name; font-size: 11px; line-height: 14px; }
+/* REG-PHONE-INDEX-NAME (tests/ui/index-table.browser.mjs): at 412px
+   share the first line only when section follows name. Spanning a reordered
+   star or references column would put text under a live control. */
+.app .ui-screen[data-screen="explorer"][data-stacked][data-columns^="name section"] .ui-index-row [data-cell="name"] { grid-column: name / span 2; }
+.app .ui-screen[data-screen="explorer"][data-stacked][data-columns^="name section"] .ui-index-row [data-cell="section"][data-cell] {
+  grid-area: 2 / section; font-size: 11px; line-height: 14px;
+}
 /* REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): a function without a
    name is called after its address already. The guess takes the second line and
    the room of the size and of 「疑似C」, so that it can be read at 320px. */

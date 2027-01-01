@@ -845,3 +845,27 @@ test('REG-INDEX-PAINT-WINDOW: the first resize fills missing rows but keeps a wi
     } finally { vl.dispose(); }
   });
 });
+
+test('REG-INDEX-RESIZE: keep the same logical row across density and capped spacer changes', async () => {
+  await withMiniDom(async ({ MiniElement }) => {
+    const { VirtualList } = await import('../js/ui/primitives.js');
+    for (const length of [300, 2000000]) {
+      let height = 24;
+      const items = { length, itemAt: i => i };
+      const list = new VirtualList({ items, rowHeight: height, dense: true,
+        measureRowHeight: () => height, renderRow: () => new MiniElement('div') });
+      try {
+        list.root.clientHeight = 440;
+        list.placeRow(100, -12);
+        assert.equal(list.syncRowHeight(), false);
+        height = 44;
+        assert.equal(list.syncRowHeight(), true);
+        assert.equal(list.items, items);
+        assert.ok(Math.abs((list._renderedAnchorRow ?? list.root.scrollTop / height) - 100.5) < 0.01);
+        height = 24;
+        list.syncRowHeight();
+        assert.ok(Math.abs((list._renderedAnchorRow ?? list.root.scrollTop / height) - 100.5) < 0.01);
+      } finally { list.dispose(); }
+    }
+  });
+});

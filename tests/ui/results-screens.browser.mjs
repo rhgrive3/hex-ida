@@ -122,6 +122,31 @@ for (const [at, width, height] of [['ipad', 1180, 820], ['phone', 393, 852]]) {
     assert.ok(await sideways(page) <= 0);
   });
 
+  await check(`${at}: REG-LEAD-TITLE: structural leads keep their uncertainty when selected`, async () => {
+    await page.evaluate(() => {
+      const app = window.__app;
+      const structuralLeads = app.symbols.functionList(app.codeRegion(), 50).slice(0, 4)
+        .map(fn => ({ addr:fn.addr, structuralOnly:true, reasons:[{ code:'threshold-coefficient' }] }));
+      app.autoReport = { ...app.autoReport, report:{ ...app.autoReport.report, goals:[], pinned:[], confirmed:[], strings:[], structuralLeads } };
+    });
+    await go(page, '/results?structure');
+    const leads = page.locator('.ui-finding-row .ui-list-row').filter({ hasText:'構造候補' });
+    await leads.first().waitFor();
+    assert.equal(new Set(await leads.locator('.ui-list-row-title').allInnerTexts()).size, 4);
+    assert.deepEqual(await leads.locator('.ui-list-row-subtitle').allInnerTexts(), Array(4).fill('構造候補'));
+    if (width >= 1000) {
+      await leads.nth(1).click();
+      const badge = page.locator('.ui-finding-row .is-chosen .evidence-badge');
+      assert.equal(await badge.innerText(), '不明');
+      const ring = await badge.evaluate(el => {
+        const style = getComputedStyle(el, '::before');
+        return [style.backgroundColor, style.boxShadow];
+      });
+      assert.equal(ring[0], 'rgba(0, 0, 0, 0)');
+      assert.notEqual(ring[1], 'none');
+    }
+  });
+
   await check(`${at}: REG-GOAL-STATE: the answer to a question comes before what the scan could not read`, async () => {
     await go(page, '/investigate?again');
     await page.locator('.ui-purpose-chip[data-goal-preset="hp"]').click();

@@ -3170,7 +3170,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       if (!page) note.dataset.resultCount = resultCountText(counted, text, { atLeast });
       (foot ? foot.words : output).append(note);
     }
-    if (!retain) virtual = new VirtualList({ items, rowHeight, dense: rowHeight < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
+    if (!retain) virtual = new VirtualList({ items, rowHeight, measureRowHeight: indexRowHeight, dense: rowHeight < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     // Column titles sort the table of functions; the others have one order.
     output.append(indexColumns(scope, scope === 'functions' ? { sort: sortMode, onSort: setSort } : {}));
     if (retain) {
@@ -6257,6 +6257,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
       }
       const appendCalls = (body, list) => {
+        // REG-CALLS-NAMES (tests/ui/function-overview.browser.mjs): keep
+        // the complete symbol and remark available when either is clipped.
+        for (const row of list.children) {
+          const parts = row.querySelectorAll('.ui-list-row-title, .ui-list-row-subtitle');
+          row.title = Array.from(parts, part => part.textContent).join('\n');
+        }
         body.append(list);
         const remaining = list.children.length - 4;
         if (remaining <= 0) return;
