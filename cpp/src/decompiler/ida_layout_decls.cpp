@@ -843,13 +843,17 @@ bool parse_local_decl(LayoutCtx& ctx, const Rec& rec, DeclInfo& out) {
   // declaration `uint32_t v1;` into one record. Read as one declaration, its
   // type is uint64_t but its end is `v1`, so `uint64_t* sv_8` was appended as
   // `uint32_t v1, *sv_8` and every access through sv_8 became 4 bytes wide.
-  // Such a record has no single base type: leave it alone. An initializer may
+  // PR #10300 (r16/c3 Pass H, tests/c2-c3-c5-c6-regressions.test.mjs):
+  // Keep the declaration boundary but block merging and reordering of joined
+  // declarations. Treating them as statements misplaces the blank separator.
+  // Such a record has no single base type. An initializer may
   // itself span lines, so look for a `;` outside brackets before the last one.
+  bool joined = false;
   for (uint32_t i = 0, depth = 0; i + 1 < code.n; ++i) {
     const char c = code.p[i];
     if (c == '(' || c == '[' || c == '{') ++depth;
     else if ((c == ')' || c == ']' || c == '}') && depth) --depth;
-    else if (c == ';' && !depth) return false;
+    else if (c == ';' && !depth) { joined = true; break; }
   }
 
   // DECL_LEAD_RE: /^([A-Za-z_][A-Za-z0-9_]*)(?:\s+([A-Za-z_*])|(\*))/
@@ -999,7 +1003,7 @@ bool parse_local_decl(LayoutCtx& ctx, const Rec& rec, DeclInfo& out) {
   Str rest = str_trim(without_semi.slice(ends[idx - 1], without_semi.n));
   if (rest.n == 0) return false;
 
-  if (is_fn_ptr_rest(rest)) {
+  if (joined || is_fn_ptr_rest(rest)) {
     out.base_type = base_type;
     out.is_protected = true;
     out.is_opaque = true;

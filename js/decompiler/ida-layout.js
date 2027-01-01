@@ -300,11 +300,14 @@ function parseLocalDeclUncached(rec) {
   if (code.length < 3 || code.charCodeAt(code.length - 1) !== 59) return null;
   // REG-DECL-TWO-LINES: two joined declarations have no single base type (see
   // parse_local_decl() in cpp/src/decompiler/ida_layout_decls.cpp).
+  // PR #10300: preserve the decl separator for Pass H (r16/c3) while
+  // keeping a joined record opaque to grouping and reordering.
+  let joined = false;
   for (let i = 0, depth = 0; i + 1 < code.length; i += 1) {
     const c = code[i];
     if (c === '(' || c === '[' || c === '{') depth += 1;
     else if (c === ')' || c === ']' || c === '}') depth = Math.max(0, depth - 1);
-    else if (c === ';' && !depth) return null;
+    else if (c === ';' && !depth) { joined = true; break; }
   }
   const lead = DECL_LEAD_RE.exec(code);
   if (!lead) return null;
@@ -384,7 +387,7 @@ function parseLocalDeclUncached(rec) {
   const isProtected = PROTECTED_STORAGE.test(baseType);
 
   // Function pointer declaration like `void (*fn)(int)` -> keep as opaque decl
-  if (FN_PTR_REST_RE.test(rest)) {
+  if (joined || FN_PTR_REST_RE.test(rest)) {
     return {
       baseType,
       isProtected: true,

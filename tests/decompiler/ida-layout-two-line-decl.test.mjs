@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { polishLayout } from '../../js/decompiler/ida-layout.js';
 
 /*
+ * PR #10300: these regressions originated in standalone reproductions
+ * without a tracker issue. Keep their REG identifiers stable across ports.
  * REG-DECL-TWO-LINES (GCC 13.3 -O0): the pointer pass puts an argument alias
  * and the next declaration into one record. The layout pass read the record as
  * one declaration of type uint64_t, and appended the 8-byte pointer sv_8 to

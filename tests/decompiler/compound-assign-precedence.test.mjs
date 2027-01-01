@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { cleanupReexecutableLines } from '../../js/decompiler/ida-reexecutable.js';
 
 /*
+ * PR #10300: these regressions originated in standalone reproductions
+ * without a tracker issue. Keep their REG identifiers stable across ports.
  * REG-COMPOUND-PRECEDENCE: `*a1 = *a1 * 3 + 1;` was printed as
  * `*a1 *= 3 + 1;`. With *a1 == 4 the machine code stores 13 and the printed C
  * stores 16. The fold is valid only if `L OP T` parses as `L OP (T)`.
@@ -35,6 +37,13 @@ for (const [name, options] of engines) {
     assert.equal(clean('*a1 = *a1 << 3 | a2;', options), '*a1 = *a1 << 3 | a2;');
     assert.equal(clean('*a1 = *a1 && a2;', options), '*a1 = *a1 && a2;');
     assert.equal(clean('*a1 = *a1 - a2 /* x */ + a3;', options), '*a1 = *a1 - a2 /* x */ + a3;');
+  });
+
+  test(`PR #10300: ${name} preserves both observable pointer reads`, () => {
+    for (const qualifier of ['volatile', '_Atomic']) {
+      const src = [`void f(uint32_t * ${qualifier} p, uint32_t x)`, '{', '    *p = *p + x;', '}'];
+      assert.equal(cleanupReexecutableLines(src, options)[2].trim(), '*p = *p + x;');
+    }
   });
 
   test(`REG-COMPOUND-PRECEDENCE: ${name} still folds a tail that is one operand`, () => {

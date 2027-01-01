@@ -132,6 +132,8 @@ function foldableCompoundTail(op, tail) {
 }
 
 function foldDwarfPtrParamShadows(lines) {
+  // PR #10300: a compound assignment would read a volatile pointer only once.
+  const observable = lines.some(line => /\b(?:volatile|_Atomic)\b/.test(getText(line)));
   const out = [...lines];
   // Find the last top-level function signature (brace at column 0).
   let sigIdx = -1;
@@ -251,7 +253,7 @@ function foldDwarfPtrParamShadows(lines) {
     const tj = getText(out[i]);
     // `&&` and `||` are not `&` or `|` with an operand.
     const cm = /^(\s*)(\*[A-Za-z_][A-Za-z0-9_]*)\s*=\s*\2\s*(\+|-|\*|<<|>>|&(?!&)|\|(?!\|)|\^)\s*([^;]+);$/.exec(tj);
-    if (cm && foldableCompoundTail(cm[3], cm[4])) {
+    if (!observable && cm && foldableCompoundTail(cm[3], cm[4])) {
       out[i] = setText(out[i], `${cm[1]}${cm[2]} ${cm[3]}= ${cm[4]};`);
     }
   }

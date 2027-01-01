@@ -556,6 +556,13 @@ void compound(Arena& a,Row& row) {
 }
 
 bool types(Arena& a,Row* rows,U n) {
+  // PR #10300 (compound-assign-precedence.test.mjs): *p = *p + x
+  // reads a volatile pointer twice. Without qualifier resolution, leave
+  // this batch alone if a volatile or atomic lvalue might be involved.
+  bool observable=false;
+  for (U i=0;i<n && !observable;++i) {
+    observable=contains(rows[i].text,lit("volatile")) || contains(rows[i].text,lit("_Atomic"));
+  }
   if (!foldAliases(a,rows,n)) return false;
   U begin=n,limit=n;
   Ptr params[128]; U count=0;
@@ -616,7 +623,7 @@ bool types(Arena& a,Row* rows,U n) {
       Str t=str_trim(rows[i].text);
       continuation=varargs && t.n && t.p[t.n-1]!=';';
     }
-    compound(a,rows[i]);
+    if (!observable) compound(a,rows[i]);
     if (a.failed) return false;
   }
   return true;
