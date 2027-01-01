@@ -1256,4 +1256,30 @@ test('DELTA-SLICE: workbench exports the active slice and rechecks the live targ
   fingerprint = original;
   assert.equal(ctrl.applyImport(raw).ok, true);
   assert.equal(wb.displayHints.saved, 'hex');
+
+  // #10297: older exports have no file identity. Only explicit consent
+  // may replace local settings, and never override a known mismatch.
+  const legacy = exportHexDbDeltaBundle({ displayHints:{ saved:'legacy' } }).json;
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'confirm');
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'confirm', prior);
+    else delete globalThis.confirm;
+  });
+  globalThis.confirm = undefined;
+  const noSlice = exportHexDbDeltaBundle({ fingerprint:{ sha256:original.sha256 } }).json;
+  assert.equal(ctrl.applyImport(noSlice).ok, false);
+  assert.equal(ctrl.applyImport(legacy).ok, false);
+  assert.equal(wb.displayHints.saved, 'hex');
+  let prompts = 0, accepted = false;
+  globalThis.confirm = () => { prompts++; return accepted; };
+  assert.equal(ctrl.applyImport(legacy).ok, false);
+  assert.equal(wb.displayHints.saved, 'hex');
+  assert.equal(prompts, 1);
+  accepted = true;
+  fingerprint = { ...original, sliceIndex:1 };
+  assert.equal(ctrl.applyImport(raw).ok, false);
+  assert.equal(prompts, 1);
+  assert.equal(ctrl.applyImport(legacy).ok, true);
+  assert.equal(prompts, 2);
+  assert.equal(wb.displayHints.saved, 'legacy');
 });

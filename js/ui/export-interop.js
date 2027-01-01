@@ -1537,6 +1537,17 @@ export function createExportInteropController(options = {}) {
         if ((live && !current?.sha256) || deltaSliceMismatch(current, incoming)
             || (current?.sha256 && incoming.sha256 && current.sha256.toLowerCase() !== incoming.sha256)) {
           res = { ok:false, errors:[pick('対象のファイルとスライスを確認してください。', 'Check the active file and slice before importing.')] };
+        } else if (live && (!incoming.sha256
+            || (current.sliceIndex >= 0 && incoming.sliceIndex < 0 && !(current.uuid && incoming.uuid)))) {
+          // #10297 (DELTA-SLICE, tests/v6-track10-ui-gate-e.test.mjs):
+          // legacy exports from A can silently clear B's manual settings.
+          const warning = pick(
+            'この差分が現在のファイルとスライスのものか確認できません。手動解析の設定を置き換えますか？',
+            'This delta cannot be verified against the active file and slice. Replace manual analysis settings?',
+          );
+          if (globalThis.confirm?.(warning) !== true) {
+            res = { ok:false, errors:[pick('差分の取り込みを中止しました。', 'Delta import cancelled.')] };
+          }
         }
       }
     } else if (state.format === 'interop-json') {
