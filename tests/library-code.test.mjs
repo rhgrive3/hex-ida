@@ -380,3 +380,60 @@ test('aborting outer observer propagates to restarted child scan via childContro
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(processed, 8192, 'restarted child scan must stop at its first yield boundary on outer abort');
 });
+
+test('REG-REPEAT-FUNCTION-QUERY: folded addresses are looked up only for matches, including exact 64-bit keys', async () => {
+  const { libraryQueryFilter } = await import('../js/ui/product-base.js');
+  const app = fakeApp({ names: {
+    '0x20000000000000': '-[PlayerWallet hit]',
+    '0x20000000000001': '-[GADBannerView hit]',
+    '0x20000000000002': '-[GADBannerView miss]',
+    '0x20000000000003': '-[PlayerWallet hitAgain]',
+  } });
+  const { folded } = await libraryIndexFor(app);
+  const page = { offset: 1, limit: 1 };
+  const expected = await queryFunctionsFast(app, 'hit', { ...page, excludeSet: folded });
+  assert.equal(expected.excludedCount, 1);
+  assert.equal(expected.total, 2);
+  assert.deepEqual(expected.items.map(row => row.addr), [0x20000000000003n]);
+  const seen = [];
+  const lookup = {
+    size: folded.size,
+    [Symbol.iterator]() { throw Error('unexpected full library scan'); },
+    has(key) { seen.push(key); return folded.has(key); },
+  };
+  const actual = await queryFunctionsFast(app, 'hit', { ...page, ...libraryQueryFilter('hit', lookup) });
+  assert.deepEqual(actual, expected);
+  assert.deepEqual(seen.sort(), ['9007199254740992', '9007199254740993', '9007199254740995']);
+  assert.equal((await queryFunctionsFast(app, 'hit', libraryQueryFilter('hit', null))).total, 3);
+  assert.deepEqual(await queryFunctionsFast(app, '', libraryQueryFilter('', folded)),
+    await queryFunctionsFast(app, '', { excludeSet: folded }));
+});
+
+test('REG-REPEAT-FOLDED-KEYS: refresh filtered priority results without repeating decimal conversions', async () => {
+  const { libraryQueryFilter } = await import('../js/ui/product-base.js');
+  const funcs = [0x20000000000000n, 0x20000000000001n, 0x20000000000002n];
+  const app = { symbols:{ funcs, addrs:funcs, names:funcs.map((_, i) => 'f' + i + '.cxx_destruct') } };
+  const folded = new Set([funcs[1].toString()]);
+  const find = savedSet => queryFunctionsFast(app, '.cxx_destruct', {
+    ...libraryQueryFilter('.cxx_destruct', folded), sort:'priority', savedSet,
+  });
+  const first = await find([funcs[2]]);
+  assert.deepEqual(first.items.map(row => row.addr), [funcs[2], funcs[0]]);
+  folded.clear();
+  folded.add(funcs[2].toString());
+  const original = BigInt.prototype.toString;
+  let conversions = 0;
+  BigInt.prototype.toString = function(radix) {
+    if (radix === undefined || radix === 10) conversions++;
+    return original.call(this, radix);
+  };
+  try {
+    const again = await find([funcs[0]]);
+    assert.deepEqual(again.items.map(row => row.addr), [funcs[0], funcs[1]]);
+    assert.equal(again.total, 2);
+    assert.equal(again.excludedCount, 1);
+    assert.equal(conversions, 0);
+  } finally {
+    BigInt.prototype.toString = original;
+  }
+});

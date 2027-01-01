@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Data words the loader binds to the C++ runtime, as address-ordered columns:
  * the first word of every typeinfo object, and the virtual functions that have

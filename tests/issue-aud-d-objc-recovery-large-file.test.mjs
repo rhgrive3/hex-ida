@@ -353,3 +353,21 @@ test('WO-5: progress observer switching source prevents delivery to later observ
   await Promise.all([firstRejected, secondRejected]);
   assert.equal(observed, 0);
 });
+
+test('REG-SWIFT-POINTER-PASS: one scope per Swift producer, released before model reuse', async () => {
+  const app = makeMockAppForProgram(makeSliceFile(65536).file);
+  app.swiftModel = null;
+  app.store.get('regions').push({ id:'swift', section:'__swift5_types', vmAddr:0x3000n, size:4n, fileOffset:512 });
+  let starts = 0, releases = 0;
+  app.backend.readAt = async (_addr, length) => ({ found:true, bytes:new Uint8Array(length) });
+  app.backend.beginSwiftPointerPass = (slice, signal) => {
+    starts++;
+    assert.equal(signal.aborted, false);
+    return { release:() => { releases++; } };
+  };
+  const [a,b] = await Promise.all([app.ensureSwift(),app.ensureSwift()]);
+  assert.ok(a);
+  assert.strictEqual(a,b);
+  assert.strictEqual(await app.ensureSwift(),a);
+  assert.deepEqual([starts,releases], [1,1]);
+});

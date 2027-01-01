@@ -49,7 +49,7 @@ function image(categories, localClass = null) {
 const appSource = fs.readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
 const from = appSource.indexOf('  async ensureObjc(sliceIndex, options = {}) {');
 const ensureObjc = appSource.slice(from, appSource.indexOf('\n  async ensureSwift(options = {}) {', from));
-async function namesOf({ mem, regions }, resolvePointerImport) {
+async function namesOf({ mem, regions }, resolvePointerImport, beginPointerImportPass) {
   class SymbolIndex { }
   const deps = {
     FieldIndex, EMPTY_FIELDS, buildObjcRuntimeModel, buildObjcRuntimeIndex, filterSharedImpNames, SymbolIndex,
@@ -60,7 +60,7 @@ async function namesOf({ mem, regions }, resolvePointerImport) {
   const App = new Function(...Object.keys(deps), `return class {\n${ensureObjc}\n}`)(...Object.values(deps));
   const named = [], app = new App();
   app.backend = {
-    gen: 1, ...(resolvePointerImport ? { resolvePointerImport } : {}),
+    gen: 1, beginPointerImportPass, ...(resolvePointerImport ? { resolvePointerImport } : {}),
     readAt: async (address, length) => ({ found: true, bytes: mem.slice(Number(address), Number(address) + length) }),
   };
   const state = { regions, sliceIndex: SLICE, fileInfo: { slices: { [SLICE]: { name: 'arm64', info: { textVM: 0n, pointerFormat: 6 } } } } };
@@ -133,4 +133,22 @@ test('REG-IMPORTED-CATEGORY-VENDOR: the category tells whose code extends a syst
   const app = { fields: { ...fields, ownersOf: () => [] }, symbols: { gen: 1, renames: new Map(), nameAt: a => names[Number(a)] } };
   assert.ok(libraryInfoAt(app, 1n));
   assert.equal(libraryInfoAt(app, BigInt(SDK.length)), null, 'an own category stays visible');
+});
+
+test('REG-OBJC-IMPORT-PASS: both imported categories use one producer and release it', async () => {
+  const file = image(CATEGORIES);
+  const events = [];
+  const single = loader(file.storage);
+  const grouped = await namesOf(file, null, (sliceIndex, signal) => {
+    events.push(['begin', sliceIndex, signal.aborted]);
+    return {
+      lookup(raw, address) {
+        events.push(['lookup', address]);
+        return single(raw, { address, sliceIndex });
+      },
+      release() { events.push(['end']); },
+    };
+  });
+  assert.deepEqual(events, [['begin', SLICE, false], ...file.storage.map(addr => ['lookup', addr]), ['end']]);
+  assert.deepEqual(grouped, await namesOf(file, single));
 });

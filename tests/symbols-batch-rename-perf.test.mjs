@@ -149,3 +149,95 @@ test('single rename: existing update skips _refreshRenameAddrs, insert/delete ma
   assert.equal(index.gen, genBeforeInvalid);
   assert.deepEqual(index._renameAddrs, [0x1000n, 0x3000n, 0xffffffffffffffffn]);
 });
+
+test('REG-SYMBOL-NAME-DELTA: a late name and a rename can be refreshed without visiting every function', () => {
+  const index = makeIndex();
+  const start = index.gen;
+  assert.equal(index.addNames([{ addr: 0x2000n, name: 'ignored' }, { addr: '0x4000', name: 'late' }]), 1);
+  const next = index.gen;
+  const other = makeIndex();
+  index.rename('0x1000', 'one');
+  index.rename(0x1000n, 'two');
+  index.rename(0x2000n, 'three');
+  assert.deepEqual(new Set(index.nameChangesSince(start)), new Set([0x1000n, 0x2000n, 0x4000n]));
+  const changes = index.nameChangesSince(next);
+  assert.deepEqual(changes.sort(), [0x1000n, 0x2000n]);
+  changes.length = 0;
+  assert.deepEqual(index.nameChangesSince(next).sort(), [0x1000n, 0x2000n]);
+  assert.equal(index.nameChangesSince(other.gen), null, 'another file does not belong to this history');
+  assert.deepEqual(index.nameChangesSince(index.gen), []);
+  assert.equal(index.nameChangesSince(String(next)), null);
+});
+
+test('REG-SYMBOL-NAME-DELTA: replacing and deleting renames dirties the removed addresses too', () => {
+  const index = makeIndex();
+  index.renameMany([[0n, 'zero'], [0x1000n, 'one'], [0x2000n, 'two']]);
+  const before = index.gen;
+  function* replacement() {
+    yield { addr: '0x1000', name: 'new' };
+    yield [0xffffffffffffffffn, 'max'];
+    yield [0xffffffffffffffffn, 'again'];
+    yield [['8192'], 'invalid'];
+  }
+  assert.equal(index.renameMany(replacement(), { replace: true }), 3);
+  assert.deepEqual(new Set(index.nameChangesSince(before)), new Set([0n, 0x1000n, 0x2000n, 0xffffffffffffffffn]));
+  const after = index.gen;
+  index.rename(0x1000n, '');
+  index.renameMany([[0xffffffffffffffffn, null], [0x3000n, '']]);
+  assert.deepEqual(new Set(index.nameChangesSince(after)), new Set([0x1000n, 0xffffffffffffffffn]));
+  assert.equal(index.nameAt(0x1000n), '_orig_a');
+});
+
+test('REG-SYMBOL-NAME-DELTA: no patches across changes in function boundaries, regions or recovered names', () => {
+  for (const mutate of [
+    index => index.addFunctions([0x4000n]),
+    index => index.setGuessedFunctions([0x4000n]),
+    index => index.applyFunctionTopologyRefinement([0x1100n]),
+    index => index.setFunctionRegions([{ exec: true, vmAddr: 0x1000n, size: 0x800n }]),
+    index => index.setRecoveredFunctionNames(new Map([[0x1000n, 'recovered']])),
+  ]) {
+    const index = makeIndex();
+    const start = index.gen;
+    index.rename(0x1000n, 'first');
+    mutate(index);
+    const after = index.gen;
+    assert.equal(index.nameChangesSince(start), null);
+    index.rename(0x2000n, 'next');
+    assert.equal(index.nameChangesSince(start), null);
+    assert.deepEqual(index.nameChangesSince(after), [0x2000n]);
+  }
+});
+
+test('REG-SYMBOL-NAME-DELTA: a bounded journal never returns a partial patch', () => {
+  const index = makeIndex();
+  const many = Array.from({ length: 4097 }, (_, i) => [BigInt(i + 0x4000), 'n' + i]);
+  const start = index.gen;
+  index.renameMany(many.slice(0, 4096));
+  assert.equal(index.nameChangesSince(start).length, 4096);
+  const full = index.gen;
+  index.rename(0x3000n, 'next');
+  assert.equal(index.nameChangesSince(start), null);
+  assert.deepEqual(index.nameChangesSince(full), [0x3000n]);
+  for (const mutate of [
+    () => index.renameMany([], { replace: true }),
+    () => index.renameMany(many.values()),
+    () => index.addNames(many.map(([addr, name]) => ({ addr, name }))),
+  ]) {
+    const before = index.gen;
+    mutate();
+    assert.equal(index.nameChangesSince(before), null);
+  }
+});
+
+test('REG-SYMBOL-NAME-DELTA: an interrupted batch cannot hide a published edit from the next query', () => {
+  const index = makeIndex();
+  const start = index.gen;
+  function* interrupted() {
+    yield [0x1000n, 'first'];
+    throw new Error('interrupted');
+  }
+  assert.throws(() => index.renameMany(interrupted()), /interrupted/);
+  assert.equal(index.nameAt(0x1000n), 'first');
+  index.rename(0x2000n, 'second');
+  assert.deepEqual(new Set(index.nameChangesSince(start)), new Set([0x1000n, 0x2000n]));
+});

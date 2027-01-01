@@ -157,6 +157,15 @@ export function describeBinaryImage(image, options = {}) {
     const exclusions = dataInCode.filter((entry) => entry?.address != null && BigInt(entry.address) < hi && BigInt(entry.address) + BigInt(entry.length || 0) > lo);
     if (exclusions.length) region.dataInCode = exclusions.map((entry) => ({ ...entry }));
   }
+  /**
+   * @type {{
+   *   cpu: string, cpuSub: string, is64: boolean, isArm64: boolean, isArm64e: boolean, isArm64ec: boolean,
+   *   textVM: bigint, encrypted: boolean, endian: string, format: string,
+   *   capability: typeof capability, support: typeof support, supportDisplay: typeof supportDisplay,
+   *   relocations?: typeof image.relocations, relocatedSlots?: ReturnType<typeof relocatedPointerSlots>,
+   *   cxxRuntimeSlots?: ReturnType<typeof cxxRuntimeSlots>, descriptor?: typeof productDescriptor
+   * }}
+   */
   const info = {
     cpu: image.arch || 'unknown',
     cpuSub: image.metadata?.subtypeName || (image.metadata?.subtypeBase == null ? 'all' : String(image.metadata.subtypeBase)),

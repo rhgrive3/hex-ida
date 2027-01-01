@@ -95,3 +95,117 @@ test('REG-QUESTION-FIRST: the service holds the gate for a question, not for bac
     assert.equal(idle, true);
   }
 });
+
+test('REG-INDEX-PAINT: the overview waits for a visible search result without blocking other apps', async () => {
+  const { prioritizeIndexPaint } = await import('../js/ui/explorer-index.js');
+  const app = {}, service = new InvestigationService(app);
+  const doc = new EventTarget();
+  const frames = new Map();
+  let serial = 0;
+  doc.defaultView = {
+    requestAnimationFrame(callback) { frames.set(++serial, callback); return serial; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+  };
+  const paint = () => {
+    const batch = [...frames.values()];
+    frames.clear();
+    for (const callback of batch) callback();
+  };
+  const signal = new AbortController().signal;
+  prioritizeIndexPaint(app, signal, doc);
+  let idle = false;
+  const waiting = service.questionsIdle().then(() => { idle = true; });
+  await new InvestigationService({}).questionsIdle();
+  await turns(2);
+  assert.equal(idle, false);
+  paint();
+  await turns(2);
+  assert.equal(idle, false, 'no expensive step inside the first paint');
+  paint();
+  await waiting;
+  assert.equal(frames.size, 0);
+
+  const controller = new AbortController();
+  prioritizeIndexPaint(app, controller.signal, doc);
+  prioritizeIndexPaint(app, signal, doc);
+  controller.abort();
+  assert.equal(frames.size, 1);
+  const stopped = new AbortController();
+  const cancelled = service.questionsIdle(stopped.signal);
+  stopped.abort();
+  await cancelled;
+  assert.equal(frames.size, 1);
+  doc.hidden = true;
+  doc.dispatchEvent(new Event('visibilitychange'));
+  await service.questionsIdle();
+  prioritizeIndexPaint(app, signal, doc);
+  assert.equal(frames.size, 0);
+  doc.hidden = false;
+  prioritizeIndexPaint(app, controller.signal, doc);
+  assert.equal(frames.size, 0);
+});
+
+test('REG-INDEX-PAINT: a suspended animation frame cannot strand background analysis', async t => {
+  const { prioritizeIndexPaint } = await import('../js/ui/explorer-index.js');
+  const app = {}, service = new InvestigationService(app);
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const doc = new EventTarget();
+  let cancelled = null;
+  doc.defaultView = { requestAnimationFrame:() => 42, cancelAnimationFrame:id => { cancelled = id; } };
+  prioritizeIndexPaint(app, new AbortController().signal, doc);
+  t.mock.timers.tick(250);
+  await service.questionsIdle();
+  assert.equal(cancelled, 42);
+});
+
+test('REG-INDEX-PAINT-DELIVERY: engine results wait only for this app’s current paint, not the question consuming them', async () => {
+  const { prioritizeIndexPaint } = await import('../js/ui/explorer-index.js');
+  const { questionGateFor, deliverScanBlock } = await import('../js/analysis/producer-wait.js');
+  const app = { backend:{ gen:1 } };
+  const doc = Object.assign(new EventTarget(), { defaultView:{
+    requestAnimationFrame:() => 1, cancelAnimationFrame:() => {},
+  } });
+  const answer = held();
+  const waiting = questionGateFor(app).run(() => answer.done);
+  const signal = new AbortController();
+  const pending = held();
+  let cancelled = 0, accepted = false;
+  const job = Object.assign(pending.done, { cancel:() => { cancelled++; } });
+  const result = deliverScanBlock(app, job, signal.signal);
+  assert.equal(deliverScanBlock(app, null, signal.signal), null, 'unavailable worker');
+  const paint = new AbortController();
+  prioritizeIndexPaint(app, paint.signal, doc);
+  const bytes = new Uint8Array([42]);
+  pending.release(bytes);
+  const observed = result.then(value => { accepted = true; return value; });
+  await turns(2);
+  assert.equal(accepted, false, 'consumer must not unpack a ready block during paint');
+  assert.equal(await deliverScanBlock({}, Promise.resolve(bytes)), bytes, 'another app progresses');
+  const joining = held();
+  let shared = false;
+  const promoted = deliverScanBlock(app, joining.done, null, () => !shared);
+  shared = true;
+  joining.release(bytes);
+  assert.equal(await promoted, bytes, 'a foreground consumer joined before the reply');
+  const error = new Error('worker failed');
+  await assert.rejects(deliverScanBlock(app, Promise.reject(error)), e => e === error);
+  const stop = new AbortController();
+  const stopped = deliverScanBlock(app, job, stop.signal);
+  await turns(1);
+  stopped.cancel();
+  stop.abort();
+  await assert.rejects(stopped, { name:'AbortError' });
+  assert.equal(cancelled, 1);
+  paint.abort();
+  assert.equal(await observed, bytes, 'same transferred buffer, no copy');
+  assert.equal(await deliverScanBlock(app, Promise.resolve(bytes)), bytes, 'shared questions cannot deadlock');
+  const other = new AbortController();
+  prioritizeIndexPaint(app, other.signal, doc);
+  const stale = deliverScanBlock(app, job);
+  await turns(1);
+  app.backend.gen++;
+  other.abort();
+  await assert.rejects(stale, { name:'AbortError' });
+  answer.release();
+  await waiting;
+});
