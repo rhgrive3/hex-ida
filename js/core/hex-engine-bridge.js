@@ -5997,7 +5997,9 @@ function irV2ExtentPacket(ex, text) {
       const indexEnd = table[i + 7], castEnd = table[i + 8], end = table[i + 9];
       // PR #10300: mode 3 returns read evidence for every name in the
       // batch. Older engines reject this mode and may only serve manual JS.
-      const readEnd = flags >>> 4;
+      // Mode 3 uses bit 21 for a proven non-negative subscript.
+      const forwardIndex = !!(flags & (1 << 21));
+      const readEnd = (flags & ~(1 << 21)) >>> 4;
       if (start < previous || start + length > written || readEnd > 65537 || !allUses || accessUses > allUses ||
           !exact || padded < Math.max(exact, 64) || from > indexEnd || indexEnd > castEnd ||
           castEnd > end || end > total) return null;
@@ -6005,7 +6007,7 @@ function irV2ExtentPacket(ex, text) {
       if (!/^unk_[0-9a-fA-F]+$/.test(ident) || map.has(ident)) return null;
       map.set(ident, {
         pageVa: BigInt('0x' + ident.slice(4)), defined: flags & 1, scaled: flags & 2, hasDynamicAccess: flags & 4,
-        reads: { escapes: !!(flags & 8), end: readEnd },
+        reads: { escapes: !!(flags & 8), end: readEnd }, forwardIndex,
         allUses, accessUses, exact, padded, referencedOffs: new Set(refs.subarray(from, end)),
         rawOffsets: refs.slice(castEnd, end),
       });
@@ -6075,6 +6077,17 @@ function unkConstantReads(text, ident) {
     if (at > end) end = at;
   }
   return { escapes: false, end };
+}
+
+// PR #10300: explicit JS counterpart of unk_extents::forwardIndex. Require
+// a single return with the unmodified parameter, so shadowing and arithmetic
+// cannot change the lower bound. The normal dynamic span checks still apply.
+function unkForwardIndex(text, ident) {
+  const fn = /^\s*[a-zA-Z_]\w*\s+[a-zA-Z_]\w*\s*\(\s*(?:uint(?:8|16|32|64)_t|size_t|uintptr_t|unsigned(?:\s+(?:char|short|int|long))?)\s+([a-zA-Z_]\w*)\s*\)\s*\{\s*return\b\s*/.exec(text);
+  if (!fn) return false;
+  const ptr = `\\(\\s*\\(\\s*[a-zA-Z_]\\w*\\s*\\*\\s*\\)\\s*${ident}\\s*`;
+  const load = `(?:${ptr}\\)\\s*\\[\\s*${fn[1]}\\s*\\]|\\*\\s*${ptr}\\+\\s*${fn[1]}\\s*\\))`;
+  return new RegExp(`^${load}\\s*;\\s*}\\s*$`).test(text.slice(fn[0].length));
 }
 
 // Explicit JS and compatibility with older manual engines only.
@@ -6158,7 +6171,8 @@ function irV2UnkExtentsJs(text) {
     }
     const allUses = text.match(new RegExp(`\\b${ident}\\b`, 'g'))?.length ?? 0;
     const accessUses = text.match(new RegExp(`\\b${ident}\\s*(?:\\[|\\+|\\)\\s*\\[)`, 'g'))?.length ?? 0;
-    Object.assign(use, { reads: unkConstantReads(visibleText, ident), scaled, hasDynamicAccess, exact: maxExactNeeded, padded: maxConstNeeded,
+    const forwardIndex = hasDynamicAccess && unkMap.size === 1 && allUses === 1 && unkForwardIndex(visibleText, ident);
+    Object.assign(use, { reads: unkConstantReads(visibleText, ident), scaled, hasDynamicAccess, forwardIndex, exact: maxExactNeeded, padded: maxConstNeeded,
       referencedOffs, rawOffsets, allUses, accessUses });
   }
   return unkMap;
@@ -6573,7 +6587,7 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
     // PR #10300: unk_2000 + ((i & 15) - 16) can read the preceding
     // section. With no constant base or proven lower bound, an array that
     // starts at the next section is not a valid backing for negative indices.
-    if (!live && use.hasDynamicAccess && !referencedOffs.size && pageVa > 0n &&
+    if (!live && use.hasDynamicAccess && !use.forwardIndex && !referencedOffs.size && pageVa > 0n &&
         sectionRangeAt(pageVa)?.[0] === pageVa && sectionRangeAt(pageVa - 1n)) {
       unresolvedUnkCount += 1;
       continue;

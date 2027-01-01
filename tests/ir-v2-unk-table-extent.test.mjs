@@ -102,6 +102,30 @@ for (const [name, engine] of engines) {
     assert.equal(materializeIrV2UnkGlobals(source, { ...engine, readBytes, sections }).unresolvedUnkCount, 1);
   });
 
+  test(`PR #10300: ${name} distinguishes direct unsigned indices from possibly negative expressions`, () => {
+    const sections = [{ address: 0x1000n, size: 4096 }, { address: PAGE, size: 256 }];
+    for (const [type, expr] of [
+      ['uint8_t', '((uint8_t *)unk_2000)[a1]'],
+      ['size_t', '*((uint8_t *)unk_2000 + a1)'],
+      ['unsigned int', '((uint8_t *)unk_2000)[a1]'],
+    ]) {
+      const source = `uint8_t f(${type} a1) { return ${expr}; }`;
+      const out = materializeIrV2UnkGlobals(source, { ...engine, readBytes, sections });
+      assert.equal(out.unresolvedUnkCount, 0, source);
+      const at = copied(out.text, 'unk_2000');
+      for (let i = 0; i < 256; ++i) assert.equal(at(i), value(PAGE + BigInt(i)));
+      assert.equal(at(-1), undefined);
+    }
+    for (const source of [
+      'uint8_t f(int i) { return ((uint8_t *)unk_2000)[i]; }',
+      'uint8_t f(uint8_t i) { return ((uint8_t *)unk_2000)[i - 16]; }',
+      'uint8_t f(size_t i) { return *((uint8_t *)unk_2000 + (int)i); }',
+      'uint8_t f(size_t i) { { int i = -1; return ((uint8_t *)unk_2000)[i]; } }',
+    ]) {
+      assert.equal(materializeIrV2UnkGlobals(source, { ...engine, readBytes, sections }).unresolvedUnkCount, 1, source);
+    }
+  });
+
   test(`PR #10300: ${name} declines unbounded reads into the preceding section`, () => {
     const source = 'uint8_t f(int a1) { return *((uint8_t *)unk_2000 + ((a1 & 15) - 16)); }';
     const sections = [{ address: 0x1000n, size: 4096 }, { address: PAGE, size: 256 }];

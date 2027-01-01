@@ -2,7 +2,7 @@
 // comments and literals. Only the exact extern lines have been blanked.
 #pragma once
 namespace ida_cleanup::unk_extents {
-enum Flag : U { Defined=1, Scaled=2, Dynamic=4, Escapes=8 };
+enum Flag : U { Defined=1, Scaled=2, Dynamic=4, Escapes=8, ForwardIndex=1u<<21 };
 enum Kind : U { Index, Cast, Raw };
 struct Entry {
   U start,length,flags,uses,accesses,exact,padded;
@@ -192,6 +192,37 @@ inline bool constant(Cursor& c,U& value) {
   return true;
 }
 
+// PR #10300: a direct unsigned parameter in a typed subscript or pointer
+// addition cannot reach a preceding section in defined C. Match the entire
+// function so no local binding, expression, or second use inherits this proof.
+// This proves only the lower bound. Keep Dynamic for the full section copy.
+inline bool forwardIndex(Str text,Str name) {
+  Cursor c{text};
+  auto token=[&](char ch) { c.space(); return c.take(ch); };
+  c.space();
+  if (!c.id().n || !c.space() || !c.id().n || !token('(')) return false;
+  c.space();
+  if (c.one("unsigned")) {
+    if (!c.space()) return false;
+    if (c.one("char short int long") && !c.space()) return false;
+  } else if (!c.one("uint8_t uint16_t uint32_t uint64_t size_t uintptr_t") || !c.space()) return false;
+  const Str arg=c.id();
+  if (!arg.n || !token(')') || !token('{')) return false;
+  c.space();
+  if (!c.one("return")) return false;
+  const bool add=token('*');
+  if (!token('(') || !token('(')) return false;
+  c.space();
+  if (!c.id().n || !token('*') || !token(')')) return false;
+  c.space();
+  if (!eq(c.id(),name)) return false;
+  if (add ? !token('+') : (!token(')') || !token('['))) return false;
+  c.space();
+  if (!eq(c.id(),arg) || !token(add?')':']') || !token(';') || !token('}')) return false;
+  c.space();
+  return c.i==text.n;
+}
+
 // Match the printer's four load forms. Unrecognized uses can pass an address
 // elsewhere, in which case a constant prefix cannot bound the object's size.
 inline U readEnd(Str text,U line,U start,U length) {
@@ -288,6 +319,10 @@ inline int32_t run(U* buffer,U bytes,U mode,U length) {
     __builtin_memcpy(visible,source,length);
     unk_globals::mask(visible,length);
     const Str code{visible,length};
+    // Bits 4..20 encode read ends through 65537. Bit 21 is independent.
+    if (count==1 && rows[0].uses==1 && (rows[0].flags&Dynamic) &&
+        forwardIndex(code,sub(text,rows[0].start,rows[0].start+rows[0].length)))
+      rows[0].flags|=ForwardIndex;
     U line=0,scanned=0;
     unk_globals::words(code,[&](Str word,U start) {
       if (!unk_globals::unknown(word)) return;
@@ -298,7 +333,7 @@ inline int32_t run(U* buffer,U bytes,U mode,U length) {
       while (scanned<start) if (code.p[scanned++]=='\n') line=scanned;
       const U end=readEnd(code,line,start,word.n);
       if (!end) e.flags|=Escapes;
-      else if (end>(e.flags>>ReadShift)) e.flags=(e.flags&15u)|(end<<ReadShift);
+      else if (end>((e.flags&~ForwardIndex)>>ReadShift)) e.flags=(e.flags&(15u|ForwardIndex))|(end<<ReadShift);
     });
   }
   auto* offsets=a.alloc<U>(refs.n);
