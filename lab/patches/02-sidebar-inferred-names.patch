@@ -1,6 +1,6 @@
-From 2b28ed7ee70de266626a01fd3a5d0f20fdee4d89 Mon Sep 17 00:00:00 2001
+From ade6fa926dbe7fe1bb363cbafaadbed30a567474 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Fri, 1 Jan 2027 10:00:09 +0000
+Date: Fri, 1 Jan 2027 10:01:33 +0000
 Subject: [PATCH] Give the inferred name the room of the repeated sub_ in the
  source list
 

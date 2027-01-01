@@ -1,6 +1,6 @@
-From 66face1be930ef513beb63587a40211cea9909ff Mon Sep 17 00:00:00 2001
+From 7eed8ba6f313903b0437d381b4c81e728bf35815 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Fri, 1 Jan 2027 10:00:10 +0000
+Date: Fri, 1 Jan 2027 10:01:33 +0000
 Subject: [PATCH] Name the structural leads by their function and mark how sure
  a result is
 
@@ -11,7 +11,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  2 files changed, 21 insertions(+), 5 deletions(-)
 
 diff --git a/css/screens/results.css b/css/screens/results.css
-index 5ac2281..3e2eab8 100644
+index 5ac2281..0226f60 100644
 --- a/css/screens/results.css
 +++ b/css/screens/results.css
 @@ -108,6 +108,7 @@
@@ -32,7 +32,7 @@ index 5ac2281..3e2eab8 100644
 +.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main { display: contents; }
 +.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main > * { grid-column: 1 / -1; min-width: 0; }
 +.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main > .ui-list-row-title { grid-area: 1 / 1; }
-+.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-tail { grid-area: 1 / 2; }
++.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-tail { grid-area: 1 / 2; height: 21px; }
  .app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main > * { display: block; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
  .app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-title { font: 600 15px/1.4 var(--ui-sans); color: var(--nt-label); }
  .app .ui-screen[data-screen="results"] .ui-finding-row :is(.ui-list-row-subtitle, .ui-finding-clue) { font: 400 13px/1.5 var(--ui-sans); color: var(--nt-label-2); }

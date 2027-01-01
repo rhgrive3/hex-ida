@@ -1,6 +1,6 @@
-From 18256d6ffe65bac411e9c1fa5fa16ffdfdb60365 Mon Sep 17 00:00:00 2001
+From f9450a36b2e9210698faccf704b86d72ac9db17e Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Fri, 1 Jan 2027 10:00:09 +0000
+Date: Fri, 1 Jan 2027 10:01:32 +0000
 Subject: [PATCH] Show whole strings and data names in the phone index
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
