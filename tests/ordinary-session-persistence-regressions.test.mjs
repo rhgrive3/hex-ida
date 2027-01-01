@@ -477,3 +477,45 @@ test('REG-SESSION-ONLY-BACKUP-READ: unordered direct read cannot overwrite a new
   assert.equal(await notes.confirmPrimarySave(),false);
  }finally{release();sp.dispose();notes.dispose();}
 });
+
+// REG-SESSION-PREATTACH-DELETE (#10298): a session-only owner can be edited
+// before the persistence listener starts. Merging the old backup must respect
+// those deletes without discarding other keys or a subsequently recreated note.
+for (const detached of [false, true]) test('REG-SESSION-PREATTACH-DELETE: ' + (detached ? 'detached' : 'active'), async () => {
+  const { V6Workbench } = await import('../js/ui/v6-workbench-bridge.js');
+  const key = 'ordinary-preattach', draft = { save: false };
+  const notes = new NoteStore(key, [], { storage: null, enableSync: false });
+  const prior = { version: SESSION_SCHEMA_VERSION, binaryKey: key, notes: {
+    comments: { 1: 'remove', 2: 'keep', 3: 'old' }, names: { 1: 'old_name' },
+    types: { '1:ret': 'int' }, vars: { '1:v0': 'old_var' },
+  } };
+  let durable = encodeSessionSnapshot(prior).bytes;
+  const client = { get: async () => durable, put: async (_shard, _key, bytes) => { durable = bytes; } };
+  const sp = new HexDbSessionPersistence({ app: { notes }, eventTarget: null, getHexdb: () => client });
+  try {
+    notes.setComment(1, '', draft);
+    notes.setComment(3, '', draft);
+    notes.setName(1, '', draft);
+    notes.setType(1, 'ret', '', draft);
+    notes.setVarName(1, 'v0', '', draft);
+    sp.attachBinary(key);
+    await sp.restoreForBinary(key);
+    assert.equal(notes.comment(1), null);
+    notes.setComment(3, 'recreated', draft);
+    notes.setComment(4, 'new', draft);
+    if (detached) {
+      const payload = sp.takePendingSavePayload();
+      assert.ok(payload.sessionOnlyNotes);
+      const bridge = Object.assign(Object.create(V6Workbench.prototype), {
+        sessionPersistence: sp, _openSessionClient: async () => true,
+      });
+      await bridge._writeDetachedSession(payload, client);
+    } else assert.equal((await sp.flush()).ok, true);
+    const saved = decodeSessionSnapshot(durable);
+    assert.deepEqual(saved.notes.comments, { 2: 'keep', 3: 'recreated', 4: 'new' });
+    for (const [section, id] of [['comments', '1'], ['names', '1'], ['types', '1:ret'], ['vars', '1:v0']]) {
+      assert.deepEqual(saved.tombstones[section], [id]);
+      assert.ok(!Object.hasOwn(saved.notes[section], id));
+    }
+  } finally { sp.dispose(); notes.dispose(); }
+});

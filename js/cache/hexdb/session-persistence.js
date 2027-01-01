@@ -804,6 +804,23 @@ export class HexDbSessionPersistence {
     const v2Delta = this._exportV2Delta ? this._exportV2Delta() : null;
     const meta = this._exportMeta ? this._exportMeta() : null;
 
+    // REG-SESSION-PREATTACH-DELETE (#10298, tests/ordinary-session-persistence-regressions.test.mjs):
+    // edits before attachBinary never reached our listener. Carry explicit
+    // deletes into both save paths without changing the live tombstones.
+    const deletedNotes = {
+      names: new Set(this._tombstones.names),
+      comments: new Set(this._tombstones.comments),
+      types: new Set(this._tombstones.types),
+      vars: new Set(this._tombstones.vars),
+    };
+    if (this._sessionOnlyNotes(notes) && notes._localDirty instanceof Map) {
+      for (const edit of notes._localDirty.values()) {
+        if (edit?.deleted === true && Object.hasOwn(deletedNotes, edit.kind) &&
+            typeof edit.key === 'string' && edit.key && !UNSAFE_KEYS.has(edit.key)) {
+          deletedNotes[edit.kind].add(edit.key);
+        }
+      }
+    }
     const liveBookmarkKeys = new Set(bookmarks.map((b) => toBookmarkDecimalKey(b.addr)).filter(Boolean));
     return {
       version: SESSION_SCHEMA_VERSION,
@@ -812,10 +829,10 @@ export class HexDbSessionPersistence {
       notes: notesPayload,
       bookmarks,
       tombstones: {
-        names: Array.from(this._tombstones.names).filter((k) => !Object.hasOwn(notesPayload.names, k)),
-        comments: Array.from(this._tombstones.comments).filter((k) => !Object.hasOwn(notesPayload.comments, k)),
-        types: Array.from(this._tombstones.types).filter((k) => !Object.hasOwn(notesPayload.types, k)),
-        vars: Array.from(this._tombstones.vars).filter((k) => !Object.hasOwn(notesPayload.vars, k)),
+        names: Array.from(deletedNotes.names).filter((k) => !Object.hasOwn(notesPayload.names, k)),
+        comments: Array.from(deletedNotes.comments).filter((k) => !Object.hasOwn(notesPayload.comments, k)),
+        types: Array.from(deletedNotes.types).filter((k) => !Object.hasOwn(notesPayload.types, k)),
+        vars: Array.from(deletedNotes.vars).filter((k) => !Object.hasOwn(notesPayload.vars, k)),
         bookmarks: Array.from(this._tombstones.bookmarks).filter((k) => !liveBookmarkKeys.has(k)),
       },
       bookmarksCleared: Boolean(this._bookmarksCleared && bookmarks.length === 0),
