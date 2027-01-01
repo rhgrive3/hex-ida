@@ -259,7 +259,9 @@ function oraclePayload() {
   const route = source.slice(start, end);
   assert.ok(start >= 0 && end > start);
   assert.doesNotMatch(route, /catch[\s\S]*_analyzeCurrent/);
-  assert.match(route, /produce:\(\{ signal \}\) => this\._analyzeCurrent/);
+  // #10297: a queued producer for file A must reject after switching to B.
+  // See tests/phase4/integration/backend-open-race-current-oracle.test.mjs.
+  assert.match(route, /produce:\(\{ signal \}\) => \{\s*assertCurrent\(\);\s*return this\._analyzeCurrent\(sliceIndex, \{ \.\.\.options, route:ANALYSIS_ORCHESTRATION_ROUTE\.CURRENT, signal \}\);/);
 }
 
 console.log('phase4 migration orchestration: PASS');
