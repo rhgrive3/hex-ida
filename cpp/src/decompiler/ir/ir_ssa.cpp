@@ -640,6 +640,117 @@ static bool try_match_swift_vwt_blr(const DecInsn* dec,
   return true;
 }
 
+static bool decompose_ssa_base_disp_local(const IrInst* insts, uint32_t num_insts,
+                                          uint32_t addr_id, uint32_t* out_base,
+                                          int64_t* out_disp) {
+  addr_id = follow_ssa_copies_local(insts, num_insts, addr_id);
+  if (addr_id == kNoVal || addr_id >= num_insts) return false;
+  const IrInst& a = insts[addr_id];
+  if (a.op == OP_ADD && a.src0 != kNoVal && a.src1 != kNoVal &&
+      a.src0 < num_insts && a.src1 < num_insts) {
+    const uint32_t s1 = follow_ssa_copies_local(insts, num_insts, a.src1);
+    if (s1 != kNoVal && s1 < num_insts && insts[s1].op == OP_CONST) {
+      const uint32_t b0 = follow_ssa_copies_local(insts, num_insts, a.src0);
+      if (b0 != kNoVal && b0 < num_insts) {
+        *out_base = b0;
+        *out_disp = static_cast<int64_t>(insts[s1].imm);
+        return true;
+      }
+    }
+    const uint32_t s0 = follow_ssa_copies_local(insts, num_insts, a.src0);
+    if (s0 != kNoVal && s0 < num_insts && insts[s0].op == OP_CONST) {
+      const uint32_t b1 = follow_ssa_copies_local(insts, num_insts, a.src1);
+      if (b1 != kNoVal && b1 < num_insts) {
+        *out_base = b1;
+        *out_disp = static_cast<int64_t>(insts[s0].imm);
+        return true;
+      }
+    }
+  }
+  *out_base = addr_id;
+  *out_disp = 0;
+  return true;
+}
+
+static bool try_match_swift_vwt_ssa(const SsaFunction* fn,
+                                    uint32_t cur_blk,
+                                    uint32_t word_count,
+                                    uint8_t fn_reg,
+                                    const uint32_t* cur_val,
+                                    uint64_t* out_vwt_off,
+                                    uint8_t* out_argc,
+                                    bool* out_void,
+                                    uint8_t* out_ret_bits) {
+  if (!fn || !fn->insts || !cur_val || fn_reg >= 31u) return false;
+  const IrInst* insts = fn->insts;
+  const uint32_t n = fn->num_insts;
+
+  // Hop 2: fn_id = *(vwt_base + vwt_disp), 64-bit GP load, canonical VWT offset.
+  const uint32_t fn_id = follow_ssa_copies_local(insts, n, cur_val[reg_slot_gp(fn_reg)]);
+  if (fn_id == kNoVal || fn_id >= n) return false;
+  const IrInst& fn_ins = insts[fn_id];
+  if (fn_ins.op != OP_MEM_LOAD || fn_ins.width != 64u || fn_ins.mem_bytes != 8u ||
+      fn_ins.reg_class != REG_CLASS_GP) {
+    return false;
+  }
+  uint32_t vwt_base = kNoVal;
+  int64_t vwt_disp = 0;
+  if (!decompose_ssa_base_disp_local(insts, n, fn_ins.src0, &vwt_base, &vwt_disp) ||
+      vwt_disp < 0) {
+    return false;
+  }
+  uint8_t vwt_argc = 0u;
+  bool vwt_void = false;
+  uint8_t vwt_ret_bits = 64u;
+  const uint64_t vwt_off = static_cast<uint64_t>(vwt_disp);
+  if (!lookup_swift_vwt_witness(vwt_off, &vwt_argc, &vwt_void, &vwt_ret_bits)) {
+    return false;
+  }
+
+  // Hop 1: vwt_base = *(meta_val - 8), 64-bit GP load at strict offset -8.
+  if (vwt_base == kNoVal || vwt_base >= n) return false;
+  const IrInst& vwt_ins = insts[vwt_base];
+  if (vwt_ins.op != OP_MEM_LOAD || vwt_ins.width != 64u || vwt_ins.mem_bytes != 8u ||
+      vwt_ins.reg_class != REG_CLASS_GP) {
+    return false;
+  }
+  // No aliasing store or call between ldur xVWT, [xMeta, #-8] and ldr xFn, [xVWT, #off].
+  if (vwt_ins.mem_token != fn_ins.mem_token) return false;
+
+  uint32_t meta_val = kNoVal;
+  int64_t meta_disp = 0;
+  if (!decompose_ssa_base_disp_local(insts, n, vwt_ins.src0, &meta_val, &meta_disp) ||
+      meta_disp != -8 || meta_val == kNoVal || meta_val >= n) {
+    return false;
+  }
+
+  // Preserve strict same-block VWT-register liveness check when caller-saved fn_reg
+  // loaded from a distinct VWT base register (rejects clobbered vwt_reg patterns).
+  if (fn_reg <= 18u && fn_ins.block == cur_blk && vwt_ins.block == cur_blk &&
+      fn->dec && fn_ins.pc >= fn->base_addr && ((fn_ins.pc - fn->base_addr) & 3ULL) == 0ULL) {
+    const uint64_t widx = (fn_ins.pc - fn->base_addr) >> 2u;
+    if (widx < word_count) {
+      const uint8_t vwt_reg = fn->dec[widx].rn;
+      if (vwt_reg < 31u && vwt_reg != fn_reg) {
+        const uint32_t cur_vwt = follow_ssa_copies_local(insts, n, cur_val[reg_slot_gp(vwt_reg)]);
+        if (cur_vwt != vwt_base) return false;
+      }
+    }
+  }
+
+  // Soundness guard: trailing `const Metadata *self` argument (x1/x2/x3 per argc-1)
+  // MUST resolve to the exact same SSA value ID as meta_val captured at LDUR.
+  const uint8_t self_reg = static_cast<uint8_t>(vwt_argc - 1u);
+  const uint32_t self_val = follow_ssa_copies_local(insts, n, cur_val[reg_slot_gp(self_reg)]);
+  if (self_val == kNoVal || self_val != meta_val) return false;
+
+  if (out_vwt_off) *out_vwt_off = vwt_off;
+  if (out_argc) *out_argc = vwt_argc;
+  if (out_void) *out_void = vwt_void;
+  if (out_ret_bits) *out_ret_bits = vwt_ret_bits;
+  return true;
+}
+
 enum class OutlinedTailKind : uint8_t {
   NONE = 0,
   EPILOGUE_RET = 1,
@@ -5403,30 +5514,26 @@ static HexStatus build_arm64_ssa_sized(
                   break;
                 }
               }
-              // Swift 5+ Value Witness Table indirect call:
-              //   LDUR xR, [xMeta, #-8]; LDR x8, [xR, #off]; BLR x8
+              // Swift 5+ Value Witness Table indirect call (SSA-matched):
+              //   LDUR xVWT, [xMeta, #-8]; LDR xFn, [xVWT, #off]; BLR xFn
               // Soundness guard: trailing self argument (x1/x2/x3 per argc-1) MUST
-              // resolve to the exact same SSA value ID as xMeta.
+              // resolve to the exact same SSA value ID as xMeta captured at LDUR.
               {
                 uint64_t vwt_off = 0ULL;
                 uint8_t vwt_argc = 0u;
                 bool vwt_void = false;
                 uint8_t vwt_ret_bits = 64u;
-                uint8_t meta_reg = 31u;
                 if ((!opts.check_executable_return_abi) &&
-                    try_match_swift_vwt_blr(out->dec, out->blk_start[b], i,
-                                            &vwt_off, &vwt_argc, &vwt_void,
-                                            &vwt_ret_bits, &meta_reg)) {
-                  const uint8_t self_reg = static_cast<uint8_t>(vwt_argc - 1u);
-                  const uint32_t self_val = follow_ssa_copies_local(
-                      out->insts, out->num_insts, cur_val[reg_slot_gp(self_reg)]);
-                  const uint32_t meta_val = follow_ssa_copies_local(
-                      out->insts, out->num_insts, cur_val[reg_slot_gp(meta_reg)]);
-                  if (self_val != kNoVal && meta_val != kNoVal && self_val == meta_val) {
-                    uint32_t vargs[4] = {kNoVal, kNoVal, kNoVal, kNoVal};
-                    for (uint8_t a = 0u; a < vwt_argc && a < 4u; ++a) {
-                      vargs[a] = cur_val[reg_slot_gp(a)];
-                    }
+                    d.subop == BLR_REG &&
+                    try_match_swift_vwt_ssa(out, b, word_count, d.rn, cur_val,
+                                            &vwt_off, &vwt_argc, &vwt_void, &vwt_ret_bits)) {
+                  uint32_t vargs[4] = {kNoVal, kNoVal, kNoVal, kNoVal};
+                  bool all_args_ok = true;
+                  for (uint8_t a = 0u; a < vwt_argc && a < 4u; ++a) {
+                    vargs[a] = cur_val[reg_slot_gp(a)];
+                    if (vargs[a] == kNoVal) all_args_ok = false;
+                  }
+                  if (all_args_ok) {
                     IrInst call = make_base_inst(OP_ICALL, vwt_ret_bits, b, d.pc);
                     call.subop = BLR_SWIFT_VWT;
                     call.reg_class = REG_CLASS_GP;
@@ -5532,16 +5639,60 @@ static HexStatus build_arm64_ssa_sized(
                 if (swid == kNoVal) return HEX_ERR_OOM;
                 last_term_inst = swid;
               } else {
-                IrInst tc = make_base_inst(OP_TAILCALL, 64u, b, d.pc);
-                tc.reg_class = REG_CLASS_GP;
-                tc.subop = 1u;  // indirect tailcall
-                tc.src0 = tgt;
-                tc.src1 = cur_val[reg_slot_gp(0u)];
-                tc.mem_token = cur_val[kSlotMemToken];
-                const uint32_t tid = add_inst(*out, tc);
-                if (tid == kNoVal) return HEX_ERR_OOM;
-                if (!set_slot(kSlotMemToken, tid)) return HEX_ERR_OOM;
-                last_term_inst = tid;
+                uint64_t vwt_off = 0ULL;
+                uint8_t vwt_argc = 0u;
+                bool vwt_void = false;
+                uint8_t vwt_ret_bits = 64u;
+                bool emitted_vwt_tail = false;
+                if ((!opts.check_executable_return_abi) &&
+                    try_match_swift_vwt_ssa(out, b, word_count, d.rn, cur_val,
+                                            &vwt_off, &vwt_argc, &vwt_void, &vwt_ret_bits)) {
+                  uint32_t vargs[4] = {kNoVal, kNoVal, kNoVal, kNoVal};
+                  bool all_args_ok = true;
+                  for (uint8_t a = 0u; a < vwt_argc && a < 4u; ++a) {
+                    vargs[a] = cur_val[reg_slot_gp(a)];
+                    if (vargs[a] == kNoVal) all_args_ok = false;
+                  }
+                  if (all_args_ok) {
+                    IrInst call = make_base_inst(OP_ICALL, vwt_ret_bits, b, d.pc);
+                    call.subop = BLR_SWIFT_VWT;
+                    call.reg_class = REG_CLASS_GP;
+                    call.imm = vwt_off;
+                    call.src0 = vargs[0];
+                    call.src1 = vargs[1];
+                    call.src2 = (vwt_argc >= 3u) ? vargs[2] : kNoVal;
+                    call.mem_token = cur_val[kSlotMemToken];
+                    if (out->call_args && out->num_call_args + vwt_argc <= out->call_arg_cap) {
+                      call.call_arg_off = out->num_call_args;
+                      call.call_arg_cnt = vwt_argc;
+                      for (uint8_t a = 0u; a < vwt_argc; ++a) {
+                        out->call_args[out->num_call_args++] = vargs[a];
+                      }
+                    }
+                    const uint32_t cid = add_inst(*out, call);
+                    if (cid == kNoVal) return HEX_ERR_OOM;
+                    if (!vwt_void) {
+                      if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
+                      any_x0_written = true;
+                    }
+                    if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
+                    if (!emit_call_clobbers(b, cid, d.pc)) return HEX_ERR_OOM;
+                    last_term_inst = cid;
+                    emitted_vwt_tail = true;
+                  }
+                }
+                if (!emitted_vwt_tail) {
+                  IrInst tc = make_base_inst(OP_TAILCALL, 64u, b, d.pc);
+                  tc.reg_class = REG_CLASS_GP;
+                  tc.subop = 1u;  // indirect tailcall
+                  tc.src0 = tgt;
+                  tc.src1 = cur_val[reg_slot_gp(0u)];
+                  tc.mem_token = cur_val[kSlotMemToken];
+                  const uint32_t tid = add_inst(*out, tc);
+                  if (tid == kNoVal) return HEX_ERR_OOM;
+                  if (!set_slot(kSlotMemToken, tid)) return HEX_ERR_OOM;
+                  last_term_inst = tid;
+                }
               }
               break;
             }
@@ -6921,8 +7072,20 @@ static HexStatus build_arm64_ssa_sized(
           tm.val = last_term_inst;
         } else if (last.kind == DEC_BR) {
           const SsaSwitchHint* sh = find_switch_hint(eff_opts, last_idx);
-          tm.op = (sh && sh->target_idxs && sh->target_count > 0u) ? TERM_SWITCH : TERM_TAILCALL;
-          tm.val = last_term_inst;
+          if (sh && sh->target_idxs && sh->target_count > 0u) {
+            tm.op = TERM_SWITCH;
+            tm.val = last_term_inst;
+          } else if (last_term_inst != kNoVal && last_term_inst < out->num_insts &&
+                     out->insts[last_term_inst].op == OP_ICALL &&
+                     out->insts[last_term_inst].subop == BLR_SWIFT_VWT) {
+            tm.op = TERM_RET;
+            bool vwt_void = false;
+            lookup_swift_vwt_witness(out->insts[last_term_inst].imm, nullptr, &vwt_void, nullptr);
+            tm.val = vwt_void ? kNoVal : last_term_inst;
+          } else {
+            tm.op = TERM_TAILCALL;
+            tm.val = last_term_inst;
+          }
         } else if (last.kind == DEC_TRAP) {
           tm.op = TERM_TRAP;
           tm.val = last_term_inst;

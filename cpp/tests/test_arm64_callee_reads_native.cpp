@@ -946,13 +946,16 @@ static void test_proven_leaf_contract() {
   (void)render_flags(kDisplay);
   CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
 
-  // Negative control 2: ADRP X0; ADD X0, X0, #0; MOV X1, #0; RET writes X1 -> not proven_leaf.
+  // Positive 3b: ADRP X0; ADD X0, X0, #0; MOV X1, #0; RET is a proven 0-arg (X0, X1) leaf in Display mode.
   hex_engine_scratch_reset();
   hex_engine_user_ctx_reset();
   hex_engine_callee_code_clear();
   const uint32_t two_reg[] = {0x90000000u, 0x91000000u, 0xd2800001u, kRet};
   CHECK(hex_engine_user_ctx_infer_arm64_leaf(kTarget, two_reg, 4u) == HEX_OK);
   (void)render_flags(kDisplay);
+  CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+  // Negative control 2: non-display mode keeps two-reg proven_leaf inactive.
+  (void)render_flags(HEX_EMIT_FLAG_SOLE_RENDERER);
   CHECK((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
 
   // Positive 4: pure single-block scalar FP leaf (fadd d0, d0, d1; ret).
@@ -2100,6 +2103,83 @@ static void test_wave18_vreg_fallback_and_gp2_return() {
   }
 }
 
+static void test_w28_bounded_up_local_guards() {
+  using namespace hex::decompiler::ir;
+  alignas(8) static uint8_t buf[1u << 21];
+  constexpr uint64_t kBase = 0x50000u;
+  constexpr uint32_t kRet = 0xd65f03c0u;
+
+  // Positive 1: bounded_up_local forward loop with B.LO (bound=16, step=8) on 32-byte local frame.
+  {
+    const uint32_t code[] = {
+      0xd10083ffu,  // sub sp, sp, #32
+      0xd2800009u,  // mov x9, #0
+      0x8b0903eau,  // add x10, sp, x9   (loop target: kBase + 8)
+      0xf9000140u,  // str x0, [x10]
+      0x91002129u,  // add x9, x9, #8
+      0xf100413fu,  // cmp x9, #16
+      0x54ffff83u,  // b.lo -16          (-> kBase + 8)
+      0x910083ffu,  // add sp, sp, #32
+      kRet,
+    };
+    const Arm64CodeRegion regions[] = {{kBase, code, 9u}};
+    const uint64_t targets[] = {kBase};
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, targets, 1u, out, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(out[0].proven_gp_contract);
+    CHECK(out[0].proven_gp_argc == 1u);
+    CHECK(!out[0].stack);
+  }
+
+  // Positive 2: bound < step (bound=8, step=16) with B.LO must not underflow (max_idx == 0).
+  {
+    const uint32_t code[] = {
+      0xd10083ffu,  // sub sp, sp, #32
+      0xd2800009u,  // mov x9, #0
+      0x8b0903eau,  // add x10, sp, x9
+      0xf9000140u,  // str x0, [x10]
+      0x91004129u,  // add x9, x9, #16
+      0xf100213fu,  // cmp x9, #8
+      0x54ffff83u,  // b.lo -16
+      0x910083ffu,  // add sp, sp, #32
+      kRet,
+    };
+    const Arm64CodeRegion regions[] = {{kBase, code, 9u}};
+    const uint64_t targets[] = {kBase};
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, targets, 1u, out, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(out[0].proven_gp_contract);
+    CHECK(!out[0].stack);
+  }
+
+  // Negative control: DEC_BLR inside loop body must reject bounded_up_local and fail closed.
+  {
+    const uint32_t code[] = {
+      0xd10083ffu,  // sub sp, sp, #32
+      0xd2800009u,  // mov x9, #0
+      0x8b0903eau,  // add x10, sp, x9
+      0xd63f0020u,  // blr x1
+      0xf9000140u,  // str x0, [x10]
+      0x91002129u,  // add x9, x9, #8
+      0xf100413fu,  // cmp x9, #16
+      0x54ffff63u,  // b.lo -20
+      0x910083ffu,  // add sp, sp, #32
+      kRet,
+    };
+    const Arm64CodeRegion regions[] = {{kBase, code, 10u}};
+    const uint64_t targets[] = {kBase};
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, targets, 1u, out, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(!out[0].proven_gp_contract);
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -2129,6 +2209,7 @@ int main() {
   test_wave16_passthrough_x0_and_true_ret_use();
   test_wave17_uniform_passthrough_self_call_and_clobber_guard();
   test_wave18_vreg_fallback_and_gp2_return();
+  test_w28_bounded_up_local_guards();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

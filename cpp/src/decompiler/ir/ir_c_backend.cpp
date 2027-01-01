@@ -372,6 +372,8 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType hasher_combine[] = {u64, ptr};
   static constexpr CType f64_one[] = {CType::f(64u)};
   static constexpr CType f64_four[] = {CType::f(64u), CType::f(64u), CType::f(64u), CType::f(64u)};
+  static constexpr CType f64_eight[] = {CType::f(64u), CType::f(64u), CType::f(64u), CType::f(64u),
+                                        CType::f(64u), CType::f(64u), CType::f(64u), CType::f(64u)};
   static constexpr CType cf_array_get_values[] = {cptr, i64, i64, ptr};
   static constexpr CType f64_i32[] = {CType::f(64u), i32};
   static constexpr CType f32_one[] = {CType::f(32u)};
@@ -555,6 +557,7 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"_CGRectGetHeight", {CType::f(64u), f64_four, 4}},
       {"_CGRectIsEmpty", {CType::bool_t(), f64_four, 4}},
       {"_CGRectIsNull", {CType::bool_t(), f64_four, 4}},
+      {"_CGRectEqualToRect", {CType::bool_t(), f64_eight, 8}},
       {"_ldexp", {CType::f(64u), f64_i32, 2}},
       {"_expf", {CType::f(32u), f32_one, 1}},
       {"_powf", {CType::f(32u), f32_two, 2}},

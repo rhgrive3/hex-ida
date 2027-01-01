@@ -1332,7 +1332,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             }
             else if (rn != "void") wmask = 1ULL;
           } else if (arg_only_lib && !is_nr && !proto.ret.indirect_result) {
-            if (sym == "_swift_getSingletonMetadata" || sym == "_$sSaMa") {
+            if (sym == "_swift_getSingletonMetadata" || sym == "_swift_getGenericMetadata" || sym == "_$sSaMa") {
               wmask = 3ULL;
             } else if (sym == "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") {
               wmask = 1ULL;

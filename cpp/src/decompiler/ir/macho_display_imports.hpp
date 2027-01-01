@@ -946,7 +946,8 @@ class MachoDisplayImports {
         name == "_CGRectGetMaxX" || name == "_CGRectGetMaxY" ||
         name == "_CGRectGetMidX" || name == "_CGRectGetMidY" ||
         name == "_CGRectGetWidth" || name == "_CGRectGetHeight" ||
-        name == "_CGRectIsEmpty" || name == "_CGRectIsNull") return CoreGraphics;
+        name == "_CGRectIsEmpty" || name == "_CGRectIsNull" ||
+        name == "_CGRectEqualToRect") return CoreGraphics;
     if (name == "_swift_release_n" || name == "_swift_getErrorValue" ||
         name == "_swift_arrayDestroy" || name == "_swift_arrayInitWithCopy" || name == "_swift_dynamicCastClass" ||
         name == "_swift_dynamicCastObjCClass" || name == "_swift_setDeallocating" ||
@@ -985,7 +986,7 @@ class MachoDisplayImports {
         name == "_swift_initStaticObject" || name == "_swift_retain_n" ||
         name == "_swift_conformsToProtocol" || name == "_swift_dynamicCast" ||
         name == "_swift_isUniquelyReferenced_nonNull_native" ||
-        name == "_swift_getSingletonMetadata" || name == "_$sSaMa" ||
+        name == "_swift_getSingletonMetadata" || name == "_swift_getGenericMetadata" || name == "_$sSaMa" ||
         name == "_$ss21_findStringSwitchCase5cases6stringSiSays06StaticB0VG_SStF" ||
         name == "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") return Swift;
     if (name == "_object_getClass" || name == "_objc_opt_class" ||
@@ -3808,6 +3809,143 @@ class MachoDisplayImports {
       bool has_page[32]{};
       uint64_t slot_va[32]{};
       uint8_t slot_kind[32]{};  // 0=none, 1=selref, 2=classref, 3=superref
+
+      // Seed callee-saved x19..x28 from the dominating straight-line entry prefix
+      // (allowing BL since AAPCS64 preserves x19..x28 across calls) when the register
+      // is never overwritten anywhere between its definition and call site i, and
+      // never overwritten by any non-epilogue instruction in the function.
+      {
+        uint32_t entry_end = i;
+        uint32_t max_backedge_src = 0u;
+        for (uint32_t j = 0u; j < caller.count; ++j) {
+          const uint32_t bw = caller.words[j];
+          if ((bw & 0x7c000000u) == 0x14000000u || (bw & 0xff000010u) == 0x54000000u ||
+              (bw & 0x7e000000u) == 0x34000000u || (bw & 0x7e000000u) == 0x36000000u) {
+            DecInsn bd{};
+            if (decode_arm64_word(bw, caller.base + uint64_t(j) * 4u, caller.base, caller.count, &bd)) {
+              if (bd.kind != DEC_BL && bd.target_idx < entry_end) {
+                entry_end = bd.target_idx;
+              }
+              if (bd.kind != DEC_BL && bd.target_idx <= j && j > max_backedge_src) {
+                max_backedge_src = j;
+              }
+            }
+          }
+        }
+        uint64_t ep_page[32]{};
+        bool ep_has_page[32]{};
+        uint64_t ep_slot_va[32]{};
+        uint8_t ep_slot_kind[32]{};
+        uint32_t ep_def_idx[32]{};
+        bool ep_valid[32]{};
+        for (uint32_t k = 0u; k < entry_end; ++k) {
+          const uint32_t iw = caller.words[k];
+          const uint64_t ipc = caller.base + uint64_t(k) * 4u;
+          DecInsn di{};
+          if (!decode_arm64_word(iw, ipc, caller.base, caller.count, &di)) break;
+          if (di.kind == DEC_B || di.kind == DEC_B_COND || di.kind == DEC_CBZ ||
+              di.kind == DEC_CBNZ || di.kind == DEC_TBZ || di.kind == DEC_TBNZ ||
+              di.kind == DEC_BR || di.kind == DEC_RET) break;
+          if (di.kind == DEC_BL || di.kind == DEC_BLR) {
+            // Caller-saved x0..x18 clobbered; callee-saved x19..x28 preserved.
+            for (uint32_t r = 0u; r < 19u; ++r) {
+              ep_has_page[r] = false; ep_slot_kind[r] = 0u; ep_valid[r] = false;
+            }
+            continue;
+          }
+          if ((iw & 0x9f000000u) == 0x90000000u) {  // ADRP
+            const uint32_t rd = iw & 31u;
+            const int64_t imm = int64_t((((iw >> 5) & 0x7ffffu) << 2) | ((iw >> 29) & 3u));
+            const uint64_t pd_u = static_cast<uint64_t>((imm & 0x100000ll) ? (imm - 0x200000ll) : imm) << 12u;
+            const int64_t pd = static_cast<int64_t>(pd_u);
+            if (rd < 31u) {
+              ep_has_page[rd] = true;
+              ep_page[rd] = (ipc & ~0xfffull) + uint64_t(pd);
+              ep_slot_kind[rd] = 0u;
+              ep_def_idx[rd] = k;
+              ep_valid[rd] = (rd >= 19u && rd <= 28u);
+            }
+            continue;
+          }
+          if ((iw & 0xffc00000u) == 0xf9400000u) {  // LDR Xt, [Xn, #uimm]
+            const uint32_t rt = iw & 31u, rn = (iw >> 5) & 31u;
+            const uint64_t uimm = uint64_t((iw >> 10) & 0xfffu) * 8u;
+            uint8_t nk = 0u;
+            uint64_t nva = 0u;
+            if (rn < 31u && ep_has_page[rn]) {
+              const uint64_t va = ep_page[rn] + uimm;
+              if (refs_.size && va >= ref_va_ && va - ref_va_ < refs_.size && ((va - ref_va_) & 7u) == 0u) {
+                nk = 1u; nva = va;
+              } else if (classes_.size && classes_.offset != UINT32_MAX &&
+                         va >= class_va_ && va - class_va_ < classes_.size && ((va - class_va_) & 7u) == 0u) {
+                nk = 2u; nva = va;
+              } else if (supers_.size && supers_.offset != UINT32_MAX &&
+                         va >= super_va_ && va - super_va_ < supers_.size && ((va - super_va_) & 7u) == 0u) {
+                nk = 3u; nva = va;
+              }
+            }
+            if (rt < 31u) {
+              ep_has_page[rt] = false;
+              ep_slot_kind[rt] = nk;
+              ep_slot_va[rt] = nva;
+              ep_def_idx[rt] = k;
+              ep_valid[rt] = (nk != 0u && rt >= 19u && rt <= 28u);
+            }
+            continue;
+          }
+          if ((iw & 0xffe0ffe0u) == 0xaa0003e0u) {  // MOV Xd, Xm
+            const uint32_t rd = iw & 31u, rm = (iw >> 16) & 31u;
+            if (rd < 31u && rm < 31u) {
+              ep_has_page[rd] = ep_has_page[rm];
+              ep_page[rd] = ep_page[rm];
+              ep_slot_kind[rd] = ep_slot_kind[rm];
+              ep_slot_va[rd] = ep_slot_va[rm];
+              ep_def_idx[rd] = k;
+              ep_valid[rd] = ((ep_has_page[rd] || ep_slot_kind[rd]) && rd >= 19u && rd <= 28u);
+            } else if (rd < 31u) {
+              ep_has_page[rd] = false; ep_slot_kind[rd] = 0u; ep_valid[rd] = false;
+            }
+            continue;
+          }
+          // Any other write clears the written GP register(s).
+          if (di.rd < 31u) { ep_has_page[di.rd] = false; ep_slot_kind[di.rd] = 0u; ep_valid[di.rd] = false; }
+          if (di.kind == DEC_LDP && di.rm < 31u) {
+            ep_has_page[di.rm] = false; ep_slot_kind[di.rm] = 0u; ep_valid[di.rm] = false;
+          }
+        }
+        // Verify each candidate x19..x28 is never written in (def_idx, start) and never written
+        // outside post-loop epilogue SP-restores anywhere in (def_idx, caller.count).
+        for (uint32_t r = 19u; r <= 28u; ++r) {
+          if (!ep_valid[r] || ep_def_idx[r] >= start) continue;
+          bool ok = true;
+          for (uint32_t k = ep_def_idx[r] + 1u; k < caller.count && ok; ++k) {
+            const uint32_t iw = caller.words[k];
+            DecInsn di{};
+            if (!decode_arm64_word(iw, caller.base + uint64_t(k) * 4u, caller.base, caller.count, &di)) {
+              ok = false; break;
+            }
+            const bool writes_r =
+                (di.rd == r && di.kind != DEC_MEM_STORE && di.kind != DEC_STP &&
+                 di.kind != DEC_B && di.kind != DEC_BL && di.kind != DEC_B_COND &&
+                 di.kind != DEC_CBZ && di.kind != DEC_CBNZ && di.kind != DEC_TBZ &&
+                 di.kind != DEC_TBNZ && di.kind != DEC_BR && di.kind != DEC_BLR &&
+                 di.kind != DEC_RET && di.kind != DEC_NOP) ||
+                (di.kind == DEC_LDP && di.rm == r) ||
+                ((di.addr_mode == ADDR_PRE_INDEX || di.addr_mode == ADDR_POST_INDEX) && di.rn == r);
+            if (!writes_r) continue;
+            if (k < i) { ok = false; break; }
+            const bool is_sp_restore =
+                (di.kind == DEC_LDP || di.kind == DEC_MEM_LOAD) && di.rn == 31u;
+            if (!is_sp_restore || k <= max_backedge_src) { ok = false; break; }
+          }
+          if (ok) {
+            has_page[r] = ep_has_page[r];
+            page[r] = ep_page[r];
+            slot_kind[r] = ep_slot_kind[r];
+            slot_va[r] = ep_slot_va[r];
+          }
+        }
+      }
       bool is_sp_plus[32]{};
       uint32_t sp_off[32]{};
       struct StackSlot { uint32_t off; uint64_t va; uint8_t kind; };

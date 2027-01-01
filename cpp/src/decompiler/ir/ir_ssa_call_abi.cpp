@@ -3461,6 +3461,46 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (resolved && !is_self_call) {
         if (ins.op == OP_CALL) s.word_accessor = proto.word_accessor && proto.callee_inferred;
         s.proven_leaf = proto.proven_leaf && proto.callee_inferred;
+        if (s.proven_leaf && !proto.has_return && proto.leaf_gp_defined == 2u) {
+          bool use_gp2_ret = false;
+          for (uint32_t ci = 0u; ci < fn.num_insts && !use_gp2_ret; ++ci) {
+            const IrInst& cins = fn.insts[ci];
+            if (cins.dead || cins.op != OP_CALL || cins.imm != s.target) continue;
+            for (uint32_t ci2 = ci + 1u; ci2 < fn.num_insts; ++ci2) {
+              const IrInst& c = fn.insts[ci2];
+              if (c.block != cins.block || c.op != OP_CALL_CLOBBER) break;
+              if (c.reg_class == REG_CLASS_GP && c.imm == 1u) {
+                if (is_call_result_truly_used(
+                        fn, out_arena, ci2, ci2, lookup, callee_reads, callee_reads_count,
+                        /*ignore_x0_term_ret=*/false, /*allow_void_caller_term_ret=*/false)) {
+                  use_gp2_ret = true;
+                }
+                break;
+              }
+            }
+          }
+          proto.has_return = true;
+          if (use_gp2_ret) {
+            static const hex::abi::MemberDesc kLeafGp2Members[2] = {
+                {"uint64_t", 64u, 8u, 0u, 8u, nullptr, 0u, 0u, 0u, false},
+                {"uint64_t", 64u, 8u, 8u, 8u, nullptr, 0u, 0u, 0u, false},
+            };
+            proto.ret.type_name = "hex_ret_gp2_t";
+            proto.ret.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+            proto.ret.bits = 128u;
+            proto.ret.bytes = 16u;
+            proto.ret.alignment = 8u;
+            proto.ret.has_layout = true;
+            proto.ret.members = kLeafGp2Members;
+            proto.ret.member_count = 2u;
+          } else {
+            word.type_name = "uint64_t";
+            word.bits = 64u;
+            word.alignment = word.bytes = 8u;
+            word.is_signed = hex::abi::TriBool::FALSE_VAL;
+            proto.ret = word;
+          }
+        }
       }
       bool self_proven_no_stack = false;
       if (is_self_call && ins.op == OP_CALL && callee_reads && callee_reads_count > 0u) {
@@ -3699,6 +3739,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           bool sret_clobbered_arg = false;
           if (snap) {
             for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) {
+              if (r->proven_sparse_gp_contract && ((r->proven_gp_mask >> a) & 1u) == 0u) continue;
               const uint32_t av = snap->gp[a];
               if (av < fn.num_insts &&
                   (fn.insts[av].dead != 0u ||
@@ -3770,6 +3811,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               proto.ret.bits = 0u;
               proto.ret.alignment = proto.ret.bytes = 0u;
               s.proven_sret_x8 = true;
+              if (r->proven_sparse_gp_contract) s.proven_sparse_gp_mask = r->proven_gp_mask;
             }
           }
         } else if (!is_self_call && ins.op == OP_CALL &&

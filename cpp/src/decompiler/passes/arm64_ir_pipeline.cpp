@@ -695,6 +695,25 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
               if (known[ki].target == ne.addr) { dup = true; break; }
             }
             if (dup) continue;
+            const hex::StringView raw_nsv(ne.name, ne.name_len);
+            if (raw_nsv == "_swift_getGenericMetadata" || raw_nsv == "swift_getGenericMetadata") {
+              // Swift 5+ runtime ABI (C calling convention):
+              // MetadataResponse swift_getGenericMetadata(MetadataRequest req, const void *const *args,
+              //                                           const TypeContextDescriptor *desc)
+              // Reads x0, x1, x2; returns {Metadata*, MetadataState} in x0, x1.
+              known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{
+                  ne.addr, 0x7ULL, 0x3ULL, false, 0u, false, false};
+              continue;
+            }
+            if ((abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
+                 abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) &&
+                (raw_nsv == "_printf" || raw_nsv == "printf")) {
+              // On Darwin ARM64, variadic arguments are passed strictly on [sp+0..],
+              // never in x1..x7 or v0..v7. Only fixed fmt (x0) is read in registers.
+              known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{
+                  ne.addr, 1ULL, 1ULL, false, 0u, true, false};
+              continue;
+            }
             const bool is_nr =
                 hex::decompiler::ir::is_known_noreturn_symbol(ne.name, ne.name_len);
             const LibraryName norm = normalize_library_name(ne.name);
@@ -1384,6 +1403,8 @@ bool resolve_known_library_call_proto(
         fixed("_CGRectGetHeight", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
         fixed("_CGRectIsEmpty", RET_INT, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
         fixed("_CGRectIsNull", RET_INT, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_CGRectEqualToRect", RET_INT, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE,
+              PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
         fixed("_swift_getDynamicType", RET_PTR, PK_PTR, PK_PTR, PK_INT),
         fixed("__Znwm", RET_PTR, PK_SIZE),
         fixed("__Znam", RET_PTR, PK_SIZE),
@@ -1521,6 +1542,18 @@ bool resolve_known_library_call_proto(
       out->fixed_param_count = -1;
       arg_buf[0] = make_param_type_desc(hex_known_sigs::PK_UINT64);
       arg_buf[1] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      out->args = arg_buf;
+      return true;
+    }
+    if (sv == hex::StringView("_swift_getGenericMetadata", 25u) && max_args >= 3u && arg_buf) {
+      *out = hex::abi::CallPrototype{};
+      out->library_proto = true;
+      out->has_args = true;
+      out->arg_count = 3u;
+      out->fixed_param_count = -1;
+      arg_buf[0] = make_param_type_desc(hex_known_sigs::PK_UINT64);
+      arg_buf[1] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[2] = make_param_type_desc(hex_known_sigs::PK_PTR);
       out->args = arg_buf;
       return true;
     }
@@ -1830,7 +1863,7 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
       (words[0] & 0x9f00001fu) == 0x90000000u && (words[1] & 0xff8003ffu) == 0x91000000u) {
     const uint8_t writes = n == 3u ? 2u : 0u;
     const auto st = ctx.add_call_proto(addr, 0u, RET_NONE, kCallProtoInferred, nullptr, 0u, true, writes, writes);
-    return n == 2u ? mark_proven_leaf(st) : st;
+    return mark_proven_leaf(st);
   }
   SsaFunction fn{};
   SsaBuildOptions opts{};
