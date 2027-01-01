@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 /* Scratch: does the comparison page fit a phone and a pane? */
 import fs from 'node:fs'; import { chromium } from 'playwright';
 const html = fs.readFileSync('lab/page/index.html', 'utf8'); fs.mkdirSync('/tmp/look/page', { recursive: true });
@@ -18,3 +19,5 @@ for (const [name, w, h, scheme] of [['n360', 360, 760, 'light'], ['n412d', 412, 
   await p.locator('dialog .close').click(); console.log('DIALOG', await p.locator('dialog').isVisible());
 }
 await b.close();
+const tar = execFileSync('tar', ['cf', '-', '-C', '/tmp', 'look'], { maxBuffer: 1 << 28 }).toString('base64');
+for (let i = 0; i < tar.length; i += 7600) console.log("B64 " + tar.slice(i, i + 7600));

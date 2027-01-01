@@ -33,7 +33,7 @@ figure{margin:14px 0 0}figcaption{margin:0 0 6px;font-size:14px;color:var(--soft
 [data-mode=now] .new,[data-mode=new] .now{display:none}
 [data-mode=now] .two .pair,[data-mode=new] .two .pair{grid-template-columns:minmax(0,var(--cw))}
 button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid var(--tint);outline-offset:2px}
-@media(min-width:900px){section{padding:24px 28px}.one .pair{max-width:calc(var(--cw)*1.2)}}
+@media(min-width:900px){section{padding:24px 28px}.one .pair{grid-template-columns:repeat(2,minmax(0,1fr))}[data-mode=now] .one .pair,[data-mode=new] .one .pair{grid-template-columns:minmax(0,calc(var(--cw)*1.1))}}
 .pick{position:fixed;inset:auto 0 0;background:var(--bg);border-top:1px solid var(--line);padding:8px 16px max(8px,env(safe-area-inset-bottom,0px));z-index:2}
 .pick>div{max-width:1088px;margin:0 auto;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center}
 .pick output{flex:1 1 9em;font-weight:600}.pick button{min-height:44px;padding:0 18px;border:0;border-radius:10px;background:var(--fill);color:var(--ink);font:600 15px/1 system-ui,sans-serif;cursor:pointer}.pick #send{background:var(--tint);color:var(--on)}.pick [hidden]{display:none}.pick small{flex-basis:100%;color:var(--soft)}.pick small:empty{display:none}
