@@ -180,11 +180,43 @@ async function writeBulkBatch(db, id, plannedMeta, apply) {
   if (conflict) throw new Error(conflict);
 }
 
+// REG-NOTES-STAGE-OPEN (#10297, tests/notes-idb.test.mjs): closing a
+// tab after batch one skips the catch cleanup. Hold a shared Web Lock
+// across all batches so another tab can sweep only when no save is live.
+// Without cross-tab coordination leave private rows alone.
+function stageLockName(db) {
+  return 'hex.notes.staging:' + db.name;
+}
+
+async function collectAbandonedStages(db) {
+  try {
+    const locks = globalThis.navigator?.locks;
+    if (!locks) return;
+    await locks.request(stageLockName(db), { mode:'exclusive', ifAvailable:true }, async lock => {
+      if (!lock) return;
+      const tx = db.transaction(NOTES_STORE_ENTRIES, 'readwrite');
+      // IndexedDB sorts array store IDs after every public (string) ID.
+      // Delete by primary key range without materializing any note values.
+      tx.objectStore(NOTES_STORE_ENTRIES).delete(IDBKeyRange.lowerBound([[]]));
+      await txDone(tx);
+    });
+  } catch (error) {
+    recordFallback('notes-idb:open-stage-cleanup', error);
+  }
+}
+
 // NOTES-ATOMIC-REPLACE (tests/notes-idb.test.mjs): with chunkSize 1,
 // failing after overwriting names:1 but before names:2 exposed the new
 // name under the old revision. Stage batches under array IDs (all public
 // store IDs are strings), then change live rows and metadata atomically.
 async function publishBulkSnapshot(db, id, existingMeta, nextMeta, records, staleKeys, batchSize) {
+  const count = Math.max(records.length, staleKeys.length);
+  const publish = () => commitBulkSnapshot(db, id, existingMeta, nextMeta, records, staleKeys, batchSize);
+  const locks = count > batchSize && globalThis.navigator?.locks;
+  return locks ? locks.request(stageLockName(db), { mode:'shared' }, publish) : publish();
+}
+
+async function commitBulkSnapshot(db, id, existingMeta, nextMeta, records, staleKeys, batchSize) {
   const staged = [];
   const count = Math.max(records.length, staleKeys.length);
   try {
@@ -369,8 +401,9 @@ export class NotesIdbBackend {
         }
       };
 
-      req.onsuccess = () => {
+      req.onsuccess = async () => {
         const db = req.result;
+        if (!settled && !this._closed) await collectAbandonedStages(db);
         if (settled || this._closed) {
           try { db?.close?.(); } catch { recordFallback('notes-idb:catch_L223'); }
           if (!settled) {

@@ -169,7 +169,11 @@ function createMockIndexedDB({ failQuotaOnPut = false, failErrorOnOpen = null, f
                   if (!isWrite) throw new Error('ReadOnlyError');
                   stats.deletes++;
                   const k = keyToString(def.keyPath, key);
-                  def.records.delete(k);
+                  if (key?.privateStages) {
+                    for (const [pk, row] of def.records) {
+                      if (Array.isArray(row.storeId)) def.records.delete(pk);
+                    }
+                  } else def.records.delete(k);
                   return { req, result: undefined };
                 });
                 return req;
@@ -2672,3 +2676,58 @@ for (const [kind, key, set] of [
     }
   });
 }
+
+test('REG-NOTES-STAGE-OPEN (#10297) collects crashed batches without racing a live tab', async () => {
+  const { factory, databases } = createMockIndexedDB();
+  const client = () => new NotesIdbBackend({ indexedDB:factory });
+  const writer = client();
+  await writer.putDelta('live', 'names', '1', 'original');
+  const entries = databases.get(NOTES_IDB_NAME).stores.get(NOTES_STORE_ENTRIES).records;
+  const stages = () => [...entries.values()].filter(row => Array.isArray(row.storeId));
+  const held = new Set();
+  const locks = {
+    async request(name, options, run) {
+      if (options.mode === 'shared') {
+        held.add(name);
+        try { return await run({ name }); } finally { held.delete(name); }
+      }
+      assert.equal(options.ifAvailable, true);
+      return run(held.has(name) ? null : { name });
+    },
+  };
+  const previous = Object.getOwnPropertyDescriptor(navigator, 'locks');
+  const range = Object.getOwnPropertyDescriptor(globalThis, 'IDBKeyRange');
+  Object.defineProperty(navigator, 'locks', { configurable:true, value:locks });
+  Object.defineProperty(globalThis, 'IDBKeyRange', { configurable:true, value:{
+    lowerBound(key) { assert.deepEqual(key, [[]]); return { privateStages:true }; },
+  } });
+  try {
+    const block = await pauseCommittedBatch(writer);
+    const save = writer.replaceStore('other', { names:{ 2:'two', 3:'three' } }, { chunkSize:1 });
+    await block.paused;
+    const [orphan] = stages();
+    assert.equal(orphan.kind, 'stage');
+    try {
+      const reader = client();
+      await reader.open();
+      assert.deepEqual(stages(), [orphan]);
+      await reader.close();
+    } finally { block.release(); }
+    await save;
+    assert.equal(stages().length, 0);
+    // Restore the exact committed chunk left by closing before publication.
+    entries.set(JSON.stringify([orphan.storeId, orphan.kind, orphan.key]), orphan);
+    const reopened = client();
+    await reopened.open();
+    assert.equal(stages().length, 0);
+    assert.equal((await reopened.loadStore('live')).entries.names.get('1'), 'original');
+    assert.deepEqual(Object.fromEntries((await reopened.loadStore('other')).entries.names), { 2:'two', 3:'three' });
+    await reopened.close();
+  } finally {
+    if (previous) Object.defineProperty(navigator, 'locks', previous);
+    else delete navigator.locks;
+    if (range) Object.defineProperty(globalThis, 'IDBKeyRange', range);
+    else delete globalThis.IDBKeyRange;
+    await writer.close();
+  }
+});
