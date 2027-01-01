@@ -183,7 +183,10 @@ try {
     const panel = await page.locator('.menu').boundingBox();
     check(`${name}: More menu stays inside the viewport`, !!panel && panel.x >= 0 && panel.x + panel.width <= width + 1 && panel.y + panel.height <= height + 1, JSON.stringify(panel));
     if (phone) {
-      const labelsFit = () => page.locator('.nt-ins-actions').evaluate(bar => {
+      const labelsFit = () => page.locator('.nt-ins-actions').evaluate(async bar => {
+        // When the progress HUD leaves, WebKit can advance the inspector's
+        // slide between reading the button and its label. Measure both at rest.
+        await Promise.all(bar.closest('.nt-inspector').getAnimations().map(move => move.finished));
         const actions = [...bar.querySelectorAll('button:not([hidden])')];
         return actions.length === 4 && actions.every(b => {
           const r = b.getBoundingClientRect();
