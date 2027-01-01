@@ -1,12 +1,13 @@
-From aa3b06bbf6d7028ec8af7dddb6bb497668c0d736 Mon Sep 17 00:00:00 2001
+From 18256d6ffe65bac411e9c1fa5fa16ffdfdb60365 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Fri, 1 Jan 2027 09:53:04 +0000
+Date: Fri, 1 Jan 2027 10:00:09 +0000
 Subject: [PATCH] Show whole strings and data names in the phone index
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- css/screens/library.css | 9 +++++++++
- 1 file changed, 9 insertions(+)
+ css/screens/library.css          | 9 +++++++++
+ tests/ui/index-table.browser.mjs | 9 +++++++++
+ 2 files changed, 18 insertions(+)
 
 diff --git a/css/screens/library.css b/css/screens/library.css
 index 10c3ca5..1e5eede 100644
@@ -28,3 +29,23 @@ index 10c3ca5..1e5eede 100644
  /* REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): a function without a
     name is called after its address already. The guess takes the second line and
     the room of the size and of 「疑似C」, so that it can be read at 320px. */
+diff --git a/tests/ui/index-table.browser.mjs b/tests/ui/index-table.browser.mjs
+index b509edd..dd1957e 100644
+--- a/tests/ui/index-table.browser.mjs
++++ b/tests/ui/index-table.browser.mjs
+@@ -71,6 +71,15 @@ for (const [name, width, height, touch] of [['iPad', 1180, 820, true], ['iPad up
+     }
+   });
+ 
++  if (phone) await check(`${name}: REG-PHONE-INDEX-NAME: the section stands below the name, which has its width`, async () => {
++    await go('/explorer/strings', row);
++    const wrong = await page.evaluate((selector) => [...document.querySelectorAll(selector)].map((item) => {
++      const box = (id) => item.querySelector(`[data-cell="${id}"]`).getBoundingClientRect();
++      const name = box('name'), address = box('address'), section = box('section'), refs = box('refs');
++      return { below: section.top >= name.bottom - 1, after: section.left >= address.right, wide: name.right >= refs.left - 24 && name.right <= refs.left + 1, own: section.right <= refs.left + 1 };
++    }).filter(r => !Object.values(r).every(Boolean)), row);
++    assert.deepEqual(wrong, []);
++  });
+   await check(`${name}: REG-INDEX-FOOT: one choice of list, and the library switch only where it applies`, async () => {
+     await go('/explorer/functions', row);
+     if (phone) await page.locator('.ui-filter-toggle').click();
