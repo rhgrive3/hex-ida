@@ -6454,7 +6454,10 @@ static HexStatus build_arm64_ssa_sized(
     uint32_t* non_ret_used = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
     uint32_t* flag_used = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
     uint32_t* non_flag_used = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
-    if (!non_ret_used || !flag_used || !non_flag_used) return HEX_ERR_OOM;
+    // non_ret_used without COPY and call clobbers as readers: naming a value
+    // there only moves it (`mov x0,x2; ret`) or ties it to its call.
+    uint32_t* read_used = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
+    if (!non_ret_used || !flag_used || !non_flag_used || !read_used) return HEX_ERR_OOM;
     // Known fixed prototypes define the actual call inputs. Legacy inline
     // x0..x2 placeholders must not create spurious GP return evidence.
     uint32_t* snap_by_inst = nullptr;
@@ -6503,6 +6506,7 @@ static HexStatus build_arm64_ssa_sized(
         if (id == kNoVal) return;
         mark_bitset(non_ret_used, id);
         mark_bitset(is_flag_cmp ? flag_used : non_flag_used, id);
+        if (ins.op != OP_COPY && ins.op != OP_CALL_CLOBBER) mark_bitset(read_used, id);
       };
       if (visit_known_call_inputs(i, mark_op)) continue;
       mark_op(ins.src0);
@@ -6514,6 +6518,7 @@ static HexStatus build_arm64_ssa_sized(
           if (a < out->num_call_args) {
             mark_bitset(non_ret_used, out->call_args[a]);
             mark_bitset(non_flag_used, out->call_args[a]);
+            mark_bitset(read_used, out->call_args[a]);
           }
         }
       }
@@ -6525,6 +6530,7 @@ static HexStatus build_arm64_ssa_sized(
         // Branch-on-zero/bit-test consumes x0 as a real tested value, never as a flag-only compare.
         mark_bitset(non_ret_used, out->terms[b].val);
         mark_bitset(non_flag_used, out->terms[b].val);
+        mark_bitset(read_used, out->terms[b].val);
       }
     }
     // Propagate non-RET / flag usage backward through OP_COPY and OP_PHI so
@@ -6535,16 +6541,16 @@ static HexStatus build_arm64_ssa_sized(
     uint32_t* used_phi_work =
         arena.alloc<uint32_t>(out->num_insts > 0u ? out->num_insts : 1u);
     if (!non_ret_used_thru_phi || !used_phi_work) return HEX_ERR_OOM;
-    {
+    auto propagate_uses = [&](const uint32_t* seeds, uint32_t* reached) {
       uint32_t up_head = 0u, up_tail = 0u;
       auto mark_used_thru_phi = [&](uint32_t id) {
         if (id >= out->num_insts) return;
-        if (((non_ret_used_thru_phi[id >> 5u] >> (id & 31u)) & 1u) != 0u) return;
-        non_ret_used_thru_phi[id >> 5u] |= 1u << (id & 31u);
+        if (((reached[id >> 5u] >> (id & 31u)) & 1u) != 0u) return;
+        reached[id >> 5u] |= 1u << (id & 31u);
         used_phi_work[up_tail++] = id;
       };
       for (uint32_t i = 0u; i < out->num_insts; ++i) {
-        if ((((non_ret_used[i >> 5u] | flag_used[i >> 5u]) >> (i & 31u)) & 1u) != 0u) {
+        if (((seeds[i >> 5u] >> (i & 31u)) & 1u) != 0u) {
           mark_used_thru_phi(i);
         }
       }
@@ -6565,7 +6571,10 @@ static HexStatus build_arm64_ssa_sized(
           }
         }
       }
-    }
+    };
+    // flag_used is a subset of non_ret_used. COPY-only uses still count
+    // there, but cannot establish a real read of a moved return argument.
+    propagate_uses(non_ret_used, non_ret_used_thru_phi);
     // Guard (PR #10016 adversarial review round 4, regression
     // test_ir_ssa_call_abi_native test_self_loop_fp_accumulator_is_hfa_piece):
     // an HFA piece counts as used only if it reaches a real sink (store,
@@ -6750,6 +6759,8 @@ static HexStatus build_arm64_ssa_sized(
       constexpr uint8_t kXferHasCvt = 1u << 1u;
       constexpr uint8_t kXferBadUse = 1u << 2u;
       constexpr uint8_t kXferMultiPhi = 1u << 3u;
+      constexpr uint8_t kStoredValue = 1u << 4u;
+      constexpr uint8_t kFpOperand = 1u << 5u;
       const uint32_t xfer_n = out->num_insts > 0u ? out->num_insts : 1u;
       uint8_t* gp_xfer_flags = hex::arena_alloc_zeroed<uint8_t>(arena, xfer_n);
       uint32_t* gp_xfer_phi_owner = arena.alloc<uint32_t>(xfer_n);
@@ -6761,6 +6772,8 @@ static HexStatus build_arm64_ssa_sized(
         auto record_use = [&](uint32_t v, bool is_src0_only) {
           if (v == kNoVal || v >= out->num_insts) return;
           if (u.op == OP_CALL_CLOBBER && is_src0_only) return;
+          if (u.op == OP_MEM_STORE && u.src1 == v) gp_xfer_flags[v] |= kStoredValue;
+          if (is_scalar_fp_compute(u.op)) gp_xfer_flags[v] |= kFpOperand;
           if (is_src0_only && u.op == OP_FP_MOV && u.subop == FP_MOV_FROM_GP) {
             gp_xfer_flags[v] |= kXferHasFmov;
           } else if (is_src0_only && (u.op == OP_FP_UCVTF || u.op == OP_FP_SCVTF)) {
@@ -9047,6 +9060,58 @@ static HexStatus build_arm64_ssa_sized(
         }
         return saw_leaf;
       };
+      // Run at most once, using the same linear worklist as the other uses.
+      uint32_t* reads_through_phi = nullptr;
+      // Whether D0/S0 at RET is an explicit scalar that only RET reads. A join
+      // is followed; a direct call clobber is not such a value, because
+      // `m = frexp(x, &e); return e;` discards the callee's D0.
+      auto fp_kept_only_for_ret = [&](uint32_t b) -> bool {
+        const uint32_t rv = ret_vec[b];
+        // result_only_fp_compute() decides for a computed D0, and rejects one
+        // fed by the clobber of a call that returns in X0.
+        if (rv < out->num_insts && is_scalar_fp_compute(out->insts[rv].op))
+          return result_only_fp_compute(rv);
+        return unused_explicit_scalar_fp_width(b) != 0u ||
+               (rv < out->num_insts && out->insts[rv].op == OP_PHI &&
+                is_unused_explicit_scalar_fp(rv));
+      };
+      // Whether every value X0 can hold at RET (through COPY and PHI) is also
+      // read by something else. Fails toward "not consumed" on a malformed PHI
+      // or when the walk does not fit, so the caller keeps its GP reading.
+      auto x0_consumed_before_ret = [&](uint32_t root_id) -> bool {
+        uint32_t walk[64] = {root_id};
+        uint32_t wcnt = 1u;
+        bool saw_leaf = false;
+        auto push = [&](uint32_t id) -> bool {
+          for (uint32_t s = 0u; s < wcnt; ++s) if (walk[s] == id) return true;
+          if (wcnt == 64u) return false;
+          walk[wcnt++] = id;
+          return true;
+        };
+        for (uint32_t j = 0u; j < wcnt; ++j) {
+          const uint32_t id = walk[j];
+          if (id >= out->num_insts) return false;
+          const IrInst& gi = out->insts[id];
+          if ((read_used[id >> 5u] >> (id & 31u)) & 1u) {
+            saw_leaf = true;
+            continue;
+          }
+          if (gi.op == OP_COPY) {
+            if (!push(gi.src0)) return false;
+            continue;
+          }
+          if (gi.op != OP_PHI || !out->phi_args || gi.phi_cnt == 0u ||
+              gi.phi_off > out->num_phi_args || gi.phi_cnt > out->num_phi_args - gi.phi_off) {
+            return false;
+          }
+          for (uint32_t k = 0u; k < gi.phi_cnt; ++k) {
+            const PhiArg& arm = out->phi_args[gi.phi_off + k];
+            if (arm.pred_blk >= nb) return false;
+            if (out->cfg.reachable_mask[arm.pred_blk] && !push(arm.val)) return false;
+          }
+        }
+        return saw_leaf;
+      };
       for (uint32_t b = 0u; b < nb && all_x0_scratch; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
         has_ret = true;
@@ -9065,6 +9130,41 @@ static HexStatus build_arm64_ssa_sized(
             (call_fp_ret_clobbered_x0 && call_fp_ret_clobbered_x0[x0_id] != 0u) ||
             (call_ret_is_void && call_ret_is_void[x0_id] != 0u);
         bool is_scratch = is_unwritten;
+        // REG-FP-LEFTOVER-MOVED-X0 (test_ir_decompile_native
+        // test_moved_argument_is_not_hidden_by_fp_leftover):
+        // `unsigned long f(S*p,double*d,unsigned long x){ d[0]*=p->f; ...;
+        // return x; }` holds `mov x0,x2`, and D0 ends as an operand of fcmpe.
+        // Expected: the integer x. It was published as `double f`, returning
+        // that operand, because any X0 parameter counted as untouched (see
+        // swift_x0_moved_param). An argument that only RET reads was moved
+        // into X0 to be returned. One that is read elsewhere may be a leftover
+        // address: `do { s += p->y; p = q; } while (s < lim); return s;` moves
+        // X1 into X0 and compares D0. Its D0 wins if only RET reads it, as
+        // before; when both are read, neither bank is proven.
+        const bool aapcs_x0_moved_param = !eff_opts.is_swift_abi &&
+            eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE &&
+            x0_id < out->num_insts && out->insts[x0_id].op == OP_PARAM &&
+            out->insts[x0_id].reg_class == REG_CLASS_GP && out->insts[x0_id].imm != 0u;
+        if (aapcs_x0_moved_param && ret_vec[b] < out->num_insts) {
+          uint32_t rv = ret_vec[b];
+          for (uint32_t hop = 0u; rv < out->num_insts && hop < 64u && out->insts[rv].op == OP_COPY; ++hop)
+            rv = out->insts[rv].src0;
+          if (rv < out->num_insts && out->insts[rv].op != OP_PARAM &&
+              out->insts[rv].op != OP_CALL_CLOBBER) {
+            if (!reads_through_phi) {
+              reads_through_phi = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words);
+              if (!reads_through_phi) return HEX_ERR_OOM;
+              propagate_uses(read_used, reads_through_phi);
+            }
+            const bool x0_read = (reads_through_phi[x0_id >> 5u] >> (x0_id & 31u)) & 1u;
+            const bool fp_only_for_ret = fp_kept_only_for_ret(b) || result_only_fp_compute(rv);
+            if (!x0_read || !fp_only_for_ret) {
+              if (x0_read == !fp_only_for_ret) out->ret_abi_ambiguous = true;
+              all_x0_scratch = false;
+              break;
+            }
+          }
+        }
         // Swift may return both X0 and D0. Without a declaration, a local
         // scalar FP computation alongside a written GP result is ambiguous,
         // even when X0 was also used as a pointer or conversion input.
@@ -9249,7 +9349,26 @@ static HexStatus build_arm64_ssa_sized(
               out->insts[x0_id].op == OP_ADDR_GLOBAL && out->insts[x0_id].subop == 1u &&
               ((non_ret_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) &&
               direct_fp_zero(rv) && !(live_non_ret[rv >> 5u] & (1u << (rv & 31u)));
-          if (rv < out->num_insts && (result_only_fp_compute(rv) || competing_zero)) {
+          // REG-FP-RELOAD-RETURN (test_ir_decompile_native
+          // test_consumed_x0_does_not_hide_fp_result): `double f(V*a,unsigned*w)
+          // { w[0]=w[0]*3+1; return a->y; }` ends in `ldr d0,[x0,#8]; ldr w0,[x1];
+          // ...; str w0,[x1]; ret`. Expected: no complete result, because D0 is
+          // loaded for nothing but RET while every value X0 can hold there was
+          // already consumed. It was published as a GP function returning w[0],
+          // since a load is not an FP computation. An X0 that only RET reads,
+          // and a D0 used only as a memory copy, keep their old reading.
+          // REG-FP-DUAL-USE (test_ir_decompile_native.cpp, both_used):
+          // FSUB uses the loaded D0 that w2e returns. MADD leaves the stored
+          // integer in X0. Both are plausible, so preserve both candidates.
+          const bool dual_use = rv < out->num_insts && x0_id < out->num_insts &&
+              out->insts[rv].op == OP_MEM_LOAD && out->insts[rv].reg_class == REG_CLASS_VEC &&
+              ((out->insts[rv].vec_subview == VEC_SUB_D && out->insts[rv].width == 64u) ||
+               (out->insts[rv].vec_subview == VEC_SUB_S && out->insts[rv].width == 32u)) &&
+              (gp_xfer_flags[rv] & kFpOperand) && (gp_xfer_flags[x0_id] & kStoredValue);
+          const bool consumed_x0_hides_fp =
+              fp_kept_only_for_ret(b) && x0_consumed_before_ret(x0_id);
+          if (rv < out->num_insts &&
+              (result_only_fp_compute(rv) || competing_zero || consumed_x0_hides_fp || dual_use)) {
             out->ret_abi_ambiguous = true;
             all_x0_scratch = false;
             break;
