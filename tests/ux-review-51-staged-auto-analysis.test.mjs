@@ -2267,3 +2267,44 @@ test('REG-GRAPH-RETRY-LIMITS: confirming starts invalidates stale discovery even
   assert.equal(app.program, refreshed);
   assert.equal(scans, 2);
 });
+
+test('REG-QUESTION-GUIDE: starter suggestions wait for the active question and respect aborts', async t => {
+  const { questionGateFor } = await import('../js/analysis/producer-wait.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  let reads = 0;
+  app.symbols.functionList = () => { reads++; return []; };
+  app.getBeginnerAutoGuide = () => ({ starterFunctions:[] });
+  const provider = app._buildV6AutoProviders(1, 0);
+  const controller = new AbortController();
+  let pending;
+  await questionGateFor(app).run(async () => {
+    pending = provider.rankGoalCandidates();
+    const stopped = provider.rankGoalCandidates({ signal:controller.signal });
+    assert.equal(reads, 0);
+    controller.abort();
+    assert.equal(await stopped, null);
+    assert.equal(reads, 0);
+  });
+  assert.equal((await pending).count, 0);
+  assert.equal(reads, 1);
+});
+
+test('REG-QUESTION-GRAPH: the staged graph cannot restart discovery while a question publishes symbols', async t => {
+  const { questionGateFor } = await import('../js/analysis/producer-wait.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  let requests = 0, pending;
+  app.ensureProgram = async () => {
+    requests++;
+    return { __hexAutoWasm:true, callCount:3, refCount:0 };
+  };
+  const provider = app._buildV6AutoProviders(1, 0);
+  await questionGateFor(app).run(async () => {
+    pending = provider.indexCallGraph();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests, 0);
+  });
+  assert.equal((await pending).callCount, 3);
+  assert.equal(requests, 1);
+});

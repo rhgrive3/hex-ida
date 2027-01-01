@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { App } from '../js/app.js';
+import { questionGateFor } from '../js/analysis/producer-wait.js';
+import { PatchSet } from '../js/patch.js';
 import { installSharedAppArtifacts } from '../js/analysis/shared-app-artifacts.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { ProgramIndex } from '../js/program.js';
@@ -53,6 +55,109 @@ function targetApp() {
     codeRegion(){ return regions[0]; },
   };
 }
+
+function checkpointFixture() {
+  const data = sourceApp();
+  const state = { file:{}, fileInfo:{}, sliceIndex:0, regions:data.store.get('regions') };
+  const writes = [];
+  const app = Object.assign(Object.create(App.prototype), data, {
+    backend:{ gen:1, binaryId:'bin' },
+    store:{ get:key => state[key] },
+    patches:new PatchSet(),
+    analysisResume:{ async save(id, slice, patch) { writes.push(structuredClone(patch)); return true; } },
+    _lifecycleController:new AbortController(),
+    scheduleDeltaSave() {},
+  });
+  return { app, state, writes };
+}
+
+test('REG-QUESTION-CHECKPOINT: collect completed phases and capture only once after the last question', async () => {
+  const { app, writes } = checkpointFixture();
+  let captures = 0;
+  const names = app.symbols.names;
+  Object.defineProperty(app.symbols, 'names', { get() { ++captures; return names; } });
+  const gate = questionGateFor(app);
+  const first = deferredResume(), last = deferredResume();
+  const ask = gate.run(() => first.promise), overlap = gate.run(() => last.promise);
+  const symbols = app.persistAnalysisSession(['symbols'], { automatic:true });
+  app.stringIndex = null;
+  await app.ensureStrings();
+  const graph = app.persistAnalysisSession(['symbols','programScan','programKey'], { automatic:true });
+  first.resolve();
+  await ask;
+  assert.equal(captures, 0, 'no symbol projection while a question is running');
+  assert.equal(writes.length, 0);
+  names[0] = '_latest';
+  last.resolve();
+  await overlap;
+  assert.deepEqual(await Promise.all([symbols,graph]), [true,true]);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].symbols.names[0], '_latest');
+  assert.equal(writes[0].programScan.callCount, 1);
+  assert.deepEqual(writes[0].stringIndexV2, app.stringIndex);
+  assert.equal(Object.hasOwn(writes[0], 'shapes'), false);
+  assert.equal(await app.persistAnalysisSession(['shapes'], { automatic:true }), true);
+  assert.equal(writes.length, 2, 'background checkpoints continue without another question');
+});
+
+test('REG-QUESTION-CHECKPOINT: stage completion requests a full save, explicit and page-hide saves stay immediate', async () => {
+  const { app, writes } = checkpointFixture();
+  const hold = deferredResume();
+  const asked = questionGateFor(app).run(() => hold.promise);
+  const providers = app._buildV6AutoProviders(1, 0);
+  const batch = app.persistAnalysisSession(['symbols'], { automatic:true });
+  providers.onStageComplete('names', {});
+  await Promise.resolve();
+  assert.equal(writes.length, 0);
+  const partial = app.persistAnalysisSession(['lastGoal']);
+  assert.equal(writes.length, 1);
+  assert.equal(await partial, true);
+  assert.equal(Object.hasOwn(writes[0], 'symbols'), false);
+  hold.resolve();
+  await asked;
+  assert.equal(await batch, true);
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].programScan.callCount, 1);
+  const next = deferredResume();
+  const asking = questionGateFor(app).run(() => next.promise);
+  const pending = app.persistAnalysisSession(['symbols'], { automatic:true });
+  const immediate = app.persistAnalysisSession();
+  assert.equal(writes.length, 3);
+  assert.equal(await immediate, true);
+  next.resolve();
+  await asking;
+  await pending;
+  assert.equal(writes.length, 3, 'full save superseded the pending batch');
+});
+
+test('REG-QUESTION-CHECKPOINT: no delayed capture across source changes or disposal', async () => {
+  const changes = [
+    ({app}) => { ++app.backend.gen; },
+    ({app}) => { app.backend.binaryId = 'other'; },
+    ({app}) => { app.analysisResume = { ...app.analysisResume }; },
+    ({state}) => { state.fileInfo = {}; },
+    ({state}) => { state.file = {}; },
+    ({state}) => { state.sliceIndex = 1; },
+    ({app}) => { app.patches.add(4n,[0],[1]); },
+    ({app}) => { app._lifecycleController.abort(); },
+  ];
+  for (const change of changes) for (const replace of [false, true]) {
+    const fixture = checkpointFixture();
+    const { app, writes } = fixture;
+    const hold = deferredResume();
+    const asked = questionGateFor(app).run(() => hold.promise);
+    const old = app.persistAnalysisSession(['symbols'], { automatic:true });
+    change(fixture);
+    const current = replace && app.persistAnalysisSession(['schemas'], { automatic:true });
+    hold.resolve();
+    await asked;
+    assert.equal(await old, false, String(change));
+    const valid = replace && !app._lifecycleController.signal.aborted;
+    assert.equal(await current, valid, String(change));
+    assert.equal(writes.length, valid ? 1 : 0, String(change));
+    assert.equal(writes.some(write => Object.hasOwn(write, 'symbols')), false);
+  }
+});
 
 test('analysis resume snapshot survives structured clone with typed arrays, BigInt and Map evidence', () => {
   const snapshot = captureAppAnalysisState(sourceApp());
@@ -130,7 +235,7 @@ test('resume store fails soft when IndexedDB is unavailable and app hooks checkp
   const appSource = fs.readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
   const panelSource = fs.readFileSync(new URL('../js/ui/panels/investigation.js', import.meta.url), 'utf8');
   for (const phase of ["['symbols']", "['symbols', 'programScan', 'programKey']", "['shapes']", "['schemas']", "['strings']"]) {
-    assert.equal(appSource.includes(`persistAnalysisSession(${phase})`), true, `missing checkpoint ${phase}`);
+    assert.equal(appSource.includes(`persistAnalysisSession(${phase}, { automatic:true })`), true, `missing checkpoint ${phase}`);
   }
   assert.match(appSource, /restoreLastAnalysisFile\(\)/);
   assert.match(appSource, /saveLastFile\(file/);
@@ -313,7 +418,7 @@ test('last binary and session survive a fresh store instance and metadata update
   assert.equal(persistCalls, 1);
 });
 
-function deferredSwiftResume() {
+function deferredResume() {
   let resolve, reject;
   const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
   return { promise, resolve, reject };
@@ -338,7 +443,7 @@ function swiftWarmupFixture(analysisResumeReady, swiftModel = null) {
 }
 
 test('Swift warmup cannot read metadata or settle while analysis resume is pending', async () => {
-  const ready = deferredSwiftResume();
+  const ready = deferredResume();
   const { app, regionReads } = swiftWarmupFixture(ready.promise);
   let settled = false;
   const warmup = app.ensureSwift().then((result) => { settled = true; return result; });
@@ -354,7 +459,7 @@ test('Swift warmup cannot read metadata or settle while analysis resume is pendi
 });
 
 test('Swift warmup returns the model restored during the checkpoint, not the previous model', async () => {
-  const ready = deferredSwiftResume();
+  const ready = deferredResume();
   const priorModel = { name: 'previous' };
   const restoredModel = { name: 'restored' };
   const { app, regionReads } = swiftWarmupFixture(ready.promise, priorModel);
@@ -366,7 +471,7 @@ test('Swift warmup returns the model restored during the checkpoint, not the pre
 });
 
 test('Swift warmup still checks metadata after a rejected resume or without a checkpoint', async () => {
-  const ready = deferredSwiftResume();
+  const ready = deferredResume();
   // Keep a deliberately rejected fixture promise handled even if the product
   // ever stops waiting on it; the warmup assertion still requires recovery.
   void ready.promise.catch(() => {});
@@ -444,4 +549,30 @@ test('REG-PATCH-RESTORE: checkpoint stamps follow effective bytes across delta a
     bindCheckpointSource(app,index);
     assert.notEqual(index.__hexSourceGeneration,artifactSourceGeneration(app));
   }
+});
+
+test('REG-QUESTION-CHECKPOINT: a question can start in the turn that scheduled the save', async () => {
+  const { app, writes } = checkpointFixture();
+  const pending = app.persistAnalysisSession(['symbols'], { automatic:true });
+  await questionGateFor(app).run(async () => {
+    await Promise.resolve();
+    assert.equal(writes.length, 0);
+  });
+  assert.equal(await pending, true);
+  assert.equal(writes.length, 1);
+});
+
+test('REG-QUESTION-CHECKPOINT: a failed full save leaves the current automatic checkpoint pending', async () => {
+  const { app, writes } = checkpointFixture();
+  const save = app.analysisResume.save;
+  let attempts = 0, batch;
+  app.analysisResume.save = (...args) => ++attempts === 1 ? false : save(...args);
+  await questionGateFor(app).run(async () => {
+    batch = app.persistAnalysisSession(['symbols'], { automatic:true });
+    assert.equal(await app.persistAnalysisSession(), false);
+    assert.equal(attempts, 1);
+  });
+  assert.equal(await batch, true);
+  assert.equal(attempts, 2);
+  assert.equal(writes[0].symbols.names[0], app.symbols.names[0]);
 });

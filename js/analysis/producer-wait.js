@@ -272,6 +272,20 @@ export class QuestionGate {
     }
   }
 
+  // REG-QUESTION-CHECKPOINT (tests/analysis-resume-persistence.test.mjs):
+  // a question can begin between idle() resolving and a save starting. Run
+  // the final check and start in one turn. Give a just-finished question a
+  // chance to display its result before capturing the whole symbol table.
+  // Like idle(), the caller checks its own signal on cancellation.
+  async whenIdle(signal, start) {
+    do {
+      const waiting = !!this.#closed;
+      await this.idle(signal);
+      if (waiting && !signal?.aborted) await (await import('../core/steps.js')).nextTurn();
+    } while (this.#closed && !signal?.aborted);
+    return start();
+  }
+
   /** Resolves once no question runs, or on abort: the caller checks its own signal. */
   async idle(signal = null) {
     while (this.#closed && !signal?.aborted) {
