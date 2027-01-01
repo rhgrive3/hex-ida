@@ -53,22 +53,26 @@ for (const [name, width, height, touch] of [['iPad', 1180, 820, true], ['iPad up
   if (!touch) await check('REG-INDEX-STRIPES: colours follow logical rows and pseudocode is visible at rest', async () => {
     await go('/explorer/functions', row);
     await page.mouse.move(0, 0);
-    // #10302: the route can replace the first set of rows while the action
-    // buttons are fading in. Re-query on each frame until all are at rest.
-    const selector = row + ' button.ui-row-pseudocode';
-    const buttons = page.locator(selector);
-    await buttons.first().waitFor();
-    await page.waitForFunction(selector => {
-      const nodes = document.querySelectorAll(selector);
-      return nodes.length > 0 && [...nodes].every(el => getComputedStyle(el).opacity === '1');
-    }, selector);
-    assert.ok(await buttons.evaluateAll(nodes => nodes.length > 0 && nodes.every(el => getComputedStyle(el).opacity === '1')));
+    // #10302: routes and theme changes can replace rows between locator
+    // resolution and style reads. Sample the live DOM in a single frame.
+    await page.locator(row + ' button.ui-row-pseudocode').first().waitFor();
     for (const colorScheme of ['dark', 'light']) {
       await page.emulateMedia({ colorScheme });
-      const table = await page.locator(row).evaluateAll(nodes => ({
-        backgrounds: nodes.slice(0, 4).map(el => getComputedStyle(el).backgroundColor),
-        line: getComputedStyle(nodes[0].parentElement, '::after').content,
-      }));
+      const frame = await page.waitForFunction(selector => {
+        const nodes = [...document.querySelectorAll(selector)];
+        const buttons = nodes.flatMap(el => [...el.querySelectorAll('button.ui-row-pseudocode')]);
+        if (nodes.length < 4 || !buttons.length) return false;
+        const opacity = buttons.map(el => getComputedStyle(el).opacity);
+        if (!opacity.every(value => value === '1')) return false;
+        return {
+          opacity,
+          backgrounds: nodes.slice(0, 4).map(el => getComputedStyle(el).backgroundColor),
+          line: getComputedStyle(nodes[0].parentElement, '::after').content,
+        };
+      }, row);
+      const table = await frame.jsonValue();
+      await frame.dispose();
+      assert.ok(table.opacity.length > 0 && table.opacity.every(value => value === '1'));
       const [plain, stripe] = table.backgrounds;
       assert.notEqual(plain, stripe);
       assert.deepEqual(table.backgrounds, [plain, stripe, plain, stripe]);
