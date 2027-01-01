@@ -209,3 +209,22 @@ test('REG-INDEX-PAINT-DELIVERY: engine results wait only for this app’s curren
   answer.release();
   await waiting;
 });
+
+test('REG-QUESTION-START: a background overview cannot publish shapes during the first question', async () => {
+  const app = { backend:{ gen:1 }, store:{ get:key => key === 'architecture' ? 'x86_64' : null } };
+  const service = new InvestigationService(app), hold = held();
+  const started = [];
+  service.prepareGoal = async goal => {
+    started.push(goal.id);
+    if (goal.id !== 'overview') await hold.done;
+    throw new Error(goal.id);
+  };
+  const question = assert.rejects(service.investigate({ id:'widget' }), /widget/);
+  const overview = assert.rejects(service.overview({ priority:'background' }), /overview/);
+  await turns(8);
+  const during = [...started];
+  hold.release();
+  await Promise.all([question, overview]);
+  assert.deepEqual(during, ['widget']);
+  assert.deepEqual(started, ['widget', 'overview']);
+});

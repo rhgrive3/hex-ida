@@ -5,8 +5,12 @@ export { isGraphicsGoal, isRuntimeGoal };
 // These are likely integration roles, not proof of SDK/vendor identity. Match a
 // whole owner role, never a substring such as "ad" in "load" or "level" in a selector.
 const VALUE_SCOPE_GOALS = new Set(['hp', 'attack', 'defense', 'damage', 'money', 'level', 'stamina', 'item', 'score', 'gacha', 'speed', 'cooldown', 'mp', 'ammo', 'lives', 'resource']);
-const EXTERNAL_VALUE_SCOPE_RE = /^(?:[a-z]{2,5} )?(?:(?:marketing ads?|ad network|advertising|ads?|billing|purchase|in app purchase|store kit) (?:(?:service|plugin|proxy|network|delegate|manager|adapter|bridge|helper|sdk)(?: |$))+(?:inventory|reward|manager|delegate|proxy)?|(?:purchase|billing|in app purchase) (?:result|product info))$/;
-const UI_DIAGNOSTIC_SCOPE_RE = /(?:^| )(?:hud|ui|view|view model|view controller|panel|widget|label|dialog|logger|diagnostics|telemetry)$|^(?:layer )?(?:dialog|panel|widget|view model|view controller) /;
+// REG-QUERY-HOMONYM (tests/wasm-query-rank.test.mjs): DamageRequest
+// tied DamageCalculator. A request names an interface to the operation.
+const EXTERNAL_VALUE_SCOPE_RE = /^(?:[a-z]{2,5} )?(?:(?:marketing ads?|ad network|advertising|ads?|billing|purchase|in app purchase|store kit) (?:(?:service|plugin|proxy|network|delegate|manager|adapter|bridge|helper|sdk)(?: |$))+(?:inventory|reward|manager|delegate|proxy)?|(?:purchase|billing|in app purchase) (?:result|product info))$| request(?: dto)?$/;
+// REG-QUERY-HOMONYM (tests/wasm-query-rank.test.mjs): DamageEffect
+// and Combat can share a method name. Preserve explicitly requested effects.
+const UI_DIAGNOSTIC_SCOPE_RE = /(?:^| )(?:hud|ui|view|view model|view controller|panel|widget|label|dialog|logger|diagnostics|telemetry|reports?|effects?|animations?|sprites?|particles?)$|^(?:layer )?(?:dialog|panel|widget|view model|view controller) /;
 const AD_INVENTORY_SCOPE_RE = /^(?:marketing )?(?:ads?|advertising) inventory$/;
 const TRANSPORT_FRAME_SCOPE_RE = /^(?:request|response) [a-z]| (?:request|response) dto$/;
 const TRANSPORT_TAIL_RE = / (?:request|response)$/;
@@ -20,8 +24,8 @@ const EXTERNAL_ERROR_SCOPE_RE = /^(?:marketing ads?|ad network|advertising|ads?|
 // The layers which a request names itself, one bit each: SDK, display, closure,
 // transport and presentation. The engine receives them as options of a query.
 const REQUESTED_SCOPES = [
-  /\b(?:ads?|advertising|marketing|billing|purchase|iap|sdk)\b|広告|課金|購入/,
-  /\b(?:ui|hud|view|panel|widget|label|dialog|logger|logging|diagnostics|telemetry)\b|表示|ログ/,
+  /\b(?:ads?|advertising|marketing|billing|purchase|iap|sdk|requests?|dto)\b|広告|課金|購入|リクエスト/,
+  /\b(?:ui|hud|view|panel|widget|label|dialog|logger|logging|diagnostics|telemetry|reports?|effects?|animations?|sprites?|particles?)\b|表示|ログ|レポート|演出|エフェクト|アニメーション/,
   /\b(?:lambdas?|closures?|callbacks?)\b|ラムダ|クロージャ|コールバック/,
   /\b(?:requests?|responses?|api|network|protocol|packets?|dto|seriali[sz](?:e|ation))\b|通信|リクエスト|レスポンス|応答|プロトコル|パケット|シリアライズ/,
   /\b(?:ui|hud|view|layer|list|menu|screen|shop|popup|display|render(?:ing)?)\b|表示|画面|一覧|ショップ|メニュー|ポップアップ/,

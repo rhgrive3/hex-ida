@@ -3,7 +3,7 @@ import { GOALS, goalFromPreset, lookupForAutoGoal, matchText as stockMatchText }
 import { autoVendorBatch, vendorOf as stockVendorOf, vendorConflicts as stockVendorConflicts } from '../vendors.js';
 import { presetScopeLexicon } from '../purpose-scope.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
-import { rankDictionary } from '../rank.js';
+import { rankDictionary, rankQueryDictionary } from '../rank.js';
 import { encodeLexicon, scanLexicon } from './auto-rank-text.js';
 import { encodeVendor } from './auto-rank-run.js';
 import { goalFlags } from './auto-rank-score.js';
@@ -21,6 +21,11 @@ function addQuery(rules, {goal, matchText, vendorOf, vendorConflicts}) {
   // REG-QUERY-RTTI (tests/wasm-query-field.test.mjs). A bound request already
   // holds its words, quoted labels and exclusions in its own dictionary.
   const bound = typeof matchText === 'function' ? lookupForAutoGoal(goal)?.dictionary : null;
+  // REG-QUERY-COMPOUND (tests/wasm-query-rank.test.mjs): token scores
+  // bypass exclusions on packetDropRate. Ask WASM for pattern hits only.
+  if (goal.free && goal.scopedTerms) {
+    return {base:bound ?? rankQueryDictionary(goal), columnId:0, mode:typeof matchText === 'function' ? 23 : 24};
+  }
   if (bound) {
     for (const text of [goal.text, goal.raw]) if (typeof text === 'string' && text) rules.push([14, 0, text]);
     if (typeof goal.id === 'string' && goal.id !== 'free') rules.push([15, 0, goal.id]);

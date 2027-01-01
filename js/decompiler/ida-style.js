@@ -8539,9 +8539,24 @@ function idaStyleCore(lines, options, plan = null) {
       for (let i = 0; i < body.length; i++) {
         const r = body[i];
         if (r.removed || r.blank) continue;
-        if (r.kind === 'decl') {
-          const d = parseDecl(r.code);
-          if (d) {
+        // REG-PHASE15-ALIAS-DECL (wasm-phase15-ida-style-full-parity.test.mjs):
+        // rewritePointers prepends initialized pointer aliases to the first
+        // record. Recover the original scalar declaration (uint32 value;).
+        // REG-PHASE15-ALIAS-EXPR: even size_t * value; can be a multiplication
+        // when a parameter shadows size_t. Never infer a pointer from the tail.
+        const multiline = r.code.includes('\n');
+        if (multiline || r.kind === 'decl') {
+          let code = r.code;
+          if (multiline) {
+            const lines = code.split('\n');
+            const tail = lines.pop().trim();
+            if (lines.every(line => {
+              const prefix = parseDecl(line.trim());
+              return prefix?.type.endsWith('*') && prefix.init;
+            })) code = tail;
+          }
+          const d = parseDecl(code);
+          if (d && (!multiline || !d.type.includes('*'))) {
             if (types.has(d.name) && normType(types.get(d.name)) !== normType(d.type)) ambiguousVars.add(d.name);
             types.set(d.name, d.type);
             localVars.add(d.name);
