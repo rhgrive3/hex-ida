@@ -62,3 +62,4 @@ jobs:
         env:
           VARIANT: ${{ matrix.variant }}
           PART: ${{ matrix.part }}
+          ONLY: ${{ inputs.only }}
