@@ -3321,7 +3321,7 @@ export class V6Workbench {
           recordFallback('workbench:pending-notes-backup-read-unavailable');
           return;
         }
-        if (payload.deferred && typeof client.get === 'function') {
+        if ((payload.deferred || payload.pendingNotesMirror) && typeof client.get === 'function') {
           const raw = await client.get(payload.shard, payload.key);
           if (raw != null) bytes = this.sessionPersistence.mergePendingSave(payload, decodeSessionSnapshot(raw));
         }

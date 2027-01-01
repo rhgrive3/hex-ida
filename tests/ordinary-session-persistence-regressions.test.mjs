@@ -204,3 +204,37 @@ for(const mode of ['stale-local','dirty-local','no-prior']) test('REG-SESSION-PE
  assert.equal(bookmarks.items.get('5')?.name??bookmarks.items.get(5n)?.name,'Stale local bookmark');
  sp.dispose();notes.dispose();
 });
+
+// Call only the real generic detached backup writer with an injected
+// storage adapter; no document, viewer, worker or analysis subsystem.
+for(const mode of ['absent','disjoint','overlap','corrupt','read-denied','missing-get','nondeferred-overlap']) test('REG-SESSION-PENDING-MEMO-DETACHED: '+mode,async()=>{
+ const {V6Workbench}=await import('../js/ui/v6-workbench-bridge.js');
+ const key='ordinary-detached-session',storage=new LocalStorage(),notes=new NoteStore('ordinary-detached',[],{storage,enableSync:false});
+ const sp=new HexDbSessionPersistence({app:{notes},eventTarget:null});
+ sp.attachBinary(key);assert(notes.setComment(1,'ordinary pending draft',{save:false}));
+ const snapshot={version:SESSION_SCHEMA_VERSION,binaryKey:key,notes:{comments:{'1':'ordinary pending draft'}},tombstones:{comments:[]}};
+ const payload=sp._savePayload(key,encodeSessionSnapshot(snapshot).bytes,true);
+ assert.equal(payload.pendingNotesMirror,true);assert.equal(payload.deferred,true);
+ if(mode==='nondeferred-overlap')payload.deferred=false;
+ const prior=(mode==='overlap'||mode==='nondeferred-overlap')?{'1':'prior confirmed memo'}:mode==='disjoint'?{'2':'prior other memo'}:null;
+ let persisted=prior?encodeSessionSnapshot({version:SESSION_SCHEMA_VERSION,binaryKey:key,notes:{comments:prior},
+   bookmarks:[{addr:'0x5',name:'Prior bookmark',note:'untouched'}]}).bytes:mode==='corrupt'?new Uint8Array([0,1,2]):null;
+ const before=persisted;let reads=0,writes=0;
+ const client={get:async()=>{reads++;if(mode==='read-denied')throw Error('read denied');return persisted;},
+   put:async(shard,key,bytes)=>{writes++;persisted=bytes;}};
+ if(mode==='missing-get')delete client.get;
+ const bridge=Object.create(V6Workbench.prototype);
+ Object.assign(bridge,{sessionPersistence:sp,_openSessionClient:async()=>true});
+ if(mode==='read-denied')await assert.rejects(bridge._writeDetachedSession(payload,client),/read denied/);
+ else await bridge._writeDetachedSession(payload,client);
+ const allowed=mode==='absent'||mode==='disjoint';
+ assert.equal(reads,mode==='missing-get'?0:1);
+ assert.equal(writes,allowed?1:0);
+ if(allowed){
+  const saved=decodeSessionSnapshot(persisted);
+  assert.deepEqual(saved.notes.comments,{'1':'ordinary pending draft',...(prior||{})});
+  if(prior)assert.deepEqual(saved.bookmarks,[{addr:'0x5',name:'Prior bookmark',note:'untouched'}]);
+ }else assert.equal(persisted,before);
+ assert.equal(notes.comment(1),'ordinary pending draft');assert.equal(await notes.confirmPrimarySave(),false);
+ sp.dispose();notes.dispose();
+});
