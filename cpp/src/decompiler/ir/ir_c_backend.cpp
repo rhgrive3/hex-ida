@@ -420,7 +420,7 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       // B __Znwm returns a pointer. Keep the object and metadata types
       // opaque, preserving the extra indirection of weak/strong slots.
       {"__ZdlPv", {CType::void_t(), resize, 1}}, {"__ZdaPv", {CType::void_t(), resize, 1}},
-      {"__Znwm", {ptr, sizes, 1}}, {"__Znam", {ptr, sizes, 1}},
+      {"__Znwm", {ptr, sizes, 1}}, {"__ZnwmSt11align_val_t", {ptr, sizes, 2}}, {"__Znam", {ptr, sizes, 1}},
       {"_objc_storeStrong", {CType::void_t(), object_slot, 2}},
       {"_objc_loadWeakRetained", {ptr, object_slot, 1}},
       {"_objc_release", {CType::void_t(), resize, 1}},
@@ -3820,6 +3820,16 @@ struct LoweringCtx {
           }
         }
       }
+      // When a direct self-recursive call has a proven_gp_contract with fewer
+      // GP inputs than the enclosing function's emitted GP parameter prefix
+      // (trailing unused GP params), pad the provably-unread trailing GP slots
+      // with 0 so the C call matches the enclosing signature without retrying.
+      if (display_abi_gaps && self_call && site->proven_gp_contract &&
+          !site->abi.uses_x8_sret && self_fp == 0u && argc < self_gp && self_gp <= 8u) {
+        while (argc < self_gp && argc < kMaxCArgBuf) {
+          arg_buf[argc++] = builder->make_const_int(0ULL, CType::u(64u), false, false, ins.pc, ins.block);
+        }
+      }
       if (saw_partial && partial_call_count) {
         count_uncertain_call(partial_call_count, ins.pc);
       }
@@ -4349,8 +4359,12 @@ struct LoweringCtx {
         bool canonical = argc == self_gp + self_fp;
         if (site && site->has_arg_proto()) {
           using Kind = hex::decomp::ir::CallArgBindingKind;
-          canonical = canonical && site->arg_count == argc;
-          for (uint32_t k = 0u; canonical && k < argc; ++k) {
+          const bool padded_self_gp =
+              display_abi_gaps && site->proven_gp_contract && !site->abi.uses_x8_sret &&
+              self_fp == 0u && site->arg_count < self_gp && self_gp <= 8u && argc == self_gp;
+          const uint32_t check_n = padded_self_gp ? site->arg_count : argc;
+          canonical = canonical && (padded_self_gp || site->arg_count == argc);
+          for (uint32_t k = 0u; canonical && k < check_n; ++k) {
             const auto& b = site->abi.args[k];
             const auto bank = k < self_gp ? hex::abi::RegBank::GP : hex::abi::RegBank::FP;
             const uint32_t reg = k < self_gp ? k : k - self_gp;
@@ -11748,8 +11762,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if ((bytes != 4u && bytes != 8u) || d.width != bytes * 8u) return 0u;
       return d.width;
     }
-    if (!config.display_abi_gaps) return 0u;
-    if (d.width != 32u && d.width != 64u) return 0u;
+    if (!config.display_abi_gaps || (d.width != 32u && d.width != 64u)) return 0u;
     // #10016 (Display-only): on AArch64, scalar S/D FP computations
     // architecturally zero-extend bits [32..127] / [64..127] of Vn.
     switch (d.op) {

@@ -43,6 +43,8 @@ struct Arm64CalleeReads {
   // reachable conforming RETs.
   bool proven_gp_contract = false;
   bool proven_sparse_gp_contract = false;  // Non-contiguous GP mask (unused param holes).
+  bool proven_fixed_stack_contract = false;  // Bounded fixed stack args [0, proven_stack_hi).
+  uint32_t proven_stack_hi = 0u;
   bool proven_sret_x8 = false;        // Display-only X8 indirect-result contract.
   bool proven_noreturn = false;       // Verified noreturn contract (all paths reach trap/noreturn).
   uint8_t proven_gp_argc = 0u;
@@ -66,6 +68,8 @@ struct Arm64KnownCallee {
   uint64_t written = 0u;  // Bit 0: GP/pointer return in X0; bit 32: FP return in V0.
   bool noreturn = false;
   uint8_t v0_ret_bits = 0u;  // 0=unknown/128/poison, 1=float(32), 2=double(64)
+  bool darwin_variadic = false;  // Darwin ARM64 variadic: fixed args in regs, varargs strictly on [sp+0..].
+  bool writes_x0_buf = false;    // Known memory-writing buffer routine (e.g. memcpy/memmove/memset) writing [X0].
 };
 
 // Architectural register effects of one decoded instruction. `reads` is a

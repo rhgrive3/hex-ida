@@ -49,6 +49,7 @@ struct Node {
   bool x8_bad_use = false;
   bool verified_noreturn = false;
   bool saw_noreturn_exit = false;
+  bool saw_unknown_callee = false;
 };
 
 struct Edge {
@@ -70,6 +71,10 @@ struct State {
   uint64_t active_saved = 0u;    // Callee-saved reg bit r spilled and not yet reloaded on this path.
   uint64_t clobbered_slot = 0u;  // Spilled reg bit r whose spill slot was overwritten before reload.
   bool flags_defined = false;
+  bool sp_dynamic_local = false;  // SP was lowered/aligned from a local (<0) frame while X29 stayed exact.
+  static constexpr uint32_t kMaxNz = 4u;
+  uint8_t nz_reg[kMaxNz] = {31u, 31u, 31u, 31u};  // GP regs < 31 with must-written sets when reg != 0.
+  uint64_t nz_written[kMaxNz] = {0u, 0u, 0u, 0u};
 };
 
 struct Leader {
@@ -311,6 +316,7 @@ struct BodyWalk {
   bool x8_stored_to = false;
   bool x8_bad_use = false;
   bool saw_noreturn_exit = false;
+  bool saw_unknown_callee = false;
   bool failed = false;
 
   uint32_t find(uint64_t pc, bool add) {
@@ -377,6 +383,30 @@ struct BodyWalk {
     if ((s.clobbered_slot & ~t.in.clobbered_slot) != 0u) {
       t.in.clobbered_slot |= s.clobbered_slot;
       changed = true;
+    }
+    if (t.in.sp_dynamic_local && !s.sp_dynamic_local) {
+      t.in.sp_dynamic_local = false;
+      changed = true;
+    }
+    for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni) {
+      if (t.in.nz_reg[ni] == 31u) continue;
+      bool matched = false;
+      for (uint32_t nj = 0u; nj < State::kMaxNz; ++nj) {
+        if (s.nz_reg[nj] == t.in.nz_reg[ni]) {
+          matched = true;
+          const uint64_t nw = t.in.nz_written[ni] & s.nz_written[nj];
+          if (nw != t.in.nz_written[ni]) {
+            t.in.nz_written[ni] = nw;
+            changed = true;
+          }
+          break;
+        }
+      }
+      if (!matched) {
+        t.in.nz_reg[ni] = 31u;
+        t.in.nz_written[ni] = 0u;
+        changed = true;
+      }
     }
     auto join = [&](int32_t& a, int32_t b) {
       if (a == b || a == kUnknownStack) return;
@@ -462,8 +492,9 @@ struct BodyWalk {
 
   // Unknown code that follows AAPCS64 reads only the arguments stored at the SP
   // of the call. They are ours only when we have no frame of our own.
-  void unknown_callee(State& s) {
-    if (s.sp == kUnknownStack || s.sp >= 0) abi_stack = true;
+  void unknown_callee(State& s, bool mark_unknown = true) {
+    if (mark_unknown) saw_unknown_callee = true;
+    if (!s.sp_dynamic_local && (s.sp == kUnknownStack || s.sp >= 0)) abi_stack = true;
     s.x0_state = 4u;
     s.x1_state = 4u;
     s.v0_state = 4u;
@@ -503,6 +534,7 @@ struct BodyWalk {
     s.v0_state = n.v0_ret;
     s.v0_bits = n.v0_ret_bits;
     if (n.uses_incoming_flags) uses_incoming_flags = true;
+    if (n.saw_unknown_callee) saw_unknown_callee = true;
     s.flags_defined = false;
     if (n.verified_noreturn) {
       if (n.stack_hi == kUnbounded) {
@@ -532,6 +564,9 @@ struct BodyWalk {
   }
 
   void apply_known_callee(State& s, const Arm64KnownCallee& k) {
+    if (k.darwin_variadic && !s.sp_dynamic_local && (s.sp == kUnknownStack || s.sp >= 0)) {
+      abi_stack = true;
+    }
     const uint64_t new_reads = k.reads & ~s.written;
     reads |= new_reads;
     const uint32_t new_vec_reads = static_cast<uint32_t>((new_reads >> 32u) & 0xFFu);
@@ -677,7 +712,7 @@ struct BodyWalk {
 // one does not expose the incoming arguments. A frame address that only an
 // address computation splits (ADD X8,SP,#0x2000; LDR X0,[X8,#0x100]) is
 // followed through State::off.
-void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
+void step(const Ctx& c, uint64_t pc, BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
   const uint32_t rd = w & 31u, rn = (w >> 5u) & 31u, rm = (w >> 16u) & 31u;
   const Arm64RegEffects e = arm64_reg_effects(w, d);
   uint64_t entry_reads = e.reads & ~s.written;
@@ -740,9 +775,16 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
     if (s.off[r] == kUnknownStack || s.off[r] >= 0 || (r == 29u && !frame_record)) bw.stack_unbounded();
   };
   auto base_of = [&](uint32_t r) { return r == 31u ? s.sp : s.off[r]; };
+  auto exact_neg_fp = [&]() {
+    return s.off[29] != kNotStack && s.off[29] != kUnknownStack && s.off[29] < 0 &&
+           ((s.off_inexact & (1u << 29u)) == 0u);
+  };
   auto set_reg = [&](uint32_t r, int32_t v, bool sp_form, bool inexact = false) {
     if (r == 31u) {
-      if (sp_form) s.sp = v;
+      if (sp_form) {
+        s.sp = v;
+        if (v != kUnknownStack) s.sp_dynamic_local = false;
+      }
       return;
     }
     s.off[r] = v;
@@ -767,7 +809,13 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       int32_t v = shifted(base_of(rn), sub ? -imm : imm);
       if (!is64 && v != kNotStack) v = kUnknownStack;
       const bool src_inex = (rn != 31u) && ((s.off_inexact & (1u << rn)) != 0u);
-      set_reg(rd, v, !sets_flags, src_inex);
+      if (!sets_flags && rd == 31u && imm == 0 && is64 && rn < 31u && src_inex &&
+          v != kNotStack && v != kUnknownStack && v < 0 && exact_neg_fp()) {
+        s.sp = kUnknownStack;
+        s.sp_dynamic_local = true;
+      } else {
+        set_reg(rd, v, !sets_flags, src_inex);
+      }
       break;
     }
     case DEC_LOGIC_REG: {
@@ -794,7 +842,37 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
           (static_cast<uint32_t>(n) & static_cast<uint32_t>(d.imm_u)) == 0u) {
         set_reg(rd, n + static_cast<int32_t>(d.imm_u), to_sp);
       } else {
+        const bool is_and64 = (w & 0xFF800000u) == 0x92000000u;
+        const bool was_local = (s.sp != kNotStack && s.sp != kUnknownStack && s.sp < 0) || s.sp_dynamic_local;
+        const bool src_local = (n != kNotStack && n != kUnknownStack && n < 0);
         set_reg(rd, n != kNotStack ? kUnknownStack : to_sp && rd == 31u ? kUnknownStack : kNotStack, to_sp);
+        if (to_sp && rd == 31u && is_and64 && (was_local || src_local) && exact_neg_fp()) {
+          s.sp_dynamic_local = true;
+        }
+      }
+      break;
+    }
+    case DEC_COND_SEL: {
+      if (d.subop == 0u) {
+        const int32_t n = (rn == 31u) ? kNotStack : s.off[rn];
+        const int32_t m = (rm == 31u) ? kNotStack : s.off[rm];
+        const bool n_inex = (rn != 31u) && ((s.off_inexact & (1u << rn)) != 0u);
+        const bool m_inex = (rm != 31u) && ((s.off_inexact & (1u << rm)) != 0u);
+        if (n == kNotStack && m == kNotStack) {
+          set_reg(rd, kNotStack, false);
+        } else if (n == m && n != kUnknownStack) {
+          set_reg(rd, n, false, n_inex || m_inex);
+        } else if (n != kUnknownStack && m != kUnknownStack &&
+                   (n == kNotStack || n < 0) && (m == kNotStack || m < 0)) {
+          const int32_t hi = (n == kNotStack) ? m : (m == kNotStack) ? n : (n > m ? n : m);
+          set_reg(rd, hi, false, true);
+        } else {
+          set_reg(rd, kUnknownStack, false);
+        }
+      } else {
+        const int32_t n = (rn == 31u) ? kNotStack : s.off[rn];
+        const int32_t m = (rm == 31u) ? kNotStack : s.off[rm];
+        set_reg(rd, (n != kNotStack || m != kNotStack) ? kUnknownStack : kNotStack, false);
       }
       break;
     }
@@ -806,7 +884,136 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       const int32_t n = rn == 31u ? (ext ? s.sp : kNotStack) : s.off[rn];
       const int32_t m = rm == 31u ? kNotStack : s.off[rm];
       const bool sets_flags = ((w >> 29u) & 1u) != 0u;
-      set_reg(rd, n != kNotStack || m != kNotStack ? kUnknownStack : kNotStack, ext && !sets_flags);
+      const bool was_local_sp = (s.sp != kNotStack && s.sp != kUnknownStack && s.sp < 0) || s.sp_dynamic_local;
+      // Downward-bounded local stack buffer cursor: `add rd, base_reg, idx_reg`
+      // where base_reg is an exact negative local stack address, idx_reg starts
+      // at 0, only decrements by 1 in the loop, and `cmp rd, lo_reg; b.ls`
+      // stops before leaving [lo_reg, base_reg] <= [sp, 0).
+      bool bounded_down_local = false;
+      int32_t bounded_hi = kUnknownStack;
+      if (d.kind == DEC_ADD_REG && !sets_flags && rd < 31u && ((w >> 31u) != 0u) &&
+          ((w >> 10u) & 0x3Fu) == 0u && ((w >> 22u) & 3u) == 0u &&
+          s.sp != kNotStack && s.sp != kUnknownStack && s.sp < 0) {
+        uint32_t base_r = 31u, idx_r = 31u;
+        int32_t base_off = kNotStack;
+        if (n != kNotStack && n != kUnknownStack && n < 0 && n >= s.sp &&
+            rn < 31u && ((s.off_inexact & (1u << rn)) == 0u) && m == kNotStack && rm < 31u) {
+          base_r = rn; idx_r = rm; base_off = n;
+        } else if (m != kNotStack && m != kUnknownStack && m < 0 && m >= s.sp &&
+                   rm < 31u && ((s.off_inexact & (1u << rm)) == 0u) && n == kNotStack && rn < 31u) {
+          base_r = rm; idx_r = rn; base_off = m;
+        }
+        if (base_r < 31u && idx_r < 31u && idx_r != rd && base_r != rd) {
+          bool saw_sub1 = false;
+          bool saw_cmp_bls = false;
+          bool idx_zero_init = false;
+          bool idx_bad_write = false;
+          uint32_t found_lo_r = 31u;
+          uint64_t bls_pc = 0u;
+          uint64_t back_edge_target = 0u;
+          uint64_t back_edge_pc = 0u;
+          for (uint32_t k = 1u; k <= 8u; ++k) {
+            const uint64_t fpc = pc + 4u * k;
+            uint32_t fw = 0u;
+            if (!fetch(c, fpc, &fw)) break;
+            DecInsn fd{};
+            if (!decode_arm64_for_lifting(fw, fpc, fpc, 1u, &fd)) break;
+            // sub idx_r, idx_r, #1 (64-bit, imm12=1, sh=0)
+            if (fw == (0xD1000400u | (idx_r << 5u) | idx_r)) {
+              if (saw_sub1) { idx_bad_write = true; break; }
+              saw_sub1 = true;
+              continue;
+            }
+            // cmp rd, lo_r (subs xzr, rd, lo_r, lsl #0) followed by forward exit b.ls (cond=9)
+            if ((fw & 0xFFE0FFFFu) == (0xEB00001Fu | (rd << 5u))) {
+              const uint32_t lo_r = (fw >> 16u) & 31u;
+              uint32_t bw_cond = 0u;
+              DecInsn bcd{};
+              if (lo_r < 31u && s.off[lo_r] != kNotStack && s.off[lo_r] != kUnknownStack &&
+                  s.off[lo_r] >= s.sp && s.off[lo_r] <= base_off &&
+                  fetch(c, fpc + 4u, &bw_cond) &&
+                  (bw_cond & 0xFF00001Fu) == 0x54000009u &&
+                  decode_arm64_for_lifting(bw_cond, fpc + 4u, fpc + 4u, 1u, &bcd) &&
+                  bcd.target_addr > fpc + 4u) {
+                saw_cmp_bls = true;
+                found_lo_r = lo_r;
+                bls_pc = fpc + 4u;
+              }
+              continue;
+            }
+            if (fpc == bls_pc) continue;
+            // Check for backward loop branch
+            if (is_cond_branch(fd.kind) && fd.target_addr < pc && pc - fd.target_addr <= 64u) {
+              back_edge_target = fd.target_addr;
+              back_edge_pc = fpc;
+              break;
+            }
+            // Reject any other control flow or writes to base_r, rd, idx_r, or found_lo_r
+            if (is_cond_branch(fd.kind) || fd.kind == DEC_B || fd.kind == DEC_B_TAIL ||
+                fd.kind == DEC_BL || is_return(fd) || is_indirect_jump(fd)) {
+              idx_bad_write = true;
+              break;
+            }
+            const uint64_t mw = arm64_reg_effects(fw, fd).may_write;
+            if ((mw & (gp(base_r) | gp(rd) | gp(idx_r))) != 0u ||
+                (found_lo_r < 31u && (mw & gp(found_lo_r)) != 0u)) {
+              idx_bad_write = true;
+              break;
+            }
+          }
+          if (!idx_bad_write && saw_sub1 && saw_cmp_bls && back_edge_target != 0u && found_lo_r < 31u) {
+            // Verify idx_r, base_r, and found_lo_r are not written inside [back_edge_target, pc)
+            for (uint64_t a = back_edge_target; a < pc; a += 4u) {
+              uint32_t lw = 0u;
+              DecInsn ld{};
+              if (!fetch(c, a, &lw) || !decode_arm64_for_lifting(lw, a, a, 1u, &ld)) {
+                idx_bad_write = true;
+                break;
+              }
+              const uint64_t mw = arm64_reg_effects(lw, ld).may_write;
+              if ((mw & (gp(idx_r) | gp(base_r) | gp(found_lo_r))) != 0u) {
+                idx_bad_write = true;
+                break;
+              }
+            }
+            // Verify straight-line preheader initializes idx_r = 0 just before back_edge_target
+            if (!idx_bad_write) {
+              for (uint32_t k = 1u; k <= 12u; ++k) {
+                const uint64_t ppc = back_edge_target - 4u * k;
+                uint32_t pw = 0u;
+                if (back_edge_target < 4u * k || !fetch(c, ppc, &pw)) break;
+                if (pw == (0xD2800000u | idx_r) || pw == (0x52800000u | idx_r)) {
+                  idx_zero_init = true;
+                  break;
+                }
+                DecInsn pd{};
+                if (!decode_arm64_for_lifting(pw, ppc, ppc, 1u, &pd)) break;
+                if (is_cond_branch(pd.kind) || pd.kind == DEC_B || pd.kind == DEC_B_TAIL ||
+                    pd.kind == DEC_BL || is_return(pd) || is_indirect_jump(pd)) break;
+                if ((arm64_reg_effects(pw, pd).may_write & gp(idx_r)) != 0u) break;
+              }
+            }
+          }
+          if (idx_zero_init && !idx_bad_write) {
+            bounded_down_local = true;
+            bounded_hi = base_off;
+          }
+        }
+      }
+      const bool sub_stack_diff =
+          d.kind == DEC_SUB_REG && !sets_flags && rd < 31u && ((w >> 31u) != 0u) &&
+          n != kNotStack && n != kUnknownStack && n < 0 &&
+          m != kNotStack && m != kUnknownStack && m < 0;
+      if (bounded_down_local) {
+        set_reg(rd, bounded_hi, false, true);
+      } else if (sub_stack_diff) {
+        set_reg(rd, kNotStack, false);
+      } else {
+        set_reg(rd, n != kNotStack || m != kNotStack ? kUnknownStack : kNotStack, ext && !sets_flags);
+      }
+      if (d.kind == DEC_SUB_EXT && !sets_flags && rd == 31u && rn == 31u && was_local_sp && exact_neg_fp()) {
+        s.sp_dynamic_local = true;
+      }
       break;
     }
     case DEC_MEM_LOAD:
@@ -1198,9 +1405,33 @@ bool resolve_adrp_add_base(const Ctx& c, uint64_t start_pc, uint64_t end_pc, uin
     }
     DecInsn dd{};
     if (decode_arm64_for_lifting(w, scan_pc, scan_pc, 1u, &dd)) {
+      if (reg >= 19u && reg <= 28u && steps > 16u) {
+        if (is_return(dd)) continue;
+        // Skip mid-function epilogue restores of callee-saved registers from SP/FP
+        // only when followed within 8 instructions by a straight-line epilogue RET / tail B.
+        if ((dd.kind == DEC_LDP || dd.kind == DEC_MEM_LOAD) && (dd.rn == 31u || dd.rn == 29u)) {
+          bool in_epilogue = false;
+          for (uint32_t ek = 1u; ek <= 8u; ++ek) {
+            uint32_t ew = 0u;
+            if (!fetch(c, scan_pc + ek * 4u, &ew)) break;
+            DecInsn ed{};
+            if (!decode_arm64_for_lifting(ew, scan_pc + ek * 4u, scan_pc + ek * 4u, 1u, &ed)) break;
+            if (is_return(ed) || ed.kind == DEC_B) {
+              in_epilogue = true;
+              break;
+            }
+            const bool is_sp_restore =
+                ((ed.kind == DEC_LDP || ed.kind == DEC_MEM_LOAD) && (ed.rn == 31u || ed.rn == 29u)) ||
+                ((ew & 0xFF8003FFu) == 0x910003FFu) || // ADD SP, SP, #imm
+                (ew == 0xD50323BFu) || (ew == 0xD50323FFu); // AUTIASP / AUTIBSP
+            if (!is_sp_restore) break;
+          }
+          if (in_epilogue) continue;
+        }
+      }
       const auto eff = arm64_reg_effects(w, dd);
       if ((eff.may_write & gp(reg)) != 0u) return false;
-      if (steps > 16u && (is_return(dd) || is_indirect_jump(dd))) break;
+      if (steps > 16u && !(reg >= 19u && reg <= 28u) && (is_return(dd) || is_indirect_jump(dd))) break;
     } else {
       return false;
     }
@@ -1208,21 +1439,34 @@ bool resolve_adrp_add_base(const Ctx& c, uint64_t start_pc, uint64_t end_pc, uin
   return false;
 }
 
-uint32_t resolve_callee_jump_table(const Ctx& c, uint64_t entry, uint64_t br_pc, uint32_t br_reg,
+uint32_t resolve_callee_jump_table(Ctx& c, uint64_t entry, uint64_t br_pc, uint32_t br_reg,
                                    uint64_t* out_targets, uint32_t max_targets) {
   if (br_reg >= 31u || br_pc < entry + 12u || !out_targets || !max_targets) return 0u;
-  // 1. Expect `add br_reg, anchor_reg, off_reg [, lsl #add_shift]` right before `br`.
+  // 1. Find `add br_reg, anchor_reg, off_reg [, lsl #add_shift]` within 4 insns before `br`.
   uint32_t w_add = 0u;
-  if (!fetch(c, br_pc - 4u, &w_add)) return 0u;
-  if ((w_add & 0xFFE00000u) != 0x8B000000u) return 0u;  // ADD Xd, Xn, Xm{, LSL #imm6}
-  if ((w_add & 31u) != br_reg) return 0u;
+  uint64_t add_pc = 0u;
+  for (uint32_t ak = 1u; ak <= 4u; ++ak) {
+    if (br_pc < entry + ak * 4u) break;
+    const uint64_t cand_pc = br_pc - ak * 4u;
+    uint32_t cw = 0u;
+    if (!fetch(c, cand_pc, &cw)) break;
+    if ((cw & 0xFFE00000u) == 0x8B000000u && (cw & 31u) == br_reg) {
+      w_add = cw;
+      add_pc = cand_pc;
+      break;
+    }
+    DecInsn cd{};
+    if (!decode_arm64_for_lifting(cw, cand_pc, cand_pc, 1u, &cd)) break;
+    if ((arm64_reg_effects(cw, cd).may_write & gp(br_reg)) != 0u) break;
+  }
+  if (add_pc == 0u) return 0u;
   const uint32_t add_shift = (w_add >> 10u) & 63u;
   if (add_shift != 0u && add_shift != 2u) return 0u;
   uint32_t anchor_reg = (w_add >> 5u) & 31u;
   uint32_t off_reg = (w_add >> 16u) & 31u;
   if (anchor_reg >= 31u || off_reg >= 31u) return 0u;
 
-  // 2. Scan backwards up to 16 insns from br_pc - 8 for:
+  // 2. Scan backwards up to 16 insns from add_pc - 4 for:
   //    - LDRB/LDRH/LDRSW off_reg, [base_reg, idx_reg (, lsl #ldr_shift)]
   //    - ADR anchor_reg, #imm
   bool found_ldr = false;
@@ -1233,9 +1477,9 @@ uint32_t resolve_callee_jump_table(const Ctx& c, uint64_t entry, uint64_t br_pc,
   bool found_adr = false;
   uint64_t anchor_va = 0u;
 
-  for (uint32_t k = 2u; k <= 16u; ++k) {
-    if (br_pc < entry + k * 4u) break;
-    const uint64_t pc = br_pc - k * 4u;
+  for (uint32_t k = 1u; k <= 16u; ++k) {
+    if (add_pc < entry + k * 4u) break;
+    const uint64_t pc = add_pc - k * 4u;
     uint32_t w = 0u;
     if (!fetch(c, pc, &w)) break;
     // Check ADR anchor_reg, #imm
@@ -1383,6 +1627,41 @@ uint32_t resolve_callee_jump_table(const Ctx& c, uint64_t entry, uint64_t br_pc,
         dd.kind == DEC_BL || is_indirect_call(dd)) break;
     if ((arm64_reg_effects(w, dd).may_write & gp(cur_idx)) != 0u) break;
   }
+  if (count == 0u && ldr_pc > entry && ((ldr_pc - entry) / 4u) <= 128u) {
+    bool in_entry_prefix = true;
+    bool clobbered = false;
+    uint32_t entry_bound = 0u;
+    for (uint64_t fpc = entry; fpc < ldr_pc; fpc += 4u) {
+      uint32_t fw = 0u;
+      if (!fetch(c, fpc, &fw)) { clobbered = true; break; }
+      if ((fw & 0x7FE0FFE0u) == 0x2A0003E0u && (fw & 31u) == cur_idx && ((fw >> 16u) & 31u) == cur_idx) {
+        continue;
+      }
+      uint32_t b = 0u;
+      if ((fw & 0xFFC00000u) == 0xD3400000u && (fw & 31u) == cur_idx) {
+        const uint32_t immr = (fw >> 16u) & 63u, imms = (fw >> 10u) & 63u;
+        if (imms == 63u && immr >= 57u) b = 1u << (64u - immr);
+        else if (imms >= immr && (imms - immr + 1u) <= 7u) b = 1u << (imms - immr + 1u);
+      } else if ((fw & 0xFFC00000u) == 0x53000000u && (fw & 31u) == cur_idx) {
+        const uint32_t immr = (fw >> 16u) & 31u, imms = (fw >> 10u) & 31u;
+        if (imms == 31u && immr >= 25u) b = 1u << (32u - immr);
+        else if (imms >= immr && (imms - immr + 1u) <= 7u) b = 1u << (imms - immr + 1u);
+      }
+      if (b > 0u && b <= 128u) {
+        if (in_entry_prefix && entry_bound == 0u) { entry_bound = b; continue; }
+        clobbered = true; break;
+      }
+      DecInsn fd{};
+      if (!decode_arm64_for_lifting(fw, fpc, fpc, 1u, &fd)) { clobbered = true; break; }
+      if ((arm64_reg_effects(fw, fd).may_write & gp(cur_idx)) != 0u) { clobbered = true; break; }
+      if (cur_idx < 19u && (fd.kind == DEC_BL || is_indirect_call(fd))) { clobbered = true; break; }
+      if (is_cond_branch(fd.kind) || fd.kind == DEC_B || fd.kind == DEC_B_TAIL ||
+          is_return(fd) || is_indirect_jump(fd)) {
+        in_entry_prefix = false;
+      }
+    }
+    if (!clobbered && entry_bound > 0u) count = entry_bound;
+  }
   if (count == 0u || count > 128u) return 0u;
 
   // 5. Read table bytes and compute validated, deduplicated branch targets.
@@ -1409,9 +1688,9 @@ uint32_t resolve_callee_jump_table(const Ctx& c, uint64_t entry, uint64_t br_pc,
     const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(anchor_va) + delta);
     if ((target & 3u) != 0u) return 0u;
     const uint64_t dist = target >= entry ? (target - entry) : (entry - target);
-    if (dist > 0x4000ULL) return 0u;
+    if (dist > 0x10000ULL) return 0u;
     uint32_t dummy = 0u;
-    if (!fetch(c, target, &dummy)) return 0u;
+    if (!fetch(c, target, &dummy)) { note_missing(c, target); return 0u; }
     bool dup = false;
     for (uint32_t j = 0u; j < out_n; ++j) {
       if (out_targets[j] == target) { dup = true; break; }
@@ -1492,6 +1771,36 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         if (jn > 0u) {
           for (uint32_t ji = 0u; ji < jn; ++ji) {
             if (bw.find(jt[ji], true) == UINT32_MAX) return false;
+          }
+        } else if (c.missing != nullptr && c.rodata_count == 0u && d.rn < 31u && pc >= entry + 12u) {
+          // Discovery-only mode (rodata not yet supplied): if this is a jump-table
+          // dispatch (`add br_reg, anchor, off [, lsl #0|#2]`), scan following switch
+          // case blocks within the same function so unmapped BL/tail targets are
+          // requested before the full rodata-backed analysis runs.
+          uint32_t w_add = 0u;
+          if (fetch(c, pc - 4u, &w_add) && (w_add & 0xFFE00000u) == 0x8B000000u &&
+              (w_add & 31u) == d.rn) {
+            const uint32_t add_shift = (w_add >> 10u) & 63u;
+            if (add_shift == 0u || add_shift == 2u) {
+              for (uint32_t sk = 1u; sk <= 256u; ++sk) {
+                const uint64_t spc = pc + static_cast<uint64_t>(sk) * 4u;
+                uint32_t sw = 0u;
+                if (!fetch(c, spc, &sw)) break;
+                if (sw == 0xD503237Fu || sw == 0xD503245Fu ||
+                    ((sw & 0xFFC07FFFu) == 0xA9807BFDu && (sw & 0x00200000u) != 0u)) {
+                  break;
+                }
+                DecInsn sd{};
+                if (!decode_arm64_for_lifting(sw, spc, spc, 1u, &sd)) continue;
+                if (sd.kind == DEC_BL || sd.kind == DEC_B || sd.kind == DEC_B_TAIL) {
+                  const uint64_t tgt = sd.target_addr;
+                  if (tgt != 0u && !find_known(c, tgt)) {
+                    uint32_t tw = 0u;
+                    if (!fetch(c, tgt, &tw)) note_missing(c, tgt);
+                  }
+                }
+              }
+            }
           }
         }
         break;
@@ -1598,8 +1907,11 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         // An import stub or an unresolved table: unknown code that follows
         // AAPCS64 can use every argument register and the stack.
         // `br x9` also reads X9 itself.
+        const bool sealed_local_blr =
+            d.kind != DEC_SVC && s.sp != kNotStack && s.sp != kUnknownStack && s.sp < 0 &&
+            ((kPassed & ~gp(30u) & ~s.written) == 0u);
         bw.reads |= (kPassed | arm64_reg_effects(w, d).reads) & ~s.written;
-        bw.unknown_callee(s);
+        bw.unknown_callee(s, !sealed_local_blr);
         bw.leave(s);
         break;
       }
@@ -1623,16 +1935,27 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         // Do not assume that the callee clobbers X0-X17. Darwin TLV
         // accessors and __chkstk_darwin preserve the argument registers, and
         // the caller goes on reading its own arguments from them.
+        const bool sealed_local_blr =
+            d.kind != DEC_SVC && s.sp != kNotStack && s.sp != kUnknownStack && s.sp < 0 &&
+            ((kPassed & ~gp(30u) & ~s.written) == 0u);
         bw.reads |= (kPassed | arm64_reg_effects(w, d).reads) & ~s.written;
-        bw.unknown_callee(s);
+        bw.unknown_callee(s, !sealed_local_blr);
+        for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni)
+          if (s.nz_reg[ni] < 19u) { s.nz_reg[ni] = 31u; s.nz_written[ni] = 0u; }
         continue;
       }
       if (d.kind == DEC_BL) {
         bw.has_calls = true;
         if (const Arm64KnownCallee* k = find_known(c, d.target_addr)) {
-          if (!k->noreturn && (k->reads & static_cast<uint64_t>(s.x8_regs)) != 0u) bw.x8_bad_use = true;
+          const uint64_t x8_k_overlap = k->reads & static_cast<uint64_t>(s.x8_regs);
+          if (!k->noreturn && x8_k_overlap != 0u) {
+            if (k->writes_x0_buf && x8_k_overlap == gp(0u)) bw.x8_stored_to = true;
+            else bw.x8_bad_use = true;
+          }
           bw.apply_known_callee(s, *k);
           s.x8_regs &= ~0x4007FFFFu;
+          for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni)
+            if (s.nz_reg[ni] < 19u) { s.nz_reg[ni] = 31u; s.nz_written[ni] = 0u; }
           if (k->noreturn) {
             bw.leaders[l].returns = true;
             bw.saw_noreturn_exit = true;
@@ -1652,6 +1975,13 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         }
         bw.apply_callee(s, c.nodes[n]);
         s.x8_regs &= ~static_cast<uint32_t>((0x4007FFFFULL | c.nodes[n].clobbers | (c.nodes[n].written & ~kCalleeSaved)) & 0x7FFFFFFFULL);
+        for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni) {
+          if (s.nz_reg[ni] < 31u &&
+              (s.nz_reg[ni] < 19u || (c.nodes[n].clobbers & gp(s.nz_reg[ni])) != 0u)) {
+            s.nz_reg[ni] = 31u;
+            s.nz_written[ni] = 0u;
+          }
+        }
         if (c.nodes[n].sp_exit == kNoExit) {
           if (c.nodes[n].verified_noreturn) {
             bw.leaders[l].returns = true;
@@ -1694,7 +2024,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         const bool pure_x8_store_base =
             (d.kind == DEC_MEM_STORE || d.kind == DEC_STP) &&
             d.rn < 31u && ((s.x8_regs >> d.rn) & 1u) != 0u &&
-            d.addr_mode != ADDR_REG_OFFSET &&
+            (d.addr_mode != ADDR_REG_OFFSET || rm_x8 >= 31u || ((s.x8_regs >> rm_x8) & 1u) == 0u) &&
             (eff.writes & gp(d.rn)) == 0u &&
             (!is_gp_store ||
              ((rd_x8 >= 31u || ((s.x8_regs >> rd_x8) & 1u) == 0u) &&
@@ -1702,7 +2032,17 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         if (pure_x8_store_base) bw.x8_stored_to = true;
         else if (!mov64_x8) bw.x8_bad_use = true;
       }
-      step(bw, s, w, d);
+      step(c, pc, bw, s, w, d);
+      for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni) {
+        if (s.nz_reg[ni] < 31u) {
+          if ((eff.may_write & gp(s.nz_reg[ni])) != 0u) {
+            s.nz_reg[ni] = 31u;
+            s.nz_written[ni] = 0u;
+          } else {
+            s.nz_written[ni] |= eff.writes;
+          }
+        }
+      }
       s.x8_regs &= ~static_cast<uint32_t>(eff.may_write & 0x7FFFFFFFULL);
       if (mov64_x8 && rd_x8 < 31u) s.x8_regs |= (1u << rd_x8);
       if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) s.flags_defined = true;
@@ -1719,8 +2059,45 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         s.v0_bits |= 4u;
       }
       if (is_cond_branch(d.kind)) {
-        bw.flow(d.target_addr, s);
-        bw.flow(pc + 4u, s);
+        if ((d.kind == DEC_CBZ || d.kind == DEC_CBNZ) && (w & 31u) < 31u) {
+          const uint8_t cr = static_cast<uint8_t>(w & 31u);
+          State s_zero = s;
+          State s_nz = s;
+          uint32_t slot = State::kMaxNz;
+          for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni) {
+            if (s.nz_reg[ni] == cr) {
+              s_nz.written |= s.nz_written[ni];
+              slot = ni;
+              break;
+            }
+          }
+          if (slot == State::kMaxNz) {
+            for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni) {
+              if (s.nz_reg[ni] == 31u) { slot = ni; break; }
+            }
+          }
+          if (slot == State::kMaxNz) {
+            for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni) {
+              if (s.nz_reg[ni] < 19u) { slot = ni; break; }
+            }
+          }
+          if (slot < State::kMaxNz) {
+            s_zero.nz_reg[slot] = cr;
+            s_zero.nz_written[slot] = kAll;
+            s_nz.nz_reg[slot] = cr;
+            s_nz.nz_written[slot] = s_nz.written;
+          }
+          if (d.kind == DEC_CBZ) {
+            bw.flow(d.target_addr, s_zero);
+            bw.flow(pc + 4u, s_nz);
+          } else {
+            bw.flow(d.target_addr, s_nz);
+            bw.flow(pc + 4u, s_zero);
+          }
+        } else {
+          bw.flow(d.target_addr, s);
+          bw.flow(pc + 4u, s);
+        }
         break;
       }
     }
@@ -1754,6 +2131,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   }
   result->verified_noreturn = v_nr;
   result->saw_noreturn_exit = bw.saw_noreturn_exit;
+  result->saw_unknown_callee = bw.saw_unknown_callee;
   return true;
 }
 
@@ -1763,6 +2141,11 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
   const uint32_t rd = w & 31u, rn = (w >> 5u) & 31u, rm = (w >> 16u) & 31u, ra = (w >> 10u) & 31u;
   const bool fp_bank = ((w >> 26u) & 1u) != 0u;
   Arm64RegEffects e{};
+  // NEON EOR Vd.8B/16B, Vn, Vn zeroes Vd without reading Vn.
+  if ((w & 0xBFE0FC00u) == 0x2E201C00u && rn == rm) {
+    e.writes = vec(rd);
+    return e;
+  }
   switch (d.kind) {
     case DEC_ADD_IMM:
     case DEC_SUB_IMM:
@@ -2011,14 +2394,21 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
       e.may_write = vec(rd);
       return e;
     default:
-      // ARMv8-A Advanced SIMD FP by-element FMUL/FMULX (opcode 1001) and
-      // FMLA/FMLS (opcode 0001/0101), single/double precision (bit 23 == 1).
-      if ((w & 0x9F80F400u) == 0x0F809000u) {
+      // ARMv8-A Advanced SIMD PMULL / PMULL2 (polynomial multiply long, sz=0 or sz=3).
+      if ((w & 0xBF20FC00u) == 0x0E20E000u &&
+          (((w >> 22u) & 3u) == 0u || ((w >> 22u) & 3u) == 3u)) {
         e.reads = vec(rn) | vec(rm);
         e.writes = vec(rd);
         return e;
       }
-      if ((w & 0xBF80B400u) == 0x0F801000u) {
+      // ARMv8-A Advanced SIMD FP by-element FMUL/FMULX (opcode 1001) and
+      // FMLA/FMLS (opcode 0001/0101), single/double precision (bit 23 == 1).
+      if ((w & 0x9F80F400u) == 0x0F809000u || (w & 0xDF80F400u) == 0x5F809000u) {
+        e.reads = vec(rn) | vec(rm);
+        e.writes = vec(rd);
+        return e;
+      }
+      if ((w & 0xBF80B400u) == 0x0F801000u || (w & 0xFF80B400u) == 0x5F801000u) {
         e.reads = vec(rn) | vec(rm) | vec(rd);
         e.writes = vec(rd);
         return e;
@@ -2080,6 +2470,30 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
           e.reads |= vmask;
           e.writes = post_idx ? gp(rn) : 0ULL;
         }
+        return e;
+      }
+      // ARMv8-A Advanced SIMD EXT (extract vector from pair of vectors).
+      // Encoding: 0 Q 101110 000 Rm 0 imm4 0 Rn Rd
+      if ((w & 0xBFE08400u) == 0x2E000000u) {
+        e.reads = vec(rn) | vec(rm);
+        e.writes = vec(rd);
+        return e;
+      }
+      // ARMv8-A Advanced SIMD scalar DUP (element) / MOV (scalar): 01011110 000 imm5 000001 Rn Rd
+      if ((w & 0xFFE0FC00u) == 0x5E000400u) {
+        e.reads = vec(rn);
+        e.writes = vec(rd);
+        return e;
+      }
+      // ARMv8-A Advanced SIMD two-register miscellaneous (REV64/REV32/REV16/CNT/NOT/RBIT/ABS/NEG/etc.).
+      // Encoding: 0 Q U 01110 size 10000 opcode[4:0] 10 Rn Rd
+      if ((w & 0x9F3E0C00u) == 0x0E200800u) {
+        const uint32_t opc = (w >> 12u) & 0x1Fu;
+        const bool q_bit = ((w >> 30u) & 1u) != 0u;
+        const bool u_bit = ((w >> 29u) & 1u) != 0u;
+        const bool reads_vd = (opc == 0x06u) || (q_bit && (opc == 0x12u || opc == 0x14u || (opc == 0x16u && !u_bit)));
+        e.reads = vec(rn) | (reads_vd ? vec(rd) : 0ULL);
+        e.writes = vec(rd);
         return e;
       }
       // ARMv8-A Advanced SIMD table lookup (TBL / TBX).
@@ -2229,6 +2643,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     next.has_calls = next.has_calls || cur.has_calls;
     next.x8_stored_to = next.x8_stored_to || cur.x8_stored_to;
     next.x8_bad_use = next.x8_bad_use || cur.x8_bad_use;
+    next.saw_unknown_callee = next.saw_unknown_callee || cur.saw_unknown_callee;
     if (cur.sp_exit != kNoExit && next.sp_exit != cur.sp_exit) next.sp_exit = kUnknownStack;
     next.abi_stack = next.abi_stack || cur.abi_stack;
     if (cur.stack_hi > next.stack_hi) next.stack_hi = cur.stack_hi;
@@ -2240,6 +2655,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
         next.has_calls == cur.has_calls &&
         next.x8_stored_to == cur.x8_stored_to &&
         next.x8_bad_use == cur.x8_bad_use &&
+        next.saw_unknown_callee == cur.saw_unknown_callee &&
         next.verified_noreturn == cur.verified_noreturn &&
         next.saw_noreturn_exit == cur.saw_noreturn_exit) continue;
     cur.reads = next.reads;
@@ -2257,6 +2673,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     cur.has_calls = next.has_calls;
     cur.x8_stored_to = next.x8_stored_to;
     cur.x8_bad_use = next.x8_bad_use;
+    cur.saw_unknown_callee = next.saw_unknown_callee;
     cur.verified_noreturn = next.verified_noreturn;
     cur.saw_noreturn_exit = cur.saw_noreturn_exit || next.saw_noreturn_exit;
     for (uint32_t k = 0u; k < c.edge_count; ++k)
@@ -2359,6 +2776,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
             next.has_calls = next.has_calls || cur.has_calls;
             next.x8_stored_to = next.x8_stored_to || cur.x8_stored_to;
             next.x8_bad_use = next.x8_bad_use || cur.x8_bad_use;
+            next.saw_unknown_callee = next.saw_unknown_callee || cur.saw_unknown_callee;
             if (cur.sp_exit != kNoExit && next.sp_exit != cur.sp_exit) next.sp_exit = kUnknownStack;
             next.abi_stack = next.abi_stack || cur.abi_stack;
             if (cur.stack_hi > next.stack_hi) next.stack_hi = cur.stack_hi;
@@ -2370,6 +2788,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
                 next.has_calls == cur.has_calls &&
                 next.x8_stored_to == cur.x8_stored_to &&
                 next.x8_bad_use == cur.x8_bad_use &&
+                next.saw_unknown_callee == cur.saw_unknown_callee &&
                 next.verified_noreturn == cur.verified_noreturn) continue;
             cur.reads = next.reads;
             cur.written = next.written;
@@ -2386,6 +2805,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
             cur.has_calls = next.has_calls;
             cur.x8_stored_to = next.x8_stored_to;
             cur.x8_bad_use = next.x8_bad_use;
+            cur.saw_unknown_callee = next.saw_unknown_callee;
             cur.verified_noreturn = next.verified_noreturn;
             for (uint32_t k = 0u; k < c.edge_count; ++k)
               if (c.edges[k].callee == n) enqueue(c, c.edges[k].caller);
@@ -2451,7 +2871,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
                                (f.v0_ret_bits == 1u || f.v0_ret_bits == 2u);
     const bool v0_ok = (vec_mask == 0u) || (!v0_poisoned && (v0_void_only || v0_scalar_ret));
     const bool exit_ok = (f.sp_exit == 0 && x0_ok && v0_ok) || f.verified_noreturn;
-    if (!out[i].stack && !f.uses_incoming_flags && exit_ok && out[i].never_reads_gp(8u) &&
+    if (!f.saw_unknown_callee && !out[i].stack && !f.uses_incoming_flags && exit_ok && out[i].never_reads_gp(8u) &&
         contiguous_vec) {
       uint8_t argc = 0u;
       for (uint32_t m = gp_mask; m != 0u; m >>= 1u) ++argc;
@@ -2473,7 +2893,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
         const uint8_t code = static_cast<uint8_t>((f.vec_arg_widths >> (k * 2u)) & 3u);
         out[i].proven_vec_arg_bits[k] = (code == 1u) ? 32u : (code == 2u) ? 64u : 128u;
       }
-    } else if (!out[i].stack && !f.uses_incoming_flags &&
+    } else if (!f.saw_unknown_callee && !out[i].stack && !f.uses_incoming_flags &&
                f.clobbers == 0u && f.sp_exit == 0 && !out[i].never_reads_gp(8u) &&
                f.x8_stored_to && !f.x8_bad_use && !x0_poisoned && !v0_poisoned &&
                contiguous_vec) {
@@ -2490,6 +2910,26 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       for (uint8_t k = 0u; k < vec_argc; ++k) {
         const uint8_t code = static_cast<uint8_t>((f.vec_arg_widths >> (k * 2u)) & 3u);
         out[i].proven_vec_arg_bits[k] = (code == 1u) ? 32u : (code == 2u) ? 64u : 128u;
+      }
+    } else if (!f.saw_unknown_callee && out[i].stack && f.stack_hi > 0 && f.stack_hi != kUnbounded && !f.abi_stack &&
+               !f.uses_incoming_flags &&
+               ((f.sp_exit == 0 && !x0_poisoned && !v0_poisoned) || f.verified_noreturn) &&
+               out[i].never_reads_gp(8u) &&
+               contiguous_vec) {
+      uint8_t argc = 0u;
+      for (uint32_t m = gp_mask; m != 0u; m >>= 1u) ++argc;
+      uint8_t vec_argc = 0u;
+      for (uint32_t m = vec_mask; m != 0u; m >>= 1u) ++vec_argc;
+      out[i].proven_fixed_stack_contract = true;
+      out[i].proven_stack_hi = static_cast<uint32_t>(f.stack_hi);
+      out[i].proven_gp_argc = argc;
+      out[i].proven_gp_mask = static_cast<uint8_t>(gp_mask);
+      out[i].proven_vec_argc = vec_argc;
+      out[i].proven_noreturn = f.verified_noreturn;
+      out[i].proven_gp_returns_x0 = (f.x0_ret == 2u) || (f.x0_ret == 3u && !x0_poisoned);
+      out[i].proven_gp_passthrough_x0 = !x0_poisoned && f.x0_ret == 1u && (gp_mask & 1u) != 0u;
+      if (v0_scalar_ret && !out[i].proven_gp_returns_x0) {
+        out[i].proven_vec_ret = (f.v0_ret_bits == 1u) ? 32u : 64u;
       }
     }
   }

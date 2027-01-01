@@ -2805,7 +2805,8 @@ static bool is_call_result_truly_used(const SsaFunction& fn, hex::Arena& scratch
                                       const Arm64CalleeReads* callee_reads,
                                       uint32_t callee_reads_count,
                                       bool ignore_x0_term_ret,
-                                      bool allow_void_caller_term_ret) {
+                                      bool allow_void_caller_term_ret,
+                                      bool ignore_x0_phi_term_ret = false) {
   if (fn.num_insts == 0u) return false;
   hex::ArenaScope scope(scratch_arena);
   uint8_t* visited = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, fn.num_insts);
@@ -2888,30 +2889,100 @@ static bool is_call_result_truly_used(const SsaFunction& fn, hex::Arena& scratch
     if (fn.terms[b].op == TERM_RET) {
       if (fn.ret_is_fp && tv == call_id) continue;
       if (ignore_x0_term_ret && tv == call_id) continue;
-      if (allow_void_caller_term_ret && tv == call_id && callee_reads && callee_reads_count > 0u) {
-        bool all_void_rets = true;
-        for (uint32_t b2 = 0u; b2 < fn.num_blocks; ++b2) {
-          if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b2]) continue;
-          if (fn.terms[b2].op != TERM_RET) continue;
-          const uint32_t tv2 = fn.terms[b2].val;
-          if (tv2 == kNoVal) continue;
-          if (tv2 < fn.num_insts && fn.insts[tv2].op == OP_CALL && fn.insts[tv2].imm != 0u) {
-            const auto* r2 = find_callee_reads(callee_reads, callee_reads_count, fn.insts[tv2].imm);
-            if (r2 && r2->proven_gp_contract && !r2->proven_gp_returns_x0 &&
-                !r2->proven_gp_passthrough_x0 && r2->proven_vec_ret == 0u) {
+      if (ignore_x0_phi_term_ret &&
+          (tv == call_id || (fn.insts[tv].op == OP_PHI && fn.insts[tv].reg_class == REG_CLASS_GP))) continue;
+      if (allow_void_caller_term_ret && callee_reads && callee_reads_count > 0u &&
+          (tv == call_id || (tv < fn.num_insts && fn.insts[tv].op == OP_PHI && fn.insts[tv].reg_class == REG_CLASS_GP))) {
+        if (fn.base_addr != 0u) {
+          if (const auto* self_r = find_callee_reads(callee_reads, callee_reads_count, fn.base_addr)) {
+            if ((self_r->proven_gp_contract || self_r->proven_sparse_gp_contract ||
+                 self_r->proven_fixed_stack_contract) &&
+                !self_r->proven_gp_returns_x0 && !self_r->proven_gp_passthrough_x0 &&
+                self_r->proven_vec_ret == 0u) {
               continue;
             }
-            if (lookup && lookup->resolve) {
-              hex::abi::CallPrototype lp{};
-              if (lookup->resolve(lookup->user, fn.insts[tv2].imm, tv2, &lp) && lp.has_return &&
-                  lp.ret.type_name && hex::StringView(lp.ret.type_name) == "void" &&
-                  lp.ret.bits == 0u && lp.ret.bytes == 0u) {
-                continue;
-              }
+          }
+        }
+        auto is_void_call_val = [&](uint32_t v) -> bool {
+          if (v >= fn.num_insts || fn.insts[v].op != OP_CALL || fn.insts[v].imm == 0u) return false;
+          if (const auto* r2 = find_callee_reads(callee_reads, callee_reads_count, fn.insts[v].imm)) {
+            if ((r2->proven_gp_contract || r2->proven_sparse_gp_contract ||
+                 r2->proven_fixed_stack_contract) && !r2->proven_gp_returns_x0 &&
+                !r2->proven_gp_passthrough_x0 && r2->proven_vec_ret == 0u) {
+              return true;
             }
           }
-          all_void_rets = false;
-          break;
+          if (lookup && lookup->resolve) {
+            hex::abi::CallPrototype lp{};
+            if (lookup->resolve(lookup->user, fn.insts[v].imm, v, &lp) && lp.has_return &&
+                lp.ret.type_name && hex::StringView(lp.ret.type_name) == "void" &&
+                lp.ret.bits == 0u && lp.ret.bytes == 0u) {
+              return true;
+            }
+          }
+          return false;
+        };
+        auto is_void_or_param_ret = [&](uint32_t v) -> bool {
+          if (v == kNoVal) return true;
+          if (v >= fn.num_insts) return false;
+          if (is_void_call_val(v)) return true;
+          const IrInst& iv = fn.insts[v];
+          if (iv.op == OP_PHI && iv.reg_class == REG_CLASS_GP &&
+              fn.phi_args && iv.phi_off <= fn.num_phi_args && iv.phi_cnt <= fn.num_phi_args - iv.phi_off) {
+            bool saw_void = false;
+            for (uint32_t j = 0u; j < iv.phi_cnt; ++j) {
+              const uint32_t pv = fn.phi_args[iv.phi_off + j].val;
+              if (is_void_call_val(pv)) { saw_void = true; continue; }
+              if (pv < fn.num_insts && fn.insts[pv].op == OP_PARAM &&
+                  fn.insts[pv].reg_class == REG_CLASS_GP && fn.insts[pv].imm == 0u) {
+                bool param_used_elsewhere = false;
+                for (uint32_t ui = 0u; ui < fn.num_insts && !param_used_elsewhere; ++ui) {
+                  const IrInst& u = fn.insts[ui];
+                  if (u.dead || ui == v) continue;
+                  if (u.src0 == pv || u.src1 == pv || u.src2 == pv) { param_used_elsewhere = true; break; }
+                  if (u.op == OP_PHI && fn.phi_args && u.phi_off <= fn.num_phi_args &&
+                      u.phi_cnt <= fn.num_phi_args - u.phi_off) {
+                    for (uint32_t pj = 0u; pj < u.phi_cnt; ++pj) {
+                      if (fn.phi_args[u.phi_off + pj].val == pv) { param_used_elsewhere = true; break; }
+                    }
+                  }
+                  if (!param_used_elsewhere && fn.call_args && u.call_arg_off <= fn.num_call_args &&
+                      u.call_arg_cnt <= fn.num_call_args - u.call_arg_off) {
+                    for (uint32_t cj = 0u; cj < u.call_arg_cnt; ++cj) {
+                      if (fn.call_args[u.call_arg_off + cj] == pv) { param_used_elsewhere = true; break; }
+                    }
+                  }
+                }
+                for (uint32_t tb = 0u; tb < fn.num_blocks && !param_used_elsewhere; ++tb) {
+                  if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[tb]) continue;
+                  if (fn.terms[tb].op == TERM_RET) continue;
+                  if (fn.terms[tb].val == pv) { param_used_elsewhere = true; break; }
+                }
+                if (!param_used_elsewhere && fn.call_snaps) {
+                  for (uint32_t si = 0u; si < fn.num_call_snaps && !param_used_elsewhere; ++si) {
+                    const uint32_t ci = fn.call_snaps[si].call_inst;
+                    if (ci >= fn.num_insts || fn.insts[ci].dead || fn.insts[ci].call_arg_cnt != 0u) continue;
+                    for (uint32_t gr = 0u; gr < 8u; ++gr) {
+                      if (fn.call_snaps[si].gp[gr] == pv) { param_used_elsewhere = true; break; }
+                    }
+                  }
+                }
+                if (!param_used_elsewhere) continue;
+              }
+              return false;
+            }
+            return saw_void;
+          }
+          return false;
+        };
+        bool all_void_rets = is_void_or_param_ret(tv);
+        for (uint32_t b2 = 0u; all_void_rets && b2 < fn.num_blocks; ++b2) {
+          if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b2]) continue;
+          if (fn.terms[b2].op != TERM_RET) continue;
+          if (!is_void_or_param_ret(fn.terms[b2].val)) {
+            all_void_rets = false;
+            break;
+          }
         }
         if (all_void_rets) continue;
       }
@@ -3382,7 +3453,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // not an argument to the tagged getter. Only ordinary direct calls,
     // without a conflicting declaration or transfer convention.
     hex::abi::TypeDesc word{};
-    hex::abi::TypeDesc contract_args[16]{};
+    hex::abi::TypeDesc contract_args[hex::abi::kMaxClassifierArgs]{};
     const bool is_direct_call_or_tail =
         ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u);
     if (display_accessors && is_direct_call_or_tail && s.target) {
@@ -3391,9 +3462,15 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         if (ins.op == OP_CALL) s.word_accessor = proto.word_accessor && proto.callee_inferred;
         s.proven_leaf = proto.proven_leaf && proto.callee_inferred;
       }
+      bool self_proven_no_stack = false;
+      if (is_self_call && ins.op == OP_CALL && callee_reads && callee_reads_count > 0u) {
+        if (const auto* sr = find_callee_reads(callee_reads, callee_reads_count, s.target)) {
+          self_proven_no_stack = (sr->proven_gp_contract || sr->proven_sparse_gp_contract) && !sr->stack;
+        }
+      }
       const bool upgrade_inferred =
           resolved && proto.callee_inferred && !s.word_accessor && !s.proven_leaf &&
-          (!is_self_call || (self_reads_no_caller_stack_args && ins.op == OP_CALL));
+          (!is_self_call || ((self_reads_no_caller_stack_args || self_proven_no_stack) && ins.op == OP_CALL));
       if ((!resolved || upgrade_inferred) &&
           callee_reads && callee_reads_count > 0u)
       if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, s.target)) {
@@ -3451,16 +3528,16 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 has_clobbered_arg = true;
                 break;
               }
-              if (av < fn.num_insts && fn.insts[av].op == OP_CALL_CLOBBER &&
-                  fn.insts[av].subop == CLOBBER_FULL) {
+              if (av < fn.num_insts &&
+                  fn.insts[av].op == OP_CALL_CLOBBER && fn.insts[av].subop == CLOBBER_FULL) {
                 has_clobbered_arg = true;
                 break;
               }
             }
             for (uint8_t v = 0u; !has_clobbered_arg && v < r->proven_vec_argc; ++v) {
               const uint32_t av = gp_snap->vec[v];
-              if (av < fn.num_insts && fn.insts[av].op == OP_CALL_CLOBBER &&
-                  fn.insts[av].subop == CLOBBER_FULL) {
+              if (av < fn.num_insts &&
+                  fn.insts[av].op == OP_CALL_CLOBBER && fn.insts[av].subop == CLOBBER_FULL) {
                 has_clobbered_arg = true;
                 break;
               }
@@ -3506,17 +3583,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           }
           bool ret_used = false;
           if (!has_clobbered_arg && ins.op == OP_CALL &&
-              !r->proven_gp_returns_x0 && !passthrough_x0_return) {
+              !r->proven_noreturn && !r->proven_gp_returns_x0 && !passthrough_x0_return) {
             const bool allow_void_ret = r->proven_vec_ret == 0u;
             ret_used = is_call_result_truly_used(
                 fn, out_arena, i, kNoVal, lookup, callee_reads, callee_reads_count,
-                r->proven_vec_ret != 0u, allow_void_ret);
+                r->proven_vec_ret != 0u, allow_void_ret, r->proven_vec_ret != 0u);
           }
           // Guard (REG-ARM64-GP-CONTRACT): if the proven contract does not
           // define or preserve entry X0 and the caller reads X0 as a return
           // value, fail closed instead of inventing a return value.
           if (!has_clobbered_arg &&
-              (r->proven_gp_returns_x0 || passthrough_x0_return || !ret_used)) {
+              (r->proven_noreturn || r->proven_gp_returns_x0 || passthrough_x0_return || !ret_used)) {
             word.type_name = "uint64_t";
             word.bits = 64u;
             word.alignment = word.bytes = 8u;
@@ -3623,16 +3700,18 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           if (snap) {
             for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) {
               const uint32_t av = snap->gp[a];
-              if (av < fn.num_insts && fn.insts[av].op == OP_CALL_CLOBBER &&
-                  fn.insts[av].subop == CLOBBER_FULL) {
+              if (av < fn.num_insts &&
+                  (fn.insts[av].dead != 0u ||
+                   (fn.insts[av].op == OP_CALL_CLOBBER && fn.insts[av].subop == CLOBBER_FULL))) {
                 sret_clobbered_arg = true;
                 break;
               }
             }
             for (uint8_t v = 0u; !sret_clobbered_arg && v < r->proven_vec_argc; ++v) {
               const uint32_t av = snap->vec[v];
-              if (av < fn.num_insts && fn.insts[av].op == OP_CALL_CLOBBER &&
-                  fn.insts[av].subop == CLOBBER_FULL) {
+              if (av < fn.num_insts &&
+                  (fn.insts[av].dead != 0u ||
+                   (fn.insts[av].op == OP_CALL_CLOBBER && fn.insts[av].subop == CLOBBER_FULL))) {
                 sret_clobbered_arg = true;
                 break;
               }
@@ -3649,9 +3728,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 break;
               }
             }
-            ret_used = is_call_result_truly_used(
-                fn, out_arena, i, v0_clobber_id, lookup, callee_reads, callee_reads_count,
+            const bool v0_used = (v0_clobber_id != kNoVal) && is_call_result_truly_used(
+                fn, out_arena, v0_clobber_id, kNoVal, lookup, callee_reads, callee_reads_count,
                 false, false);
+            const bool x0_used = is_call_result_truly_used(
+                fn, out_arena, i, kNoVal, lookup, callee_reads, callee_reads_count,
+                true, false, true);
+            ret_used = x0_used || v0_used;
             if (!ret_used) {
               word.type_name = "uint64_t";
               word.bits = 64u;
@@ -3688,6 +3771,97 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               proto.ret.alignment = proto.ret.bytes = 0u;
               s.proven_sret_x8 = true;
             }
+          }
+        } else if (!is_self_call && ins.op == OP_CALL &&
+                   r->proven_fixed_stack_contract && r->proven_stack_hi > 0u &&
+                   r->proven_stack_hi <= 256u && (r->proven_stack_hi % 8u) == 0u &&
+                   r->proven_vec_argc == 0u &&
+                   !(r->proven_gp_returns_x0 && r->proven_vec_ret != 0u)) {
+          const uint32_t stack_slots = r->proven_stack_hi / 8u;
+          const uint32_t total_argc = 8u + stack_slots;
+          const SsaCallRegSnapshot* fsnap =
+              scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
+          bool all_bound = (fsnap != nullptr && total_argc <= hex::abi::kMaxClassifierArgs);
+          for (uint8_t a = 0u; all_bound && a < 8u; ++a) {
+            const uint32_t av = fsnap->gp[a];
+            if (av == kNoVal || av >= fn.num_insts || fn.insts[av].dead != 0u ||
+                fn.insts[av].op == OP_CALL_CLOBBER) {
+              all_bound = false;
+            }
+          }
+          for (uint32_t sl = 0u; all_bound && sl < stack_slots; ++sl) {
+            const uint32_t sv = resolve_stack_arg_value(fn, i, fsnap->sp, sl * 8u, 8u, scratch);
+            if (sv == kNoVal) all_bound = false;
+          }
+          bool fixed_passthrough_x0 = false;
+          if (all_bound && !r->proven_gp_returns_x0 && r->proven_gp_passthrough_x0) {
+            bool any_x0_use = false;
+            bool any_v0_use = false;
+            for (uint32_t ci = 0u; ci < fn.num_insts && !any_v0_use; ++ci) {
+              const IrInst& cins = fn.insts[ci];
+              if (cins.dead || cins.op != OP_CALL || cins.imm != s.target) continue;
+              if (r->proven_vec_ret != 0u) {
+                uint32_t v0_cid = kNoVal;
+                for (uint32_t ci2 = ci + 1u; ci2 < fn.num_insts; ++ci2) {
+                  const IrInst& c = fn.insts[ci2];
+                  if (c.block != cins.block || c.op != OP_CALL_CLOBBER) break;
+                  if (c.reg_class == REG_CLASS_VEC && c.imm == 0u) {
+                    v0_cid = ci2;
+                    break;
+                  }
+                }
+                if (v0_cid != kNoVal && is_call_result_truly_used(
+                        fn, out_arena, v0_cid, v0_cid, lookup, callee_reads, callee_reads_count,
+                        /*ignore_x0_term_ret=*/false, /*allow_void_caller_term_ret=*/false)) {
+                  any_v0_use = true;
+                  break;
+                }
+              }
+              if (!any_x0_use && is_call_result_truly_used(
+                      fn, out_arena, ci, kNoVal, lookup, callee_reads, callee_reads_count,
+                      /*ignore_x0_term_ret=*/false, /*allow_void_caller_term_ret=*/false)) {
+                any_x0_use = true;
+                if (r->proven_vec_ret == 0u) break;
+              }
+            }
+            if (any_x0_use && !any_v0_use) fixed_passthrough_x0 = true;
+          }
+          bool fixed_ret_used = false;
+          if (all_bound && !r->proven_noreturn && !r->proven_gp_returns_x0 && !fixed_passthrough_x0) {
+            const bool allow_void_ret = r->proven_vec_ret == 0u;
+            fixed_ret_used = is_call_result_truly_used(
+                fn, out_arena, i, kNoVal, lookup, callee_reads, callee_reads_count,
+                r->proven_vec_ret != 0u, allow_void_ret, r->proven_vec_ret != 0u);
+          }
+          if (all_bound &&
+              (r->proven_noreturn || r->proven_gp_returns_x0 || fixed_passthrough_x0 || !fixed_ret_used)) {
+            word.type_name = "uint64_t";
+            word.bits = 64u;
+            word.alignment = word.bytes = 8u;
+            word.is_signed = hex::abi::TriBool::FALSE_VAL;
+            for (uint32_t a = 0u; a < total_argc; ++a) contract_args[a] = word;
+            proto = {};
+            proto.has_args = true;
+            proto.has_return = true;
+            proto.args = contract_args;
+            proto.arg_count = total_argc;
+            proto.fixed_param_count = -1;
+            if (r->proven_gp_returns_x0 || fixed_passthrough_x0) {
+              proto.ret = word;
+            } else if (r->proven_vec_ret == 32u) {
+              proto.ret.type_name = "float";
+              proto.ret.bits = 32u;
+              proto.ret.alignment = proto.ret.bytes = 4u;
+            } else if (r->proven_vec_ret == 64u) {
+              proto.ret.type_name = "double";
+              proto.ret.bits = 64u;
+              proto.ret.alignment = proto.ret.bytes = 8u;
+            } else {
+              proto.ret.type_name = "void";
+              proto.ret.bits = 0u;
+              proto.ret.alignment = proto.ret.bytes = 0u;
+            }
+            s.proven_gp_contract = true;
           }
         }
       }
@@ -4161,6 +4335,15 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                                             !has_any_sp_x8, &used_d1);
       if (used_d1 && k > 0u) d1_site[k - 1u] = 1u;
       if (snap) bind_stack(s, *snap, frame_bytes, mirror_guard);
+      if (!plan_guard_copy && s.unprototyped_stack_args_unknown && s.target != fn.base_addr &&
+          callee_reads && callee_reads_count > 0u && s.target != 0u) {
+        if (const auto* r_stk = find_callee_reads(callee_reads, callee_reads_count, s.target)) {
+          if (r_stk->proven_fixed_stack_contract && r_stk->proven_stack_hi > 0u &&
+              frame_bytes >= r_stk->proven_stack_hi) {
+            s.unprototyped_stack_args_unknown = false;
+          }
+        }
+      }
       continue;
     }
 

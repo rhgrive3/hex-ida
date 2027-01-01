@@ -935,7 +935,7 @@ uint32_t hex_engine_macho_selector_ranges(const uint32_t* words, uint32_t count,
     const uint32_t cn = macho_callee_stub_rows(header, file_size, callee_rows, kMachoTargets);
     if (cn && MachoImports().run(header, file_size, callee_rows, cn, plan, nullptr, 0)) {
       added = MachoImports().run(header, file_size, callee_rows, cn, plan, payload, payload_size, extra, {words, count, base},
-                                 nullptr, 0u, nullptr, cc_ptr);
+                                 nullptr, 0u, nullptr, cc_ptr, true);
     } else {
       added = MachoImports().run_got_only(header, file_size, plan, payload, payload_size, {words, count, base},
                                           extra, cc_ptr);
@@ -976,7 +976,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     const uint32_t cn = macho_callee_stub_rows(header, file_size, callee_rows, kMachoTargets);
     if (!cn ||
         !imports.run(header, file_size, callee_rows, cn, plan, payload, payload_size, nullptr, {words, count, base},
-                     nullptr, 0u, nullptr, cc_ptr)) {
+                     nullptr, 0u, nullptr, cc_ptr, true)) {
       if (!imports.run_got_only(header, file_size, plan, payload, payload_size, {words, count, base}, nullptr, cc_ptr))
         return emit();
     }
@@ -1217,14 +1217,16 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       const uint32_t stub_count = imports.stubs_size() / 12u;
       const uint32_t bitset_words = (stub_count + 31u) >> 5u;
       auto* stub_seen = hex::arena_alloc_zeroed<uint32_t>(g_scratch_arena, bitset_words ? bitset_words : 1u);
-      for (uint32_t ri = 0u; stub_seen && ri < callee_code.count && extra_known_count < kMaxExtraKnown; ++ri) {
-        const auto& reg = callee_code.regions[ri];
-        if (!reg.words || !reg.count) continue;
-        for (uint32_t wi = 0u; wi < reg.count && extra_known_count < kMaxExtraKnown; ++wi) {
-          const uint32_t w = reg.words[wi];
+      for (uint32_t ri = 0u; stub_seen && ri <= callee_code.count && extra_known_count < kMaxExtraKnown; ++ri) {
+        const uint64_t rva = (ri == 0u) ? base : callee_code.regions[ri - 1u].va;
+        const uint32_t* rwords = (ri == 0u) ? words : callee_code.regions[ri - 1u].words;
+        const uint32_t rcount = (ri == 0u) ? count : callee_code.regions[ri - 1u].count;
+        if (!rwords || !rcount) continue;
+        for (uint32_t wi = 0u; wi < rcount && extra_known_count < kMaxExtraKnown; ++wi) {
+          const uint32_t w = rwords[wi];
           if ((w & 0x7C000000u) != 0x14000000u) continue;
           const int32_t imm26 = static_cast<int32_t>((w & 0x03FFFFFFu) << 6u) >> 4;
-          const uint64_t t = reg.va + static_cast<uint64_t>(wi) * 4u + static_cast<int64_t>(imm26);
+          const uint64_t t = rva + static_cast<uint64_t>(wi) * 4u + static_cast<int64_t>(imm26);
           if (t < stub_base || t >= stub_end) continue;
           const uint64_t delta = t - stub_base;
           if ((delta % 12u) != 0u) continue;
@@ -1237,6 +1239,17 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           char sym_buf[192]{};
           hex::mem_copy(sym_buf, sym.data(), sym.size());
           sym_buf[sym.size()] = '\0';
+          if (hex_engine_decompile_get_abi_profile() != 2u) {
+            uint64_t dv_reads = 0u;
+            if (sym == "_printf") dv_reads = 0x1ULL;
+            else if (sym == "_fprintf" || sym == "_sprintf" || sym == "_sscanf") dv_reads = 0x3ULL;
+            else if (sym == "_snprintf") dv_reads = 0x7ULL;
+            if (dv_reads != 0u) {
+              extra_known[extra_known_count++] =
+                  hex::decompiler::ir::Arm64KnownCallee{t, dv_reads, 1ULL, false, 0u, true};
+              continue;
+            }
+          }
           hex::abi::CallPrototype proto{};
           hex::abi::TypeDesc arg_buf[8]{};
           if (!hex::decompiler::passes::resolve_known_library_call_proto(
@@ -1269,8 +1282,10 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
               else if (ks->ret == hex_known_sigs::RET_DOUBLE) { wmask = 1ULL << 32u; v0_bits = 2u; }
               else if (ks->ret != hex_known_sigs::RET_VOID) { wmask = 1ULL; }
             }
+            const bool wx0 = (sym == "_memcpy" || sym == "memcpy" || sym == "_memmove" || sym == "memmove" ||
+                              sym == "_memset" || sym == "memset" || sym == "_bzero" || sym == "bzero");
             extra_known[extra_known_count++] =
-                hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits};
+                hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits, false, wx0};
             continue;
           }
           const bool is_nr = hex::decompiler::ir::is_known_noreturn_symbol(
@@ -1308,6 +1323,8 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             else if (proto.ret.is_hfa == hex::abi::TriBool::TRUE_VAL &&
                      proto.ret.member_count >= 1u && proto.ret.member_count <= 4u) {
               wmask = ((1ULL << proto.ret.member_count) - 1ULL) << 32u;
+              if (proto.ret.members && proto.ret.members[0].bits == 32u) v0_bits = 1u;
+              else if (proto.ret.members && proto.ret.members[0].bits == 64u) v0_bits = 2u;
             }
             else if (proto.ret.is_aggregate == hex::abi::TriBool::TRUE_VAL &&
                      proto.ret.bits == 128u && proto.ret.is_hfa != hex::abi::TriBool::TRUE_VAL) {
@@ -1323,7 +1340,9 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
               continue;
             }
           }
-          extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits};
+          const bool wx0 = (sym == "_memcpy" || sym == "memcpy" || sym == "_memmove" || sym == "memmove" ||
+                            sym == "_memset" || sym == "memset" || sym == "_bzero" || sym == "bzero");
+          extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits, false, wx0};
         }
       }
     }
@@ -1749,10 +1768,14 @@ uint32_t hex_engine_callee_code_missing(
       }
     }
   }
+  const auto* callee_ro = (ctx.callee_rodata && ctx.callee_rodata_count)
+      ? static_cast<const hex::decompiler::ir::Arm64RodataRegion*>(ctx.callee_rodata)
+      : nullptr;
+  const uint32_t callee_ro_n = callee_ro ? ctx.callee_rodata_count : 0u;
   uint32_t missing = 0u;
   if (hex::decompiler::ir::analyze_arm64_callee_reads(
           g_scratch_arena, code.regions, code.count, targets, n, reads, out, cap, &missing,
-          known, known_count) != HEX_OK) return 0u;
+          known, known_count, callee_ro, callee_ro_n) != HEX_OK) return 0u;
   return missing;
 }
 

@@ -164,16 +164,28 @@ class MachoDisplayImports {
     for (uint32_t ri = 0u; ri < req->region_count && slice_n < cap; ++ri) {
       const auto& reg = req->regions[ri];
       if (!reg.words || reg.count < 4u) continue;
-      bool has_br = false;
+      // Collect base registers Rn of indexed loads preceding any BR in this region.
+      // Handles both local (ADRP+ADD right before LDR+BR) and hoisted (callee-saved X19..X28
+      // loaded before a switch loop) jump-table base pointers while excluding non-table constants.
+      uint32_t jt_base_regs = 0u;
       for (uint32_t wi = 0u; wi < reg.count; ++wi) {
-        if ((reg.words[wi] & 0xFFFFFC1Fu) == 0xD61F0000u) { has_br = true; break; }
+        if ((reg.words[wi] & 0xFFFFFC1Fu) != 0xD61F0000u) continue;
+        const uint32_t lo = wi > 12u ? wi - 12u : 0u;
+        for (uint32_t bi = wi; bi > lo; --bi) {
+          const uint32_t wk = reg.words[bi - 1u];
+          // Indexed register-offset load: LDRB/LDRH/LDRSW/LDR Wt/Xt, [Xn, Xm/Wm, ...]
+          if ((wk & 0x3B200C00u) == 0x38200800u && ((wk >> 22u) & 3u) != 0u) {
+            const uint32_t rn = (wk >> 5u) & 31u;
+            if (rn < 31u) jt_base_regs |= (1u << rn);
+          }
+        }
       }
-      if (!has_br) continue;
+      if (!jt_base_regs) continue;
       for (uint32_t wi = 0u; wi + 1u < reg.count && slice_n < cap; ++wi) {
         const uint32_t w0 = reg.words[wi];
         if ((w0 & 0x9F000000u) != 0x90000000u) continue;  // ADRP Xd, #page
         const uint32_t rd = w0 & 31u;
-        if (rd >= 31u) continue;
+        if (rd >= 31u || ((jt_base_regs >> rd) & 1u) == 0u) continue;
         const uint64_t pc0 = reg.va + static_cast<uint64_t>(wi) * 4u;
         const uint32_t immlo = (w0 >> 29u) & 3u;
         const uint32_t immhi = (w0 >> 5u) & 0x7FFFFu;
@@ -256,7 +268,8 @@ class MachoDisplayImports {
                Caller caller = {nullptr, 0, 0},
                DirectDispatchProto* out_direct = nullptr, uint32_t max_direct = 0,
                uint32_t* out_direct_count = nullptr,
-               CalleeConstRequest* callee_const = nullptr) {
+               CalleeConstRequest* callee_const = nullptr,
+               bool callee_only = false) {
     *this = {};
     if (out_direct_count) *out_direct_count = 0;
     if (!head || !rows || !count || count > max_targets || !request || size < 32 ||
@@ -318,7 +331,10 @@ class MachoDisplayImports {
       }
       resolve(row);
       if (!row.length) continue;
-      if (symbol(row) == "_printf") {
+      if (callee_only) {
+        row.length = 0;
+        resolved = true;
+      } else if (symbol(row) == "_printf") {
         duplicate |= format != nullptr;
         format = &row;
         row.length = 0;  // A variadic name alone never proves its arguments.
@@ -326,15 +342,21 @@ class MachoDisplayImports {
         nslog_dup |= nslog != nullptr;
         nslog = &row;
         row.length = 0;  // Variadic NSLog requires static __cfstring format proof.
+      } else if (symbol(row) == "_sscanf") {
+        row.length = 0;  // Variadic sscanf requires format proof for top-level callers.
       } else resolved = true;
     }
     uint32_t added = 0;
     uint32_t sel_consumed = 0;
     const bool want_nslog = (nslog && !nslog_dup && cfstrings_.size != 0 && literals_.size != 0);
+    const bool allow_callee_const =
+        callee_const && !want_nslog && !(format && !duplicate);
+    const bool need_sel_consumed = has_direct_objc || want_nslog || allow_callee_const;
     if (has_selector) {
       added = selectors(rows, count, caller, bytes + total, length - total, payload_limit - total, extra,
-                        (has_direct_objc || want_nslog) ? &sel_consumed : nullptr,
-                        want_nslog && !has_direct_objc && caller.count <= 256u);
+                        need_sel_consumed ? &sel_consumed : nullptr,
+                        want_nslog && !has_direct_objc && caller.count <= 256u,
+                        !has_direct_objc && !want_nslog);
       if (extra && added) return added;
     } else if (format && !duplicate && !has_direct_objc && !want_nslog) {
       added = printf_inputs(*format, caller, bytes + total, length - total, payload_limit - total, extra);
@@ -342,11 +364,12 @@ class MachoDisplayImports {
     }
     uint32_t direct_added = 0;
     uint32_t direct_consumed = 0;
+    const bool need_direct_consumed = want_nslog || allow_callee_const;
     if (has_direct_objc && !(format && !duplicate)) {
       const uint32_t sel_off = extra ? sel_consumed : added;
       direct_added = direct_objc_dispatch(rows, count, caller,
           bytes + total + sel_off, length - total - sel_off, payload_limit - total - sel_off,
-          extra, out_direct, max_direct, out_direct_count, want_nslog ? &direct_consumed : nullptr);
+          extra, out_direct, max_direct, out_direct_count, need_direct_consumed ? &direct_consumed : nullptr);
       if (extra && direct_added) return direct_added;
       added += direct_added;
     }
@@ -361,13 +384,14 @@ class MachoDisplayImports {
       if (extra) nslog_consumed = length - total - prev_off;
       else added += nslog_added;
     }
-    const bool allow_callee_const =
-        callee_const && !has_selector && !has_direct_objc && !want_nslog && !(format && !duplicate);
     if (extra) {
       if (added) return added;
       if (allow_callee_const) {
-        return callee_const_step(callee_const, bytes + total,
-                                 length - total, payload_limit - total, extra);
+        const uint32_t prev_off = sel_consumed + direct_consumed;
+        if (total + prev_off <= length && total + prev_off <= payload_limit) {
+          return callee_const_step(callee_const, bytes + total + prev_off,
+                                   length - total - prev_off, payload_limit - total - prev_off, extra);
+        }
       }
       return 0;
     }
@@ -841,6 +865,7 @@ class MachoDisplayImports {
 
   static bool replaceable_operator(StringView name) {
     return name == "__ZdlPv" || name == "__ZdaPv" || name == "__Znwm" ||
+           name == "__ZnwmSt11align_val_t" ||
            name == "__Znam" || name == "__ZdlPvm" || name == "__ZdlPvmSt11align_val_t";
   }
 
@@ -903,6 +928,7 @@ class MachoDisplayImports {
         name == "__ZNSt3__16chrono12system_clock11from_time_tEl" ||
         name == "__ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE" ||
         name == "___cxa_free_exception" || name == "___cxa_begin_catch" || name == "___cxa_end_catch" ||
+        name == "___cxa_rethrow" ||
         name == "__ZSt9terminatev" || name == "__ZNSt11logic_errorC2EPKc" ||
         name == "__ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED2Ev" ||
         name == "__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev" ||
@@ -942,6 +968,7 @@ class MachoDisplayImports {
     // complete overload. An append prefix alone gives no argument count.
     if (name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc" ||
         name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm" ||
+        name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc" ||
         name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc" ||
         name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_" ||
         name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm" ||
@@ -1051,7 +1078,7 @@ class MachoDisplayImports {
         name == "_swift_allocObject" || name == "_swift_deallocObject" ||
         name == "_swift_deallocClassInstance" || name == "_swift_beginAccess" ||
         name == "_swift_endAccess") return Swift;
-    if (name == "_printf" || name == "___stack_chk_fail" || name == "__Unwind_Resume" || name == "___assert_rtn" ||
+    if (name == "_printf" || name == "_sscanf" || name == "___stack_chk_fail" || name == "__Unwind_Resume" || name == "___assert_rtn" ||
         name == "_dispatch_async" || name == "_malloc" || name == "_calloc" || name == "_free" ||
         name == "_bzero" || name == "_memcpy" || name == "_memmove" || name == "_memset" ||
         name == "_memcmp" || name == "_strcmp" || name == "_strlen") return System;
@@ -2050,7 +2077,7 @@ class MachoDisplayImports {
   uint32_t class_methods(Row* rows, uint32_t count, Caller c, const Chain& info,
                          const uint8_t* selectors, const uint32_t* slots,
                          const uint8_t* bytes, uint32_t length, uint32_t limit, Range* extra,
-                         uint32_t* out_consumed = nullptr) const {
+                         uint32_t* out_consumed = nullptr, bool allow_multi_local = true) const {
     // Hoist universal @protocol NSObject / NSFastEnumeration / KVC selectors
     // above classrefs/caller-size early-returns so already-universal selectors
     // never get skipped on large callers or large __objc_classrefs tables.
@@ -3317,7 +3344,7 @@ class MachoDisplayImports {
     }
     propagate_instance_classes(local_meta);
 
-    if (count <= batch && local_count && (!out_consumed || local_count == 1)) {
+    if (count <= batch && local_count && (allow_multi_local || local_count == 1)) {
       Pages pages{bytes + size, length - size, limit - size, extra};
       if (local_count == 1) {
         const uint32_t ci = local_candidates[0];
@@ -3374,7 +3401,7 @@ class MachoDisplayImports {
   // Request page-aligned selrefs + 20 bytes per stub, then bounded strings.
   uint32_t selectors(Row* rows, uint32_t count, Caller caller, const uint8_t* bytes, uint32_t length,
                      uint32_t limit, Range* extra, uint32_t* out_consumed = nullptr,
-                     bool prefetch_classes = false) const {
+                     bool prefetch_classes = false, bool allow_multi_local = true) const {
     Chain info{};
     if (!refs_.size || !chain(ref_index_, ref_segment_, info)) return 0;
     const uint32_t off = uint32_t(ref_va_ - ref_segment_);
@@ -3453,7 +3480,7 @@ class MachoDisplayImports {
     }
     uint32_t cls_consumed = 0;
     const auto classes = class_methods(rows, count, caller, info, bytes, slots, bytes + total, length - total,
-                                       limit - total, extra, out_consumed ? &cls_consumed : nullptr);
+                                       limit - total, extra, out_consumed ? &cls_consumed : nullptr, allow_multi_local);
     if (out_consumed) *out_consumed = total + cls_consumed;
     return extra ? classes : total + classes;
   }

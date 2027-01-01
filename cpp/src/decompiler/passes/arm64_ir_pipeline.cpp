@@ -742,8 +742,11 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
                       wmask = 1ULL;
                     }
                   }
+                  const hex::StringView nsv(ne.name, ne.name_len);
+                  const bool wx0 = (nsv == "_memcpy" || nsv == "memcpy" || nsv == "_memmove" || nsv == "memmove" ||
+                                    nsv == "_memset" || nsv == "memset" || nsv == "_bzero" || nsv == "bzero");
                   known[known_count++] =
-                      hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, wmask, is_nr, v0_bits};
+                      hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, wmask, is_nr, v0_bits, false, wx0};
                 }
               }
               continue;
@@ -782,8 +785,11 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
                 wmask = 1ULL;
               }
             }
+            const hex::StringView nsv(ne.name, ne.name_len);
+            const bool wx0 = (nsv == "_memcpy" || nsv == "memcpy" || nsv == "_memmove" || nsv == "memmove" ||
+                              nsv == "_memset" || nsv == "memset" || nsv == "_bzero" || nsv == "bzero");
             known[known_count++] =
-                hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, wmask, is_nr, v0_bits};
+                hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, wmask, is_nr, v0_bits, false, wx0};
           }
         }
       }
@@ -858,6 +864,8 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
       auto clear_pgc = [](hex::decompiler::ir::Arm64CalleeReads& r) {
         r.proven_gp_contract = false;
         r.proven_sparse_gp_contract = false;
+        r.proven_fixed_stack_contract = false;
+        r.proven_stack_hi = 0u;
         r.proven_gp_mask = 0u;
         r.proven_sret_x8 = false;
         r.proven_noreturn = false;
@@ -1329,6 +1337,7 @@ bool resolve_known_library_call_proto(
         fixed("___cxa_free_exception", RET_VOID, PK_PTR),
         fixed("___cxa_begin_catch", RET_PTR, PK_PTR),
         fixed("___cxa_end_catch", RET_VOID),
+        fixed("___cxa_rethrow", RET_VOID),
         fixed("___cxa_guard_acquire", RET_INT, PK_PTR),
         fixed("___cxa_guard_release", RET_VOID, PK_PTR),
         fixed("___cxa_guard_abort", RET_VOID, PK_PTR),
@@ -1338,6 +1347,7 @@ bool resolve_known_library_call_proto(
         fixed("__ZSt9terminatev", RET_VOID),
         fixed("___cxa_demangle", RET_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR),
         fixed("_digittoint", RET_INT, PK_INT),
+        fixed("_rand", RET_INT),
         fixed("___maskrune", RET_INT, PK_INT, PK_UINT64),
         fixed("__ZNSt3__16thread20hardware_concurrencyEv", RET_UINT),
         fixed("__ZNSt13runtime_errorC1EPKc", RET_VOID, PK_PTR, PK_PTR),

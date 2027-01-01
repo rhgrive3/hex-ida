@@ -1062,6 +1062,29 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
         }
       }
     }
+    // Pattern: UBFM (LSR #shift / UBFX #lsb, #width) proving unsigned 0..(2^bits - 1).
+    if (!found_bounds && (ld.aux2 == 2u || ld.aux2 == 6u || ld.aux2 == 3u || ld.aux2 == 7u)) {
+      const uint32_t mw = words[idx_last_write_before_ld];
+      const bool is_ubfm64 = (mw & 0xFFC00000u) == 0xD3400000u && (mw & 31u) == idx_reg;
+      const bool is_ubfm32 = (mw & 0xFFC00000u) == 0x53000000u && (mw & 31u) == idx_reg;
+      if (is_ubfm64 || is_ubfm32) {
+        const uint32_t immr = (mw >> 16u) & (is_ubfm64 ? 63u : 31u);
+        const uint32_t imms = (mw >> 10u) & (is_ubfm64 ? 63u : 31u);
+        if (imms >= immr) {
+          const uint32_t bits = imms - immr + 1u;
+          if (bits >= 1u && bits <= 12u) {
+            found_bounds = true;
+            case_count = 1u << bits;
+            sel_reg = idx_reg;
+            sel_width = is_ubfm64 ? 64u : 32u;
+            min_case_val = 0;
+            if (insn_writes_gp_reg(ld, idx_reg)) {
+              sel_capture_idx = ld_idx;
+            }
+          }
+        }
+      }
+    }
   }
   if (!found_bounds || case_count == 0u) return false;
   if (table_addr > UINT64_MAX - (static_cast<uint64_t>(case_count) * ld.aux - 1u)) return false;
