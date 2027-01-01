@@ -1947,8 +1947,10 @@ export class NoteStore {
     if (!this.id) return this._saveFailure('NO_ID');
     if (this.memoryOnly) return this._commitInMemory('save');
     if (this._useIdb) {
-      if (replace && pendingImport) return this._queueImport(pendingImport);
+      // #10297 (NOTES-IDB-INCOMPLETE-MIGRATION, tests/names-multitab-sync.test.mjs):
+      // an import at revision zero would mask unread comment 4096 on reload.
       if (this._legacyReadError) return this._saveFailure(this._legacyReadError, this._snapshotLoadError, { recoveryRequired:true });
+      if (replace && pendingImport) return this._queueImport(pendingImport);
       // #10290 (notes-idb.test.mjs): Retry save after renaming 42 must
       // not create a partial primary that hides memo 7. A peer may already
       // own the same row, so never bulk-write a held edit past its fence.

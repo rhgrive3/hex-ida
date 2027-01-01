@@ -935,6 +935,18 @@ test('NOTES-IDB-INCOMPLETE-MIGRATION preserves a temporarily unreadable delta un
   assert.equal(notes.canCaptureNotesMirror, false);
   assert.equal(notes.canRestoreNotesFromMirror, false);
   assert.equal((await notes.restoreNotesFromMirror({ names: { 4096: 'old_backup' } })).seeded, false);
+  // #10297: a replacement preview cannot include the unread comment.
+  let published = 0;
+  const pendingImport = {
+    delta:{ names:{ 8192:'imported' }, comments:{}, vars:{}, types:{}, structs:[] },
+    isCurrent:() => true, publish:() => { published++; return true; },
+  };
+  assert.equal(await notes.saveAsync({ replace:true, pendingImport }), false);
+  assert.equal(notes.lastSaveError.code, 'DELTA_SCAN_INCOMPLETE');
+  assert.equal(notes.lastSaveError.recoveryRequired, true);
+  assert.equal(published, 0);
+  assert.equal((await idb.loadStore(id)).found, false);
+  assert.equal(storage.getItem(deltaKey), raw);
   assert.equal(notes.setName(8192n, 'pending_edit'), false);
   assert.equal(await notes.saveAsync(), false);
   assert.equal((await idb.loadStore(id)).found, false, 'partial IDB writes would mask the source on reopen');
@@ -953,6 +965,9 @@ test('NOTES-IDB-INCOMPLETE-MIGRATION preserves a temporarily unreadable delta un
   assert.equal(current.setName(8192n, 'saved_edit'), true);
   assert.equal(await current.saveAsync(), true);
   assert.equal((await idb.loadStore(id)).entries.names.get('8192'), 'saved_edit');
+  assert.equal(await current.saveAsync({ replace:true, pendingImport }), true);
+  assert.equal(published, 1);
+  assert.equal((await idb.loadStore(id)).entries.names.get('8192'), 'imported');
   await idb.close();
 });
 
