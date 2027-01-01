@@ -1,25 +1,25 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-31T17:31:52.000Z",
-  "baseCommit": "f0efd2469144",
+  "generatedAt": "2027-01-01T17:21:22.000Z",
+  "baseCommit": "59b13ebc66e1",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "ca4c9fdefb923645e9533bc4c3e9213ef33880ec2486268ac8fae98bd5d5d67d",
+    "sourceFingerprint": "ad590768b7aa5450763df1110f3b84b95f781c1c90e3b3212779ff0929d34885",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "072a977db22d82d31acf885759eae6b64c573235",
-      "js/core/hex-engine-wasm.js": "b817af8cfd24efe55042e530f3d1477a47bcd5b0",
-      "userscript/hex.user.template.js": "89dbe10b56d6242160c538c4c9829d813e085e56",
-      "userscript/release-version.json": "51a9608732f5e9a41ef85cdec7106645179271d4"
+      "wasm/hex_engine.wasm": "b06f8bdba960b683199f9990eb4e9aeffeccb44a",
+      "js/core/hex-engine-wasm.js": "c459c89cd60afec12fb88e1fd6fff3370db658c1",
+      "userscript/hex.user.template.js": "6d56183f35b7e252324c3536fac17113029a4b87",
+      "userscript/release-version.json": "f49cab5e3cf82879c2b2972913802115a41d790d"
     }
   },
   "summary": {
-    "totalFiles": 1408,
-    "totalLines": 660356,
-    "totalFunctions": 17298,
+    "totalFiles": 1412,
+    "totalLines": 664481,
+    "totalFunctions": 17356,
     "totalClasses": 328,
-    "totalConstants": 8410,
-    "totalExports": 8424,
-    "totalGlobals": 278,
+    "totalConstants": 8442,
+    "totalExports": 8482,
+    "totalGlobals": 287,
     "parseErrors": 0,
     "byGroup": {
       "abi": {
@@ -36,8 +36,8 @@
       },
       "root": {
         "files": 117,
-        "lines": 108904,
-        "functions": 2411,
+        "lines": 110862,
+        "functions": 2420,
         "classes": 25
       },
       "agent": {
@@ -54,13 +54,13 @@
       },
       "analysis": {
         "files": 282,
-        "lines": 129918,
-        "functions": 3104,
+        "lines": 130115,
+        "functions": 3109,
         "classes": 65
       },
       "apple": {
         "files": 10,
-        "lines": 3140,
+        "lines": 3144,
         "functions": 113,
         "classes": 1
       },
@@ -72,13 +72,13 @@
       },
       "auth": {
         "files": 19,
-        "lines": 1669,
-        "functions": 75,
+        "lines": 1814,
+        "functions": 83,
         "classes": 3
       },
       "binary": {
         "files": 58,
-        "lines": 23741,
+        "lines": 23750,
         "functions": 674,
         "classes": 15
       },
@@ -90,8 +90,8 @@
       },
       "cache": {
         "files": 16,
-        "lines": 10411,
-        "functions": 162,
+        "lines": 10651,
+        "functions": 164,
         "classes": 16
       },
       "collaboration": {
@@ -102,8 +102,8 @@
       },
       "core": {
         "files": 69,
-        "lines": 27830,
-        "functions": 687,
+        "lines": 27959,
+        "functions": 690,
         "classes": 26
       },
       "debug": {
@@ -114,8 +114,8 @@
       },
       "decompiler": {
         "files": 113,
-        "lines": 110876,
-        "functions": 2437,
+        "lines": 110949,
+        "functions": 2438,
         "classes": 11
       },
       "diff": {
@@ -174,13 +174,13 @@
       },
       "platform": {
         "files": 29,
-        "lines": 9997,
-        "functions": 329,
+        "lines": 10134,
+        "functions": 335,
         "classes": 7
       },
       "project": {
         "files": 7,
-        "lines": 1670,
+        "lines": 1715,
         "functions": 71,
         "classes": 3
       },
@@ -245,14 +245,14 @@
         "classes": 1
       },
       "ui": {
-        "files": 103,
-        "lines": 53640,
-        "functions": 1121,
+        "files": 107,
+        "lines": 54817,
+        "functions": 1145,
         "classes": 5
       },
       "userscript": {
         "files": 41,
-        "lines": 11340,
+        "lines": 11351,
         "functions": 518,
         "classes": 15
       },
@@ -6942,21 +6942,25 @@
       "path": "js/analysis/auto-query.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 71,
+      "lines": 95,
       "dependencies": [
         "js/analysis/auto-fusion-wasm.js",
         "js/analysis/auto-operation-wasm.js",
         "js/analysis/auto-rank-bounds.js",
         "js/analysis/auto-rank-presets.js",
+        "js/analysis/auto-rank-text.js",
         "js/analysis/auto-shapes-wasm.js",
         "js/analysis/auto-structure-wasm.js",
         "js/analysis/auto-summary-wasm.js",
         "js/analysis/auto-verify-wasm.js",
+        "js/core/hex-engine-bridge.js",
+        "js/core/steps.js",
         "js/pinpoint.js",
         "js/rank.js"
       ],
       "functions": [
         "requestTextScores",
+        "probabilityClassLabels",
         "queryIndices",
         "stateChecks",
         "stringsByFunction",
@@ -6970,6 +6974,7 @@
       ],
       "exports": [
         "requestTextScores",
+        "probabilityClassLabels",
         "queryIndices",
         "stateChecks",
         "stringsByFunction",
@@ -7135,7 +7140,7 @@
       "path": "js/analysis/auto-rank-rtti.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 231,
+      "lines": 236,
       "dependencies": [
         "js/analysis/auto-rank-run.js",
         "js/analysis/auto-rank-score.js",
@@ -9190,7 +9195,7 @@
       "path": "js/analysis/cxx/rtti-goal-seeder.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 403,
+      "lines": 406,
       "dependencies": [
         "js/analysis/auto-evidence-wasm.js",
         "js/analysis/auto-rank-rtti.js",
@@ -9515,7 +9520,7 @@
       "path": "js/analysis/debug/dwarf-sections.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 207,
+      "lines": 208,
       "dependencies": [
         "js/analysis/debug/dwarf.js"
       ],
@@ -9560,7 +9565,7 @@
       "path": "js/analysis/debug/dwarf.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 3109,
+      "lines": 3122,
       "dependencies": [
         "js/analysis/debug/provider.js",
         "js/analysis/status.js",
@@ -11242,7 +11247,7 @@
       "path": "js/analysis/investigation-rtti.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 66,
+      "lines": 72,
       "dependencies": [
         "js/analysis/cxx/stripped-rtti-resolver.js",
         "js/analysis/wasm-input-builder.js",
@@ -11269,7 +11274,7 @@
       "path": "js/analysis/investigation-service.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1911,
+      "lines": 1968,
       "dependencies": [
         "js/analysis/conditioned-state-check.js",
         "js/analysis/evidence-strings.js",
@@ -12122,7 +12127,7 @@
       "path": "js/analysis/producer-wait.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 282,
+      "lines": 341,
       "dependencies": [],
       "functions": [
         "safeAbortReason",
@@ -12134,14 +12139,19 @@
         "waitForAppProducer",
         "onSignalAbort",
         "interactiveQuery",
-        "waitForInteractive"
+        "waitForInteractive",
+        "questionGateFor",
+        "beginIndexPaint",
+        "deliverScanBlock"
       ],
       "classes": [
         "QuestionGate"
       ],
       "constants": [
         "hubs",
-        "gates"
+        "gates",
+        "questionGates",
+        "paints"
       ],
       "exports": [
         "appProducerAbortError",
@@ -12151,7 +12161,10 @@
         "onSignalAbort",
         "interactiveQuery",
         "waitForInteractive",
-        "QuestionGate"
+        "QuestionGate",
+        "questionGateFor",
+        "beginIndexPaint",
+        "deliverScanBlock"
       ],
       "globals": [],
       "migrationStatus": "pending",
@@ -13728,7 +13741,7 @@
       "path": "js/analysis/rank-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 215,
+      "lines": 217,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/wasm-auto-batch.js"
@@ -14710,7 +14723,7 @@
       "path": "js/analysis/shared-app-artifacts.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1048,
+      "lines": 1075,
       "dependencies": [
         "js/analysis/auto-structure-wasm.js",
         "js/analysis/discovery/noreturn-refinement.js",
@@ -14720,6 +14733,8 @@
         "js/binary/region-lookup.js",
         "js/core/budgets/region-scan.js",
         "js/core/hex-engine-bridge.js",
+        "js/core/steps.js",
+        "js/core/wasm-telemetry.js",
         "js/program.js",
         "js/string-budget.js"
       ],
@@ -14733,6 +14748,7 @@
         "pruneStaleEntries",
         "liveEntry",
         "publishProgress",
+        "notifyProgramBound",
         "attach",
         "finishOnce",
         "requestWithSignal",
@@ -18285,7 +18301,7 @@
       "path": "js/app.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 6617,
+      "lines": 6782,
       "dependencies": [
         "js/analysis/auto-structure-wasm.js",
         "js/analysis/common/v6-auto-contracts.js",
@@ -18356,6 +18372,10 @@
         "displayLineCount",
         "rowStatusText",
         "isStubRegion",
+        "ordinaryMemoRecoveryWarning",
+        "currentPrimarySaveError",
+        "ordinaryMemoRecoveryOnly",
+        "saveErrorBadgeLabel",
         "describeRange",
         "openFailureText",
         "friendly"
@@ -18385,6 +18405,7 @@
         "showFunctionReport",
         "showAccuracyNotes",
         "FUNCTION_DISCOVERY_GLOBAL_CAP",
+        "pendingCheckpoints",
         "APP_THEMES",
         "APP_TEXT_SIZES",
         "APP_NOTE_STYLES",
@@ -18734,7 +18755,7 @@
       "path": "js/apple/pointer-window.js",
       "group": "apple",
       "sourceType": "module",
-      "lines": 108,
+      "lines": 112,
       "dependencies": [
         "js/core/wasm-telemetry.js"
       ],
@@ -19236,17 +19257,24 @@
       "path": "js/auth/admin-app.js",
       "group": "auth",
       "sourceType": "module",
-      "lines": 105,
+      "lines": 177,
       "dependencies": [],
       "functions": [
         "$",
+        "adminButton",
+        "adminInput",
+        "adminSelect",
         "request",
         "api",
-        "status",
+        "showAdminStatus",
         "action",
+        "syncUsersPagination",
+        "syncAuditPagination",
         "renderUsers",
         "loadUsers",
-        "loadAudit"
+        "loadAudit",
+        "loadIdentity",
+        "retryIdentity"
       ],
       "classes": [],
       "constants": [
@@ -19254,15 +19282,24 @@
       ],
       "exports": [],
       "globals": [
-        "offset",
-        "pendingOffset",
+        "usersView",
+        "requestedUsers",
         "auditOffset",
-        "pendingAuditOffset",
+        "requestedAuditOffset",
         "generation",
         "auditGeneration",
         "statusGeneration",
+        "usersReady",
+        "usersLoading",
+        "usersHasMore",
+        "auditReady",
+        "auditLoading",
+        "auditHasMore",
         "mutationTail",
-        "queuedMutations"
+        "queuedMutations",
+        "identityLoaded",
+        "identityRequest",
+        "draftRevision"
       ],
       "migrationStatus": "needs-review-host-layer",
       "testStatus": "untested"
@@ -19272,7 +19309,7 @@
       "path": "js/auth/assistant-host.js",
       "group": "auth",
       "sourceType": "module",
-      "lines": 51,
+      "lines": 89,
       "dependencies": [
         "js/auth/runtime-context.js",
         "js/core/wasm-telemetry.js",
@@ -19280,10 +19317,13 @@
       ],
       "functions": [
         "createAssistantExtensionHost",
+        "accountLogoutUi",
         "installAccountControl"
       ],
       "classes": [],
-      "constants": [],
+      "constants": [
+        "cookieLogoutUi"
+      ],
       "exports": [
         "createAssistantExtensionHost",
         "installAccountControl"
@@ -19328,7 +19368,7 @@
       "path": "js/auth/client.js",
       "group": "auth",
       "sourceType": "module",
-      "lines": 228,
+      "lines": 256,
       "dependencies": [
         "js/auth/capabilities.js",
         "js/auth/transport.js",
@@ -19494,7 +19534,7 @@
       "path": "js/auth/runtime.js",
       "group": "auth",
       "sourceType": "module",
-      "lines": 70,
+      "lines": 74,
       "dependencies": [
         "js/auth/client.js",
         "js/auth/extension-loader.js",
@@ -19521,7 +19561,7 @@
       "path": "js/auth/server/admin-site.js",
       "group": "auth",
       "sourceType": "module",
-      "lines": 3,
+      "lines": 4,
       "dependencies": [],
       "functions": [],
       "classes": [],
@@ -19798,7 +19838,7 @@
       "path": "js/auth/userscript-login.js",
       "group": "auth",
       "sourceType": "module",
-      "lines": 76,
+      "lines": 78,
       "dependencies": [],
       "functions": [
         "validCompletionMessage",
@@ -19875,7 +19915,7 @@
       "path": "js/backend.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 3236,
+      "lines": 3345,
       "dependencies": [
         "js/binary/riscv-isa.js",
         "js/cache/analysis-cache.js",
@@ -19912,6 +19952,9 @@
         "configuredAnalysisRoute",
         "cancelledRequestError",
         "workerFailureError",
+        "rememberReadAhead",
+        "copyExactPage",
+        "projectReadAheadPage",
         "carryCancellation",
         "restoreAutoWasmError",
         "takeRegionFieldRows",
@@ -19996,7 +20039,7 @@
       "path": "js/binary/cxx-runtime-slots.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 21,
+      "lines": 22,
       "dependencies": [],
       "functions": [
         "cxxRuntimeSlots"
@@ -20018,7 +20061,7 @@
       "path": "js/binary/debug-identity.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 44,
+      "lines": 45,
       "dependencies": [],
       "functions": [
         "hex",
@@ -20885,7 +20928,7 @@
       "path": "js/binary/elf-plt-stubs.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 228,
+      "lines": 229,
       "dependencies": [
         "js/binary/elf-budget.js",
         "js/binary/elf-mapping.js"
@@ -21044,7 +21087,7 @@
       "path": "js/binary/elf-unwind.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 836,
+      "lines": 837,
       "dependencies": [
         "js/binary/elf-mapping.js",
         "js/binary/model.js",
@@ -21785,7 +21828,7 @@
       "path": "js/binary/macho.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 280,
+      "lines": 284,
       "dependencies": [
         "js/binary/macho-budget.js",
         "js/binary/macho-core.js",
@@ -22297,7 +22340,7 @@
       "path": "js/binary/relocated-slots.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 47,
+      "lines": 48,
       "dependencies": [],
       "functions": [
         "lowerBound",
@@ -23185,7 +23228,7 @@
       "path": "js/cache/delta-session.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 1712,
+      "lines": 1800,
       "dependencies": [
         "js/cache/analysis-cache.js",
         "js/core/wasm-telemetry.js",
@@ -23218,6 +23261,8 @@
         "isSupportedLocalDelta",
         "normalizeDeltaForStorage",
         "hydrateDeltaRecord",
+        "deltaSliceMismatch",
+        "deltaTargetUnverified",
         "makeDeltaKey",
         "countDeltaItems",
         "serializeDeltaJson",
@@ -23270,6 +23315,8 @@
         "STAGED_AUTO_ANALYSIS_VERSION",
         "STAGED_AUTO_ANALYSIS_STAGES",
         "normalizeStagedAutoAnalysis",
+        "deltaSliceMismatch",
+        "deltaTargetUnverified",
         "makeDeltaKey",
         "countDeltaItems",
         "serializeDeltaJson",
@@ -23584,7 +23631,7 @@
       "path": "js/cache/hexdb/session-persistence.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 1206,
+      "lines": 1358,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/names.js",
@@ -26047,7 +26094,7 @@
       "path": "js/core/hex-engine-bridge.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 12988,
+      "lines": 13117,
       "dependencies": [
         "js/core/bridge-hexsig.js",
         "js/core/bridge-swift.js",
@@ -26152,6 +26199,7 @@
         "replaceVoidTailReturnJs",
         "rewriteUniformGlobalBuffers",
         "parseElf64LoadSegments",
+        "unkReadWidth",
         "cElemByteSizeForUnkCast",
         "escapeCStringLiteral",
         "isElfRelocatableObject",
@@ -26161,6 +26209,8 @@
         "maskedRodataReadEnd",
         "irV2ExtentPacket",
         "irV2UnkExtents",
+        "unkConstantReads",
+        "unkForwardIndex",
         "irV2UnkExtentsJs",
         "linkedReadOnlyObjectSizes",
         "materializeIrV2UnkGlobalsCore",
@@ -29652,7 +29702,7 @@
       "path": "js/decompiler/ida-layout.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 2500,
+      "lines": 2511,
       "dependencies": [
         "js/decompiler/ida-layout-wasm-bridge.js",
         "js/decompiler/ida-style-lex.js",
@@ -30274,7 +30324,7 @@
       "path": "js/decompiler/ida-reexecutable.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1643,
+      "lines": 1690,
       "dependencies": [
         "js/core/wasm-auto-batch.js",
         "js/decompiler/ida-batch-wasm.js",
@@ -30285,6 +30335,7 @@
         "setText",
         "inlineRoStringGlobalDefines",
         "foldDeadParamAliasDecls",
+        "foldableCompoundTail",
         "foldDwarfPtrParamShadows",
         "cleanupReexecutableCasts",
         "pruneUnusedStaticInlineHelpers",
@@ -30296,6 +30347,9 @@
       ],
       "classes": [],
       "constants": [
+        "COMPOUND_TOKEN_RE",
+        "BINARY_RANK",
+        "CAST_TYPE_RE",
         "INT_RET_LIBC_RE",
         "VOID_PRINTF_RE"
       ],
@@ -30828,7 +30882,7 @@
       "path": "js/decompiler/ida-style.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 16969,
+      "lines": 16984,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/wasm-auto-batch.js",
@@ -36380,7 +36434,7 @@
       "path": "js/goalc.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 505,
+      "lines": 506,
       "dependencies": [
         "js/analysis/persistence-intent.js",
         "js/goals.js",
@@ -36436,7 +36490,7 @@
       "path": "js/goals.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 2043,
+      "lines": 2117,
       "dependencies": [
         "js/analysis/common/regex-source.js",
         "js/i18n.js",
@@ -36505,6 +36559,7 @@
       "classes": [],
       "constants": [
         "STATISTICS_TEXT",
+        "PERSISTENCE_STORES",
         "GOALS",
         "NORMALIZE_FIELD_NAME_CACHE",
         "NORMALIZE_FIELD_NAME_CACHE_MAX",
@@ -36517,6 +36572,9 @@
         "SYNONYMS",
         "GOAL_BUTTON_LABELS",
         "presetLabels",
+        "DROP_LABEL",
+        "DROP_JA",
+        "DROP_QUERY",
         "autoLookups",
         "autoGoals",
         "EMPTY_SPANS",
@@ -36758,7 +36816,7 @@
       "path": "js/i18n.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1230,
+      "lines": 1232,
       "dependencies": [
         "js/ui-root.js"
       ],
@@ -41516,7 +41574,7 @@
       "path": "js/names.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 2533,
+      "lines": 3601,
       "dependencies": [
         "js/binary/source.js",
         "js/core/wasm-telemetry.js",
@@ -41548,7 +41606,16 @@
         "NoteStore"
       ],
       "constants": [
+        "readOrdinaryMemoJournal",
+        "beginOrdinaryMemoReceipt",
+        "confirmOrdinaryMemoReceipt",
+        "ackOrdinaryMemoReceipt",
+        "ordinaryMemoJournalKey",
+        "readOrdinaryMemoPoint",
+        "retireSupersededOrdinaryMemoReceipts",
         "PREFIX",
+        "LEGACY_RECOVERY_PREFIX",
+        "LEGACY_MEMO_RETAINED_PREFIX",
         "MAX_NOTES_BYTES",
         "SYNC_CHANNEL_NAME",
         "NOTE_KEY_CACHE",
@@ -41561,6 +41628,9 @@
         "EMPTY_NOTES"
       ],
       "exports": [
+        "beginOrdinaryMemoReceipt",
+        "confirmOrdinaryMemoReceipt",
+        "readOrdinaryMemoJournal",
         "typeBeforeEdit",
         "MAX_NOTES_BYTES",
         "MAX_NAME_LENGTH",
@@ -41963,7 +42033,7 @@
       "path": "js/panels-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 6239,
+      "lines": 6304,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/analysis/auto-summary-wasm.js",
@@ -42010,6 +42080,7 @@
         "js/slice.js",
         "js/tools.js",
         "js/ui.js",
+        "js/ui/bookmark-admission.js",
         "js/ui/function-analysis-presentation.js",
         "js/ui/icons.js",
         "js/ui/inferred-name.js",
@@ -42176,6 +42247,7 @@
         "showFeatures",
         "showStrings",
         "showDetail",
+        "editInstructionBookmarkNote",
         "instructionMenu",
         "showOverview",
         "showAppMap",
@@ -42214,7 +42286,7 @@
       "path": "js/panels.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 13,
+      "lines": 22,
       "dependencies": [
         "js/panels-base.js",
         "js/ui/panels/field-access.js",
@@ -42229,7 +42301,37 @@
       "classes": [],
       "constants": [],
       "exports": [
-        "* from js/panels-base.js",
+        "RELIABILITY",
+        "applySemantic",
+        "instructionMenu",
+        "reliabilityClass",
+        "reliabilityWord",
+        "showAccuracyNotes",
+        "showAddressInfo",
+        "showAppMap",
+        "showBlockDetail",
+        "showCallGraph",
+        "showCandidateWhy",
+        "showChapter",
+        "showClass",
+        "showDataTable",
+        "showDetail",
+        "showFeatures",
+        "showFileInfo",
+        "showFunctionReport",
+        "showGlossary",
+        "showHelp",
+        "showInvestigate",
+        "showJump",
+        "showLearn",
+        "showPinned",
+        "showSampleGuide",
+        "showSections",
+        "showStructure",
+        "showSubsystem",
+        "showTerm",
+        "showValueFlow",
+        "showWelcome",
         "showFunctions",
         "showFunctionSummary",
         "showStrings",
@@ -43561,7 +43663,7 @@
       "path": "js/platform/debug-companion.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 54,
+      "lines": 55,
       "dependencies": [
         "js/analysis/debug/dwarf-sections.js",
         "js/analysis/debug/dwarf.js"
@@ -43669,7 +43771,7 @@
       "path": "js/platform/describe.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 238,
+      "lines": 247,
       "dependencies": [
         "js/architecture/index.js",
         "js/binary/audit.js",
@@ -43820,7 +43922,7 @@
       "path": "js/platform/go-functions.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 80,
+      "lines": 81,
       "dependencies": [
         "js/binary/elf-relocation-target.js",
         "js/binary/macho-dyld.js",
@@ -43975,7 +44077,7 @@
       "path": "js/platform/notes-idb.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 1195,
+      "lines": 1268,
       "dependencies": [
         "js/core/wasm-telemetry.js"
       ],
@@ -43990,6 +44092,10 @@
         "commentFence",
         "sameCommentWitness",
         "writeBulkBatch",
+        "stageLockName",
+        "collectAbandonedStages",
+        "publishBulkSnapshot",
+        "commitBulkSnapshot",
         "normalizeChunkSize",
         "toEntriesList",
         "toRecordMap",
@@ -44540,7 +44646,7 @@
       "path": "js/platform/worker.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 1329,
+      "lines": 1382,
       "dependencies": [
         "js/analysis/debug/dwarf-sections.js",
         "js/analysis/semantic-function.js",
@@ -44593,6 +44699,8 @@
         "completePointerImage",
         "scopedApplePointer",
         "elfPointerSlots",
+        "releasePointerPass",
+        "passPointerImage",
         "resolvePointer",
         "resolvePointers",
         "setRegions",
@@ -44635,6 +44743,7 @@
         "scopedImages",
         "pointerOnlyImages",
         "elfPointerSlotCache",
+        "importPasses",
         "registeredRegions",
         "DWARF_PREFETCH_MAX_BYTES",
         "debugCompanions",
@@ -44888,7 +44997,7 @@
       "path": "js/project/errors.js",
       "group": "project",
       "sourceType": "module",
-      "lines": 220,
+      "lines": 260,
       "dependencies": [
         "js/project/limits.js"
       ],
@@ -44914,7 +45023,7 @@
       "path": "js/project/index.js",
       "group": "project",
       "sourceType": "module",
-      "lines": 824,
+      "lines": 829,
       "dependencies": [
         "js/project/artifact-index.js",
         "js/project/limits.js",
@@ -45128,7 +45237,7 @@
       "path": "js/purpose-scope.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 102,
+      "lines": 106,
       "dependencies": [
         "js/goals.js"
       ],
@@ -45436,7 +45545,7 @@
       "path": "js/rank.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1812,
+      "lines": 1815,
       "dependencies": [
         "js/analysis/auto-rank-presets.js",
         "js/analysis/auto-rank-run.js",
@@ -53461,7 +53570,7 @@
       "path": "js/symbols.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1314,
+      "lines": 1359,
       "dependencies": [],
       "functions": [
         "finiteListMax",
@@ -53469,6 +53578,7 @@
         "canonicalAddressKey",
         "canonicalRenameAddress",
         "canonicalMetadataAddress",
+        "publishNameChanges",
         "deferLargeDiscovery",
         "discoveryIncompleteReason"
       ],
@@ -53484,6 +53594,8 @@
         "DEFAULT_FUNC_META_PROVENANCE",
         "DEFAULT_GUESSED_FUNC_PROVENANCE",
         "IS_LITTLE_ENDIAN",
+        "NAME_CHANGE_LIMIT",
+        "nameChanges",
         "nativeIndex",
         "EMPTY_INDEX",
         "EAGER_TEXT_LIMIT"
@@ -58682,7 +58794,7 @@
       "path": "js/tools-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 3980,
+      "lines": 4232,
       "dependencies": [
         "js/analysis/cxx/stripped-rtti-resolver.js",
         "js/analysis/investigation-rtti.js",
@@ -58772,6 +58884,7 @@
         "memoEditorGuard",
         "showRename",
         "showComment",
+        "appendOrdinaryMemoRecovery",
         "showNotes",
         "instructionPatchCapability",
         "patchRegionForAddress",
@@ -59084,7 +59197,7 @@
       "path": "js/ui.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1059,
+      "lines": 1071,
       "dependencies": [
         "js/core/budgets/runtime-profile.js",
         "js/core/wasm-telemetry.js",
@@ -59614,10 +59727,32 @@
     },
     {
       "id": "M1258",
+      "path": "js/ui/bookmark-admission.js",
+      "group": "ui",
+      "sourceType": "module",
+      "lines": 27,
+      "dependencies": [
+        "js/i18n.js",
+        "js/ui.js"
+      ],
+      "functions": [
+        "guardBookmarkMutation"
+      ],
+      "classes": [],
+      "constants": [],
+      "exports": [
+        "guardBookmarkMutation"
+      ],
+      "globals": [],
+      "migrationStatus": "needs-review-host-layer",
+      "testStatus": "untested"
+    },
+    {
+      "id": "M1259",
       "path": "js/ui/bookmark-folders.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 188,
+      "lines": 190,
       "dependencies": [
         "js/cache/bookmark-folders.js",
         "js/core/address.js",
@@ -59640,7 +59775,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1259",
+      "id": "M1260",
       "path": "js/ui/canonical-counts.js",
       "group": "ui",
       "sourceType": "module",
@@ -59675,7 +59810,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1260",
+      "id": "M1261",
       "path": "js/ui/code-split.js",
       "group": "ui",
       "sourceType": "module",
@@ -59705,7 +59840,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1261",
+      "id": "M1262",
       "path": "js/ui/controller-view.js",
       "group": "ui",
       "sourceType": "module",
@@ -59728,7 +59863,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1262",
+      "id": "M1263",
       "path": "js/ui/decompiler-provenance-sheet.js",
       "group": "ui",
       "sourceType": "module",
@@ -59755,7 +59890,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1263",
+      "id": "M1264",
       "path": "js/ui/decompiler-provenance.js",
       "group": "ui",
       "sourceType": "module",
@@ -59853,17 +59988,18 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1264",
+      "id": "M1265",
       "path": "js/ui/dense-rows.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 28,
+      "lines": 39,
       "dependencies": [
         "js/ui-root.js"
       ],
       "functions": [
         "indexRowHeight",
-        "rowHeightFor"
+        "rowHeightFor",
+        "indexHeightBeforeSearch"
       ],
       "classes": [],
       "constants": [
@@ -59871,14 +60007,15 @@
       ],
       "exports": [
         "indexRowHeight",
-        "rowHeightFor"
+        "rowHeightFor",
+        "indexHeightBeforeSearch"
       ],
       "globals": [],
       "migrationStatus": "needs-review-host-layer",
       "testStatus": "untested"
     },
     {
-      "id": "M1265",
+      "id": "M1266",
       "path": "js/ui/dialog-focus.js",
       "group": "ui",
       "sourceType": "module",
@@ -59903,7 +60040,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1266",
+      "id": "M1267",
       "path": "js/ui/diff-evidence.js",
       "group": "ui",
       "sourceType": "module",
@@ -59922,7 +60059,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1267",
+      "id": "M1268",
       "path": "js/ui/dyld-runtime-navigation.js",
       "group": "ui",
       "sourceType": "module",
@@ -59952,7 +60089,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1268",
+      "id": "M1269",
       "path": "js/ui/dyld-runtime-worker.js",
       "group": "ui",
       "sourceType": "module",
@@ -59973,7 +60110,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1269",
+      "id": "M1270",
       "path": "js/ui/evidence-model.js",
       "group": "ui",
       "sourceType": "module",
@@ -60007,7 +60144,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1270",
+      "id": "M1271",
       "path": "js/ui/explain/arm64-operands.js",
       "group": "ui",
       "sourceType": "module",
@@ -60065,12 +60202,13 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1271",
+      "id": "M1272",
       "path": "js/ui/explorer-index.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 811,
+      "lines": 1082,
       "dependencies": [
+        "js/analysis/producer-wait.js",
         "js/analysis/types/core/symbol-demangler.js",
         "js/binary/region-lookup.js",
         "js/core/steps.js",
@@ -60078,10 +60216,13 @@
         "js/linkage.js",
         "js/symbols.js",
         "js/ui/canonical-counts.js",
+        "js/ui/function-search-client.js",
         "js/ui/inferred-name.js"
       ],
       "functions": [
+        "prioritizeIndexPaint",
         "abortError",
+        "yieldFunctionTurn",
         "yieldControl",
         "attachQueryStatus",
         "canonicalStart",
@@ -60098,9 +60239,15 @@
         "gapEstimator",
         "boundedFunctionSize",
         "hasDeclaredExtent",
-        "estimateFunctionSizes",
+        "sizeResolver",
         "functionSizeLookup",
+        "sameStarts",
+        "refreshNames",
+        "foldedAlias",
+        "sparseNamePage",
         "getFunctionSearchIndex",
+        "ensureAddressLabel",
+        "textCandidates",
         "normalizeAddrMap",
         "normalizeAddrSet",
         "setHasAddr",
@@ -60124,10 +60271,12 @@
       "constants": [
         "stringCache",
         "functionSearchCache",
+        "MAX_REUSED_MATCHES",
         "YIELD_EVERY",
         "MAX_SAFE_BIG"
       ],
       "exports": [
+        "prioritizeIndexPaint",
         "queryFunctions",
         "functionSizeLookup",
         "compareFunctionSize",
@@ -60141,12 +60290,13 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1272",
+      "id": "M1273",
       "path": "js/ui/export-interop.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1709,
+      "lines": 1731,
       "dependencies": [
+        "js/cache/delta-session.js",
         "js/cache/hexdb/session-persistence.js",
         "js/core/wasm-telemetry.js",
         "js/i18n.js",
@@ -60252,7 +60402,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1273",
+      "id": "M1274",
       "path": "js/ui/file-map.js",
       "group": "ui",
       "sourceType": "module",
@@ -60286,7 +60436,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1274",
+      "id": "M1275",
       "path": "js/ui/finding-site.js",
       "group": "ui",
       "sourceType": "module",
@@ -60315,7 +60465,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1275",
+      "id": "M1276",
       "path": "js/ui/function-analysis-presentation.js",
       "group": "ui",
       "sourceType": "module",
@@ -60396,7 +60546,57 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1276",
+      "id": "M1277",
+      "path": "js/ui/function-search-client.js",
+      "group": "ui",
+      "sourceType": "module",
+      "lines": 130,
+      "dependencies": [
+        "js/core/steps.js",
+        "js/core/wasm-telemetry.js",
+        "js/ui/function-substrings.js"
+      ],
+      "functions": [
+        "clearFunctionSearch",
+        "current",
+        "prepareFunctionSearch",
+        "functionSearchCandidates"
+      ],
+      "classes": [],
+      "constants": [
+        "building",
+        "snapshots",
+        "BATCH_ROWS",
+        "BATCH_UNITS"
+      ],
+      "exports": [
+        "clearFunctionSearch",
+        "prepareFunctionSearch",
+        "functionSearchCandidates"
+      ],
+      "globals": [],
+      "migrationStatus": "needs-review-host-layer",
+      "testStatus": "untested"
+    },
+    {
+      "id": "M1278",
+      "path": "js/ui/function-search-worker.js",
+      "group": "ui",
+      "sourceType": "module",
+      "lines": 11,
+      "dependencies": [
+        "js/ui/function-substrings.js"
+      ],
+      "functions": [],
+      "classes": [],
+      "constants": [],
+      "exports": [],
+      "globals": [],
+      "migrationStatus": "needs-review-host-layer",
+      "testStatus": "untested"
+    },
+    {
+      "id": "M1279",
       "path": "js/ui/function-sidebar.js",
       "group": "ui",
       "sourceType": "module",
@@ -60427,7 +60627,39 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1277",
+      "id": "M1280",
+      "path": "js/ui/function-substrings.js",
+      "group": "ui",
+      "sourceType": "module",
+      "lines": 93,
+      "dependencies": [],
+      "functions": [
+        "buildFunctionSubstrings",
+        "mergeFunctionSubstrings",
+        "functionSubstringCandidates"
+      ],
+      "classes": [],
+      "constants": [
+        "MAX_SUBSTRING_ROWS",
+        "MAX_SUBSTRING_UNITS",
+        "MAX_SUBSTRING_PARTS",
+        "MAX_CANDIDATES"
+      ],
+      "exports": [
+        "MAX_SUBSTRING_ROWS",
+        "MAX_SUBSTRING_UNITS",
+        "MAX_SUBSTRING_PARTS",
+        "MAX_CANDIDATES",
+        "buildFunctionSubstrings",
+        "mergeFunctionSubstrings",
+        "functionSubstringCandidates"
+      ],
+      "globals": [],
+      "migrationStatus": "needs-review-host-layer",
+      "testStatus": "untested"
+    },
+    {
+      "id": "M1281",
       "path": "js/ui/html-report-exporter.js",
       "group": "ui",
       "sourceType": "module",
@@ -60470,7 +60702,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1278",
+      "id": "M1282",
       "path": "js/ui/icons.js",
       "group": "ui",
       "sourceType": "module",
@@ -60494,11 +60726,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1279",
+      "id": "M1283",
       "path": "js/ui/index-columns.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 153,
+      "lines": 196,
       "dependencies": [
         "js/i18n.js",
         "js/ui/icons.js",
@@ -60513,7 +60745,9 @@
         "bindIndexColumns",
         "indexRow",
         "addressRow",
-        "refsButton"
+        "refsButton",
+        "terminalPage",
+        "functionWindow"
       ],
       "classes": [],
       "constants": [
@@ -60531,14 +60765,15 @@
         "bindIndexColumns",
         "indexRow",
         "addressRow",
-        "refsButton"
+        "refsButton",
+        "functionWindow"
       ],
       "globals": [],
       "migrationStatus": "needs-review-host-layer",
       "testStatus": "untested"
     },
     {
-      "id": "M1280",
+      "id": "M1284",
       "path": "js/ui/index-controls.js",
       "group": "ui",
       "sourceType": "module",
@@ -60567,7 +60802,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1281",
+      "id": "M1285",
       "path": "js/ui/index-view-options.js",
       "group": "ui",
       "sourceType": "module",
@@ -60597,7 +60832,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1282",
+      "id": "M1286",
       "path": "js/ui/index-view.js",
       "group": "ui",
       "sourceType": "module",
@@ -60651,7 +60886,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1283",
+      "id": "M1287",
       "path": "js/ui/inferred-label.js",
       "group": "ui",
       "sourceType": "module",
@@ -60676,7 +60911,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1284",
+      "id": "M1288",
       "path": "js/ui/inferred-name.js",
       "group": "ui",
       "sourceType": "module",
@@ -60726,7 +60961,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1285",
+      "id": "M1289",
       "path": "js/ui/inline-patch-entry.js",
       "group": "ui",
       "sourceType": "module",
@@ -60750,7 +60985,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1286",
+      "id": "M1290",
       "path": "js/ui/inline-patch.js",
       "group": "ui",
       "sourceType": "module",
@@ -60786,7 +61021,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1287",
+      "id": "M1291",
       "path": "js/ui/investigation-report.js",
       "group": "ui",
       "sourceType": "module",
@@ -60849,7 +61084,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1288",
+      "id": "M1292",
       "path": "js/ui/ipad-memory-profile.js",
       "group": "ui",
       "sourceType": "module",
@@ -60868,7 +61103,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1289",
+      "id": "M1293",
       "path": "js/ui/jev-advisory.js",
       "group": "ui",
       "sourceType": "module",
@@ -60897,7 +61132,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1290",
+      "id": "M1294",
       "path": "js/ui/kept-sheet.js",
       "group": "ui",
       "sourceType": "module",
@@ -60927,11 +61162,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1291",
+      "id": "M1295",
       "path": "js/ui/layout-profile-card.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 97,
+      "lines": 142,
       "dependencies": [
         "js/i18n.js",
         "js/ui.js",
@@ -60955,7 +61190,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1292",
+      "id": "M1296",
       "path": "js/ui/layout-profiles.js",
       "group": "ui",
       "sourceType": "module",
@@ -60991,7 +61226,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1293",
+      "id": "M1297",
       "path": "js/ui/lesson-progress.js",
       "group": "ui",
       "sourceType": "module",
@@ -61014,7 +61249,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1294",
+      "id": "M1298",
       "path": "js/ui/limitations-panel.js",
       "group": "ui",
       "sourceType": "module",
@@ -61044,7 +61279,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1295",
+      "id": "M1299",
       "path": "js/ui/manual-recovery-popover.js",
       "group": "ui",
       "sourceType": "module",
@@ -61112,7 +61347,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1296",
+      "id": "M1300",
       "path": "js/ui/mission.js",
       "group": "ui",
       "sourceType": "module",
@@ -61143,11 +61378,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1297",
+      "id": "M1301",
       "path": "js/ui/native-shell.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 523,
+      "lines": 526,
       "dependencies": [
         "js/graphview.js",
         "js/i18n.js",
@@ -61174,7 +61409,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1298",
+      "id": "M1302",
       "path": "js/ui/navigation-keys.js",
       "group": "ui",
       "sourceType": "module",
@@ -61209,7 +61444,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1299",
+      "id": "M1303",
       "path": "js/ui/next-views.js",
       "group": "ui",
       "sourceType": "module",
@@ -61238,7 +61473,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1300",
+      "id": "M1304",
       "path": "js/ui/no-file-actions.js",
       "group": "ui",
       "sourceType": "module",
@@ -61261,7 +61496,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1301",
+      "id": "M1305",
       "path": "js/ui/numeric-pattern.js",
       "group": "ui",
       "sourceType": "module",
@@ -61282,7 +61517,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1302",
+      "id": "M1306",
       "path": "js/ui/omnibox-dispatch.js",
       "group": "ui",
       "sourceType": "module",
@@ -61322,7 +61557,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1303",
+      "id": "M1307",
       "path": "js/ui/panels/binary-snapshot.js",
       "group": "ui",
       "sourceType": "module",
@@ -61347,7 +61582,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1304",
+      "id": "M1308",
       "path": "js/ui/panels/class-tree.js",
       "group": "ui",
       "sourceType": "module",
@@ -61403,7 +61638,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1305",
+      "id": "M1309",
       "path": "js/ui/panels/cocos2d.js",
       "group": "ui",
       "sourceType": "module",
@@ -61444,7 +61679,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1306",
+      "id": "M1310",
       "path": "js/ui/panels/engine-layouts.js",
       "group": "ui",
       "sourceType": "module",
@@ -61470,7 +61705,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1307",
+      "id": "M1311",
       "path": "js/ui/panels/field-access.js",
       "group": "ui",
       "sourceType": "module",
@@ -61503,7 +61738,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1308",
+      "id": "M1312",
       "path": "js/ui/panels/file-metadata.js",
       "group": "ui",
       "sourceType": "module",
@@ -61533,7 +61768,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1309",
+      "id": "M1313",
       "path": "js/ui/panels/file.js",
       "group": "ui",
       "sourceType": "module",
@@ -61574,7 +61809,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1310",
+      "id": "M1314",
       "path": "js/ui/panels/function-analysis.js",
       "group": "ui",
       "sourceType": "module",
@@ -61625,7 +61860,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1311",
+      "id": "M1315",
       "path": "js/ui/panels/graphics-leads.js",
       "group": "ui",
       "sourceType": "module",
@@ -61689,7 +61924,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1312",
+      "id": "M1316",
       "path": "js/ui/panels/index.js",
       "group": "ui",
       "sourceType": "module",
@@ -61718,15 +61953,16 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1313",
+      "id": "M1317",
       "path": "js/ui/panels/investigation.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1411,
+      "lines": 1440,
       "dependencies": [
         "js/analysis/cxx/auto-rtti-wasm.js",
         "js/analysis/investigation-service.js",
         "js/analysis/pinpoint-evidence-store.js",
+        "js/class-methods.js",
         "js/evidence.js",
         "js/format.js",
         "js/goals.js",
@@ -61786,6 +62022,7 @@
         "maskedValue",
         "appendCandidateList",
         "scanActions",
+        "appendProbabilityClasses",
         "showCandidates",
         "showOverview"
       ],
@@ -61816,7 +62053,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1314",
+      "id": "M1318",
       "path": "js/ui/panels/navigation.js",
       "group": "ui",
       "sourceType": "module",
@@ -61860,7 +62097,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1315",
+      "id": "M1319",
       "path": "js/ui/panels/schema-recovery.js",
       "group": "ui",
       "sourceType": "module",
@@ -61893,7 +62130,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1316",
+      "id": "M1320",
       "path": "js/ui/panels/search.js",
       "group": "ui",
       "sourceType": "module",
@@ -61955,7 +62192,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1317",
+      "id": "M1321",
       "path": "js/ui/panels/settings.js",
       "group": "ui",
       "sourceType": "module",
@@ -61979,7 +62216,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1318",
+      "id": "M1322",
       "path": "js/ui/patch-hazards.js",
       "group": "ui",
       "sourceType": "module",
@@ -62039,7 +62276,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1319",
+      "id": "M1323",
       "path": "js/ui/patch-studio-model.js",
       "group": "ui",
       "sourceType": "module",
@@ -62080,7 +62317,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1320",
+      "id": "M1324",
       "path": "js/ui/pinpoint-runtime.js",
       "group": "ui",
       "sourceType": "module",
@@ -62133,11 +62370,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1321",
+      "id": "M1325",
       "path": "js/ui/primitives.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1217,
+      "lines": 1284,
       "dependencies": [
         "js/i18n.js",
         "js/ui-root.js",
@@ -62232,11 +62469,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1322",
+      "id": "M1326",
       "path": "js/ui/product-base.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 10235,
+      "lines": 10362,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/ai/interaction/omnibox.js",
@@ -62344,6 +62581,7 @@
         "openDataOrXrefTarget",
         "syncRouteNavigation",
         "bookmarkListOf",
+        "guardBookmarkRestore",
         "editBookmarkNote",
         "resolveVarKeyFromNotes",
         "functionVarNames",
@@ -62396,6 +62634,7 @@
         "resolveFunctionStart",
         "collectEditedFunctions",
         "sortFunctionItems",
+        "libraryQueryFilter",
         "matchingFunctionItems",
         "sectionItems",
         "explorerSectionRow",
@@ -62526,6 +62765,7 @@
         "buildInitialLandingCard",
         "renderInvestigate",
         "collectEditedFunctions",
+        "libraryQueryFilter",
         "explorerSectionRow",
         "sectionIndexRow",
         "classItems",
@@ -62536,6 +62776,7 @@
         "loadX86Assembly",
         "stringsUsedIn",
         "findingIdentifier",
+        "importProjectFromProduct",
         "openProductSection",
         "pickLandingFunction",
         "instructionStartForMisalignedJump",
@@ -62564,7 +62805,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1323",
+      "id": "M1327",
       "path": "js/ui/product-evidence-hardened.js",
       "group": "ui",
       "sourceType": "module",
@@ -62615,11 +62856,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1324",
+      "id": "M1328",
       "path": "js/ui/product-hardened.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1839,
+      "lines": 1838,
       "dependencies": [
         "js/analysis/library-code.js",
         "js/analysis/query/product-surface.js",
@@ -62725,7 +62966,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1325",
+      "id": "M1329",
       "path": "js/ui/product-results.js",
       "group": "ui",
       "sourceType": "module",
@@ -62763,7 +63004,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1326",
+      "id": "M1330",
       "path": "js/ui/product.js",
       "group": "ui",
       "sourceType": "module",
@@ -62789,11 +63030,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1327",
+      "id": "M1331",
       "path": "js/ui/project-history.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 176,
+      "lines": 204,
       "dependencies": [
         "js/project/edit-history.js",
         "js/project/named-versions.js",
@@ -62812,7 +63053,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1328",
+      "id": "M1332",
       "path": "js/ui/pseudocode-compact.js",
       "group": "ui",
       "sourceType": "module",
@@ -62843,7 +63084,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1329",
+      "id": "M1333",
       "path": "js/ui/pseudocode-decl-fold.js",
       "group": "ui",
       "sourceType": "module",
@@ -62893,7 +63134,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1330",
+      "id": "M1334",
       "path": "js/ui/pseudocode-quiet.js",
       "group": "ui",
       "sourceType": "module",
@@ -62918,7 +63159,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1331",
+      "id": "M1335",
       "path": "js/ui/query-shape.js",
       "group": "ui",
       "sourceType": "module",
@@ -62944,7 +63185,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1332",
+      "id": "M1336",
       "path": "js/ui/registry.js",
       "group": "ui",
       "sourceType": "module",
@@ -62980,7 +63221,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1333",
+      "id": "M1337",
       "path": "js/ui/result-evidence.js",
       "group": "ui",
       "sourceType": "module",
@@ -63028,16 +63269,17 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1334",
+      "id": "M1338",
       "path": "js/ui/result-view.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 238,
+      "lines": 245,
       "dependencies": [
         "js/binary/region-lookup.js",
         "js/format.js",
         "js/i18n.js",
         "js/scan-planner.js",
+        "js/ui/bookmark-admission.js",
         "js/ui/icons.js",
         "js/ui/primitives.js",
         "js/ui/result-evidence.js"
@@ -63078,11 +63320,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1335",
+      "id": "M1339",
       "path": "js/ui/router.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 592,
+      "lines": 618,
       "dependencies": [
         "js/core/wasm-telemetry.js"
       ],
@@ -63117,7 +63359,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1336",
+      "id": "M1340",
       "path": "js/ui/screen-restore.js",
       "group": "ui",
       "sourceType": "module",
@@ -63148,11 +63390,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1337",
+      "id": "M1341",
       "path": "js/ui/secondary.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 625,
+      "lines": 654,
       "dependencies": [
         "js/glossary.js",
         "js/i18n.js",
@@ -63200,7 +63442,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1338",
+      "id": "M1342",
       "path": "js/ui/setting-rows.js",
       "group": "ui",
       "sourceType": "module",
@@ -63234,7 +63476,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1339",
+      "id": "M1343",
       "path": "js/ui/slice-panel.js",
       "group": "ui",
       "sourceType": "module",
@@ -63270,11 +63512,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1340",
+      "id": "M1344",
       "path": "js/ui/source-list-editor.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 196,
+      "lines": 250,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/i18n.js",
@@ -63298,11 +63540,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1341",
+      "id": "M1345",
       "path": "js/ui/source-list-layout.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 109,
+      "lines": 153,
       "dependencies": [
         "js/ui/registry.js"
       ],
@@ -63314,6 +63556,8 @@
         "complete",
         "readSourceList",
         "saveSourceList",
+        "retrySourceList",
+        "reconcileSourceListPending",
         "resetSourceList",
         "moveItem"
       ],
@@ -63335,6 +63579,8 @@
         "validWidth",
         "readSourceList",
         "saveSourceList",
+        "retrySourceList",
+        "reconcileSourceListPending",
         "resetSourceList",
         "moveItem"
       ],
@@ -63343,11 +63589,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1342",
+      "id": "M1346",
       "path": "js/ui/source-list.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 541,
+      "lines": 642,
       "dependencies": [
         "js/core/address.js",
         "js/core/wasm-telemetry.js",
@@ -63380,7 +63626,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1343",
+      "id": "M1347",
       "path": "js/ui/tools/globals.js",
       "group": "ui",
       "sourceType": "module",
@@ -63415,7 +63661,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1344",
+      "id": "M1348",
       "path": "js/ui/type-edit-popover.js",
       "group": "ui",
       "sourceType": "module",
@@ -63472,7 +63718,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1345",
+      "id": "M1349",
       "path": "js/ui/unknown-result-display.js",
       "group": "ui",
       "sourceType": "module",
@@ -63503,11 +63749,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1346",
+      "id": "M1350",
       "path": "js/ui/v6-workbench-bridge.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 4573,
+      "lines": 4581,
       "dependencies": [
         "js/analysis/common/v6-auto-contracts.js",
         "js/analysis/cxx/stl-pattern-recognizer.js",
@@ -63599,7 +63845,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1347",
+      "id": "M1351",
       "path": "js/ui/value-producer.js",
       "group": "ui",
       "sourceType": "module",
@@ -63626,7 +63872,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1348",
+      "id": "M1352",
       "path": "js/ui/view-sync.js",
       "group": "ui",
       "sourceType": "module",
@@ -63656,7 +63902,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1349",
+      "id": "M1353",
       "path": "js/ui/viewer-gesture-guard.js",
       "group": "ui",
       "sourceType": "module",
@@ -63677,7 +63923,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1350",
+      "id": "M1354",
       "path": "js/ui/window-size.js",
       "group": "ui",
       "sourceType": "module",
@@ -63696,7 +63942,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1351",
+      "id": "M1355",
       "path": "js/userscript/array-buffer.js",
       "group": "userscript",
       "sourceType": "module",
@@ -63715,7 +63961,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1352",
+      "id": "M1356",
       "path": "js/userscript/chatgpt-adapter.js",
       "group": "userscript",
       "sourceType": "module",
@@ -63776,7 +64022,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1353",
+      "id": "M1357",
       "path": "js/userscript/chatgpt-bridge.js",
       "group": "userscript",
       "sourceType": "module",
@@ -63809,7 +64055,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1354",
+      "id": "M1358",
       "path": "js/userscript/chatgpt-iframe-host.js",
       "group": "userscript",
       "sourceType": "module",
@@ -63844,7 +64090,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1355",
+      "id": "M1359",
       "path": "js/userscript/chatgpt-parent-rpc.js",
       "group": "userscript",
       "sourceType": "module",
@@ -63903,7 +64149,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1356",
+      "id": "M1360",
       "path": "js/userscript/chatgpt-sandbox-host.js",
       "group": "userscript",
       "sourceType": "module",
@@ -63968,7 +64214,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1357",
+      "id": "M1361",
       "path": "js/userscript/chatgpt-selectors.js",
       "group": "userscript",
       "sourceType": "module",
@@ -63988,7 +64234,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1358",
+      "id": "M1362",
       "path": "js/userscript/decompress.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64015,7 +64261,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1359",
+      "id": "M1363",
       "path": "js/userscript/deployment-identity.generated.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64034,7 +64280,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1360",
+      "id": "M1364",
       "path": "js/userscript/dev/admin/page-inspector.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64098,7 +64344,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1361",
+      "id": "M1365",
       "path": "js/userscript/dev/bootstrap-host.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64125,7 +64371,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1362",
+      "id": "M1366",
       "path": "js/userscript/dev/frame-mesh/dedicated-worker-coordinator.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64155,7 +64401,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1363",
+      "id": "M1367",
       "path": "js/userscript/dev/frame-mesh/iframe-worker-completion-bridge.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64191,7 +64437,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1364",
+      "id": "M1368",
       "path": "js/userscript/dev/frame-mesh/iframe-worker-pool.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64248,7 +64494,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1365",
+      "id": "M1369",
       "path": "js/userscript/dev/frame-mesh/tab-node.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64279,7 +64525,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1366",
+      "id": "M1370",
       "path": "js/userscript/dev/frame-mesh/worker-identity.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64300,7 +64546,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1367",
+      "id": "M1371",
       "path": "js/userscript/dev/parent-rpc.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64349,7 +64595,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1368",
+      "id": "M1372",
       "path": "js/userscript/dev/parent-worker-runtime.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64385,7 +64631,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1369",
+      "id": "M1373",
       "path": "js/userscript/dev/single-tab/single-conversation-worker-coordinator.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64423,7 +64669,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1370",
+      "id": "M1374",
       "path": "js/userscript/dev/skills/automation-program.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64504,7 +64750,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1371",
+      "id": "M1375",
       "path": "js/userscript/dev/skills/dom-skill-registry.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64551,7 +64797,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1372",
+      "id": "M1376",
       "path": "js/userscript/dev/task-graph/dynamic-task-graph.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64628,7 +64874,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1373",
+      "id": "M1377",
       "path": "js/userscript/dev/worker-host/worker-chat-controller.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64664,7 +64910,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1374",
+      "id": "M1378",
       "path": "js/userscript/embed-bootstrap.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64736,7 +64982,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1375",
+      "id": "M1379",
       "path": "js/userscript/embed-bridge-proxy.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64785,7 +65031,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1376",
+      "id": "M1380",
       "path": "js/userscript/embed-child.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64840,7 +65086,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1377",
+      "id": "M1381",
       "path": "js/userscript/embed-mode.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64864,7 +65110,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1378",
+      "id": "M1382",
       "path": "js/userscript/embed-protocol.js",
       "group": "userscript",
       "sourceType": "module",
@@ -64959,7 +65205,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1379",
+      "id": "M1383",
       "path": "js/userscript/entry.js",
       "group": "userscript",
       "sourceType": "module",
@@ -65014,7 +65260,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1380",
+      "id": "M1384",
       "path": "js/userscript/hmac-key-derivation.js",
       "group": "userscript",
       "sourceType": "module",
@@ -65039,7 +65285,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1381",
+      "id": "M1385",
       "path": "js/userscript/loader-transport.js",
       "group": "userscript",
       "sourceType": "module",
@@ -65067,11 +65313,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1382",
+      "id": "M1386",
       "path": "js/userscript/loader.js",
       "group": "userscript",
       "sourceType": "module",
-      "lines": 330,
+      "lines": 341,
       "dependencies": [
         "js/userscript/array-buffer.js",
         "js/userscript/decompress.js",
@@ -65130,7 +65376,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1383",
+      "id": "M1387",
       "path": "js/userscript/network.js",
       "group": "userscript",
       "sourceType": "module",
@@ -65159,7 +65405,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1384",
+      "id": "M1388",
       "path": "js/userscript/protected-entry.js",
       "group": "userscript",
       "sourceType": "module",
@@ -65192,7 +65438,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1385",
+      "id": "M1389",
       "path": "js/userscript/protected-workers.js",
       "group": "userscript",
       "sourceType": "module",
@@ -65233,7 +65479,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1386",
+      "id": "M1390",
       "path": "js/userscript/request-origin-policy.js",
       "group": "userscript",
       "sourceType": "module",
@@ -65257,7 +65503,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1387",
+      "id": "M1391",
       "path": "js/userscript/runtime-bootstrap-admission.js",
       "group": "userscript",
       "sourceType": "module",
@@ -65297,7 +65543,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1388",
+      "id": "M1392",
       "path": "js/userscript/runtime-host-location.js",
       "group": "userscript",
       "sourceType": "module",
@@ -65332,7 +65578,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1389",
+      "id": "M1393",
       "path": "js/userscript/runtime-security.js",
       "group": "userscript",
       "sourceType": "module",
@@ -65367,7 +65613,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1390",
+      "id": "M1394",
       "path": "js/userscript/sandbox-storage.js",
       "group": "userscript",
       "sourceType": "module",
@@ -65392,7 +65638,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1391",
+      "id": "M1395",
       "path": "js/userscript/worker-assets.js",
       "group": "userscript",
       "sourceType": "module",
@@ -65423,7 +65669,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1392",
+      "id": "M1396",
       "path": "js/ux.js",
       "group": "root",
       "sourceType": "module",
@@ -65457,7 +65703,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1393",
+      "id": "M1397",
       "path": "js/vendor/fflate.js",
       "group": "vendor",
       "sourceType": "module",
@@ -65655,7 +65901,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1394",
+      "id": "M1398",
       "path": "js/vendors.js",
       "group": "root",
       "sourceType": "module",
@@ -65730,7 +65976,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1395",
+      "id": "M1399",
       "path": "js/verify.js",
       "group": "root",
       "sourceType": "module",
@@ -65781,7 +66027,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1396",
+      "id": "M1400",
       "path": "js/viewer.js",
       "group": "root",
       "sourceType": "module",
@@ -65839,7 +66085,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1397",
+      "id": "M1401",
       "path": "js/viewer/architecture-presentation.js",
       "group": "viewer",
       "sourceType": "module",
@@ -65888,7 +66134,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1398",
+      "id": "M1402",
       "path": "js/viewer/variable-instruction-index.js",
       "group": "viewer",
       "sourceType": "module",
@@ -65938,7 +66184,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1399",
+      "id": "M1403",
       "path": "js/words.js",
       "group": "root",
       "sourceType": "module",
@@ -65953,7 +66199,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1400",
+      "id": "M1404",
       "path": "js/worker-budget.js",
       "group": "root",
       "sourceType": "module",
@@ -65968,7 +66214,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1401",
+      "id": "M1405",
       "path": "js/worker-data-in-code-fix.js",
       "group": "root",
       "sourceType": "module",
@@ -65994,7 +66240,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1402",
+      "id": "M1406",
       "path": "js/worker-fixes.js",
       "group": "root",
       "sourceType": "module",
@@ -66046,7 +66292,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1403",
+      "id": "M1407",
       "path": "js/worker-legacy.js",
       "group": "root",
       "sourceType": "module",
@@ -66223,7 +66469,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1404",
+      "id": "M1408",
       "path": "js/worker-loop-provenance-fix.js",
       "group": "root",
       "sourceType": "module",
@@ -66241,7 +66487,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1405",
+      "id": "M1409",
       "path": "js/worker-loop-unconditional-fix.js",
       "group": "root",
       "sourceType": "module",
@@ -66258,7 +66504,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1406",
+      "id": "M1410",
       "path": "js/worker-xref-memory-fix.js",
       "group": "root",
       "sourceType": "module",
@@ -66278,7 +66524,7 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1407",
+      "id": "M1411",
       "path": "js/worker.js",
       "group": "root",
       "sourceType": "module",
@@ -66295,11 +66541,11 @@
       "testStatus": "untested"
     },
     {
-      "id": "M1408",
+      "id": "M1412",
       "path": "js/workspace.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1197,
+      "lines": 1346,
       "dependencies": [
         "js/ai/session-core/index.js",
         "js/backend.js",
