@@ -5900,11 +5900,19 @@ export class App {
         // bainary-test 0x1018c0eac is -[NSString(NJPurchaseAddition) JSONData].
         // Its class pointer is a bind, so only the loader can name the class.
         // The worker answers for the exact stored word, or not at all.
+        // REG-OBJC-IMPORT-PASS: release even on cancellation or a failed build.
+        const imports = backend.beginPointerImportPass?.(slice, producerController.signal);
         const bindingAt = async (address, raw) => {
-          const name = await backend.resolvePointerImport?.(raw, { address, sliceIndex:slice });
+          const name = imports ? await imports.lookup(raw, address)
+            : await backend.resolvePointerImport?.(raw, { address, sliceIndex:slice });
           return name ? { name, complete:true } : null;
         };
-        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { bindingAt, ...producerOptions, executableRanges });
+        let model;
+        try {
+          model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { bindingAt, ...producerOptions, executableRanges });
+        } finally {
+          imports?.release();
+        }
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { recordFallback('app:catch_L4099'); /* best effort */ } }
         // REG-AUTO-FOREGROUND: publishing new names changes recognitionInputs
         // even if the file epoch did not change. Recheck ownership after waiting.
@@ -5975,7 +5983,9 @@ export class App {
     const producerState = { controller, waiters:0, settled:false, promise:null, sourceMatches };
     this.swiftBusyAbort = controller;
     this.swiftBusyEpoch = epoch;
-    const isCurrent = () => !controller.signal.aborted && sourceMatches();
+    const transport = capturedBackend.transportEpoch;
+    const isCurrent = () => !controller.signal.aborted && capturedBackend.transportEpoch === transport && sourceMatches();
+    producerState.sourceMatches = isCurrent;
     producerState.promise = (async () => {
       let localReader = null;
       let ownsLocalReader = false;
@@ -6054,11 +6064,16 @@ export class App {
           }
         };
         const { createPointerWindowResolver } = await import('./apple/pointer-window.js');
+        // REG-SWIFT-POINTER-PASS: one scope for this producer, including
+        // single-word retries. A new model always gets a fresh scope.
+        const pass = capturedBackend.beginSwiftPointerPass?.(slice, controller.signal);
         const pointers = createPointerWindowResolver({
           read,
-          resolveMany:request => this.backend.resolvePointers(request, slice),
-          resolveOne:(raw, context) => this.backend.resolvePointer(raw, { ...context, sliceIndex:slice }),
-          importOne:async (raw, context) => this.backend.resolvePointerImport?.(raw, { ...context, sliceIndex:slice }) ?? null,
+          ...(pass ?? {
+            resolveMany:request => this.backend.resolvePointers(request, slice),
+            resolveOne:(raw, context) => this.backend.resolvePointer(raw, { ...context, sliceIndex:slice }),
+            importOne:async (raw, context) => this.backend.resolvePointerImport?.(raw, { ...context, sliceIndex:slice }) ?? null,
+          }),
           boundsOf:(address) => {
             const region = localRegions.find((r) => address >= r.vmAddr && address < r.vmEnd);
             return region ? { start:region.vmAddr, end:region.vmEnd } : null;
@@ -6075,7 +6090,7 @@ export class App {
           // architecture is the canonical ABI authority for Swift pointer reads (#8309).
           architecture:this.store.get('architecture'),
           execRanges:this.executableRegions(),
-        });
+        }).finally(() => pass?.release());
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { recordFallback('app:catch_L4257'); /* best effort */ } }
         if (!isCurrent()) throw appProducerAbortError(controller.signal, 'stale Swift metadata');
         const exec = this.executableRegions();

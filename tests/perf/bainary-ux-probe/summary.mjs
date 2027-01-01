@@ -18,7 +18,7 @@ function summarizeScenarioRow(name, data) {
     case 'load-io':
       return `| \`load-io\` | OK | abortAdds=${fmtNum(data.abortListenerAdds)}, abortPeak=${fmtNum(data.abortListenerPeak)}, readAt=${fmtNum(data.readAtCalls)}, heapPeak=${fmtMb(data.heapPeakBytes)}, objcReadyMs=${fmtNum(data.objcReadyMs)} |`;
     case 'functions-search':
-      return `| \`functions-search\` | OK | early=(${data.earlySearch?.hits ?? 0} hits, ${fmtNum(data.earlySearch?.ms)} ms, ${data.earlySearch?.uiState}), late=(${data.lateSearch?.hits ?? 0} hits, ${fmtNum(data.lateSearch?.ms)} ms) |`;
+      return `| \`functions-search\` | OK | early=(${data.earlySearch?.hits ?? 0} hits, ${fmtNum(data.earlySearch?.ms)} ms, ${data.earlySearch?.uiState}), late=(${data.lateSearch?.hitsComplete === false ? 'at least ' : ''}${data.lateSearch?.hits ?? 0} hits, ${fmtNum(data.lateSearch?.ms)} ms) |`;
     case 'strings-scan':
       return `| \`strings-scan\` | OK | rounds=${data.rounds?.length ?? 0}, final=${fmtNum(data.finalCount)} (${fmtNum(data.finalScanned)}/${fmtNum(data.finalTotal)}), effective=${data.continueButtonEffective}, heapPeak=${fmtMb(data.heapPeakBytes)} |`;
     case 'xrefs-stress':

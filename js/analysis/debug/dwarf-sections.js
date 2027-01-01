@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Turns the raw debug sections of an opened image into `parseDebugInfo` input.
  *

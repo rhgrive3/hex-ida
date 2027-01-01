@@ -1,3 +1,4 @@
+// @ts-check
 // Readers of the relocated words published by relocatedPointerSlots()
 // (elf-relocation-target.js). Kept apart from the loader so the main thread
 // can use them without fetching the ELF parser.

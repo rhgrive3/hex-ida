@@ -412,3 +412,179 @@ for (const inherited of [false, true]) {
   queueMicrotask(() => { label = 'gone'; rows.pop(); });
   assert.equal((await pending).length, 0);
 }
+
+// REG-FUNCTION-SEARCH-WORKER: opening the 174,698-row Functions view
+// used to leave every new word to a full scan on the UI thread. A blocked
+// module worker must still leave the two matching addresses in order.
+{
+  const previous = globalThis.Worker;
+  const starts = Array.from({length:32768}, (_, i) => BigInt(i + 1));
+  const names = starts.map((_, i) => i === 1 || i === 32767 ? 'setPosterImage' : 'other');
+  let launches = 0;
+  globalThis.Worker = class {
+    constructor() { launches++; throw new Error('worker blocked'); }
+  };
+  try {
+    const view = {symbols:{ funcs:starts, addrs:starts, names, gen:1 }};
+    await queryFunctionsFast(view, '');
+    const result = await queryFunctionsFast(view, 'setPosterImage');
+    assert.deepEqual(result.items.map(row => row.addr), [2n, 32768n]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(launches, 1, 'prepare one optional worker for the large index');
+  } finally {
+    if (previous === undefined) delete globalThis.Worker;
+    else globalThis.Worker = previous;
+  }
+}
+
+// Run the production module in a separate realm, including buffer transfer.
+{
+  const { Worker } = await import('node:worker_threads');
+  const { Store } = await import('../../js/state.js');
+  const previous = globalThis.Worker;
+  const store = new Store();
+  const funcs = BigUint64Array.from({length:32768}, (_, i) => BigInt(i + 1));
+  const names = Array.from(funcs, addr => addr === 3n || addr === 32768n ? 'setPosterImage' : 'other');
+  const symbols = new SymbolIndex({funcs, addrs:funcs, names});
+  const view = {store, symbols};
+  const finished = Promise.withResolvers();
+  const batches = [];
+  let launches = 0;
+  const bridge = `
+    import { parentPort, workerData } from 'node:worker_threads';
+    globalThis.self = globalThis;
+    self.postMessage = (data, transfer) => {
+      parentPort.postMessage(data, transfer);
+      if (!data.part.ends.buffer.detached) throw Error('offset buffer was copied');
+    };
+    await import(workerData);
+    parentPort.on('message', data => self.onmessage({ data }));
+  `;
+  globalThis.Worker = class {
+    constructor(url, options) {
+      launches++;
+      assert.equal(options.type, 'module');
+      this.thread = new Worker(new URL('data:text/javascript,' + encodeURIComponent(bridge)), {workerData:url.href});
+      this.thread.on('message', data => this.onmessage?.({data}));
+      this.thread.on('error', error => { this.onerror?.({error}); finished.reject(error); });
+    }
+    postMessage(data) {
+      batches.push(data.names.length);
+      this.thread.postMessage(data);
+    }
+    terminate() { this.thread.terminate().then(finished.resolve, finished.reject); }
+  };
+  const includes = String.prototype.includes;
+  try {
+    await queryFunctionsFast(view, '');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(launches, 1);
+    await finished.promise;
+    assert.equal(store.listeners.size, 0, 'the completed build releases its subscription');
+    assert.deepEqual(batches, [8192,8192,8192,8192]);
+    let visits = 0;
+    String.prototype.includes = function(word, ...args) {
+      if (this === 'other' && (word === 'poster' || word === 'absent')) visits++;
+      return includes.call(this, word, ...args);
+    };
+    const matches = async word => (await queryFunctionsFast(view, word)).items.map(row => row.addr);
+    assert.deepEqual(await matches('Poster'), [3n, 32768n]);
+    assert.deepEqual(await matches('absent'), []);
+    assert.equal(visits, 0, 'the completed candidate index avoids scanning unrelated rows');
+    symbols.rename(3n, 'removed');
+    symbols.rename(9n, 'setPosterImage');
+    assert.deepEqual(await matches('Poster'), [9n, 32768n], 'recheck old hits and merge edited rows');
+    assert.deepEqual(await matches('removed'), [3n], 'a formerly absent word can be found');
+    assert.equal(launches, 1, 'two renames reuse one completed build');
+    // REG-INFERRED-CANDIDATE-POSITION: the worker narrowed 32,768 rows
+    // to three. The inferred name still belongs to the original slot.
+    const cards = new Map([[19000n, { nameEn:'getCoinField', confidence:'high' }]]);
+    view.v6Workbench = {getSemanticNames:() => cards, getSemanticName:addr => cards.get(addr)};
+    assert.deepEqual(await matches('coinfield'), [19000n]);
+    cards.set(19000n, { nameEn:'getPoster', confidence:'high' });
+    const updated = new Map(cards);
+    view.v6Workbench = {getSemanticNames:() => updated, getSemanticName:addr => updated.get(addr)};
+    assert.deepEqual(await matches('coinfield'), [], 'old suggestions do not survive a new analysis');
+    assert.deepEqual(await matches('poster'), [9n, 32768n, 19000n], 'real hits rank before suggestions');
+  } finally {
+    String.prototype.includes = includes;
+    if (previous === undefined) delete globalThis.Worker;
+    else globalThis.Worker = previous;
+  }
+}
+
+// A partial or obsolete worker reply can never establish a miss.
+{
+  const { Store } = await import('../../js/state.js');
+  const { prepareFunctionSearch, functionSearchCandidates, clearFunctionSearch } = await import('../../js/ui/function-search-client.js');
+  const { buildFunctionSubstrings, MAX_SUBSTRING_ROWS } = await import('../../js/ui/function-substrings.js');
+  const previous = globalThis.Worker;
+  const store = new Store();
+  const view = {store, symbols:{gen:1}};
+  const entries = new Array(32768).fill({nameLower:'other'});
+  entries[32767] = {nameLower:'_z', demangledLower:'poster'};
+  const index = {entries, gen:1};
+  const workers = [];
+  globalThis.Worker = class {
+    constructor() { workers.push(this); this.sent = []; }
+    postMessage(message) { this.sent.push(message); }
+    terminate() { this.closed = true; }
+  };
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  const lookup = signal => functionSearchCandidates(index, 'poster', signal);
+  const reply = message => ({ data:{start:message.start, part:buildFunctionSubstrings(message.names, message.demangled)} });
+  try {
+    prepareFunctionSearch(view, {entries:new Array(MAX_SUBSTRING_ROWS + 1)});
+    await turn();
+    assert.equal(workers.length, 0);
+    const controller = new AbortController();
+    prepareFunctionSearch(view, index, controller.signal);
+    await turn();
+    const first = workers.at(-1);
+    assert.equal(lookup(), null);
+    assert.equal(first.sent.length, 1, 'the next batch waits for an acknowledgement');
+    first.onmessage(reply(first.sent[0]));
+    assert.equal(first.sent.length, 2);
+    assert.equal(lookup(), null);
+    controller.abort();
+    assert.ok(first.closed);
+    assert.equal(store.listeners.size, 0);
+    prepareFunctionSearch(view, index);
+    await turn();
+    const old = workers.at(-1);
+    const late = old.onmessage;
+    store.set({file:{}});
+    assert.ok(old.closed);
+    assert.equal(store.listeners.size, 0);
+    prepareFunctionSearch(view, index);
+    await turn();
+    late(reply(old.sent[0]));
+    const next = workers.at(-1);
+    const corrupt = reply(next.sent[0]);
+    corrupt.data.part.ends[1] = 3;
+    next.onmessage(corrupt);
+    assert.ok(next.closed);
+    assert.equal(lookup(), null);
+    prepareFunctionSearch(view, index);
+    await turn();
+    const last = workers.at(-1);
+    for (let i = 0; i < 4; i++) last.onmessage(reply(last.sent[i]));
+    assert.ok(last.closed);
+    assert.deepEqual(lookup(), Uint32Array.of(32767));
+    assert.throws(() => lookup(controller.signal), {name:'AbortError'});
+    assert.deepEqual(lookup(), Uint32Array.of(32767), 'one abort does not poison another reader');
+    view.symbols.gen++;
+    assert.equal(lookup(), null, 'the caller has not refreshed the changed generation');
+    prepareFunctionSearch(view, index);
+    await turn();
+    const broken = workers.at(-1);
+    broken.onmessageerror();
+    assert.ok(broken.closed);
+    assert.equal(store.listeners.size, 0);
+    assert.equal(lookup(), null);
+  } finally {
+    clearFunctionSearch(view);
+    if (previous === undefined) delete globalThis.Worker;
+    else globalThis.Worker = previous;
+  }
+}

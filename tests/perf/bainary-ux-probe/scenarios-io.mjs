@@ -101,6 +101,64 @@ export async function runLoadIo({ page, baseUrl, binaryPath, durationMs, timeout
   };
 }
 
+// REG-PROBE-FUNCTION-STATE (bainary-ux-probe.selftest.mjs): "0 results ·
+// Indexing…" uses .ui-empty-state. Waiting for .ui-empty timed out after
+// 30 seconds and the swallowed timeout looked like a confirmed miss.
+async function measureFunctionSearch(page, query, timeoutMs) {
+  const selector = '.ui-explorer-controls .ui-search-field';
+  const state = await page.evaluateHandle(selector => {
+    const field = document.querySelector(selector);
+    const host = document.querySelector('.ui-explorer-content');
+    if (!field || !host) throw new Error('Missing function explorer');
+    const state = { field, host };
+    // Playwright can finish filling after a warm query has already rendered.
+    // Watch replacements starting at the input event, before the UI listener.
+    state.observer = new MutationObserver(records => {
+      for (const record of records) for (const node of record.addedNodes) {
+        if (node.matches?.('.ui-loading-state')) state.started = true;
+        if (node.matches?.('.ui-error-state')) state.error = node.textContent || 'Search failed';
+      }
+    });
+    field.addEventListener('input', () => {
+      state.observer.observe(host, { childList:true });
+    }, { once:true, capture:true });
+    return state;
+  }, selector);
+  try {
+    const started = Date.now();
+    await page.fill(selector, query);
+    const result = await page.waitForFunction(({ state, query }) => {
+      const { field, host } = state;
+      if (!field.isConnected || !host.isConnected || field.value !== query) throw new Error('Function search replaced');
+      if (state.error) throw new Error(state.error);
+      if (!state.started || host.querySelector('.ui-loading-state')) return false;
+      const hits = host.querySelectorAll('.ui-list-row, .ui-row').length;
+      const empty = host.querySelector('.ui-empty-state');
+      const range = host.querySelector('.ui-index-range');
+      if (!range || (!hits && !empty)) return false;
+      const rangeText = range.textContent.trim();
+      const countState = range.dataset.countState || '';
+      const partial = Boolean(countState || host.querySelector('.ui-status-notice'));
+      const indexing = /Indexing|索引作成中/i.test(countState);
+      const count = rangeText.split(' · ')[0].match(/(?:^| of | \/ )([\d,]+) (?:results|件)$/);
+      const total = !partial && count ? Number(count[1].replaceAll(',', '')) : null;
+      if (!partial && (!Number.isSafeInteger(total) || total < hits || (total === 0) !== Boolean(empty))) {
+        throw new Error('Inconsistent function count: ' + rangeText);
+      }
+      // A virtual list mounts only part of the page. Keep DOM hits separate
+      // from the filtered total. A partial miss cannot prove a zero.
+      const uiState = hits ? 'results' : indexing ? 'analyzing' : partial ? 'partial' : 'zero-hits';
+      return { hits, domHits:hits, uiState, total, complete:!partial, rangeText };
+    }, { state, query }, { timeout:Math.min(timeoutMs, 30000) });
+    const ms = Date.now() - started;
+    try { return { query, ms, ...await result.jsonValue() }; }
+    finally { await result.dispose(); }
+  } finally {
+    await state.evaluate(s => s.observer.disconnect());
+    await state.dispose();
+  }
+}
+
 export async function runFunctionsSearch({ page, baseUrl, binaryPath, seed, durationMs, timeoutMs }) {
   const rng = createPrng(seed ^ 0x13572468);
   const objcTokens = extractObjcLikeTokensFromBinary(binaryPath);
@@ -110,24 +168,7 @@ export async function runFunctionsSearch({ page, baseUrl, binaryPath, seed, dura
   await page.waitForSelector('.ui-explorer-controls .ui-search-field', { timeout: timeoutMs });
 
   const earlyQuery = pickOne(objcTokens, rng) || 'main';
-  const earlyStart = Date.now();
-  await page.fill('.ui-explorer-controls .ui-search-field', earlyQuery);
-  await page.waitForTimeout(200);
-  await waitForExplorerIdle(page, Math.min(timeoutMs, 240000)).catch(() => {});
-  const earlyMs = Date.now() - earlyStart;
-
-  const earlyInfo = await page.evaluate(() => {
-    const host = document.querySelector('.ui-explorer-content');
-    if (!host) return { hits: 0, uiState: 'missing' };
-    if (host.querySelector('.ui-loading')) return { hits: 0, uiState: 'analyzing' };
-    const text = host.textContent || '';
-    if (host.querySelector('.ui-empty')) {
-      const isAnalyzing = /解析中|復元|analyz|recover|loading/i.test(text);
-      return { hits: 0, uiState: isAnalyzing ? 'analyzing' : 'zero-hits' };
-    }
-    const rows = host.querySelectorAll('.ui-list-row, .ui-row').length;
-    return { hits: rows, uiState: rows > 0 ? 'results' : 'zero-hits' };
-  });
+  const earlySearch = await measureFunctionSearch(page, earlyQuery, timeoutMs);
 
   // Clear search and wait for ObjC symbols to settle.
   await page.fill('.ui-explorer-controls .ui-search-field', '');
@@ -148,7 +189,7 @@ export async function runFunctionsSearch({ page, baseUrl, binaryPath, seed, dura
         }
       }
       return false;
-    }).catch(() => false);
+    });
     if (ready) break;
     await page.waitForTimeout(500);
   }
@@ -190,43 +231,48 @@ export async function runFunctionsSearch({ page, baseUrl, binaryPath, seed, dura
     lateQuery = chosenName.slice(0, 20);
   }
 
-  const lateStart = Date.now();
-  await page.fill('.ui-explorer-controls .ui-search-field', lateQuery);
-  await page.waitForTimeout(200);
-  await waitForExplorerIdle(page, Math.min(timeoutMs, 120000)).catch(() => {});
-  const lateMs = Date.now() - lateStart;
-
-  const lateHits = await page.evaluate(async (q) => {
-    const host = document.querySelector('.ui-explorer-content');
-    if (!host || host.querySelector('.ui-empty')) return 0;
-    const domRows = host.querySelectorAll('.ui-list-row, .ui-row').length;
-    try {
-      const app = window.__app;
-      const ps = await import('/js/analysis/query/product-surface.js');
-      const queries = ps.createProductSurfaceQueries(app);
-      if (queries) {
-        const snap = await queries.snapshot();
-        const res = await queries.functions(snap, { text: q }, { offset: 0, limit: 200 });
-        if (typeof res?.page?.total === 'number') return res.page.total;
-        if (Array.isArray(res?.value)) return Math.max(domRows, res.value.length);
+  const lateSearch = await measureFunctionSearch(page, lateQuery, timeoutMs);
+  // Preserve the historical late hit count, which may include libraries
+  // hidden in the UI. Keep this separate lookup outside the UI timing.
+  if (lateSearch.uiState === 'zero-hits') {
+    lateSearch.hitsComplete = true;
+  } else {
+    const count = await page.evaluate(async query => {
+      // REG-PROBE-PAGED-HITS (#10296, bainary-ux-probe.selftest.mjs): 1,500
+      // matches returned 200 on the first page. Keep API and UI counts separate.
+      const queries = window.__app.analysisQueries;
+      const lookup = async () => {
+        const snapshot = await queries.snapshot();
+        let offset = 0;
+        for (;;) {
+          // The adapter scans from the start for each page. Request its
+          // largest page on continuation to bound repeated work.
+          const result = await queries.functions(snapshot, { text:query }, { offset, limit:offset ? 5000 : 200 });
+          const { total, next } = result?.page ?? {};
+          if (Number.isSafeInteger(total) && total >= 0) return { hits:total, hitsComplete:true };
+          if (!Array.isArray(result?.value)) throw new Error('Missing function query result');
+          const hits = offset + result.value.length;
+          if (next == null) {
+            return { hits, hitsComplete:false, hitsReason:result.status?.reason ?? 'function-count-incomplete' };
+          }
+          if (!Number.isSafeInteger(next) || next <= offset || next !== hits) {
+            throw new Error('Invalid function query continuation');
+          }
+          offset = next;
+        }
+      };
+      try {
+        return await lookup();
+      } catch (error) {
+        // Discard every page of the stale snapshot and retry once from zero.
+        if (error?.code !== 'ANALYSIS_SNAPSHOT_STALE' && error?.code !== 'analysis-snapshot-stale'
+            && error?.name !== 'AnalysisSnapshotStaleError') throw error;
+        return lookup();
       }
-    } catch { /* fall back to DOM count */ }
-    return domRows;
-  }, lateQuery);
-
-  return {
-    earlySearch: {
-      query: earlyQuery,
-      hits: earlyInfo.hits,
-      ms: earlyMs,
-      uiState: earlyInfo.uiState,
-    },
-    lateSearch: {
-      query: lateQuery,
-      hits: lateHits,
-      ms: lateMs,
-    },
-  };
+    }, lateQuery);
+    Object.assign(lateSearch, count);
+  }
+  return { earlySearch, lateSearch };
 }
 
 export async function runStringsScan({ page, baseUrl, binaryPath, timeoutMs, collector }) {

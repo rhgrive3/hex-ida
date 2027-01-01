@@ -19,7 +19,7 @@ const MAX_WINDOWS = 256;
  * @param {{
  *   read: (address: bigint, length: number) => Promise<Uint8Array | null>,
  *   resolveMany: (request: { addresses: BigUint64Array, raws: BigUint64Array }) =>
- *     Promise<{ resolved: Uint8Array, targets: BigUint64Array, imports?: [number, string][], complete?: boolean, partial?: boolean, truncated?: boolean } | null>,
+ *     Promise<{ resolved: Uint8Array, targets: BigUint64Array, imports?: [number, string][], complete?: boolean, partial?: boolean, truncated?: boolean, stablePass?: boolean } | null>,
  *   resolveOne: (raw: bigint, context: any) => Promise<any>,
  *   importOne?: (raw: bigint, context: any) => Promise<string | null>,
  *   boundsOf?: (address: bigint) => { start: bigint, end: bigint } | null,
@@ -60,7 +60,11 @@ export function createPointerWindowResolver({ read, resolveMany, resolveOne, imp
       rows.set(addresses[i], { raw:raws[i], target:reply.resolved[i] ? reply.targets[i] : null,
         name:names ? names.get(i) ?? null : undefined });
     }
-    return { rows, complete };
+    // REG-SWIFT-POINTER-PASS (tests/swift-pointer-window.test.mjs):
+    // 0x1026ec000 can have 1,281 targets and 360 imports in a cut pass.
+    // Only keep known words for the lifetime of this resolver. Missing
+    // or changed words still take the single-word path on every request.
+    return { rows, reusable:complete || reply.stablePass === true };
   }
 
   // The block's answer for this storage word, or null when it has none.
@@ -81,7 +85,7 @@ export function createPointerWindowResolver({ read, resolveMany, resolveOne, imp
       pending = load(base, Number(end - base));
       windows.set(base, pending);
       const forget = () => { if (windows.get(base) === pending) windows.delete(base); };
-      pending.then(result => { if (!result?.complete) forget(); }, forget);
+      pending.then(result => { if (!result?.reusable) forget(); }, forget);
       if (windows.size > MAX_WINDOWS) windows.delete(windows.keys().next().value);
     }
     const row = (await pending)?.rows.get(address);

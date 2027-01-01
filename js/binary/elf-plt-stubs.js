@@ -1,3 +1,4 @@
+// @ts-check
 import { mappedELFFileSpanForVa } from './elf-mapping.js';
 import { markELFMetadataPartial } from './elf-budget.js';
 

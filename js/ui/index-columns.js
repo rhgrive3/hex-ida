@@ -150,3 +150,46 @@ export function refsButton(count, open) {
   button.title = label;
   return button;
 }
+
+// REG-FUNCTION-WINDOW (tests/ui/index-view.test.mjs): repeating .cxx_destruct
+// replaced 32 mounted rows for the same 142 hits. Retain only a terminal
+// first page. A continuation has a scroll handler bound to its old pager.
+function terminalPage(items) {
+  const page = items?.queryPage;
+  return items?.length > 0 && page?.offset === 0 && page.next == null;
+}
+
+export function functionWindow(app, query, list) {
+  if (!query || !terminalPage(list.items)) return null;
+  const { symbols, store } = app;
+  const file = store?.get?.('file');
+  const slice = store?.get?.('sliceIndex');
+  const current = () => app.symbols === symbols && app.store === store &&
+    store?.get?.('file') === file && store?.get?.('sliceIndex') === slice;
+  return {
+    available(previous, word) {
+      const root = list.root;
+      return previous === list && query === word && current() && !root.hidden &&
+        list.first === 0 && !root.dataset.activeVirtualIndex && !root.scrollTop &&
+        !root.contains(root.ownerDocument?.activeElement ?? null);
+    },
+    refresh(items, renderRow, rowHeight) {
+      const rows = list.window.children;
+      if (!current() || !terminalPage(items) || items.length !== list.items.length ||
+          list.rowHeight !== rowHeight || list.first !== 0 || !list.last || list.last !== rows.length) return false;
+      for (let i = 0; i < list.last; i++) {
+        const old = list.items[i], item = items[i];
+        // Bookmarks close over the raw name, even for identical pretty
+        // names. Include the dynamic cells (notes, stars, calls, etc.).
+        if (old.addr !== item.addr || old.name !== item.name) return false;
+        const row = renderRow(item, i);
+        row.style.height = '100%';
+        if (!rows[i].firstElementChild?.isEqualNode(row)) return false;
+      }
+      // Subsequent scrolls must see the latest offscreen edits and actions.
+      list.items = items;
+      list.renderRow = renderRow;
+      return true;
+    },
+  };
+}

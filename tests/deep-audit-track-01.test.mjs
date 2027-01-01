@@ -96,6 +96,7 @@ test('N1-1: every js/ worker referenced via new URL(..., import.meta.url) is reg
     'js/diff/worker.js',
     'js/il2cpp-worker.js',
     'js/ui/dyld-runtime-worker.js',
+    'js/ui/function-search-worker.js',
     'js/symbolic/solver/tiered-worker-entry.js',
   ]) {
     assert.ok(MODULE_WORKER_ENTRIES.includes(required), `MODULE_WORKER_ENTRIES must include ${required}`);
@@ -107,6 +108,7 @@ test('N1-1: newly registered module workers bundle cleanly under standard graph 
     'js/diff/worker.js',
     'js/il2cpp-worker.js',
     'js/ui/dyld-runtime-worker.js',
+    'js/ui/function-search-worker.js',
     'js/symbolic/solver/tiered-worker-entry.js',
   ]) {
     const output = await bundle(entry, { format: 'esm', graph: 'standard' });

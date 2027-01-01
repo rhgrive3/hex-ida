@@ -24,7 +24,7 @@ import { searchInvestigationStrings } from './investigation-string-search.js';
 import { packetRows, sharedEvidenceStrings } from './evidence-strings.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { nextTurn, paceSteps } from '../core/steps.js';
-import { QuestionGate } from './producer-wait.js';
+import { questionGateFor, deliverScanBlock } from './producer-wait.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { takeRegionFieldRows } from '../backend.js';
 
@@ -638,10 +638,11 @@ function typedRankedCandidates(ranked, context) {
 }
 
 export class InvestigationService {
-  #questions = new QuestionGate();
+  #questions;
 
   constructor(app) {
     this.app = app;
+    this.#questions = questionGateFor(app);
     this.shared = new Map();
     this.pinCache = new Map();
     // #5284: request-identity side cache for pinCache. One identity entry per
@@ -753,8 +754,21 @@ export class InvestigationService {
       const collect = kind === 'keys' ? collectStateKeys : kind === 'labels' ? collectFieldLabels : collectCountdowns;
       const codeTail = await this.#codeTail(input, signal);
       const { backend } = this.app;
-      const remote = typeof backend?.runEngineBlock === 'function'
-        ? { run:task => backend.runEngineBlock(task), blocks:backend.engineBlockLimit() } : null;
+      // REG-INDEX-PAINT-DELIVERY: foreground questions share these blocks.
+      // Only defer the background owner's success while it is still alone.
+      const background = priorityOf(options) === 'background';
+      const owner = options.signal;
+      const canWait = () => {
+        const entry = this.shared.get(key);
+        return !owner?.aborted && entry?.controller.signal === signal && entry.waiters === 1;
+      };
+      const remote = typeof backend?.runEngineBlock === 'function' ? {
+        blocks:backend.engineBlockLimit(),
+        run:task => {
+          const job = backend.runEngineBlock(task);
+          return background && canWait() ? deliverScanBlock(this.app, job, signal, canWait) : job;
+        },
+      } : null;
       return collect({ codeBytes:input.codeBytes, codeTail, textVa:input.textVa, regions, symbols, strings, signal, automatic, remote });
     }, options);
     this.shared.delete(key);

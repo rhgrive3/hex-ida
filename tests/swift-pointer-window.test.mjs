@@ -134,3 +134,21 @@ test('REG-T3-WINDOW: a rejected window is evicted before another lookup', async 
   for (let i=0; i<3; i++) assert.equal(await resolver.resolve(raw, { address }), f.answer(raw, address));
   assert.deepEqual([attempts, f.calls.one], [2, 1]);
 });
+
+test('REG-SWIFT-POINTER-PASS: keep proven rows only, retry every unknown word within a stable partial pass', async () => {
+  const f = fixture({ words:4 });
+  const resolver = createPointerWindowResolver({ ...f.io, async resolveMany(request) {
+    const reply = await f.io.resolveMany(request);
+    reply.resolved[2] = 0;
+    return { ...reply, complete:false, partial:true, stablePass:true };
+  } });
+  const word = i => f.view.getBigUint64(i*8, true);
+  const addr = i => f.start + BigInt(i*8);
+  for (let i=0; i<2; i++) {
+    assert.equal(await resolver.resolve(word(1), { address:addr(1) }), f.answer(word(1), addr(1)));
+    assert.equal(await resolver.resolve(word(2), { address:addr(2) }), f.answer(word(2), addr(2)));
+    assert.equal(await resolver.importName(word(3), { address:addr(3) }), f.nameOf(word(3), addr(3)));
+  }
+  await resolver.resolve(17n, { address:addr(1) });
+  assert.deepEqual([f.calls.many, f.calls.one, f.calls.named], [1,3,0]);
+});

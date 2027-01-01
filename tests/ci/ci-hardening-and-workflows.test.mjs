@@ -1336,3 +1336,56 @@ test('native setup overlaps checkout and publishes its environment only on succe
     }
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
+
+// REG-DISPATCH-USER-SYNC: run 53013807364 compared a source branch's
+// runtime with main's older loader. Execute the actual preparation step.
+test('invariant dispatch prepares userscript inputs only for a source branch at its own head', () => {
+  const workflow = fs.readFileSync(new URL('../../.github/workflows/invariant-gates.yml', import.meta.url), 'utf8');
+  const step = workflow.split('- name: Prepare source branch userscript for manual verification')[1]?.split('\n      - name:')[0];
+  assert.ok(step, 'missing manual source preparation');
+  assert.match(step, /if: github.event_name == 'workflow_dispatch' && inputs.sha == github.sha && matrix.name == 'analysis-proof'/);
+  const script = step.split('run: |\n')[1].replace(/^          /gm, '');
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-dispatch-'));
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd, encoding:'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const run = (ref = 'refs/heads/perf/search') => spawnSync('bash', ['-eo', 'pipefail', '-c', script], {
+    cwd, encoding:'utf8', env:{ ...process.env, GITHUB_REF:ref },
+  });
+  try {
+    git('init', '-q');
+    git('config', 'user.email', 'ci@example.com');
+    git('config', 'user.name', 'CI');
+    const policy = 'tools/validation/generated-output-policy.mjs';
+    fs.mkdirSync(path.join(cwd, 'tools/validation'), { recursive:true });
+    fs.copyFileSync(new URL('../../'+policy, import.meta.url), path.join(cwd, policy));
+    fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts:{ 'userscript:build':'echo built > marker' } }));
+    const commit = () => { git('add', '-A'); git('commit', '-qm', 'fixture'); };
+    commit();
+    assert.notEqual(run().status, 0, 'missing comparison base must fail');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    const marker = path.join(cwd, 'marker');
+    const unchanged = ref => {
+      const result = run(ref);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(fs.existsSync(marker), false);
+    };
+    unchanged();
+    fs.writeFileSync(path.join(cwd, 'source.js'), 'changed');
+    commit();
+    for (const ref of ['refs/heads/main', 'refs/heads/release', 'refs/heads/dev-agent-hardening/integration/a', 'refs/heads/automation/generated-test', 'refs/tags/v1']) unchanged(ref);
+    const result = run();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(marker, 'utf8').trim(), 'built');
+    fs.unlinkSync(marker);
+    fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts:{ 'userscript:build':'exit 1' } }));
+    assert.notEqual(run().status, 0, 'build errors must fail the job');
+    git('restore', 'package.json');
+    fs.writeFileSync(path.join(cwd, 'MANIFEST.json'), '{}');
+    commit();
+    unchanged();
+  } finally {
+    fs.rmSync(cwd, { recursive:true, force:true });
+  }
+});

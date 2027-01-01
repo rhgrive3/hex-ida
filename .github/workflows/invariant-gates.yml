@@ -278,6 +278,30 @@ jobs:
           HEX_INVARIANT_BASE_REF: refs/remotes/origin/main
         run: node tools/validation/invariant-pr-baseline.mjs
 
+      # REG-DISPATCH-USER-SYNC (tests/ci/ci-hardening-and-workflows.test.mjs):
+      # run 53013807364 checked a source-only head against main's old loader.
+      # Build locally before semantic-v2 rebuilds and compares it. Historical
+      # targets and branches that own generated files keep their checked-in inputs.
+      - name: Prepare source branch userscript for manual verification
+        if: github.event_name == 'workflow_dispatch' && inputs.sha == github.sha && matrix.name == 'analysis-proof'
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/main|refs/heads/release|refs/heads/dev-agent-hardening/integration/*|refs/heads/automation/generated-*) exit 0 ;;
+            refs/heads/*) ;;
+            *) exit 0 ;;
+          esac
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import { collectChangedFilesFromGit, validateGeneratedOutputPr } from './tools/validation/generated-output-policy.mjs';
+
+          const diff = collectChangedFilesFromGit({ baseRef: 'origin/main' });
+          if (!diff.ok) throw new Error(diff.error);
+          const { sourceTouched, generatedTouched } = validateGeneratedOutputPr(diff);
+          if (sourceTouched.length && !generatedTouched.length) {
+            execFileSync('npm', ['run', 'userscript:build'], { stdio: 'inherit' });
+          }
+          NODE
+
       - name: Run all remaining exact check commands and aggregate failures
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         env:
