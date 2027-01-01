@@ -896,7 +896,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
       uint32_t vec_pgc_count = 0u;
       uint32_t pgc_count = 0u;
       for (uint32_t ri = 0u; ri < reads_count; ++ri) {
-        if (!reads[ri].proven_gp_contract && !reads[ri].proven_sparse_gp_contract && !reads[ri].proven_sret_x8) continue;
+        if (!reads[ri].proven_gp_contract && !reads[ri].proven_sparse_gp_contract && !reads[ri].proven_sret_x8 && !reads[ri].proven_fixed_stack_contract) continue;
         ++pgc_count;
         if (reads[ri].proven_sret_x8) ++sret_pgc_count;
         if (reads[ri].proven_sparse_gp_contract) ++sparse_pgc_count;
@@ -1373,6 +1373,17 @@ bool resolve_known_library_call_proto(
         fixed("_CFStringGetCharacterAtIndex", RET_UINT, PK_PTR, PK_LONG),
         fixed("_CFStringGetCString", RET_INT, PK_PTR, PK_PTR, PK_LONG, PK_UINT),
         fixed("_CFStringCreateWithSubstring", RET_PTR, PK_PTR, PK_PTR, PK_LONG, PK_LONG),
+        fixed("_CFArrayGetValues", RET_VOID, PK_PTR, PK_LONG, PK_LONG, PK_PTR),
+        fixed("_CGRectGetMinX", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_CGRectGetMinY", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_CGRectGetMaxX", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_CGRectGetMaxY", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_CGRectGetMidX", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_CGRectGetMidY", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_CGRectGetWidth", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_CGRectGetHeight", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_CGRectIsEmpty", RET_INT, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_CGRectIsNull", RET_INT, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
         fixed("_swift_getDynamicType", RET_PTR, PK_PTR, PK_PTR, PK_INT),
         fixed("__Znwm", RET_PTR, PK_SIZE),
         fixed("__Znam", RET_PTR, PK_SIZE),

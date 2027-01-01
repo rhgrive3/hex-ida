@@ -187,7 +187,7 @@ inline bool is_indirect_jump(const DecInsn& d) {
   return d.kind == DEC_BR || is_authenticated(d, PAC_BRAA, PAC_BRAB, PAC_BRAAZ, PAC_BRABZ);
 }
 inline bool is_return(const DecInsn& d) {
-  return d.kind == DEC_RET || is_authenticated(d, PAC_RETAA, PAC_RETAB, PAC_RETAA, PAC_RETAB);
+  return (d.kind == DEC_RET && d.rn == 30u) || is_authenticated(d, PAC_RETAA, PAC_RETAB, PAC_RETAA, PAC_RETAB);
 }
 
 // Number of bytes a load/store accesses, or 0 when not established.
@@ -1399,7 +1399,7 @@ bool resolve_adrp_add_base(const Ctx& c, uint64_t start_pc, uint64_t end_pc, uin
       const uint32_t immlo = (w >> 29u) & 3u;
       const uint32_t immhi = (w >> 5u) & 0x7FFFFu;
       const int32_t imm21 = static_cast<int32_t>(((immhi << 2u) | immlo) << 11u) >> 11;
-      const uint64_t page = (scan_pc & ~0xFFFULL) + static_cast<uint64_t>(static_cast<int64_t>(imm21) << 12);
+      const uint64_t page = (scan_pc & ~0xFFFULL) + (static_cast<uint64_t>(static_cast<int64_t>(imm21)) << 12u);
       *out_va = page + (found_add ? add_imm : 0u);
       return true;
     }
@@ -1597,7 +1597,7 @@ uint32_t resolve_callee_jump_table(Ctx& c, uint64_t entry, uint64_t br_pc, uint3
         if (fetch(c, pc - 4u, &w_csel) && fetch(c, pc - 8u, &w_mov) &&
             (w_csel & 0x7FE00C00u) == 0x1A800000u && (w_csel & 31u) == mask_reg &&
             ((w_csel >> 5u) & 31u) == mask_reg && ((w_csel >> 16u) & 31u) == 31u &&
-            (w_mov & 0x7F800000u) == 0x52800000u && (w_mov & 31u) == mask_reg) {
+            (w_mov & 0x7FE00000u) == 0x52800000u && (w_mov & 31u) == mask_reg) {
           mask_bit = (w_mov >> 5u) & 0xFFFFu;
           ok_mask = (mask_bit != 0u && mask_bit <= 64u && (mask_bit & (mask_bit - 1u)) == 0u);
         }
@@ -1662,11 +1662,9 @@ uint32_t resolve_callee_jump_table(Ctx& c, uint64_t entry, uint64_t br_pc, uint3
     }
     if (!clobbered && entry_bound > 0u) count = entry_bound;
   }
-  if (count == 0u || count > 128u) return 0u;
-
   // 5. Read table bytes and compute validated, deduplicated branch targets.
   uint8_t buf[512]{};
-  if (count * elem_size > sizeof(buf)) return 0u;
+  if (count == 0u || count > sizeof(buf) / elem_size) return 0u;
   if (!read_table_bytes(c, table_va, buf, count * elem_size)) return 0u;
 
   uint32_t out_n = 0u;
@@ -1682,7 +1680,7 @@ uint32_t resolve_callee_jump_table(Ctx& c, uint64_t entry, uint64_t br_pc, uint3
                          (static_cast<uint32_t>(buf[i * 4u + 1u]) << 8u) |
                          (static_cast<uint32_t>(buf[i * 4u + 2u]) << 16u) |
                          (static_cast<uint32_t>(buf[i * 4u + 3u]) << 24u);
-      const int32_t sv = elem_signed ? static_cast<int32_t>(u) : static_cast<int32_t>(u);
+      const int32_t sv = static_cast<int32_t>(u); (void)elem_signed;
       delta = static_cast<int64_t>(sv) << add_shift;
     }
     const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(anchor_va) + delta);
@@ -1714,8 +1712,8 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
     result->stack_hi = 0;
     result->abi_stack = false;
     result->x0_ret = 1u;
-    result->x1_ret = 1u;
-    result->v0_ret = 1u;
+    result->x1_ret = 8u;
+    result->v0_ret = 8u;
     result->v0_ret_bits = 0u;
     result->vec_arg_widths = 0u;
     result->uses_incoming_flags = false;
@@ -1941,7 +1939,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         bw.reads |= (kPassed | arm64_reg_effects(w, d).reads) & ~s.written;
         bw.unknown_callee(s, !sealed_local_blr);
         for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni)
-          if (s.nz_reg[ni] < 19u) { s.nz_reg[ni] = 31u; s.nz_written[ni] = 0u; }
+          if ((s.nz_reg[ni] & 31u) < 19u) { s.nz_reg[ni] = 31u; s.nz_written[ni] = 0u; }
         continue;
       }
       if (d.kind == DEC_BL) {
@@ -1955,7 +1953,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
           bw.apply_known_callee(s, *k);
           s.x8_regs &= ~0x4007FFFFu;
           for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni)
-            if (s.nz_reg[ni] < 19u) { s.nz_reg[ni] = 31u; s.nz_written[ni] = 0u; }
+            if ((s.nz_reg[ni] & 31u) < 19u) { s.nz_reg[ni] = 31u; s.nz_written[ni] = 0u; }
           if (k->noreturn) {
             bw.leaders[l].returns = true;
             bw.saw_noreturn_exit = true;
@@ -1976,8 +1974,9 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         bw.apply_callee(s, c.nodes[n]);
         s.x8_regs &= ~static_cast<uint32_t>((0x4007FFFFULL | c.nodes[n].clobbers | (c.nodes[n].written & ~kCalleeSaved)) & 0x7FFFFFFFULL);
         for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni) {
-          if (s.nz_reg[ni] < 31u &&
-              (s.nz_reg[ni] < 19u || (c.nodes[n].clobbers & gp(s.nz_reg[ni])) != 0u)) {
+          const uint8_t nreg = static_cast<uint8_t>(s.nz_reg[ni] & 31u);
+          if (nreg < 31u &&
+              (nreg < 19u || (c.nodes[n].clobbers & gp(nreg)) != 0u)) {
             s.nz_reg[ni] = 31u;
             s.nz_written[ni] = 0u;
           }
@@ -2034,8 +2033,9 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       }
       step(c, pc, bw, s, w, d);
       for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni) {
-        if (s.nz_reg[ni] < 31u) {
-          if ((eff.may_write & gp(s.nz_reg[ni])) != 0u) {
+        const uint8_t nreg = static_cast<uint8_t>(s.nz_reg[ni] & 31u);
+        if (nreg < 31u) {
+          if ((eff.may_write & gp(nreg)) != 0u) {
             s.nz_reg[ni] = 31u;
             s.nz_written[ni] = 0u;
           } else {
@@ -2061,13 +2061,16 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       if (is_cond_branch(d.kind)) {
         if ((d.kind == DEC_CBZ || d.kind == DEC_CBNZ) && (w & 31u) < 31u) {
           const uint8_t cr = static_cast<uint8_t>(w & 31u);
+          const bool is64 = ((w >> 31u) & 1u) != 0u;
+          const uint8_t key = static_cast<uint8_t>(cr | (is64 ? 0x80u : 0u));
           State s_zero = s;
           State s_nz = s;
           uint32_t slot = State::kMaxNz;
           for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni) {
-            if (s.nz_reg[ni] == cr) {
+            const uint8_t e = s.nz_reg[ni];
+            if ((e & 31u) == cr && (((e & 0x80u) != 0u) || !is64)) {
               s_nz.written |= s.nz_written[ni];
-              slot = ni;
+              if (e == key) slot = ni;
               break;
             }
           }
@@ -2078,13 +2081,13 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
           }
           if (slot == State::kMaxNz) {
             for (uint32_t ni = 0u; ni < State::kMaxNz; ++ni) {
-              if (s.nz_reg[ni] < 19u) { slot = ni; break; }
+              if ((s.nz_reg[ni] & 31u) < 19u) { slot = ni; break; }
             }
           }
           if (slot < State::kMaxNz) {
-            s_zero.nz_reg[slot] = cr;
+            s_zero.nz_reg[slot] = key;
             s_zero.nz_written[slot] = kAll;
-            s_nz.nz_reg[slot] = cr;
+            s_nz.nz_reg[slot] = key;
             s_nz.nz_written[slot] = s_nz.written;
           }
           if (d.kind == DEC_CBZ) {

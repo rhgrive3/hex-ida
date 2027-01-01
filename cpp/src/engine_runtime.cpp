@@ -1304,7 +1304,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             if (!ad.type_name || !ad.type_name[0] ||
                 ad.swift_role != hex::abi::SwiftParamRole::NONE) { ok = false; break; }
             const hex::StringView tn(ad.type_name);
-            if (tn == "double" || tn == "float") {
+            if (ad.is_vector == hex::abi::TriBool::TRUE_VAL || tn == "double" || tn == "float") {
               if (fp_i >= 8u) { ok = false; break; }
               rmask |= 1ULL << (32u + fp_i++);
             } else {
@@ -1755,7 +1755,7 @@ uint32_t hex_engine_callee_code_missing(
           const auto& ad = np.args[a];
           if (!ad.type_name || !ad.type_name[0] || ad.swift_role != hex::abi::SwiftParamRole::NONE) { ok = false; break; }
           const hex::StringView tn(ad.type_name);
-          if (tn == "double" || tn == "float") {
+          if (ad.is_vector == hex::abi::TriBool::TRUE_VAL || tn == "double" || tn == "float") {
             if (fp_i >= 8u) { ok = false; break; }
             rmask |= 1ULL << (32u + fp_i++);
           } else {

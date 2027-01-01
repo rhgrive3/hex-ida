@@ -190,7 +190,7 @@ class MachoDisplayImports {
         const uint32_t immlo = (w0 >> 29u) & 3u;
         const uint32_t immhi = (w0 >> 5u) & 0x7FFFFu;
         const int32_t imm21 = static_cast<int32_t>(((immhi << 2u) | immlo) << 11u) >> 11;
-        const uint64_t page = (pc0 & ~0xFFFULL) + static_cast<uint64_t>(static_cast<int64_t>(imm21) << 12);
+        const uint64_t page = (pc0 & ~0xFFFULL) + (static_cast<uint64_t>(static_cast<int64_t>(imm21)) << 12u);
         for (uint32_t j = 1u; j <= 4u && wi + j < reg.count; ++j) {
           const uint32_t w1 = reg.words[wi + j];
           if ((w1 & 0xFF800000u) == 0x91000000u && (w1 & 31u) == rd && ((w1 >> 5u) & 31u) == rd) {
@@ -941,7 +941,12 @@ class MachoDisplayImports {
         name == "__ZnwmSt11align_val_t") return Cxx;
     if (name == "_NSLog") return Foundation;
     if (name == "_CFStringHasPrefix" || name == "_CFStringCreateWithSubstring" ||
-        name == "_CFStringGetCharacterAtIndex") return CoreFoundation;
+        name == "_CFStringGetCharacterAtIndex" || name == "_CFArrayGetValues") return CoreFoundation;
+    if (name == "_CGRectGetMinX" || name == "_CGRectGetMinY" ||
+        name == "_CGRectGetMaxX" || name == "_CGRectGetMaxY" ||
+        name == "_CGRectGetMidX" || name == "_CGRectGetMidY" ||
+        name == "_CGRectGetWidth" || name == "_CGRectGetHeight" ||
+        name == "_CGRectIsEmpty" || name == "_CGRectIsNull") return CoreGraphics;
     if (name == "_swift_release_n" || name == "_swift_getErrorValue" ||
         name == "_swift_arrayDestroy" || name == "_swift_arrayInitWithCopy" || name == "_swift_dynamicCastClass" ||
         name == "_swift_dynamicCastObjCClass" || name == "_swift_setDeallocating" ||
@@ -2722,7 +2727,7 @@ class MachoDisplayImports {
         uint8_t class_ref_cls[31];
         uint8_t args;
         uint8_t pending_cls;
-        uint8_t void_mask;
+        uint64_t void_mask;
         uint8_t visited;
         uint8_t x0_saved_from;
         uint8_t kind_reg;
@@ -2775,7 +2780,7 @@ class MachoDisplayImports {
         return false;
       };
       auto step = [&](uint32_t i, InstState& st, uint8_t* seen_cls, uint8_t* seen_args,
-                      uint64_t* seen_arc, uint8_t* seen_void_read, bool collect) -> bool {
+                      uint64_t* seen_arc, uint64_t* seen_void_read, bool collect) -> bool {
         const uint32_t w = c.words[i];
         DecInsn d{};
         if (!decode_arm64_word(w, c.base + 4 * i, c.base, c.count, &d)) return false;
@@ -2817,7 +2822,7 @@ class MachoDisplayImports {
           }
           uint8_t next_pending = ClsNone;
           uint64_t next_arc = 0;
-          uint8_t next_void = 0;
+          uint64_t next_void = 0;
           uint8_t next_cls_ref = ClsNone;
           uint8_t next_kind_reg = 0;
           uint8_t next_kind_cls = ClsNone;
@@ -2850,14 +2855,14 @@ class MachoDisplayImports {
                 }
               }
             }
-            if (rows[k].selector && k < 8) {
+            if (rows[k].selector && k < 64) {
               const StringView msel(rows[k].selector, rows[k].length);
               if (msel == "addObject:" || msel == "setObject:forKey:" ||
                   msel == "setObject:forKeyedSubscript:" || msel == "removeObjectForKey:" ||
                   msel == "removeAllObjects" || msel == "removeObjectAtIndex:" ||
                   msel == "removeObject:" || msel == "postNotificationName:object:userInfo:" ||
                   msel == "postNotificationName:object:") {
-                next_void = uint8_t(1u << k);
+                next_void = 1ULL << k;
               }
             }
           }
@@ -3072,7 +3077,7 @@ class MachoDisplayImports {
           const uint8_t na = uint8_t(dst.args & out.args);
           if (na != dst.args) { dst.args = na; ch = true; }
           if (dst.pending_cls != out.pending_cls) { dst.pending_cls = ClsNone; dst.pending_arc = 0; ch = true; }
-          const uint8_t nvm = uint8_t(dst.void_mask | out.void_mask);
+          const uint64_t nvm = dst.void_mask | out.void_mask;
           if (nvm != dst.void_mask) { dst.void_mask = nvm; ch = true; }
           if (ch) push_wl(dst_bb);
         };
@@ -3140,7 +3145,7 @@ class MachoDisplayImports {
         uint8_t seen_cls[max_targets]{};
         uint8_t seen_args[max_targets]{};
         uint64_t seen_arc[max_targets]{};
-        uint8_t seen_void_read = 0;
+        uint64_t seen_void_read = 0;
         for (uint32_t k = 0; k < count; ++k) { seen_cls[k] = 0xffu; seen_args[k] = 0x7u; }
         for (uint32_t b = 0; b < num_bb; ++b) {
           const uint32_t s = bb_start[b];
@@ -3160,7 +3165,7 @@ class MachoDisplayImports {
           const StringView sel(rows[k].selector, rows[k].length);
           for (const auto& im : sdk_instance_table) {
             if (!cls_matches(cls, im.cls) || sel != im.sel) continue;
-            if (im.ret_kind == RET_VOID && k < 8 && (seen_void_read & uint8_t(1u << k))) break;
+            if (im.ret_kind == RET_VOID && (k >= 64 || (seen_void_read & (1ULL << k)))) break;
             // Verify required GP argument registers are defined on all incoming paths.
             uint32_t req = 0;
             const uint8_t ak[] = {im.a2, im.a3, im.a4};
@@ -3499,6 +3504,14 @@ class MachoDisplayImports {
       return pos > start;
     };
     auto parse_one = [&](bool is_ret, uint8_t* out_kind, uint8_t* out_flags) -> bool {
+      while (pos < enc.size()) {
+        const char q = enc[pos];
+        if (q == 'r' || q == 'n' || q == 'N' || q == 'o' || q == 'O' || q == 'R' || q == 'V' || q == 'A') {
+          ++pos;
+          continue;
+        }
+        break;
+      }
       if (pos >= enc.size()) return false;
       const char ch = enc[pos++];
       if (out_flags) *out_flags = 0u;
@@ -3862,6 +3875,15 @@ class MachoDisplayImports {
           }
           continue;
         }
+        if ((iw & 0x7f80001fu) == 0x1100001fu || (iw & 0x7f80001fu) == 0x5100001fu ||
+            (((iw & 0x3b200c00u) == 0x38000400u || (iw & 0x3b200c00u) == 0x38000c00u ||
+              (iw & 0x3b800000u) == 0x28800000u || (iw & 0x3b800000u) == 0x29800000u) &&
+             ((iw >> 5) & 31u) == 31u)) {
+          // SP modified (ADD/SUB SP or pre/post-indexed SP load/store): invalidate SP-relative state.
+          for (uint32_t r = 0u; r < 31u; ++r) { is_sp_plus[r] = false; sp_off[r] = 0u; }
+          stack_count = 0u;
+          continue;
+        }
         if ((iw & 0xffc00000u) == 0x91000000u) {  // ADD Xd, Xn, #uimm (sh=0)
           const uint32_t rd = iw & 31u, rn = (iw >> 5) & 31u;
           const uint32_t imm = (iw >> 10) & 0xfffu;
@@ -4012,6 +4034,7 @@ class MachoDisplayImports {
       if (!local_sections()) return false;
       if (cls_off < objects_.offset || !fits(cls_off - objects_.offset, 40u, objects_.size)) return false;
       const uint32_t cls_pg = page(cls_off);
+      if (cls_off - cls_pg + 40u > data.page_size) return false;
       if (!p.add(cls_pg, data.page_size)) return false;
       if (!p.ready()) { if (need_pages) *need_pages = true; return false; }
       const uint8_t* cbuf = p.at(cls_pg, data.page_size);
@@ -4037,6 +4060,7 @@ class MachoDisplayImports {
         if (target_cls == cls_off || target_cls < objects_.offset ||
             !fits(target_cls - objects_.offset, 40u, objects_.size)) return false;
         const uint32_t m_pg = page(target_cls);
+        if (target_cls - m_pg + 40u > data.page_size) return false;
         if (!p.add(m_pg, data.page_size)) return false;
         if (!p.ready()) { if (need_pages) *need_pages = true; return false; }
         cbuf = p.at(m_pg, data.page_size);
@@ -4049,6 +4073,7 @@ class MachoDisplayImports {
       const uint32_t ro_off = uint32_t(ro_w);
       if (ro_off < ro_.offset || !fits(ro_off - ro_.offset, 72u, ro_.size)) return false;
       const uint32_t ro_pg = page(ro_off);
+      if (ro_off - ro_pg + 72u > data.page_size) return false;
       if (!p.add(ro_pg, data.page_size)) return false;
       if (!p.ready()) { if (need_pages) *need_pages = true; return false; }
       const uint8_t* rbuf = p.at(ro_pg, data.page_size);

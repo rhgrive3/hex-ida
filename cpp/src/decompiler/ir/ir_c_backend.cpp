@@ -371,6 +371,8 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType string_grow[] = {i64, ptr};
   static constexpr CType hasher_combine[] = {u64, ptr};
   static constexpr CType f64_one[] = {CType::f(64u)};
+  static constexpr CType f64_four[] = {CType::f(64u), CType::f(64u), CType::f(64u), CType::f(64u)};
+  static constexpr CType cf_array_get_values[] = {cptr, i64, i64, ptr};
   static constexpr CType f64_i32[] = {CType::f(64u), i32};
   static constexpr CType f32_one[] = {CType::f(32u)};
   static constexpr CType f32_two[] = {CType::f(32u), CType::f(32u)};
@@ -542,6 +544,17 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       // REG-DARWIN-MATH-CXX-IMPORTS: exact LP64/AAPCS64 prototypes for
       // standard libm, POSIX exit, Itanium C++ ABI, and non-sret libc++ calls.
       {"_log10", {CType::f(64u), f64_one, 1}},
+      {"_CFArrayGetValues", {CType::void_t(), cf_array_get_values, 4}},
+      {"_CGRectGetMinX", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetMinY", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetMaxX", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetMaxY", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetMidX", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetMidY", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetWidth", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetHeight", {CType::f(64u), f64_four, 4}},
+      {"_CGRectIsEmpty", {CType::bool_t(), f64_four, 4}},
+      {"_CGRectIsNull", {CType::bool_t(), f64_four, 4}},
       {"_ldexp", {CType::f(64u), f64_i32, 2}},
       {"_expf", {CType::f(32u), f32_one, 1}},
       {"_powf", {CType::f(32u), f32_two, 2}},
@@ -3984,23 +3997,26 @@ struct LoweringCtx {
                 site && site->callee_unread_stack && site->callee_unread_gp != 0u &&
                 res_aid < inst_count && insts[res_aid].reg_class == REG_CLASS_GP) {
               uint32_t gp_slot = 0u;
+              bool slots_clean = true;
               for (uint32_t m = 0u; m < k; ++m) {
                 const uint32_t maid = call_args[ins.call_arg_off + m];
                 const uint32_t mres = (maid != kNoVal && maid < inst_count)
                                           ? follow_copies(insts, inst_count, maid)
                                           : kNoVal;
-                if (mres != kNoVal && mres < inst_count && insts[mres].reg_class == REG_CLASS_GP) {
+                if (mres == kNoVal || mres >= inst_count) { slots_clean = false; break; }
+                if (insts[mres].reg_class == REG_CLASS_GP) {
                   ++gp_slot;
                 }
               }
-              bool all_trailing_gp_unread = (gp_slot < 8u) && (((site->callee_unread_gp >> gp_slot) & 1u) != 0u);
+              bool all_trailing_gp_unread = slots_clean && (gp_slot < 8u) && (((site->callee_unread_gp >> gp_slot) & 1u) != 0u);
               uint32_t next_gp = gp_slot + 1u;
               for (uint32_t m = k + 1u; all_trailing_gp_unread && m < ins.call_arg_cnt; ++m) {
                 const uint32_t maid = call_args[ins.call_arg_off + m];
                 const uint32_t mres = (maid != kNoVal && maid < inst_count)
                                           ? follow_copies(insts, inst_count, maid)
                                           : kNoVal;
-                if (mres != kNoVal && mres < inst_count && insts[mres].reg_class == REG_CLASS_GP) {
+                if (mres == kNoVal || mres >= inst_count) { all_trailing_gp_unread = false; break; }
+                if (insts[mres].reg_class == REG_CLASS_GP) {
                   if (next_gp >= 8u || ((site->callee_unread_gp >> next_gp) & 1u) == 0u) {
                     all_trailing_gp_unread = false;
                   }

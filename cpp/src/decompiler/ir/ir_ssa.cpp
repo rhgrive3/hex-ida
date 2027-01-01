@@ -5352,8 +5352,37 @@ static HexStatus build_arm64_ssa_sized(
                     }
                   }
                 }
-                if (has_tlv_va &&
+                bool rn_is_tlv_thunk = false;
+                if (has_tlv_va && d.rn < 31u &&
                     hex::decompiler::get_user_decompile_context().is_tlv_descriptor_va(tlv_va)) {
+                  const uint32_t fn_def = follow_ssa_copies_local(out->insts, out->num_insts, cur_val[reg_slot_gp(d.rn)]);
+                  if (fn_def != kNoVal && fn_def < out->num_insts && (out->insts[fn_def].op == OP_LOAD || out->insts[fn_def].op == OP_MEM_LOAD) && out->insts[fn_def].imm == 0ULL) {
+                    const uint32_t laddr = follow_ssa_copies_local(out->insts, out->num_insts, out->insts[fn_def].src0);
+                    uint64_t lva = 0ULL;
+                    bool has_lva = false;
+                    if (laddr == x0_def) {
+                      rn_is_tlv_thunk = true;
+                    } else if (laddr != kNoVal && laddr < out->num_insts) {
+                      const IrInst& li = out->insts[laddr];
+                      if (li.op == OP_CONST || li.op == OP_ADDR_GLOBAL) {
+                        lva = li.imm; has_lva = true;
+                      } else if (li.op == OP_ADD) {
+                        const uint32_t al = follow_ssa_copies_local(out->insts, out->num_insts, li.src0);
+                        const uint32_t ar = follow_ssa_copies_local(out->insts, out->num_insts, li.src1);
+                        if (al == x0_def && ar != kNoVal && ar < out->num_insts &&
+                            out->insts[ar].op == OP_CONST && out->insts[ar].imm == 0ULL) {
+                          rn_is_tlv_thunk = true;
+                        } else if (al != kNoVal && al < out->num_insts &&
+                                   (out->insts[al].op == OP_CONST || out->insts[al].op == OP_ADDR_GLOBAL) &&
+                                   ar != kNoVal && ar < out->num_insts && out->insts[ar].op == OP_CONST) {
+                          lva = out->insts[al].imm + out->insts[ar].imm; has_lva = true;
+                        }
+                      }
+                      if (has_lva && lva == tlv_va) rn_is_tlv_thunk = true;
+                    }
+                  }
+                }
+                if (rn_is_tlv_thunk) {
                   IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
                   call.subop = BLR_TLV_BOOTSTRAP;
                   call.reg_class = REG_CLASS_GP;
