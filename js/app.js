@@ -6457,6 +6457,19 @@ export class App {
       }
       this.activeProject=project;
     }
+    // REG-EXPORT-FIRST-EDIT (tests/workspace-resilience.test.mjs): the
+    // first pending note write temporarily prevents both mirror restore
+    // and export. Wait for its receipt, then recheck the actual snapshot.
+    const notes=this.notes;
+    if(notes?.canCaptureNotesMirror && !notes.hasAuthoritativeNoteSnapshot &&
+       notes.canRestoreNotesFromMirror===false && notes.confirmPrimarySave){
+      const {guard}=ws.historyBinding();
+      await notes.confirmPrimarySave();
+      guard();
+      if(this.workspace!==ws || this.notes!==notes || this.store.get('sliceIndex')!==slice){
+        throw Object.assign(new Error('workspace-binding-changed'),{code:'HEX_WORKSPACE_STALE'});
+      }
+    }
     return ws.exportProject();
   }
 
