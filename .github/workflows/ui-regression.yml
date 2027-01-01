@@ -5,6 +5,7 @@ on:
     inputs:
       variants: { description: 'base and patch names', default: 'base' }
       views: { description: 'JSON list', default: '["desktop-light","desktop-dark","tablet-light","phone-light","phone-dark"]' }
+      mode: { description: 'look or suite', default: 'look' }
       only: { description: 'regexp of shots', default: '' }
 permissions:
   contents: read
@@ -12,6 +13,7 @@ concurrency:
   group: look-${{ github.run_id }}
 jobs:
   look:
+    if: inputs.mode == 'look'
     name: look-${{ matrix.view }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -35,3 +37,28 @@ jobs:
           VIEW: ${{ matrix.view }}
           VARIANTS: ${{ inputs.variants }}
           ONLY: ${{ inputs.only }}
+
+  suite:
+    if: inputs.mode == 'suite'
+    name: suite-${{ matrix.part }}-${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(inputs.views) }}
+        part: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npx --no-install playwright install --with-deps chromium webkit && sudo apt-get install -y -qq fonts-noto-cjk
+      - run: bash lab/suite.sh
+        env:
+          VARIANT: ${{ matrix.variant }}
+          PART: ${{ matrix.part }}
