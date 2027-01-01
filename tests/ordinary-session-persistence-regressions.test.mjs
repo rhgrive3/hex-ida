@@ -238,3 +238,48 @@ for(const mode of ['absent','disjoint','overlap','corrupt','read-denied','missin
  assert.equal(notes.comment(1),'ordinary pending draft');assert.equal(await notes.confirmPrimarySave(),false);
  sp.dispose();notes.dispose();
 });
+
+// A draft can be handed off before its first timer or queued put starts.
+// The payload must belong to the attached old store and remain memo-only;
+// the real detached writer subsequently verifies the prior backup.
+for(const mode of ['absent','disjoint','overlap','replaced-store','unverified-primary','other-pending'])test('REG-SESSION-PENDING-MEMO-HANDOFF: before debounce / '+mode,async()=>{
+ const {V6Workbench}=await import('../js/ui/v6-workbench-bridge.js');
+ const storage=new LocalStorage(),key='ordinary-before-debounce',id='ordinary-before-debounce-primary';
+ if(mode==='unverified-primary')storage.getItem=()=>{throw Error('primary denied')};
+ const notes=new NoteStore(id,[],{storage,enableSync:false}),bookmarks=new BookmarkStore();
+ const app={notes,bookmarks},sp=new HexDbSessionPersistence({app,eventTarget:null,debounceMs:60000});
+ sp.attachBinary(key);notes.setComment(1,'old store pending draft',{save:false});
+ assert(sp.hasPendingSave());
+ if(mode==='other-pending')bookmarks.toggle(2n,{name:'new pending bookmark'});
+ let replacement=null;
+ if(mode==='replaced-store'){
+   replacement=new NoteStore('replacement-ordinary-store',[],{storage:new LocalStorage(),enableSync:false});
+   assert(replacement.setComment(1,'different replacement draft',{save:false}));app.notes=replacement;
+ }
+ const payload=sp.takePendingSavePayload();
+ if(mode==='unverified-primary'||mode==='other-pending'){
+  assert.equal(payload,null);assert(sp.hasPendingSave());
+ }else{
+  assert(payload,'pre-debounce ordinary draft needs a handoff receipt');
+  assert.equal(payload.pendingNotesMirror,true);assert.equal(payload.deferred,true);
+  assert.deepEqual(decodeSessionSnapshot(payload.bytes).notes.comments,{'1':'old store pending draft'});
+  assert.equal(decodeSessionSnapshot(payload.bytes).bookmarks,undefined);
+  const prior=mode==='overlap'?{'1':'prior confirmed memo'}:mode==='disjoint'?{'2':'prior unrelated memo'}:null;
+  let persisted=prior?encodeSessionSnapshot({version:SESSION_SCHEMA_VERSION,binaryKey:key,notes:{comments:prior},
+    bookmarks:[{addr:'0x5',name:'Prior ordinary bookmark',note:'retain'}]}).bytes:null;
+  const original=persisted;let reads=0,writes=0;
+  const client={get:async()=>{reads++;return persisted},put:async(shard,key,bytes)=>{writes++;persisted=bytes}};
+  const bridge=Object.create(V6Workbench.prototype);Object.assign(bridge,{sessionPersistence:sp,_openSessionClient:async()=>true});
+  await bridge._writeDetachedSession(payload,client);
+  assert.equal(reads,1);assert.equal(writes,mode==='overlap'?0:1);
+  if(mode==='overlap')assert.equal(persisted,original);
+  else{
+   const saved=decodeSessionSnapshot(persisted);
+   assert.deepEqual(saved.notes.comments,{'1':'old store pending draft',...(prior||{})});
+   if(prior)assert.deepEqual(saved.bookmarks,[{addr:'0x5',name:'Prior ordinary bookmark',note:'retain'}]);
+  }
+ }
+ assert.equal(await notes.confirmPrimarySave(),false);assert.equal(notes.comment(1),'old store pending draft');
+ if(replacement){assert.equal(replacement.comment(1),'different replacement draft');replacement.dispose();}
+ sp.dispose();notes.dispose();
+});

@@ -762,6 +762,21 @@ export class HexDbSessionPersistence {
     return notes?.canCaptureNotesMirror !== false && (notes?.canRestoreNotesFromMirror !== false || notes.hasAuthoritativeNoteSnapshot === true);
   }
 
+  _pendingNotesMirrorReady(attachedStores) {
+    const notes = attachedStores ? this._subscribedNotesRef : this._app?.notes;
+    return notes?.canCapturePendingNotesMirror === true && !this._notesCleared &&
+      !this._bookmarksCleared && !this._localDirtyBookmarks.size && !this._localDirtyV2Delta &&
+      [...this._localDirtyKeys].every(k=>k.startsWith('comments:'));
+  }
+
+  _pendingNotesMirrorSnapshot(snapshot) {
+    return {
+      version:snapshot.version, binaryKey:snapshot.binaryKey, updatedAt:snapshot.updatedAt,
+      notes:{comments:snapshot.notes.comments},
+      tombstones:{comments:snapshot.tombstones.comments},
+    };
+  }
+
   captureSnapshot({ binaryKey = this._binaryKey, attachedStores = false, automaticNotes = false } = {}) {
     const key = binaryKey != null ? String(binaryKey) : '';
     // A pending edit belongs to the stores attached to its key. App may already
@@ -889,15 +904,18 @@ export class HexDbSessionPersistence {
     this._queuedSaves.clear();
     if (latest && !this._dirtyPending) return latest;
     const binaryKey = this._binaryKey;
-    if (!this._mirrorReady(true)) {
+    const mirrorReady = this._mirrorReady(true);
+    const pendingNotesMirror = !mirrorReady && this._pendingNotesMirrorReady(true);
+    if (!mirrorReady && !pendingNotesMirror) {
       this._notifySaveFailure({ binaryKey, reason: 'notes_mirror_not_ready' });
       return latest;
     }
     const snapshot = this.captureSnapshot({ binaryKey, attachedStores: true, automaticNotes: true });
-    const encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
+    const backupSnapshot = pendingNotesMirror ? this._pendingNotesMirrorSnapshot(snapshot) : snapshot;
+    const encoded = encodeSessionSnapshot(backupSnapshot, { maxBytes: this._maxBytes });
     if (!encoded.ok || !encoded.bytes) return latest;
     this._dirtyPending = false;
-    return this._savePayload(binaryKey, encoded.bytes);
+    return this._savePayload(binaryKey, encoded.bytes, pendingNotesMirror);
   }
 
   async flush({ hexdb = null } = {}) {
@@ -909,11 +927,9 @@ export class HexDbSessionPersistence {
     }
     const binaryKey = this._binaryKey;
     const pendingNotes = attachedStores ? this._subscribedNotesRef : this._app?.notes;
-    const pendingNotesMirror = !this._mirrorReady(attachedStores) &&
-      pendingNotes?.canCapturePendingNotesMirror === true && !this._notesCleared &&
-      !this._bookmarksCleared && !this._localDirtyBookmarks.size && !this._localDirtyV2Delta &&
-      [...this._localDirtyKeys].every(k=>k.startsWith('comments:'));
-    if (!this._mirrorReady(attachedStores) && !pendingNotesMirror) {
+    const mirrorReady = this._mirrorReady(attachedStores);
+    const pendingNotesMirror = !mirrorReady && this._pendingNotesMirrorReady(attachedStores);
+    if (!mirrorReady && !pendingNotesMirror) {
       this._dirtyPending = true;
       this._notifySaveFailure({ binaryKey, reason: 'notes_mirror_not_ready' });
       return { ok: false, reason: 'notes_mirror_not_ready' };
@@ -931,14 +947,8 @@ export class HexDbSessionPersistence {
       }
       return { ok: false, reason: 'serialize_error', error: err };
     }
-    if (pendingNotesMirror) {
-      snapshot = {
-        version:snapshot.version, binaryKey:snapshot.binaryKey, updatedAt:snapshot.updatedAt,
-        notes:{comments:snapshot.notes.comments},
-        tombstones:{comments:snapshot.tombstones.comments},
-      };
-    }
-    let encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
+    const backupSnapshot = pendingNotesMirror ? this._pendingNotesMirrorSnapshot(snapshot) : snapshot;
+    let encoded = encodeSessionSnapshot(backupSnapshot, { maxBytes: this._maxBytes });
     if (!encoded.ok || !encoded.bytes) {
       const reason = encoded.reason || 'encode_failed';
       if (isLatest()) {
