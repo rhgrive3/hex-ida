@@ -87,6 +87,50 @@ function foldDeadParamAliasDecls(lines) {
   return out;
 }
 
+/* REG-COMPOUND-PRECEDENCE (tests/decompiler/compound-assign-precedence.test.mjs):
+ * `*a1 = *a1 * 3 + 1;` at *a1 == 4 is 13, while `*a1 *= 3 + 1;` is 16. The
+ * reasons for each refusal are beside compoundTail() in
+ * cpp/src/decompiler/ida_cleanup.hpp, which applies the same rule. */
+const COMPOUND_TOKEN_RE = /[ \t]+|0[xX](?:[pP][-+]|[\w.])*|\d(?:[eE][-+]|[\w.])*|[A-Za-z_]\w*|->|<<|>>|[<>=!]=|&&|\|\||\+\+|--|[-+*\/%<>&^|~!()[\].,]/y;
+const BINARY_RANK = new Map([
+  ['*', 3], ['/', 3], ['%', 3], ['+', 4], ['-', 4], ['<<', 5], ['>>', 5],
+  ['<', 6], ['>', 6], ['<=', 6], ['>=', 6], ['==', 7], ['!=', 7], ['&', 8], ['^', 9], ['|', 10], ['&&', 11], ['||', 12],
+]);
+const CAST_TYPE_RE = /^[ \t]*(?:(?:const|volatile)[ \t]+)*(?:(?:unsigned|signed)[ \t]+)?(?:u?int\d+(?:_t)?|u?intptr_t|size_t|char|short|int|long|float|double|void)[ \t*]*$/;
+function foldableCompoundTail(op, tail) {
+  const rank = BINARY_RANK.get(op);
+  if (!rank) return false;
+  const open = [];
+  let operand = false, name = false;
+  COMPOUND_TOKEN_RE.lastIndex = 0;
+  while (COMPOUND_TOKEN_RE.lastIndex < tail.length) {
+    const at = COMPOUND_TOKEN_RE.lastIndex;
+    const token = COMPOUND_TOKEN_RE.exec(tail)?.[0];
+    if (token == null) return false;
+    const end = COMPOUND_TOKEN_RE.lastIndex;
+    if (/^[ \t]/.test(token)) continue;
+    if (token === '/' && /[*/]/.test(tail[end] ?? '')) return false; // a comment
+    if (/^\w/.test(token)) { operand = true; name = !/^\d/.test(token); continue; }
+    if (token === '(' || token === '[') {
+      if (token === '(' && name) return false; // a call is sequenced differently around `=` and `OP=`
+      open.push(end); operand = name = false; continue;
+    }
+    if (token === ')' || token === ']') {
+      if (!open.length) return false;
+      // `(x)(y)` is a call unless the first pair spells a type.
+      if (token === ')' && /^[ \t]*\(/.test(tail.slice(end)) && !CAST_TYPE_RE.test(tail.slice(open.at(-1), at))) return false;
+      open.pop(); operand = true; name = token === ']'; continue;
+    }
+    if (token === ',' && !open.length) return false;
+    if (token === ',' || token === '->' || token === '.') { operand = name = false; continue; }
+    if (!operand && /^[-+*&~!]$/.test(token)) { name = false; continue; }
+    const other = BINARY_RANK.get(token);
+    if (!other || tail[end] === '=' || (!open.length && other >= rank)) return false;
+    operand = name = false;
+  }
+  return !open.length && operand;
+}
+
 function foldDwarfPtrParamShadows(lines) {
   const out = [...lines];
   // Find the last top-level function signature (brace at column 0).
@@ -205,8 +249,9 @@ function foldDwarfPtrParamShadows(lines) {
   }
   for (let i = 0; i < out.length; i += 1) {
     const tj = getText(out[i]);
-    const cm = /^(\s*)(\*[A-Za-z_][A-Za-z0-9_]*)\s*=\s*\2\s*(\+|-|\*|<<|>>|&|\||\^)\s*([^;]+);$/.exec(tj);
-    if (cm && !/[?:]/.test(cm[4])) {
+    // `&&` and `||` are not `&` or `|` with an operand.
+    const cm = /^(\s*)(\*[A-Za-z_][A-Za-z0-9_]*)\s*=\s*\2\s*(\+|-|\*|<<|>>|&(?!&)|\|(?!\|)|\^)\s*([^;]+);$/.exec(tj);
+    if (cm && foldableCompoundTail(cm[3], cm[4])) {
       out[i] = setText(out[i], `${cm[1]}${cm[2]} ${cm[3]}= ${cm[4]};`);
     }
   }

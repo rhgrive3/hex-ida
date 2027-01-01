@@ -1157,6 +1157,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/decompiler/compound-assign-precedence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/decompiler/decompile-engine-field.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
