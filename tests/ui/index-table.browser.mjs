@@ -50,6 +50,96 @@ for (const [name, width, height, touch] of [['iPad', 1180, 820, true], ['iPad up
   };
   const closeView = async () => { await page.keyboard.press('Escape'); await page.locator('.ui-view-panel').waitFor({ state: 'detached' }); };
 
+  if (!touch) await check('REG-INDEX-STRIPES: colours follow logical rows and pseudocode is visible at rest', async () => {
+    await go('/explorer/functions', row);
+    await page.mouse.move(0, 0);
+    // #10302: routes and theme changes can replace rows between locator
+    // resolution and style reads. Sample the live DOM in a single frame.
+    await page.locator(row + ' button.ui-row-pseudocode').first().waitFor();
+    for (const colorScheme of ['dark', 'light']) {
+      await page.emulateMedia({ colorScheme });
+      const frame = await page.waitForFunction(selector => {
+        const nodes = [...document.querySelectorAll(selector)];
+        const buttons = nodes.flatMap(el => [...el.querySelectorAll('button.ui-row-pseudocode')]);
+        if (nodes.length < 4 || !buttons.length) return false;
+        const opacity = buttons.map(el => getComputedStyle(el).opacity);
+        if (!opacity.every(value => value === '1')) return false;
+        return {
+          opacity,
+          backgrounds: nodes.slice(0, 4).map(el => getComputedStyle(el).backgroundColor),
+          line: getComputedStyle(nodes[0].parentElement, '::after').content,
+        };
+      }, row);
+      const table = await frame.jsonValue();
+      await frame.dispose();
+      assert.ok(table.opacity.length > 0 && table.opacity.every(value => value === '1'));
+      const [plain, stripe] = table.backgrounds;
+      assert.notEqual(plain, stripe);
+      assert.deepEqual(table.backgrounds, [plain, stripe, plain, stripe]);
+      assert.equal(table.line, 'none');
+      // Exercise a window starting at an odd zero-based index, with the same
+      // row at two different DOM positions.
+      const recycled = await page.evaluate(async selector => {
+        const { VirtualList } = await import('/js/ui/primitives.js');
+        const el = document.querySelector(selector);
+        const list = new VirtualList({ items: Array.from({ length: 100 }, (_, i) => i),
+          overscan: 0, rowHeight: 44, renderRow: () => el.cloneNode(false) });
+        list.root.style.cssText = 'position:absolute; height:132px; width:320px; overflow:auto';
+        el.closest('.ui-explorer-content').append(list.root);
+        try {
+          const read = () => getComputedStyle(list.window.querySelector('[data-virtual-index="1"] > .ui-index-row')).backgroundColor;
+          list.render();
+          const before = read();
+          list.root.scrollTop = 44;
+          list.render();
+          return [before, list.window.firstElementChild.dataset.virtualIndex, read()];
+        } finally { list.dispose(); list.root.remove(); }
+      }, row);
+      assert.deepEqual(recycled, [stripe, '1', stripe]);
+    }
+  });
+
+  if (!touch) await check('REG-INDEX-RESIZE: a narrow viewport has room for both lines and restores desktop density', async () => {
+    for (const scope of ['strings', 'functions']) {
+      await go('/explorer/' + scope, row);
+      const first = page.locator(row).first();
+      const before = await first.evaluate(el => el.parentElement.offsetHeight);
+      try {
+        await page.setViewportSize({ width: 412, height });
+        await page.waitForFunction(selector => document.querySelector(selector)?.parentElement.offsetHeight >= 44, row);
+        const rows = await page.locator(row).evaluateAll(nodes => nodes.map(el => {
+          const box = el.parentElement.getBoundingClientRect();
+          const addr = el.querySelector('[data-cell="address"]').getBoundingClientRect();
+          return addr.bottom <= box.bottom + 1 && addr.top >= box.top - 1;
+        }));
+        assert.ok(rows.length && rows.every(Boolean));
+      } finally { await page.setViewportSize({ width, height }); }
+      await page.waitForFunction(([selector, h]) => document.querySelector(selector)?.parentElement.offsetHeight === h, [row, before]);
+    }
+  });
+  if (phone) await check('REG-PHONE-INDEX-NAME: share only adjacent columns, including after reorder', async () => {
+    await page.setViewportSize({ width: 412, height });
+    try {
+      await go('/explorer/strings', row);
+      for (const order of [['address','section','refs','star'], ['star','address','section','refs'], ['address','refs','section','star']]) {
+        await page.evaluate(async order => (await import('/js/ui/index-view.js')).saveScopeColumns('strings', { order, hidden:[] }), order);
+        const visible = order.filter(id => id !== 'address');
+        await page.waitForFunction(cols => document.querySelector('.ui-screen[data-stacked]')?.dataset.columns === cols, ['name', ...visible].join(' '));
+        const bad = await page.locator(row).evaluateAll((nodes, adjacent) => nodes.filter(item => {
+          const box = id => item.querySelector('[data-cell="' + id + '"]').getBoundingClientRect();
+          const name = box('name'), addr = box('address'), section = box('section');
+          const overlap = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+          return (adjacent && (name.right < box('refs').left - 1 || section.top < name.bottom - 1)) ||
+            overlap(addr, section) || ['star', 'refs'].some(key => [name, section, addr].some(cell => overlap(cell, box(key))));
+        }).length, visible[0] === 'section');
+        assert.equal(bad, 0, order.join(','));
+      }
+    } finally {
+      await page.evaluate(() => localStorage.removeItem('hexviewer.index-view.v1'));
+      await page.setViewportSize({ width, height });
+    }
+  });
+
   if (!phone) await check(`${name}: REG-INDEX-COLUMNS: titles stand over their cells`, async () => {
     for (const scope of ['functions', 'strings', 'external', 'sections']) {
       await go('/explorer/' + scope, row);

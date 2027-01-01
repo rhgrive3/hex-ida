@@ -460,10 +460,13 @@ export function installNativeShell(app, ui) {
         : count || (screen.getAttribute('data-screen') === 'explorer' ? (wide.matches ? screen.querySelector('.ui-explorer-content > [role="status"]:not([data-result-count])')?.textContent || totalOf(screen) : totalOf(screen)) : one('#tb-name')?.textContent || ''));
       const at = screen.getAttribute('data-screen') || '';
       if (shell.dataset.at !== at) shell.dataset.at = at;
-      if (shell.dataset.at === 'function') {
-        const tab = screen.querySelector('.ui-workspace-head .ui-tab.active')?.textContent.trim();
-        if (!wide.matches && tab) set(sub, tab);
-        if (!wide.matches) showFunctionSoon();
+      if (at === 'function' && !wide.matches) {
+        const tab = screen.querySelector('.ui-workspace-head .ui-tab.active');
+        if (tab) {
+          const inferred = tab.id !== 'ui-function-panel-overview-tab' && screen.querySelector('.ui-inferred-label .ui-inferred-text')?.textContent;
+          set(sub, tab.textContent.trim() + (inferred ? pick(' · 推定 ', ' · Inferred ') + inferred : ''));
+        }
+        showFunctionSoon();
       }
     } else {
       // REG-UI-CHROME-CONTEXT (tests/ui/design-refresh.browser.mjs): wide
@@ -483,7 +486,7 @@ export function installNativeShell(app, ui) {
   const observer = new MutationObserver(later);
   wide.addEventListener('change', later, { signal });
   const host = document.getElementById('ui-route-host');
-  if (host) observer.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'aria-pressed'] });
+  if (host) observer.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'aria-pressed', 'aria-selected'] });
   const fileTitle = one('#tb-name');
   if (fileTitle) observer.observe(fileTitle, { childList: true, characterData: true, subtree: true });
   const bar = one('.addrbar');
