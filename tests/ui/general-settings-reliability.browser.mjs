@@ -50,7 +50,7 @@ const mapState=async p=>({checked:await mapSwitch(p).isChecked(),shellOff:await 
 async function peerWrite(p,key,change) {
   await p.evaluate(async ({key,change})=>{
     const f=document.createElement('iframe');f.hidden=true;const loaded=new Promise(r=>f.onload=r);document.body.append(f);await loaded;
-    const peer=f.contentWindow.localStorage, old=JSON.parse(peer.getItem(key));if(change==='source-map-on')old.list.map=true;else if(change==='source-peer-settings')old.list.places.find(x=>x.id==='settings').on=true;else if(change==='layout-replace'){old.layouts[0].layout.theme='dark';old.layouts[0].layout.textSize='xl'}else if(change==='layout-replace-light'){old.layouts[0].layout.theme='light';old.layouts[0].layout.textSize='m'}
+    const peer=f.contentWindow.localStorage, old=JSON.parse(peer.getItem(key));if(change==='source-map-on')old.list.map=true;else if(change==='source-map-off')old.list.map=false;else if(change==='source-peer-settings')old.list.places.find(x=>x.id==='settings').on=true;else if(change==='layout-replace'){old.layouts[0].layout.theme='dark';old.layouts[0].layout.textSize='xl'}else if(change==='layout-replace-light'){old.layouts[0].layout.theme='light';old.layouts[0].layout.textSize='m'}
     const notified=new Promise(r=>window.addEventListener('storage',function handler(e){if(e.key===key){window.removeEventListener('storage',handler);r()} }));peer.setItem(key,JSON.stringify(old));await notified;f.remove();
   },{key,change});
 }
@@ -140,6 +140,44 @@ try {
     } finally {await ctx.close();}
   }
   {
+    const {ctx,p,errors}=await open(1280,900);
+    try{
+      await check('REV-03-undo','withdrawing the only failed collection edit shows the current peer preferences',async()=>{
+        await openEditor(p);
+        const item=name=>editor(p).locator('.nt-edit-label').filter({hasText:new RegExp('^'+name+'$')}).locator('input');
+        if(!await item('Help').isChecked())await item('Help').click();
+        assert.equal(await item('Settings').isChecked(),false);
+        await p.evaluate(k=>{const old=Storage.prototype.setItem;let first=true;Storage.prototype.setItem=function(key,v){if(first&&key===k){first=false;throw new DOMException('synthetic quota','QuotaExceededError')}return old.call(this,key,v)};},SOURCE);
+        await item('Help').click();assert.equal(await item('Help').isChecked(),false);
+        await peerWrite(p,SOURCE,'source-peer-settings');
+        const before=await p.evaluate(k=>JSON.parse(localStorage.getItem(k)).list,SOURCE);
+        assert.equal(before.places.find(x=>x.id==='settings').on,true);
+        await item('Help').click();await mapSwitch(p).click();
+        const shown={help:await item('Help').isChecked(),settings:await item('Settings').isChecked(),warning:await editor(p).locator('.nt-edit-warning').allTextContents(),status:await editor(p).locator('.nt-edit-said').innerText(),
+          visibleSettings:await p.locator('.nt-source .ui-nav-item:visible').filter({hasText:/^Settings$/}).count()};
+        const saved=await p.evaluate(k=>JSON.parse(localStorage.getItem(k)).list,SOURCE);
+        assert.equal(saved.places.find(x=>x.id==='help').on,true);assert.equal(saved.places.find(x=>x.id==='settings').on,true);
+        assert.equal(shown.help,true);assert.equal(shown.settings,true);assert.equal(shown.visibleSettings,1);
+        assert.deepEqual(shown.warning,[]);assert.equal(shown.status,'');assert.equal(errors.length,0);return {shown,saved};
+      });
+    }finally{await ctx.close();}
+  }
+  {
+    const {ctx,p,errors}=await open(1280,900);
+    try{
+      await check('REV-03-peer','matching peer-confirmed value retires pending warning without another write',async()=>{
+        await openEditor(p);
+        const help=editor(p).locator('.nt-edit-label').filter({hasText:/^Help$/}).locator('input');if(!await help.isChecked())await help.click();
+        await p.evaluate(k=>{const old=Storage.prototype.setItem;let first=true;Storage.prototype.setItem=function(key,v){if(first&&key===k){first=false;throw new DOMException('synthetic quota','QuotaExceededError')}return old.call(this,key,v)};},SOURCE);
+        await mapSwitch(p).click();const failed=await mapState(p);assert.equal(failed.checked,false);assert.match(failed.status,/Could not save/i);
+        await peerWrite(p,SOURCE,'source-map-off');
+        const converged={...await mapState(p),warning:await editor(p).locator('.nt-edit-warning').allTextContents()};
+        assert.equal(converged.checked,false);assert.equal(converged.stored,false);assert.equal(converged.shellOff,1);
+        assert.equal(converged.status,'');assert.deepEqual(converged.warning,[]);assert.equal(errors.length,0);return {failed,converged};
+      });
+    }finally{await ctx.close();}
+  }
+  {
     const {ctx,p,errors}=await open();
     try{
       await check('R09-delayed','late sidebar editor import cannot cover another route',async()=>{
@@ -166,6 +204,19 @@ try {
         async function mount(){await p.evaluate(({origin,opaque})=>{document.querySelector('iframe')?.remove();const f=document.createElement('iframe');if(opaque)f.sandbox='allow-scripts';f.src=origin+'/fixture';document.body.append(f)}, {origin,opaque});const handle=await p.locator('iframe').elementHandle();const frame=await handle.contentFrame();await frame.waitForURL(origin+'/fixture');return frame}
         const boot=f=>f.evaluate(async origin=>{const {installOpaqueSandboxStorage}=await import(origin+'/js/userscript/sandbox-storage.js');const {layoutProfileGroups}=await import(origin+'/js/ui/layout-profile-card.js');const {setLang}=await import(origin+'/js/i18n.js');setLang('en');installOpaqueSandboxStorage();document.body.append(...layoutProfileGroups({prefs:{theme:'dark',textSize:'xl'}},()=>{}));},origin);
         let f=await mount();await boot(f);await f.locator('.ui-layout-name').fill(opaque?'Volatile layout':'Durable layout');await f.locator('.ui-layout-form button').click();const status=await f.locator('.ui-layout-profiles [role=status]').innerText();f=await mount();await boot(f);const count=await f.locator('.ui-layout-row').count();assert.equal(count,opaque?0:1);if(opaque)assert.match(status,/frame only|this frame|this tab only/i);else assert.match(status,/Layout saved/i);return {status,count};
+      });
+      await check('R12-scope-fault','temporary storage receipt uses actual object after a denied property read',async()=>{
+        await p.evaluate(origin=>{document.querySelector('iframe')?.remove();const f=document.createElement('iframe');f.sandbox='allow-scripts';f.src=origin+'/fixture';document.body.append(f)},origin);
+        const f=await (await p.locator('iframe').elementHandle()).contentFrame();await f.waitForURL(origin+'/fixture');
+        await f.evaluate(async origin=>{const {installOpaqueSandboxStorage}=await import(origin+'/js/userscript/sandbox-storage.js');const {layoutProfileGroups}=await import(origin+'/js/ui/layout-profile-card.js');const {setLang}=await import(origin+'/js/i18n.js');setLang('en');
+          installOpaqueSandboxStorage();const stored=window.localStorage;let first=true;
+          Object.defineProperty(window,'localStorage',{configurable:true,get(){if(first){first=false;throw new DOMException('synthetic property denial','SecurityError')}return stored}});
+          document.body.append(...layoutProfileGroups({prefs:{theme:'dark',textSize:'xl'}},()=>{}));
+        },origin);
+        const before=await f.locator('.ui-layout-profiles').innerText();
+        await f.locator('.ui-layout-name').fill('Recovered temporary layout');await f.locator('.ui-layout-form button').click();
+        const status=await f.locator('.ui-layout-profiles [role=status]').innerText(),after=await f.locator('.ui-layout-profiles').innerText();
+        assert.match(status,/frame only|this frame|this tab only/i);assert.equal(await f.locator('.ui-layout-row').count(),1);assert.match(after,/in this frame only/i);return{before,status};
       });
     }finally{await ctx.close()}
   }

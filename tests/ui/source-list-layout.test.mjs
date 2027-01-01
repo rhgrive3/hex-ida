@@ -138,3 +138,18 @@ test('pending field retry preserves a peer collection and admits disjoint change
   assert.deepEqual(retrySourceList(store,{open:false},{open:true}).blocked,[]);
   assert.equal(store.writes,writes,'already confirmed value does not need another write');
 });
+
+// REG-JAN01-REV03: returning a failed whole collection to the exact original
+// basis withdraws the edit, not the newer peer collection.
+test('undoing a pending collection leaves the latest peer collection visible', () => {
+  const store = new Store();
+  const before = readSourceList(store);
+  const peer = before.places.map(x=>x.id==='settings'?{...x,on:true}:x);
+  saveSourceList(store,{places:peer});
+  const writes=store.writes;
+  const result=retrySourceList(store,{places:before.places},{places:before.places});
+  assert.deepEqual(result.blocked,[]);
+  assert.deepEqual(result.list.places,peer);
+  assert.deepEqual(readSourceList(store).places,peer);
+  assert.equal(store.writes,writes,'withdrawing pending work does not write peer state');
+});

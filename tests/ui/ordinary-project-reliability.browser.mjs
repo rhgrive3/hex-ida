@@ -26,7 +26,7 @@ const setup=async()=>{
   setLang('en');dom.closeAllSheets();
   const state={fileInfo:{name:'sample.txt',size:32},sliceIndex:-1,fileLoading:false},db=new NotesIdbBackend({dbName:'ordinary-reliability-test'}),owner='ordinary-test';
   const app={notes:new NoteStore(owner,[],{idb:db,storage:null,enableSync:false}),patches:{list:()=>[],clear(){}},bookmarks:new BookmarkStore(),navigation:new NavigationHistory(),prefs:{},store:{get:k=>state[k],set:o=>Object.assign(state,o)},backend:{binaryId:'bin_sha256_'+'a'.repeat(64),gen:1},_undoLimit:20,_editHistorySeq:2,_undoStack:[],_redoStack:[],_notifyUndoStateChanged(){},updateChrome(){},scheduleDeltaSave(){},_shouldUseTypeUndo:()=>false,_shouldUseTypeRedo:()=>false,_isDeltaReady:()=>true};
-  for(const method of ['undoEdit','redoEdit','_applyUndoEntry','_restoreUndoEntry','nextEditSeq','exportProjectFile','importProjectFile','clearUndoHistory','canEditBookmarks'])app[method]=App.prototype[method];
+  for(const method of ['undoEdit','redoEdit','_applyUndoEntry','_restoreUndoEntry','nextEditSeq','exportProjectFile','importProjectFile','clearUndoHistory','canEditBookmarks','resetDeltaSession','_resetBoundDeltaSession'])app[method]=App.prototype[method];
   const ws=app.workspace=new ProductWorkspace(app,{idb:db,storage:null});await app.notes.hydrateFromIdb();await ws.bind();
   const sync=async()=>{await app.notes.flush();if(!ws.autosave({immediate:true})||!await ws.flushAutosave())throw new Error('test fixture save failed');};
   const seed=async mark=>{app.notes.setComment(7n,mark);app.bookmarks.setNote(9n,{name:'Ordinary bookmark',note:mark,folder:'Ordinary'});await sync();};
@@ -124,5 +124,55 @@ try{
       const receipt=await store.remove(key);db.transaction=orig;const durable=await store.load(key);return {setup:true,receipt,memo:durable?.delta?.comments?.['7']??null};
    });
    assert.deepEqual(removed,{setup:true,receipt:false,memo:'old'});
+ });
+ await visit('REG-ORDINARY-IMPORT-READY actual editor and picker',async({page,sheet,button})=>{
+   await page.evaluate(async()=>{
+     const {showComment}=await import('/js/tools-base.js');await q.seed('prior ordinary memo');
+     q.app.recordUndo=e=>q.app._undoStack.push(e);
+     q.importRaw=q.proj.serializeHexProject(q.proj.createHexProject({binary:q.ws.identity,comments:[{address:7n,value:'imported memo'}]}));
+     const action=document.createElement('button');action.id='ordinary-import-action';action.textContent='Import ordinary project';
+     q.importFinished=0;action.onclick=async()=>{await q.base.importProjectFromProduct(q.app);q.importFinished++;};document.body.append(action);
+     q.holdBinding=()=>{const read=q.db.loadProject.bind(q.db),gate=new Promise(r=>q.releaseBind=r);q.readStarted=false;
+       q.db.loadProject=async(...a)=>{q.readStarted=true;await gate;q.db.loadProject=read;return read(...a);};q.binding=q.ws.bind();};
+     q.ws.invalidate();q.holdBinding();window.openMemo=()=>showComment(q.app,7n);
+   });
+   await page.waitForFunction(()=>q.readStarted);
+   let choosers=0;page.on('filechooser',()=>choosers++);
+   const action=page.locator('#ordinary-import-action');await action.click();
+   await page.waitForFunction(()=>q.importFinished===1);assert.match(await page.locator('.toast').textContent(),/Wait for project restoration/);assert.equal(choosers,0);
+   await page.evaluate(()=>openMemo());await sheet().locator('textarea').fill('new memo while binding');await button('Save').click();
+   await page.waitForFunction(async()=>{await q.app.notes.flush();return(await q.db.loadStore(q.app.notes.id)).entries.comments.get('7')==='new memo while binding';});
+   await page.evaluate(async()=>{q.releaseBind();await q.binding;q.dom.closeAllSheets();});
+   assert.equal(await page.evaluate(async()=> (await q.db.loadStore(q.app.notes.id)).entries.comments.get('7')),'new memo while binding');
+   const raw=await page.evaluate(()=>q.importRaw),file={name:'ordinary.hexproj',mimeType:'application/json',buffer:Buffer.from(raw)};
+   const pending=page.waitForEvent('filechooser');await action.click();const first=await pending;
+   await page.evaluate(()=>q.holdBinding());await page.waitForFunction(()=>q.readStarted);await first.setFiles(file);
+   await page.waitForFunction(()=>q.importFinished===2);
+   assert.match(await page.locator('.toast').textContent(),/Wait for project restoration/);
+   await page.evaluate(async()=>{q.releaseBind();await q.binding;});
+   assert.equal(await page.evaluate(async()=> (await q.db.loadStore(q.app.notes.id)).entries.comments.get('7')),'new memo while binding');
+   const retry=page.waitForEvent('filechooser');await action.click();await(await retry).setFiles(file);
+   await page.waitForFunction(()=>q.importFinished===3);assert.equal(await page.locator('.toast').textContent(),'Project restored.');
+   assert.equal(await page.evaluate(async()=> (await q.db.loadStore(q.app.notes.id)).entries.comments.get('7')),'imported memo');
+ });
+ await visit('REG-ORDINARY-RESET-RECOVERY native primary and mirror',async({page})=>{
+   const result=await page.evaluate(async()=>{
+     await q.seed('prior ordinary memo');
+     const read=q.db.loadProject.bind(q.db),save=q.db.saveProject.bind(q.db);let fail=true;
+     q.db.loadProject=async(...args)=>{if(fail){fail=false;throw Error('one transient project read failure');}return read(...args);};
+     await q.ws.bind();const before=q.ws.canEditBookmarkMetadata();
+     q.app._currentDeltaKey=()=> 'ordinary synthetic reset';
+     q.app._captureDeltaEdits=()=>({memo:q.app.notes.comment(7n),bookmark:q.app.bookmarks.get(9n)?.note??null});
+     q.app.deltaSession={remove:async(_key,{canRemove})=>canRemove()};
+     q.db.saveProject=async()=>{throw Error('mirror quota failure');};
+     let failure;try{await q.app.resetDeltaSession();}catch(e){failure=e.code;}
+     const failed={failure,editable:q.ws.canEditBookmarkMetadata(),stored:await q.fresh()};
+     q.db.saveProject=save;
+     const reset=await q.app.resetDeltaSession();const cleared=await q.fresh();
+     const editable=q.ws.canEditBookmarkMetadata();
+     q.app.notes.setComment(7n,'new ordinary memo');await q.sync();
+     const after=await q.fresh();return{before,failed,reset,cleared,editable,after};
+   });
+   assert.deepEqual(result,{before:false,failed:{failure:'HEX_RESET_PERSISTENCE',editable:false,stored:{memo:null,mirrorMemo:'prior ordinary memo',bookmark:'prior ordinary memo'}},reset:true,cleared:{memo:null,mirrorMemo:null,bookmark:null},editable:true,after:{memo:'new ordinary memo',mirrorMemo:'new ordinary memo',bookmark:null}});
  });
 }finally{await browser.close();server.closeAllConnections();await new Promise(r=>server.close(r));}

@@ -494,6 +494,40 @@ test('REG-BOOKMARK-MULTILINE: unchanged ordinary bookmark edits preserve importe
   } finally { closeAllSheets(); }
 });
 
+test('REG-BOOKMARK-KEYBOARD: single-line Enter saves; multiline Enter allows a newline unless modified', async()=>{
+  const {editBookmarkNote}=await import('../js/ui/product-base.js');
+  const {BookmarkStore}=await import('../js/cache/delta-session.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const overlay=document.getElementById('overlays');
+  const enter=(field,extra={})=>{
+    const event={type:'keydown',key:'Enter',defaultPrevented:false,
+      preventDefault(){this.defaultPrevented=true;},...extra};
+    field.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  try {
+    for(const [original,multiline,modifier] of [['plain',false,{}],['alpha\nbeta',true,{ctrlKey:true}],['alpha\nbeta',true,{metaKey:true}]]){
+      const bookmarks=new BookmarkStore();
+      bookmarks.setNote(17n,{note:original});
+      editBookmarkNote({bookmarks},17n,'Sample');
+      const field=overlay.querySelector(multiline?'textarea':'input');
+      assert.ok(field);
+      field.value=multiline?'new\nline':'new line';
+      for(const composition of [{isComposing:true},{keyCode:229}]){
+        assert.equal(enter(field,{...modifier,...composition}),false,'IME Enter is never a save');
+        assert.equal(bookmarks.get(17n).note,original);
+      }
+      if(multiline){
+        assert.equal(enter(field),false,'allow browser default newline');
+        assert.equal(bookmarks.get(17n).note,original,'plain Enter does not save multiline draft');
+      }
+      assert.equal(enter(field,modifier),true);
+      assert.equal(bookmarks.get(17n).note,field.value);
+      await new Promise(r=>setTimeout(r,0));
+    }
+  } finally { closeAllSheets(); }
+});
+
 test('REG-BOOKMARK-RESTORING: pending project restore must not accept a new ordinary bookmark note', async()=>{
   const {editBookmarkNote}=await import('../js/ui/product-base.js');
   const {BookmarkStore}=await import('../js/cache/delta-session.js');

@@ -35,6 +35,13 @@ export function openSourceListEditor({ read, change, reset, onClose }) {
       'Another window changed these settings. Conflicting edits were not saved and apply for this visit only.')
     : pick('保存できませんでした。変更は今回の表示にのみ適用しました。', 'Could not save. Changes apply for this visit only.');
   const resetFailed = () => pick('既定に戻せませんでした。設定は変更していません。', 'Could not restore defaults. Settings have not changed.');
+  // The pending-save status describes current unresolved work, unlike a
+  // historical reset/reorder receipt. Retire it after a verified peer match.
+  let pendingFeedback = false;
+  const saveFeedback = (saved, success = '') => {
+    pendingFeedback = saved === false;
+    said.textContent = pendingFeedback ? failed() : success;
+  };
 
   const groupTitle = (text) => h('h3', 'nt-edit-title', text);
   const switchRow = ({ ja, en, whereJa = '', whereEn = '', glyph = null, on, onChange, control }) => {
@@ -47,7 +54,7 @@ export function openSourceListEditor({ read, change, reset, onClose }) {
     box.addEventListener('change', () => {
       const saved = onChange(box.checked);
       refresh();
-      said.textContent = saved === false ? failed() : '';
+      saveFeedback(saved);
     });
     const words = h('span', 'nt-edit-words');
     words.append(h('span', null, pick(ja, en)));
@@ -69,7 +76,7 @@ export function openSourceListEditor({ read, change, reset, onClose }) {
       refresh();
       const current = read()[key];
       const at = current.findIndex((item) => item.id === id) + 1;
-      said.textContent = saved === false ? failed() : pick(`${nameOf(id)}：${current.length}件中 ${at}番目`, `${nameOf(id)}: ${at} of ${current.length}`);
+      saveFeedback(saved, pick(`${nameOf(id)}：${current.length}件中 ${at}番目`, `${nameOf(id)}: ${at} of ${current.length}`));
       const handle = findControl(key + ':' + id + ':handle');
       handle?.focus({ preventScroll: true });
       handle?.closest('li')?.scrollIntoView({ block: 'nearest' });
@@ -192,6 +199,12 @@ export function openSourceListEditor({ read, change, reset, onClose }) {
     const scroll = sheet.body.scrollTop;
     cancelDrags();
     const list = read();
+    // REG-JAN01-REV03: the warning and live status must agree after a
+    // peer confirms or a user withdraws the pending value.
+    if (pendingFeedback) {
+      if (list.pending || list.unreadable) said.textContent = failed();
+      else { pendingFeedback = false; said.textContent = ''; }
+    }
     const map = h('ul', 'nt-edit-list');
     const mapRow = h('li');
     mapRow.append(switchRow({
@@ -202,6 +215,7 @@ export function openSourceListEditor({ read, change, reset, onClose }) {
     const again = uiButton(pick('既定に戻す', 'Restore defaults'), { cls: 'ui-secondary-action nt-edit-reset', onClick: () => {
       const saved = reset();
       refresh();
+      pendingFeedback = false;
       said.textContent = saved === false ? resetFailed() : pick('既定に戻しました', 'Defaults restored');
     } });
     again.dataset.editorControl = 'reset';

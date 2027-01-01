@@ -6915,10 +6915,22 @@ async function exportReportFromProduct(app, format) {
   try { const { blob, name } = reportFile(app, format, { ja: ja() }); downloadBlob(blob, name); markMission(app, 'report'); toast(text('レポートを書き出しました。', 'Report exported.')); }
   catch (error) { toast(text('レポートを書き出せませんでした。', 'Could not export the report.')); console.error(error); }
 }
-async function importProjectFromProduct(app) {
+export async function importProjectFromProduct(app) {
   if (guardFileLoading(app)) return;
-  const file=await pickOneFile('.hexproj,application/json'); if(!file)return;
+  const workspace=app.workspace;
+  const ready=()=>app.workspace===workspace && workspace?.canImportProject?.()!==false;
+  const waitForRestore=()=>toast(text('プロジェクトの復元が終わるまで待ってから、もう一度読み込んでください。', 'Wait for project restoration to finish, then retry importing.'));
+  // REG-ORDINARY-IMPORT-READY: an ordinary memo can already have a primary
+  // receipt while the first workspace bind is pending. Do not open the
+  // picker or implicitly replace it before that binding is ready.
+  if(!ready()){waitForRestore();return;}
   try {
+    const assertBinding=workspace?.historyBinding?.()?.guard;
+    const assertUnedited=workspace?.captureImportEditGuard?.();
+    const file=await pickOneFile('.hexproj,application/json'); if(!file)return;
+    if (guardFileLoading(app)) return;
+    if(!ready()){waitForRestore();return;}
+    assertBinding?.();assertUnedited?.();
     const project=await app.importProjectFile(file);
     const saved=app.notes?.memoryOnly || !app.workspace?.confirmImportedProjectSave
       || await app.workspace.confirmImportedProjectSave(project);

@@ -38,6 +38,7 @@ export function typeBeforeEdit(edit, type, revision) {
 
 const PREFIX = 'hex.notes.';
 const LEGACY_RECOVERY_PREFIX = 'hex.notes-migration-recovery.v1:';
+const LEGACY_MEMO_RETAINED_PREFIX = 'hex.notes-migration-retained.v1:';
 export const MAX_NOTES_BYTES = MAX_PROJECT_BYTES;   // 16 MiB（MAX_PROJECT_BYTES と統一）
 export { MAX_NAME_LENGTH, MAX_COMMENT_LENGTH, MAX_TYPE_LENGTH };
 const SYNC_CHANNEL_NAME = 'hex.notes.sync.v1';
@@ -375,6 +376,7 @@ export class NoteStore {
     this.lastSaveError = null;
     this.lastMutationSaved = true;
     this._legacyMigrationRecoveryError = null;
+    this._legacyMigrationSourceWasSeeded = false;
     this._snapshotBytes = 0;
     this._snapshotState = SNAPSHOT_MISSING;
     this._snapshotLoadError = null;
@@ -543,6 +545,18 @@ export class NoteStore {
   // from primary write receipts; neither source is overwritten or removed.
   get legacyMigrationRecoveryError() { return this._legacyMigrationRecoveryError; }
   _legacyRecoveryMarkerKey() { return LEGACY_RECOVERY_PREFIX + this.id; }
+  _legacyMemoRetainedKey() { return LEGACY_MEMO_RETAINED_PREFIX + this.id; }
+
+  _rememberRetainedLegacyMemos(snapshot) {
+    const storage = this._storage();
+    if (!storage || !snapshot || new TextEncoder().encode(snapshot.witness).byteLength > this._maxBytes ||
+        !this._sameLegacyMemoRecoverySource(snapshot.observed)) return false;
+    try {
+      storage.setItem(this._legacyMemoRetainedKey(), snapshot.witness);
+      return storage.getItem(this._legacyMemoRetainedKey()) === snapshot.witness
+        && this._sameLegacyMemoRecoverySource(snapshot.observed);
+    } catch (error) { recordFallback('names:legacy-memo-retained',error); return false; }
+  }
   _markLegacyMigrationRecovery() {
     let persisted = false;
     try {
@@ -565,9 +579,36 @@ export class NoteStore {
     const previous = this._legacyMigrationRecoveryError;
     if ((previous && previous.code !== 'LEGACY_MIGRATION_RECOVERY_READ') || !this.id || !this._useIdb) return;
     try {
-      const storage = this._storage();
+      // REG-ORDINARY-LEGACY-RECOVERY: a denied global property access is
+      // an unverified reminder, not the same thing as intentionally absent
+      // storage. Keep the exception here so ordinary primary receipt remains
+      // independent and the same recovery retry can report the denied read.
+      const storage = this._hasCustomStorage || this.memoryOnly
+        ? this._storage() : globalThis.localStorage;
       if (!storage) return;
       if (storage.getItem(this._legacyRecoveryMarkerKey()) !== 'pending') {
+        const retained = storage.getItem(this._legacyMemoRetainedKey());
+        if (retained !== null) {
+          const current = this._readLegacyMemoRecoverySnapshot();
+          if (!current) throw new Error('legacy memo source unreadable or changed during read');
+          if (current.witness !== retained) {
+            const error = this._markLegacyMigrationRecovery();
+            this.onSaveError?.(error);
+            return;
+          }
+        } else if (this._legacyMigrationSourceWasSeeded && storage.getItem(PREFIX + this.id) !== null) {
+          // The IDB seed flag is durable with the primary. A prior version,
+          // crash after seed, or quota failure can leave no retained witness.
+          // Do not assume that an untracked ordinary memo copy agreed with
+          // the primary: retain it and ask for explicit comparison.
+          const current = this._readLegacyMemoRecoverySnapshot();
+          if (!current) throw new Error('legacy memo source unreadable or changed during read');
+          if (Object.keys(current.comments).length || this.comments.size) {
+            const error = this._markLegacyMigrationRecovery();
+            this.onSaveError?.(error);
+            return;
+          }
+        }
         if (previous) {
           this._legacyMigrationRecoveryError = null;
           this.onSaveSuccess?.();
@@ -608,10 +649,7 @@ export class NoteStore {
     } catch (error) { recordFallback('names:legacy-recovery-source-read',error); return false; }
   }
 
-  legacyMemoRecoveryBackup() {
-    this._legacyMemoRecoveryWitness = null;
-    if (this._legacyMigrationRecoveryError?.code === 'LEGACY_MIGRATION_RECOVERY_READ') this._restoreLegacyMigrationWarning();
-    if (!this._legacyMigrationRecoveryError || this._legacyMigrationRecoveryError.code === 'LEGACY_MIGRATION_RECOVERY_READ') return null;
+  _readLegacyMemoRecoverySnapshot() {
     const storage = this._storage();
     if (!storage) return null;
     // Witness the exact bytes used by the ordinary memo reader, not a
@@ -634,18 +672,30 @@ export class NoteStore {
       if (!this._sameLegacyMemoRecoverySource(observed)) return null;
       // A separate complete ordinary memo snapshot for manual comparison.
       // A missing key represents absence, not an instruction to merge/delete.
-      const result = JSON.stringify({format:'hex-legacy-memo-recovery-v1',id:this.id,
-        comments:Object.fromEntries(reader.comments)});
-      this._legacyMemoRecoveryWitness = observed;
-      return result;
+      const entries = [...reader.comments].sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0);
+      return {observed, witness:JSON.stringify(entries), comments:Object.fromEntries(entries)};
     } finally { reader.dispose(); }
+  }
+
+  legacyMemoRecoveryBackup() {
+    this._legacyMemoRecoveryWitness = null;
+    if (this._legacyMigrationRecoveryError?.code === 'LEGACY_MIGRATION_RECOVERY_READ') this._restoreLegacyMigrationWarning();
+    if (!this._legacyMigrationRecoveryError || this._legacyMigrationRecoveryError.code === 'LEGACY_MIGRATION_RECOVERY_READ') return null;
+    const snapshot = this._readLegacyMemoRecoverySnapshot();
+    if (!snapshot) return null;
+    this._legacyMemoRecoveryWitness = snapshot;
+    return JSON.stringify({format:'hex-legacy-memo-recovery-v1',id:this.id,comments:snapshot.comments});
   }
 
   acknowledgeLegacyMigrationRecovery() {
     const error = this._legacyMigrationRecoveryError;
     if (!error) return true;
     if (error.code === 'LEGACY_MIGRATION_RECOVERY_READ' || !this._legacyMemoRecoveryWitness ||
-        !this._sameLegacyMemoRecoverySource(this._legacyMemoRecoveryWitness)) return false;
+        !this._sameLegacyMemoRecoverySource(this._legacyMemoRecoveryWitness.observed)) return false;
+    // Acknowledgement retires the visible reminder, not the legacy copy.
+    // Remember the exact reviewed memo value so a later old-tab edit can
+    // raise a new reminder rather than silently disappearing on reopen.
+    if (!this._rememberRetainedLegacyMemos(this._legacyMemoRecoveryWitness)) return false;
     try {
       const storage = this._storage();
       if (storage) {
@@ -747,7 +797,10 @@ export class NoteStore {
     }
     // Read primary again even when another tab won the seed race. Never
     // treat a stale miss as proof of emptiness after a known receipt.
-    const loaded = await this.hydrateFromIdb({ migrate:false });
+    // The migration owner will compare and remember its exact retained
+    // ordinary memo source immediately after this seed refresh. A different
+    // (including losing) client must still diagnose an untracked source.
+    const loaded = await this.hydrateFromIdb({ migrate:false, deferLegacyRecoveryCheck:migration && result.seeded });
     if (this._disposed || !guard()) return { ...result, detached:true, refreshed:false };
     // A valid empty mirror needs no insert, but cancellation and incomplete
     // reads can also return "not found"; require the current confirmed miss.
@@ -923,7 +976,7 @@ export class NoteStore {
     return committed === true && this._localDirty.size === 0 && !this.lastSaveError;
   }
 
-  async hydrateFromIdb({ migrate = true, recoverClear = null, guard = () => true } = {}) {
+  async hydrateFromIdb({ migrate = true, recoverClear = null, guard = () => true, deferLegacyRecoveryCheck = false } = {}) {
     if (!this._useIdb || !this._idb || this._disposed || this._restoringMirror) return { found: false, migrated: false };
     const recovering=()=>recoverClear!=null&&recoverClear===this._commentClearTicket&&recoverClear.recovering===true;
     if (recoverClear&&!recovering() || this._commentClearTicket?.recovering&&!recovering())
@@ -956,6 +1009,7 @@ export class NoteStore {
       this._snapshotState=SNAPSHOT_MISSING;
     }
     if (loaded?.found) {
+      this._legacyMigrationSourceWasSeeded = loaded.meta?.migratedFromLocalStorage === true;
       this._migrationSource = null;
       this._authoritativeNotes = true;
       this._mirrorRefreshRequired = false;
@@ -1077,7 +1131,7 @@ export class NoteStore {
         if (this._disposed || seq !== this._hydrateSeq || !guard()) return { found:false, migrated:false };
       }
       this._durableOwnSeedNames.clear();
-      this._restoreLegacyMigrationWarning();
+      if (!deferLegacyRecoveryCheck) this._restoreLegacyMigrationWarning();
       this._notifyChange('remote-sync', { source: 'idb-hydrate' });
       return { found: true, migrated: false };
     }
@@ -1107,7 +1161,15 @@ export class NoteStore {
         if (!res.seeded && (res.primaryPresent || res.error)) {
           return { found:res.primaryPresent===true, migrated:false, ...(res.error ? { error:res.error } : {}) };
         }
-        if (!this._sameMigrationSource(source) || (res.seeded && source && !this._clearDeltas(source).ok)) {
+        // REG-ORDINARY-LEGACY-RETAINED: copying a legacy memo into IDB
+        // does not authorize deleting the legacy delta. A peer may write
+        // that same key between compare and remove; localStorage has no CAS.
+        // Retain ordinary memo rows and remember a complete observed memo
+        // value so a later divergence raises a separate recovery reminder.
+        if (res.seeded && source) this._legacyMigrationSourceWasSeeded = true;
+        const retainedMemos = res.seeded && source ? this._readLegacyMemoRecoverySnapshot() : null;
+        if (!this._sameMigrationSource(source) || (res.seeded && source &&
+            (!retainedMemos || !this._clearDeltas(source).ok || !this._rememberRetainedLegacyMemos(retainedMemos)))) {
           this._deltaScanComplete = false;
           this._confirmedMissingPrimary = false;
           const error = res.seeded ? this._markLegacyMigrationRecovery()
@@ -1198,7 +1260,17 @@ export class NoteStore {
       }
       return;
     }
-    if (this._useIdb) return;
+    if (this._useIdb) {
+      if (this._authoritativeNotes && (changedKey === PREFIX + this.id ||
+          changedKey?.startsWith(this._deltaPrefix + 'comments.') ||
+          changedKey === this._legacyRecoveryMarkerKey() || changedKey === this._legacyMemoRetainedKey())) {
+        const previous = this._legacyMigrationRecoveryError?.code;
+        this._restoreLegacyMigrationWarning();
+        if (previous !== this._legacyMigrationRecoveryError?.code)
+          this._notifyChange('legacy-memo-recovery');
+      }
+      return;
+    }
     // REG-ORDINARY-NOTICE: only apply a notification still represented
     // by durable storage; delayed duplicate deliveries can be older than
     // a newer local commit or a subsequent clear/compaction.
@@ -1869,6 +1941,12 @@ export class NoteStore {
       } catch { recordFallback('names:catch_L1254'); /* fallback to tracked delta keys */ }
     }
     for (const [storageKey, bytes] of keysToDelete) {
+      // Migration copies ordinary legacy memo rows; it never removes them.
+      // An old client may still be writing this physical key.
+      if (source && storageKey.startsWith(this._deltaPrefix + 'comments.')) {
+        remaining.set(storageKey, bytes);
+        continue;
+      }
       try {
         if (source && storage.getItem(storageKey) !== source.deltas.get(storageKey)) {
           remaining.set(storageKey, bytes);

@@ -837,6 +837,11 @@ export class ProductWorkspace{
   canEditBookmarkMetadata(){
     return !this._bindingPending && !this._projectRestoreIncomplete && this.isBoundForReset();
   }
+  canImportProject(){
+    // An explicit portable restore can recover a bound unread mirror, but
+    // must not race the initial binding or replace a newly attached store.
+    return !this._bindingPending && this.isBoundForReset();
+  }
   // A sheet can outlive a binding, including a switch away and back to the
   // same file. Bind all asynchronous generation actions to its actual epoch.
   historyBinding() {
@@ -872,46 +877,63 @@ export class ProductWorkspace{
   /** @param {boolean|Promise<boolean>} [primary] */
   persistReset(primary=true){
     if(!primary || !this.isBoundForReset() || this._isEphemeral())return false;
-    const key=this._localKey(this.identity);
-    let receipt;
-    if(typeof primary!=='boolean'){
-      // REG-RESET-PRIMARY-MIRROR (#10285, tests/fe-sweep-r1-track-02.test.mjs):
-      // capture A now, before rebinding or new edits. Queue publication behind
-      // A's clear receipt. A failed clear must leave its previous mirror intact.
-      this._cancelAutosaveTimer();
-      const binding=this.bindingRevision, notes=this.app.notes, revision=notes._revCounter;
-      const storage=this.storage, queued=typeof this.idb?.saveProject==='function';
-      let project, serialized;
-      try{
-        project=snapshotWorkspace(this.app,this.identity,{automaticNotes:true});
-        serialized=serializeHexProject(project,{compact:true});
-      }catch(error){
-        this.lastAutosaveError=error;
-        this.onAutosaveError?.(error);
-        return false;
-      }
-      const publish=async()=>{
-        if(await primary!==true)return false;
-        if(binding===this.bindingRevision && notes===this.app.notes && revision===notes._revCounter)
+    // REG-RESET-PRIMARY-MIRROR (#10285): explicit confirmed reset owns a
+    // cleared project snapshot, not an ordinary automatic backup. A prior
+    // uncertain mirror read must not prohibit the user from replacing it.
+    // Keep the old mirror on primary failure and retire read protection only
+    // after this exact cleared mirror has committed for the current binding.
+    this._cancelAutosaveTimer();
+    const identity=this.identity, key=this._localKey(identity);
+    const binding=this.bindingRevision, sequence=this.bindSequence, notes=this.app.notes;
+    const storage=this.storage, idb=this.idb, queued=typeof idb?.saveProject==='function';
+    const assertUnedited=this.captureImportEditGuard();
+    let receipt, project, serialized;
+    const current=()=>this.identity===identity && binding===this.bindingRevision &&
+      sequence===this.bindSequence && notes===this.app.notes && this.isBoundForReset() &&
+      (!receipt || this._pendingResetWrites.get(key)===receipt);
+    const fail=error=>{
+      if(current()){this.lastAutosaveError=error;this.onAutosaveError?.(error);}
+      return false;
+    };
+    try{
+      project=snapshotWorkspace(this.app,identity,{automaticNotes:true});
+      serialized=serializeHexProject(project,{compact:true});
+    }catch(error){return fail(error);}
+    const publishSuccess=()=>{
+      if(current()){
+        const wasIncomplete=this._projectRestoreIncomplete;
+        this._projectRestoreIncomplete=false;
+        let unchanged=true;
+        try{assertUnedited();}catch{unchanged=false;}
+        if(unchanged){
           this.app.project=this.project=project;
-        if(queued)return this._writeIdbPayload(key,serialized,binding);
-        if(!storage)return false;
-        try{
-          storage.setItem(key,serialized);
-          if(binding===this.bindingRevision){this.lastAutosaveError=null;this.onAutosaveSuccess?.();}
-          return true;
-        }catch(error){
-          if(binding===this.bindingRevision){this.lastAutosaveError=error;this.onAutosaveError?.(error);}
-          return false;
+          this.lastAutosaveError=null;this.onAutosaveSuccess?.();
+        }else if(wasIncomplete){
+          // The cleared baseline is now known. Edits entered after its
+          // capture keep their own ordinary receipt and can save normally.
+          this.autosave();
         }
-      };
-      this._autosavePromise=this._autosavePromise.then(publish,publish);
-      receipt=this.flushAutosave();
-    }else{
-      if(!this.autosave({immediate:true}))return false;
-      if(!this.idb?.saveProject)return true;
-      receipt=this.flushAutosave();
-    }
+      }
+      return true;
+    };
+    const writeLocal=()=>{
+      if(!storage)return false;
+      try{storage.setItem(key,serialized);return publishSuccess();}
+      catch(error){return fail(error);}
+    };
+    if(primary===true&&!queued)return writeLocal();
+    const publish=async()=>{
+      if(await primary!==true)return false;
+      if(!queued)return writeLocal();
+      if(this._isEphemeral())return false;
+      try{
+        await idb.saveProject(key,serialized,{revision:++this._autosaveRevision});
+        return publishSuccess();
+      }catch(error){return fail(error);}
+    };
+    // Wait on this transaction's receipt, not the mutable latest autosave.
+    // Same-key rebind still waits for the captured reset publication.
+    receipt=this._autosavePromise=this._autosavePromise.then(publish,publish);
     this._pendingResetWrites.set(key,receipt);
     const release=()=>{if(this._pendingResetWrites.get(key)===receipt)this._pendingResetWrites.delete(key);};
     receipt.then(release,release);

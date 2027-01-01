@@ -503,9 +503,15 @@ export class ProductRouter {
   // a discarded entry traversable. Where supported, intersect it with the
   // browser's actual traversal availability; never use browser availability
   // alone to navigate outside our app. Older browsers keep the depth check.
+  // REG-OPAQUE-ROUTER-HISTORY: Chromium exposes Navigation API in an opaque
+  // srcdoc frame with a null currentEntry and false traversal flags, even
+  // though the owned History API entries still work. Only trust the flags
+  // when Navigation API entries/events are enabled (a current entry exists).
   _browserAllowsHistory(direction) {
-    try { return window.navigation?.[direction] !== false; }
-    catch { return true; }
+    try {
+      const navigation = window.navigation;
+      return !navigation?.currentEntry || navigation[direction] !== false;
+    } catch { return true; }
   }
   canBack() { return this.depth > 0 && this._browserAllowsHistory('canGoBack'); }
   canForward() { return this.depth < this.maxDepth && this._browserAllowsHistory('canGoForward'); }

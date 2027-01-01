@@ -2100,6 +2100,7 @@ export function showNotes(app) {
         ? pick('再試行して旧メモをコピー','Retry and copy legacy memos')
         : pick('旧メモ一覧をコピー','Copy preserved memo list'),'chip',() => {
         if (!current() || !sheet.root.isConnected) return;
+        const previous = notes.legacyMigrationRecoveryError?.code;
         const backup = notes.legacyMemoRecoveryBackup?.();
         if (backup === null || backup === undefined) {
           render();
@@ -2107,6 +2108,7 @@ export function showNotes(app) {
           toast(pick('旧メモの読み込みを確認できません。旧保存領域を残し、再試行してください。','The legacy memo copy could not be read completely. Leave it intact and retry.'));
           return;
         }
+        if (previous !== notes.legacyMigrationRecoveryError?.code) render();
         void copyText(backup,pick('旧メモ一覧','Legacy memo list'));
       }));
       actions.append(button(pick('確認済みにする','Mark recovery handled'),'chip',() => {

@@ -173,7 +173,7 @@ test('REG-BROWSER-HISTORY-EXHAUSTED: retained browser entries constrain app dept
   const router=new ProductRouter([{pattern:'/help'},{pattern:'/settings'}]);
   let backCalls=0,forwardCalls=0;
   globalThis.history={back(){backCalls++},forward(){forwardCalls++}};
-  globalThis.window={navigation:{canGoBack:false,canGoForward:true}};
+  globalThis.window={navigation:{currentEntry:{},canGoBack:false,canGoForward:true}};
   try {
     router.depth=6;router.maxDepth=55;
     assert.equal(router.canBack(),false);
@@ -182,7 +182,7 @@ test('REG-BROWSER-HISTORY-EXHAUSTED: retained browser entries constrain app dept
     assert.equal(router.canForward(),true);
     assert.equal(router.forward(),true);
     assert.equal(forwardCalls,1);
-    window.navigation={canGoBack:true,canGoForward:false};
+    window.navigation={currentEntry:{},canGoBack:true,canGoForward:false};
     assert.equal(router.canForward(),false);
     assert.equal(router.forward(),false);
     assert.equal(router.canBack(),true);
@@ -194,6 +194,34 @@ test('REG-BROWSER-HISTORY-EXHAUSTED: retained browser entries constrain app dept
     router.depth=2;router.maxDepth=3;
     assert.equal(router.canBack(),true,'unsupported Navigation API preserves existing routing');
     assert.equal(router.canForward(),true);
+  } finally {
+    if(old===undefined)delete globalThis.window;else globalThis.window=old;
+    if(oldHistory===undefined)delete globalThis.history;else globalThis.history=oldHistory;
+  }
+});
+
+test('REG-OPAQUE-ROUTER-HISTORY: disabled Navigation API preserves owned same-document history', () => {
+  const old=globalThis.window;
+  const oldHistory=globalThis.history;
+  const router=new ProductRouter([{pattern:'/help'},{pattern:'/settings'}]);
+  const calls=[];
+  globalThis.history={back(){calls.push('back')},forward(){calls.push('forward')}};
+  // Chromium exposes navigation in an opaque sandbox, but its entries and
+  // events are disabled: both capability flags are false even after pushState.
+  globalThis.window={navigation:{currentEntry:null,entries:()=>[],canGoBack:false,canGoForward:false}};
+  try {
+    router.depth=0;router.maxDepth=0;
+    assert.equal(router.back(),false,'no owned Back at the app boundary');
+    assert.equal(router.forward(),false,'no owned Forward at the app boundary');
+    router.depth=1;router.maxDepth=1;
+    assert.equal(router.canBack(),true);
+    assert.equal(router.back(),true);
+    assert.equal(router.forward(),false);
+    router.depth=0;
+    assert.equal(router.canForward(),true);
+    assert.equal(router.forward(),true);
+    assert.equal(router.back(),false);
+    assert.deepEqual(calls,['back','forward']);
   } finally {
     if(old===undefined)delete globalThis.window;else globalThis.window=old;
     if(oldHistory===undefined)delete globalThis.history;else globalThis.history=oldHistory;

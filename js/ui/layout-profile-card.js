@@ -46,6 +46,14 @@ export function layoutProfileGroups(app, render, chosen = '') {
   layout.append(panels);
 
   const status = h('p', 'ui-rows-note'); status.setAttribute('role', 'status');
+  const scopeText = scope => scope === 'temporary'
+    ? pick('テーマ、文字サイズ、パネルはこのフレーム内だけに保持されます。', 'Keeps the theme, text size and panels in this frame only.')
+    : scope === 'persistent'
+      ? pick('テーマ、文字サイズ、パネルをこのブラウザに保存します。', 'Keeps the theme, text size and panels in this browser.')
+      : pick('ブラウザの保存領域をまだ確認できていません。', 'Browser storage availability has not been confirmed.');
+  const storageScope = storage => typeof globalThis.Storage !== 'function' ? 'unknown'
+    : storage instanceof globalThis.Storage ? 'persistent' : 'temporary';
+  const scopeNote = h('p', 'ui-rows-note', scopeText('unknown'));
   const attempt = (action) => () => {
     try { action(); }
     catch (error) {
@@ -59,8 +67,11 @@ export function layoutProfileGroups(app, render, chosen = '') {
     }
   };
   const saved = h('div', 'ui-layout-rows');
-  const refresh = (wanted = '') => {
-    const entries = readLayouts(globalThis.localStorage);
+  const refresh = (wanted = '', storage = globalThis.localStorage) => {
+    const entries = readLayouts(storage);
+    // REG-JAN01-R12-SCOPE-FAULT: describe the storage object actually read
+    // successfully. A transient denial must not imply a durable destination.
+    scopeNote.textContent = scopeText(storageScope(storage));
     const active = document.activeElement;
     const activeRow = active?.closest('.ui-layout-row');
     const focusedIndex = [...saved.children].indexOf(activeRow);
@@ -106,16 +117,16 @@ export function layoutProfileGroups(app, render, chosen = '') {
   name.setAttribute('aria-label', pick('レイアウト名', 'Layout name'));
   // REG-JAN01-R12 (general-settings-reliability.browser): the isolated
   // embedded frame may expose only in-memory Storage-like methods. Keep
-  // that isolation; ordinary preset receipts must state their lifetime.
-  let temporary = false;
-  try {
-    temporary = typeof globalThis.Storage === 'function' && !(globalThis.localStorage instanceof globalThis.Storage);
-  } catch { /* actual save reports storage unavailability */ }
+  // that isolation; report the lifetime of the same object used to save.
   const save = uiButton(pick('保存', 'Save'), { cls: 'ui-secondary-action', ariaLabel: pick('現在の設定を保存', 'Save current layout'), onClick: attempt(() => {
-    const title = saveLayout(globalThis.localStorage, name.value, app.prefs);
-    refresh(title); name.value = ''; status.textContent = temporary
+    const storage = globalThis.localStorage;
+    const scope = storageScope(storage);
+    const title = saveLayout(storage, name.value, app.prefs);
+    refresh(title, storage); name.value = ''; status.textContent = scope === 'temporary'
       ? pick('このフレーム内だけに保存しました。閉じると失われます。', 'Layout saved in this frame only. Closing it will discard the layout.')
-      : pick('保存しました。', 'Layout saved.');
+      : scope === 'persistent'
+        ? pick('保存しました。', 'Layout saved.')
+        : pick('この表示に保存しましたが、保存期間は確認できていません。', 'Layout saved, but its storage lifetime could not be confirmed.');
   }) });
   name.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); save.click(); }
@@ -123,10 +134,8 @@ export function layoutProfileGroups(app, render, chosen = '') {
   const form = h('div', 'ui-row ui-layout-form');
   form.append(name, save);
   const profiles = rowGroup(pick('保存したレイアウト', 'Saved layouts'), [saved, form],
-    { cls: 'ui-layout-profiles', note: temporary
-      ? pick('テーマ、文字サイズ、パネルはこのフレーム内だけに保持されます。', 'Keeps the theme, text size and panels in this frame only.')
-      : pick('テーマ、文字サイズ、パネルをこのブラウザに保存します。', 'Keeps the theme, text size and panels in this browser.') });
-  profiles.append(status);
+    { cls: 'ui-layout-profiles' });
+  profiles.append(scopeNote, status);
   attempt(() => refresh(chosen))();
   return [layout, profiles];
 }

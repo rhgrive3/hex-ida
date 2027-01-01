@@ -19,7 +19,7 @@ import { icon } from './icons.js';
 import { EXPLORER_SCOPES, functionTabPath } from './registry.js';
 import { bookmarkLabel } from './product-base.js';
 import {
-  PLACES, SECTIONS, WIDTH_MAX, WIDTH_MIN, defaultSourceList, readSourceList, resetSourceList, retrySourceList,
+  PLACES, SECTIONS, WIDTH_MAX, WIDTH_MIN, defaultSourceList, readSourceList, reconcileSourceListPending, resetSourceList, retrySourceList,
 } from './source-list-layout.js';
 
 /** As long as the transition in css/screens/shell.css. */
@@ -67,7 +67,19 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   let pendingBasis = {};
   let conflicted = false;
   const read = () => {
-    try { list = { ...readSourceList(storage), ...pending }; unreadable = false; } catch { unreadable = true; }
+    try {
+      const latest = readSourceList(storage);
+      // REG-JAN01-REV03: convergence on a validated peer read retires
+      // only satisfied/withdrawn pending fields; a real conflict survives.
+      const reconciled = reconcileSourceListPending(latest, pending, pendingBasis);
+      pending = reconciled.change;
+      for (const key of Object.keys(pendingBasis)) {
+        if (!Object.hasOwn(pending, key)) delete pendingBasis[key];
+      }
+      conflicted = reconciled.blocked.length > 0;
+      list = { ...latest, ...pending };
+      unreadable = false;
+    } catch { unreadable = true; }
   };
   read();
   const save = (change) => {

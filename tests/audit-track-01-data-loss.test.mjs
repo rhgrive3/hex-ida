@@ -263,8 +263,53 @@ test('T01-IDB-3: _withQuotaRetry respects bounded quotaRetryLimit (default 1, co
 // Part B: session-persistence.js — flush errors, >512KiB, races & UI notifications
 // =============================================================================
 
+// REG-ORDINARY-FALLBACK-PRIMARY (#10298): automatic backup now requires a
+// verified ordinary primary. Give downstream payload/error/race tests a real
+// confirmed empty snapshot through NoteStore's own save path, not a mock of
+// its readiness getters. The unavailable-primary case is checked separately.
+function makeConfirmedPrimaryNotes(id) {
+  const records = new Map();
+  const storage = {
+    get length() { return records.size; },
+    key: i => [...records.keys()][i] ?? null,
+    getItem: key => records.get(key) ?? null,
+    setItem: (key, value) => { records.set(key, String(value)); },
+    removeItem: key => { records.delete(key); },
+  };
+  const notes = new NoteStore(id, [], { storage, enableSync: false });
+  assert.equal(notes.save({ replace: true }), true);
+  assert.equal(notes.hasAuthoritativeNoteSnapshot, true);
+  return notes;
+}
+
+test('REG-ORDINARY-FALLBACK-PRIMARY: unverified primary refuses automatic mirror without dropping ordinary memo draft', async () => {
+  const notes = new NoteStore('t01-sp-unverified-primary', [], { storage: null, enableSync: false });
+  const bus = createEventBus(), callbacks = [], events = [];
+  bus.addEventListener('hex:session-save-error', ev => events.push(ev.detail));
+  let writes = 0;
+  const sp = new HexDbSessionPersistence({
+    app: { notes }, eventTarget: bus,
+    getHexdb: () => ({ async put() { writes++; } }),
+    onSaveError: detail => callbacks.push(detail),
+  });
+  sp.attachBinary('ordinary-unverified-primary');
+  try {
+    notes.setComment(1n, 'unsaved ordinary memo', { save: false });
+    assert.equal(notes.hasAuthoritativeNoteSnapshot, false);
+    assert.equal(sp.hasPendingSave(), true);
+    const result = await sp.flush();
+    assert.deepEqual(result, { ok: false, reason: 'notes_mirror_not_ready' });
+    assert.equal(sp.hasPendingSave(), true);
+    assert.equal(sp.lastSaveError?.reason, 'notes_mirror_not_ready');
+    assert.deepEqual(callbacks.map(entry => entry.reason), ['notes_mirror_not_ready']);
+    assert.deepEqual(events.map(entry => entry.reason), ['notes_mirror_not_ready']);
+    assert.equal(writes, 0);
+    assert.equal(notes.comment(1n), 'unsaved ordinary memo');
+  } finally { sp.dispose(); notes.dispose(); }
+});
+
 test('T01-SP-1: flush() preserves dirty state and notifies UI on >512KiB payload, then clears on retry', async () => {
-  const notes = new NoteStore('t01-sp-1', [], { storage: null, enableSync: false });
+  const notes = makeConfirmedPrimaryNotes('t01-sp-1');
   const bus = createEventBus();
   const uiErrors = [];
   const callbackErrors = [];
@@ -307,7 +352,7 @@ test('T01-SP-1: flush() preserves dirty state and notifies UI on >512KiB payload
 });
 
 test('T01-SP-2: flush() preserves dirty state and notifies UI on encode/serialize failure', async () => {
-  const notes = new NoteStore('t01-sp-2', [], { storage: null, enableSync: false });
+  const notes = makeConfirmedPrimaryNotes('t01-sp-2');
   const bus = createEventBus();
   const events = [];
   const callbacks = [];
@@ -338,7 +383,7 @@ test('T01-SP-2: flush() preserves dirty state and notifies UI on encode/serializ
 });
 
 test('T01-SP-3: flush() preserves dirty state and notifies UI on write failure, hexdb_unavailable, and callback throw', async () => {
-  const notes = new NoteStore('t01-sp-3', [], { storage: null, enableSync: false });
+  const notes = makeConfirmedPrimaryNotes('t01-sp-3');
   const bus = createEventBus();
   const events = [];
   bus.addEventListener('hex:session-save-error', (ev) => events.push(ev.detail));
@@ -385,7 +430,7 @@ test('T01-SP-3: flush() preserves dirty state and notifies UI on write failure, 
 });
 
 test('T01-SP-4: flush() generation race — oversized Save B bumps generation so stale Save A failure does not clobber state', async () => {
-  const notes = new NoteStore('t01-sp-4', [], { storage: null, enableSync: false });
+  const notes = makeConfirmedPrimaryNotes('t01-sp-4');
   const bus = createEventBus();
   const callbacks = [];
 
@@ -425,7 +470,7 @@ test('T01-SP-4: flush() generation race — oversized Save B bumps generation so
 });
 
 test('T01-SP-5: scheduled debounced flush failure notifies UI instead of silently swallowing', async () => {
-  const notes = new NoteStore('t01-sp-5', [], { storage: null, enableSync: false });
+  const notes = makeConfirmedPrimaryNotes('t01-sp-5');
   const bus = createEventBus();
   const events = [];
   const errorEventPromise = new Promise((resolve, reject) => {
@@ -454,7 +499,7 @@ test('T01-SP-5: scheduled debounced flush failure notifies UI instead of silentl
 });
 
 test('T01-SP-6: partial failure / mid-flight edit keeps dirty state true after earlier save completes', async () => {
-  const notes = new NoteStore('t01-sp-6', [], { storage: null, enableSync: false });
+  const notes = makeConfirmedPrimaryNotes('t01-sp-6');
   let resolvePut;
   const saved = [];
   const sp = new HexDbSessionPersistence({

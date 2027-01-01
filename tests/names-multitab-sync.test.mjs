@@ -365,7 +365,8 @@ test('IDB mode skips localStorage snapshot/delta writes, uses putDelta/replaceSt
   const mig = await tabA.hydrateFromIdb();
   assert.equal(mig.migrated, true);
   assert.equal(idb.replaceStoreCalls.length, 1);
-  assert.equal(storage.getItem('hex.notes.idb-file.delta.comments.4096'), null, 'delta keys cleaned up after migration');
+  assert.equal(JSON.parse(storage.getItem('hex.notes.idb-file.delta.comments.4096')).value, 'migrated_comment',
+    'ordinary legacy memo remains readable by old clients; migration does not delete its delta');
 
   // Single edit in IDB mode writes putDelta + lightweight ping ONLY (no snapshot/delta in localStorage)
   storage.setCalls.length = 0;
@@ -956,7 +957,7 @@ test('NOTES-IDB-INCOMPLETE-MIGRATION preserves a temporarily unreadable delta un
   const migrated = await idb.loadStore(id);
   assert.equal(migrated.entries.names.get('4096'), 'base_name');
   assert.equal(migrated.entries.comments.get('4096'), 'only_in_delta');
-  assert.equal(storage.getItem(deltaKey), null);
+  assert.equal(storage.getItem(deltaKey), raw, 'successful ordinary memo migration retains the original overlay');
 
   // An existing IDB store is authoritative even if the legacy overlay is broken.
   storage.setItem(deltaKey, '{broken');

@@ -1,5 +1,10 @@
 /* Protected admin application. Every resource and API also has a Worker gate. */
 const $ = (id) => document.getElementById(id);
+// The ordinary admin HTML defines these element kinds. Keep the static DOM
+// type information at the accessor rather than casting each receipt handler.
+const adminButton = id => /** @type {HTMLButtonElement} */ ($(id));
+const adminInput = id => /** @type {HTMLInputElement} */ ($(id));
+const adminSelect = id => /** @type {HTMLSelectElement} */ ($(id));
 let usersView = { offset: 0, q: '', role: '' }, requestedUsers = usersView;
 let auditOffset = 0, requestedAuditOffset = 0, generation = 0, auditGeneration = 0, statusGeneration = 0;
 let usersReady = false, usersLoading = false, usersHasMore = false;
@@ -35,22 +40,22 @@ function api(path, method = 'GET', body) {
   mutationTail = result.then(() => {}, () => {});
   return result.finally(() => { queuedMutations--; });
 }
-function status(text) { $('status').textContent = text; }
+function showAdminStatus(text) { $('status').textContent = text; }
 async function action(task) {
   const current = ++statusGeneration;
-  status('Loading…');
-  try { await task(); if (current === statusGeneration) status(''); }
-  catch (error) { statusGeneration++; status(error.name === 'AbortError' ? 'Request timed out. Retry.' : error.message); }
+  showAdminStatus('Loading…');
+  try { await task(); if (current === statusGeneration) showAdminStatus(''); }
+  catch (error) { statusGeneration++; showAdminStatus(error.name === 'AbortError' ? 'Request timed out. Retry.' : error.message); }
 }
 function syncUsersPagination() {
   // REG-ORDINARY-ADMIN-PAGE: until a real page receipt arrives, neither an
   // initial click nor a repeated in-flight click can invent another page.
-  $('previous').disabled = usersLoading || !usersReady || usersView.offset === 0;
-  $('next').disabled = usersLoading || !usersReady || !usersHasMore;
+  adminButton('previous').disabled = usersLoading || !usersReady || usersView.offset === 0;
+  adminButton('next').disabled = usersLoading || !usersReady || !usersHasMore;
 }
 function syncAuditPagination() {
-  $('audit-previous').disabled = auditLoading || !auditReady || auditOffset === 0;
-  $('audit-next').disabled = auditLoading || !auditReady || !auditHasMore;
+  adminButton('audit-previous').disabled = auditLoading || !auditReady || auditOffset === 0;
+  adminButton('audit-next').disabled = auditLoading || !auditReady || !auditHasMore;
 }
 function renderUsers(data) {
   $('users').replaceChildren();
@@ -89,7 +94,7 @@ async function loadUsers(target = requestedUsers) {
   requestedUsers = target;
   usersLoading = true; syncUsersPagination();
   try {
-    const query = new URLSearchParams({ q: target.q, role: target.role, limit, offset: target.offset });
+    const query = new URLSearchParams({ q: target.q, role: target.role, limit: String(limit), offset: String(target.offset) });
     const data = await api(`/api/admin/users?${query}`);
     if (current === generation) {
       renderUsers(data); usersView = target; usersReady = true; usersHasMore = !!data.hasMore;
@@ -132,17 +137,17 @@ function loadIdentity() {
 }
 function retryIdentity() { return loadIdentity().catch(() => {}); }
 $('search').onsubmit = (event) => {
-  event.preventDefault(); const target = { offset: 0, q: $('query').value, role: $('filter').value };
+  event.preventDefault(); const target = { offset: 0, q: adminInput('query').value, role: adminSelect('filter').value };
   void action(async () => { await Promise.all([loadUsers(target), retryIdentity()]); });
 };
 let draftRevision = 0;
 $('discord-id').oninput = () => { draftRevision++; };
 $('register').onsubmit = (event) => {
-  event.preventDefault(); const submitted = $('discord-id').value, revision = draftRevision;
+  event.preventDefault(); const submitted = adminInput('discord-id').value, revision = draftRevision;
   void action(async () => {
     await api('/api/admin/users', 'POST', { discordId: submitted.trim() });
     // REG-ORDINARY-ADMIN-DRAFT: only clear the draft actually submitted.
-    if (draftRevision === revision && $('discord-id').value === submitted) $('discord-id').value = '';
+    if (draftRevision === revision && adminInput('discord-id').value === submitted) adminInput('discord-id').value = '';
     // REG-ORDINARY-ADMIN-REGISTER-RECEIPT: the registration has been committed;
     // a later list/audit read failure is a refresh problem, not a failed write.
     const results = await Promise.allSettled([loadUsers(), loadAudit()]);
@@ -151,10 +156,10 @@ $('register').onsubmit = (event) => {
     if (failed.length) throw new Error(`Registration saved. Could not refresh ${failed.join(' and ')}. Use Search or Refresh to update the view.`);
   });
 };
-$('previous').onclick = () => { if (!$('previous').disabled) void action(() => loadUsers({ ...usersView, offset: Math.max(0, usersView.offset - limit) })); };
-$('next').onclick = () => { if (!$('next').disabled) void action(() => loadUsers({ ...usersView, offset: usersView.offset + limit })); };
-$('audit-previous').onclick = () => { if (!$('audit-previous').disabled) void action(() => loadAudit(Math.max(0, auditOffset - limit))); };
-$('audit-next').onclick = () => { if (!$('audit-next').disabled) void action(() => loadAudit(auditOffset + limit)); };
+$('previous').onclick = () => { if (!adminButton('previous').disabled) void action(() => loadUsers({ ...usersView, offset: Math.max(0, usersView.offset - limit) })); };
+$('next').onclick = () => { if (!adminButton('next').disabled) void action(() => loadUsers({ ...usersView, offset: usersView.offset + limit })); };
+$('audit-previous').onclick = () => { if (!adminButton('audit-previous').disabled) void action(() => loadAudit(Math.max(0, auditOffset - limit))); };
+$('audit-next').onclick = () => { if (!adminButton('audit-next').disabled) void action(() => loadAudit(auditOffset + limit)); };
 $('audit-refresh').onclick = () => { void action(async () => { await Promise.all([loadAudit(0), retryIdentity()]); }); };
 $('logout').onclick = () => action(async () => { await api('/auth/logout', 'POST', {}); location.assign('/'); });
 syncUsersPagination(); syncAuditPagination();

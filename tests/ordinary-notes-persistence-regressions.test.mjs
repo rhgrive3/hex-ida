@@ -223,3 +223,106 @@ test('REG-ORDINARY-LEGACY-RECOVERY: copy changing during read or before acknowle
  const fresh=notes(storage);assert.deepEqual(Object.fromEntries(fresh.comments),backup.comments);
  [legacy,a,b,fresh].forEach(n=>n.dispose());
 });
+
+test('REG-ORDINARY-LEGACY-RECOVERY: denied localStorage property is not a confirmed absent marker',async()=>{
+ const {storage,legacy,a,idb}=await migrationConflictFixture();
+ const original=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+ let b;
+ try {
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,get(){throw new DOMException('ordinary property denied','SecurityError')}});
+  const events=[];
+  b=new NoteStore(id,[],{idb,enableSync:false,onSaveError:e=>events.push(e.code)});
+  await b.hydrateFromIdb();
+  assert.equal(b.legacyMigrationRecoveryError?.code,'LEGACY_MIGRATION_RECOVERY_READ');
+  assert.equal(events.at(-1),'LEGACY_MIGRATION_RECOVERY_READ');
+  assert.equal(await b.confirmPrimarySave(),true);
+  assert.equal(b.legacyMemoRecoveryBackup(),null);
+  assert.equal(b.acknowledgeLegacyMigrationRecovery(),false);
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:storage});
+  assert.deepEqual(JSON.parse(b.legacyMemoRecoveryBackup()).comments,{'1':'peer confirmed'});
+  assert.equal(b.legacyMigrationRecoveryError?.code,'LEGACY_MIGRATION_RECOVERY');
+  assert.equal(await b.confirmPrimarySave(),true);
+ } finally {
+  if(original)Object.defineProperty(globalThis,'localStorage',original);else delete globalThis.localStorage;
+  [legacy,a,b].forEach(n=>n?.dispose());
+ }
+});
+
+test('REG-ORDINARY-LEGACY-RETAINED: migration never deletes ordinary overlay and later legacy divergence is recoverable',async()=>{
+ const storage=new Storage(), legacy=notes(storage);
+ assert(legacy.setComment(1,'base'));assert(legacy.setComment(1,'confirmed overlay'));
+ const raw=storage.getItem(delta(1));
+ let attemptedRemoval=0;
+ const remove=storage.removeItem.bind(storage);
+ storage.removeItem=k=>{
+  if(k===delta(1)){
+   attemptedRemoval++;
+   // This would reproduce the old check→delete window, overwriting
+   // the key after its witness read but before the actual removal.
+   assert(legacy.setComment(1,'peer at cleanup'));
+  }
+  remove(k);
+ };
+ let saved;
+ const idb={
+  loadStore:async()=>saved?{found:true,meta:{revision:1,migratedFromLocalStorage:true},entries:{comments:new Map(saved)}}:{found:false,meta:null,entries:{comments:new Map()}},
+  seedIfMissing:async(_id,snapshot,{guard})=>{
+   assert(guard());saved=new Map(Object.entries(snapshot.comments));
+   return {seeded:true,primaryPresent:true,revision:1};
+  },
+ };
+ const a=notes(storage,{idb});
+ assert.equal((await a.hydrateFromIdb()).migrated,true);
+ assert.equal(a.legacyMigrationRecoveryError,null,'migration owner must not warn before writing its unchanged witness');
+ assert.equal(attemptedRemoval,0,'ordinary legacy overlay must not enter destructive cleanup');
+ assert.equal(storage.getItem(delta(1)),raw);
+ assert.equal(saved.get('1'),'confirmed overlay');
+ storage.removeItem=remove;
+ const b=notes(storage,{idb});
+ await b.hydrateFromIdb();
+ assert.equal(b.legacyMigrationRecoveryError,null,'unchanged retained memo requires no warning');
+ assert.equal(await b.confirmPrimarySave(),true);
+ assert(legacy.setComment(1,'later peer confirmed'));
+ b._handleStorageEvent({key:delta(1),newValue:storage.getItem(delta(1))});
+ assert.equal(b.legacyMigrationRecoveryError?.code,'LEGACY_MIGRATION_RECOVERY');
+ assert.equal(b.comment(1),'confirmed overlay');
+ assert.equal(await b.confirmPrimarySave(),true);
+ assert.deepEqual(JSON.parse(b.legacyMemoRecoveryBackup()).comments,{'1':'later peer confirmed'});
+ const before=storage.getItem(delta(1));assert(b.acknowledgeLegacyMigrationRecovery());
+ assert.equal(storage.getItem(delta(1)),before);
+ const unchanged=notes(storage,{idb});await unchanged.hydrateFromIdb();
+ assert.equal(unchanged.legacyMigrationRecoveryError,null);
+ assert(legacy.setComment(2,'second later peer'));
+ const reopened=notes(storage,{idb});await reopened.hydrateFromIdb();
+ assert.equal(reopened.legacyMigrationRecoveryError?.code,'LEGACY_MIGRATION_RECOVERY');
+ assert.deepEqual(JSON.parse(reopened.legacyMemoRecoveryBackup()).comments,{'1':'later peer confirmed','2':'second later peer'});
+ [legacy,a,b,unchanged,reopened].forEach(n=>n.dispose());
+});
+
+test('REG-ORDINARY-LEGACY-RETAINED: durable migration flag exposes untracked source after witness and marker failure',async()=>{
+ const storage=new Storage(), legacy=notes(storage);assert(legacy.setComment(1,'old memo'));
+ let saved;
+ const idb={
+  loadStore:async()=>saved?{found:true,meta:{revision:1,migratedFromLocalStorage:true},entries:{comments:new Map(saved)}}:{found:false,meta:null,entries:{comments:new Map()}},
+  seedIfMissing:async(_id,snapshot,{guard})=>{
+   assert(guard());saved=new Map(Object.entries(snapshot.comments));
+   return{seeded:true,primaryPresent:true,revision:1};
+  },
+ };
+ // Native storage may deny both metadata records after the primary seed.
+ storage.fault=(op,k)=>op==='put'&&(k.startsWith('hex.notes-migration-retained.v1:')||k.startsWith('hex.notes-migration-recovery.v1:'));
+ const a=notes(storage,{idb});
+ const migrated=await a.hydrateFromIdb();assert.equal(migrated.error?.code,'LEGACY_MIGRATION_RECOVERY_VOLATILE');
+ assert.equal(storage.getItem('hex.notes-migration-retained.v1:'+id),null);
+ assert.equal(storage.getItem('hex.notes-migration-recovery.v1:'+id),null);
+ assert.equal(saved.get('1'),'old memo');
+ assert(legacy.setComment(1,'new legacy memo'));
+ storage.fault=null;
+ const b=notes(storage,{idb});await b.hydrateFromIdb();
+ assert.equal(b.legacyMigrationRecoveryError?.code,'LEGACY_MIGRATION_RECOVERY');
+ assert.equal(await b.confirmPrimarySave(),true);
+ assert.deepEqual(JSON.parse(b.legacyMemoRecoveryBackup()).comments,{'1':'new legacy memo'});
+ assert(b.acknowledgeLegacyMigrationRecovery());
+ const c=notes(storage,{idb});await c.hydrateFromIdb();assert.equal(c.legacyMigrationRecoveryError,null);
+ [a,b,c,legacy].forEach(n=>n.dispose());
+});
