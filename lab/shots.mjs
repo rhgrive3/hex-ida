@@ -18,7 +18,7 @@ const serve = (ROOT) => new Promise((done) => {
   s.listen(0, '127.0.0.1', () => done(s));
 });
 const [VIEW, THEME] = process.env.VIEW.split('-');
-const V = { desktop: [1440, 900, false, 1], tablet: [820, 1180, true, 1.5], tabletL: [1180, 820, true, 1.5], phone: [412, 892, true, 2], phoneS: [360, 740, true, 2], phoneL: [892, 412, true, 2] }[VIEW];
+const V = { desktopX: [1440, 900, false, 2], desktop: [1440, 900, false, 1], tablet: [820, 1180, true, 1.5], tabletL: [1180, 820, true, 1.5], phone: [412, 892, true, 2], phoneS: [360, 740, true, 2], phoneL: [892, 412, true, 2] }[VIEW];
 let ONLY = null;
 const OUT = '/tmp/look'; fs.mkdirSync(OUT, { recursive: true });
 const browser = await chromium.launch({ args: ['--no-sandbox'] });
@@ -73,7 +73,7 @@ for (const spec of process.env.VARIANTS.split(/[ ,]+/).filter(Boolean)) {
   await shot('22-code-linemenu', async () => { await page.locator('.rows > .row').filter({ visible: true }).nth(7).click({ button: 'right', position: { x: 150, y: 10 } }); await page.waitForTimeout(700); }); await esc();
   await shot('23-hex', async () => { await page.evaluate(() => document.querySelector('[data-mode="hex"]').click()); await page.waitForTimeout(1000); });
   await page.evaluate(() => document.querySelector('[data-mode="asm"]').click()).catch(() => {});
-  for (const s of ['functions', 'strings', 'classes', 'sections', 'external', 'data']) await shot('30-index-' + s, () => go('/explorer/' + s, 2200));
+  for (const s of ['functions', 'strings', 'classes', 'sections', 'external', 'data']) await shot('30-index-' + s, async () => { await go('/explorer/' + s, 2200); if (VIEW === 'desktopX' && s === 'functions') await page.mouse.move(700, 408); });
   await shot('40-results', () => go('/results', 2000));
   await shot('41-results-b', () => scroll(1));
   for (const t of ['overview', 'pseudocode', 'calls', 'flow', 'evidence', 'runtime']) await shot('50-fn-' + t, () => go(`/function/${BigInt(F)}/${t}`, t === 'pseudocode' || t === 'flow' ? 4500 : 2500));
