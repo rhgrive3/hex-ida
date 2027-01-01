@@ -1397,6 +1397,20 @@ export class InvestigationService {
     });
     const shapesP = shapeNeeded ? this.collectShapes(options) : Promise.resolve(null);
     const metadataP = shapeNeeded ? this.ensureMetadata(options) : Promise.resolve(null);
+    // REG-QUESTION-OWNERS (tests/investigation-metadata-readiness.test.mjs):
+    // reading 10,924 owners waited for every call edge on bainary-test.
+    // A shared producer announces its symbol binding before it scans. Cached
+    // graphs and other producers can go straight through the completion path.
+    let earlyOwners = null;
+    options.onProgramBound = () => {
+      if (earlyOwners || options.signal?.aborted || epoch !== epochOf(this.app)) return;
+      const inputs = classOwnerInputs(this.app);
+      if (inputs.sliceIndex !== sliceIndex) return;
+      const result = this.#ensureClassOwnerEvidence(options);
+      // The graph may fail first. Observe this failure immediately and still
+      // propagate it to the consumer of the same symbol generation below.
+      earlyOwners = { inputs, result:Promise.allSettled([result]) };
+    };
     const programP = metadataP.then(() => this.buildProgram(options));
     const cryptoScanP = typeof this.app.ensureCryptoScan === 'function'
       ? this.app.ensureCryptoScan(options.autoWasm).catch(error => {
@@ -1404,7 +1418,15 @@ export class InvestigationService {
         return null;
       })
       : Promise.resolve(null);
-    const cxxEvidenceP = programP.then(() => this.#ensureClassOwnerEvidence(options));
+    const cxxEvidenceP = programP.then(async () => {
+      // ensureCurrentProgram may have retried after symbols changed.
+      if (!earlyOwners || !classOwnerInputsMatch(earlyOwners.inputs, classOwnerInputs(this.app))) {
+        return this.#ensureClassOwnerEvidence(options);
+      }
+      const [owners] = await earlyOwners.result;
+      if (owners.status === 'rejected') throw owners.reason;
+      return owners.value;
+    });
     // REG-QUESTION-START (tests/investigation-metadata-readiness.test.mjs):
     // the first phrase on bainary-test waited for the class table before
     // reading referenced texts. Only the graph and strings are needed here.

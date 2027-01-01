@@ -240,7 +240,11 @@ export function parseMachO(input, opts = {}) {
   validateKnownLoadCommandSizes(input, image, opts);
   parseRoutinesCommands(input, image);
   const thin = selectedThinBytes(input, image);
-  if (thin) {
+  // REG-POINTER-REPLAY (tests/chained-imports-unwind-budget.test.mjs):
+  // on bainary-test, late indirect-symbol reads replayed 2.4M operations
+  // and cut the chain walk short. Pointer lookups use recorded chained
+  // sites only. Leave indirect symbols and TLV initializers to the full open.
+  if (thin && opts.pointersOnly !== true) {
     const cacheBudgetExhausted = opts.cacheBudgetExhausted === true;
     const thinLength = (typeof thin.length === 'bigint' || (typeof thin.length === 'number' && Number.isFinite(thin.length)))
       ? BigInt(thin.length)
