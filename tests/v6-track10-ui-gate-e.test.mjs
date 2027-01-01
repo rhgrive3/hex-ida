@@ -1225,3 +1225,35 @@ test('#10172: same-name type targets at the same function address stay distinct'
   });
   assert.equal(new Set(labels).size, labels.length);
 });
+
+test('DELTA-SLICE: workbench exports the active slice and rechecks the live target on import', (t) => {
+  const doc = createStrictMockDocument();
+  const original = { sha256: 'a'.repeat(64), sliceIndex: 0, uuid: 'aa' };
+  let fingerprint = original;
+  let loading = false;
+  const wb = new V6Workbench({
+    store: { get: key => key === 'fileLoading' ? loading : null },
+    _currentDeltaFingerprint: () => fingerprint,
+  });
+  t.after(() => wb.dispose());
+  wb.displayHints.saved = 'hex';
+  const modal = wb.openExportInteropModal({
+    format: 'hexdb-delta-v2', document: doc, container: doc.createElement('div'),
+  });
+  assert.equal(modal.mounted, true);
+  const ctrl = wb.exportInteropController;
+  const raw = ctrl.getState().previewText;
+  const { sha256, sliceIndex, uuid } = JSON.parse(raw).fingerprint;
+  assert.deepEqual({ sha256, sliceIndex, uuid }, original);
+  wb.displayHints.saved = 'changed';
+  loading = true;
+  assert.equal(ctrl.applyImport(raw).ok, false);
+  assert.equal(wb.displayHints.saved, 'changed');
+  loading = false;
+  fingerprint = { ...original, sliceIndex: 1 };
+  assert.equal(ctrl.applyImport(raw).ok, false);
+  assert.equal(wb.displayHints.saved, 'changed');
+  fingerprint = original;
+  assert.equal(ctrl.applyImport(raw).ok, true);
+  assert.equal(wb.displayHints.saved, 'hex');
+});
