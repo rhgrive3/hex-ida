@@ -838,6 +838,19 @@ bool parse_local_decl(LayoutCtx& ctx, const Rec& rec, DeclInfo& out) {
   if (rec.blank) return false;
   Str code = str_trim(rec.code);
   if (code.n < 3 || code.p[code.n - 1] != ';') return false;
+  // REG-DECL-TWO-LINES (tests/decompiler/ida-layout-two-line-decl.test.mjs):
+  // the pointer pass joins `uint64_t* s_a2 = (uint64_t*)a2;` and the next
+  // declaration `uint32_t v1;` into one record. Read as one declaration, its
+  // type is uint64_t but its end is `v1`, so `uint64_t* sv_8` was appended as
+  // `uint32_t v1, *sv_8` and every access through sv_8 became 4 bytes wide.
+  // Such a record has no single base type: leave it alone. An initializer may
+  // itself span lines, so look for a `;` outside brackets before the last one.
+  for (uint32_t i = 0, depth = 0; i + 1 < code.n; ++i) {
+    const char c = code.p[i];
+    if (c == '(' || c == '[' || c == '{') ++depth;
+    else if ((c == ')' || c == ']' || c == '}') && depth) --depth;
+    else if (c == ';' && !depth) return false;
+  }
 
   // DECL_LEAD_RE: /^([A-Za-z_][A-Za-z0-9_]*)(?:\s+([A-Za-z_*])|(\*))/
   if (!is_ident_start(code.p[0])) return false;

@@ -298,6 +298,14 @@ function parseLocalDecl(rec) {
 function parseLocalDeclUncached(rec) {
   const code = rec.code.trim();
   if (code.length < 3 || code.charCodeAt(code.length - 1) !== 59) return null;
+  // REG-DECL-TWO-LINES: two joined declarations have no single base type (see
+  // parse_local_decl() in cpp/src/decompiler/ida_layout_decls.cpp).
+  for (let i = 0, depth = 0; i + 1 < code.length; i += 1) {
+    const c = code[i];
+    if (c === '(' || c === '[' || c === '{') depth += 1;
+    else if (c === ')' || c === ']' || c === '}') depth = Math.max(0, depth - 1);
+    else if (c === ';' && !depth) return null;
+  }
   const lead = DECL_LEAD_RE.exec(code);
   if (!lead) return null;
   const firstWord = lead[1];

@@ -1237,6 +1237,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/decompiler/ida-layout-two-line-decl.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/decompiler/ida-meaning-audit.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
