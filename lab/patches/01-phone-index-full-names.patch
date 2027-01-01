@@ -1,13 +1,13 @@
-From f9450a36b2e9210698faccf704b86d72ac9db17e Mon Sep 17 00:00:00 2001
+From 7037aafd6b9201da1afe320784f535bb7c260659 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Fri, 1 Jan 2027 10:01:32 +0000
+Date: Fri, 1 Jan 2027 10:05:33 +0000
 Subject: [PATCH] Show whole strings and data names in the phone index
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- css/screens/library.css          | 9 +++++++++
- tests/ui/index-table.browser.mjs | 9 +++++++++
- 2 files changed, 18 insertions(+)
+ css/screens/library.css          |  9 +++++++++
+ tests/ui/index-table.browser.mjs | 13 +++++++++++++
+ 2 files changed, 22 insertions(+)
 
 diff --git a/css/screens/library.css b/css/screens/library.css
 index 10c3ca5..1e5eede 100644
@@ -30,20 +30,24 @@ index 10c3ca5..1e5eede 100644
     name is called after its address already. The guess takes the second line and
     the room of the size and of 「疑似C」, so that it can be read at 320px. */
 diff --git a/tests/ui/index-table.browser.mjs b/tests/ui/index-table.browser.mjs
-index b509edd..dd1957e 100644
+index b509edd..c2d6014 100644
 --- a/tests/ui/index-table.browser.mjs
 +++ b/tests/ui/index-table.browser.mjs
-@@ -71,6 +71,15 @@ for (const [name, width, height, touch] of [['iPad', 1180, 820, true], ['iPad up
+@@ -71,6 +71,19 @@ for (const [name, width, height, touch] of [['iPad', 1180, 820, true], ['iPad up
      }
    });
  
 +  if (phone) await check(`${name}: REG-PHONE-INDEX-NAME: the section stands below the name, which has its width`, async () => {
++    // Narrower phones leave the section out, and the name is whole there already.
++    await page.setViewportSize({ width: 412, height });
 +    await go('/explorer/strings', row);
++    await page.locator('.ui-screen[data-screen="explorer"][data-stacked][data-columns~="section"]').waitFor();
 +    const wrong = await page.evaluate((selector) => [...document.querySelectorAll(selector)].map((item) => {
 +      const box = (id) => item.querySelector(`[data-cell="${id}"]`).getBoundingClientRect();
 +      const name = box('name'), address = box('address'), section = box('section'), refs = box('refs');
 +      return { below: section.top >= name.bottom - 1, after: section.left >= address.right, wide: name.right >= refs.left - 24 && name.right <= refs.left + 1, own: section.right <= refs.left + 1 };
 +    }).filter(r => !Object.values(r).every(Boolean)), row);
++    await page.setViewportSize({ width, height });
 +    assert.deepEqual(wrong, []);
 +  });
    await check(`${name}: REG-INDEX-FOOT: one choice of list, and the library switch only where it applies`, async () => {

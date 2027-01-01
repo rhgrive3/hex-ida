@@ -1,6 +1,6 @@
-From 7eed8ba6f313903b0437d381b4c81e728bf35815 Mon Sep 17 00:00:00 2001
+From fe72e02d9752676099aa4b4f1e8985a808237fdc Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Fri, 1 Jan 2027 10:01:33 +0000
+Date: Fri, 1 Jan 2027 10:05:34 +0000
 Subject: [PATCH] Name the structural leads by their function and mark how sure
  a result is
 
