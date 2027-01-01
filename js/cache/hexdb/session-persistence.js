@@ -813,8 +813,13 @@ export class HexDbSessionPersistence {
       types: new Set(this._tombstones.types),
       vars: new Set(this._tombstones.vars),
     };
-    if (this._sessionOnlyNotes(notes) && notes._localDirty instanceof Map) {
+    // REG-PENDING-PREATTACH-DELETE: a missing primary can only back up
+    // memos. Carry their deletions too so a conflicting prior memo blocks
+    // the merge instead of silently coming back on the next open.
+    const sessionOnly = this._sessionOnlyNotes(notes);
+    if (notes?._localDirty instanceof Map && (sessionOnly || notes.canCapturePendingNotesMirror === true)) {
       for (const edit of notes._localDirty.values()) {
+        if (!sessionOnly && edit?.kind !== 'comments') continue;
         if (edit?.deleted === true && Object.hasOwn(deletedNotes, edit.kind) &&
             typeof edit.key === 'string' && edit.key && !UNSAFE_KEYS.has(edit.key)) {
           deletedNotes[edit.kind].add(edit.key);

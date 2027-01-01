@@ -91,8 +91,20 @@ try{
    }
    // Multiline Enter edits the text instead of silently saving; Ctrl+Enter
    // is the explicit keyboard submit. Single-line Enter remains submit.
-   await page.evaluate(()=>q.editBookmark());
-   const multi=sheet().locator('textarea');await multi.fill('first');
+   // REG-BOOKMARK-EARLY-INPUT (#10298): type before the deferred initial
+   // selection, then wait past that callback before pressing Enter.
+   await page.evaluate(async()=>{
+     q.editBookmark();
+     const input=document.querySelector('.sheet:not(.parked) textarea');
+     input.focus();
+     input.value='first';
+     input.dispatchEvent(new Event('input',{bubbles:true}));
+     input.setSelectionRange(5,5);
+     await new Promise(resolve=>setTimeout(resolve,80));
+   });
+   const multi=sheet().locator('textarea');
+   assert.deepEqual(await multi.evaluate(input=>[input.selectionStart,input.selectionEnd]),[5,5]);
+   await multi.fill('first');
    await multi.press('End');await multi.press('Enter');await multi.press('End');await page.keyboard.insertText('second');
    assert.equal(await multi.inputValue(),'first\nsecond');
    assert.equal(await sheet().count(),1);
@@ -226,6 +238,21 @@ try{
    const retry=page.waitForEvent('filechooser');await action.click();await(await retry).setFiles(file);
    await page.waitForFunction(()=>q.importFinished===3);assert.equal(await page.locator('.toast').textContent(),'Project restored.');
    assert.equal(await page.evaluate(async()=> (await q.db.loadStore(q.app.notes.id)).entries.comments.get('7')),'imported memo');
+   // REG-IMPORT-RECEIPT-BINDING (#10298): switch after the import applied,
+   // while its own confirmation is still in flight.
+   await page.evaluate(()=>{
+     q.ws.confirmImportedProjectSave=()=>new Promise(resolve=>{q.releaseReceipt=()=>resolve(false);});
+   });
+   const later=page.waitForEvent('filechooser');await action.click();await(await later).setFiles(file);
+   await page.waitForFunction(()=>!!q.releaseReceipt);
+   await page.evaluate(()=>{
+     q.ws.invalidate();
+     document.querySelector('.toast')?.remove();
+     q.releaseReceipt();
+   });
+   await page.waitForFunction(()=>q.importFinished===4);
+   assert.equal(await page.locator('.toast').count(),0);
+
  });
  await visit('REG-ORDINARY-RESET-RECOVERY native primary and mirror',async({page})=>{
    const result=await page.evaluate(async()=>{

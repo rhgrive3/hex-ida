@@ -1436,7 +1436,14 @@ export function editInstructionBookmarkNote(app, addr) {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && (!multiline || e.ctrlKey || e.metaKey)) { e.preventDefault?.(); save(); }
   });
-  setTimeout(() => { input.focus(); input.select?.(); }, 50);
+  // REG-BOOKMARK-EARLY-INPUT (#10298, ordinary-project-reliability.browser):
+  // never select a new draft after typing has already put the caret in it.
+  const initialFocus = setTimeout(() => {
+    if (!input.isConnected) return;
+    input.focus();
+    input.select?.();
+  }, 50);
+  input.addEventListener('input', () => clearTimeout(initialFocus), { once: true });
 }
 
 /**

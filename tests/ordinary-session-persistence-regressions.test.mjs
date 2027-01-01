@@ -519,3 +519,31 @@ for (const detached of [false, true]) test('REG-SESSION-PREATTACH-DELETE: ' + (d
     }
   } finally { sp.dispose(); notes.dispose(); }
 });
+
+// #10298: unlike session-only notes, unconfirmed memos must reject a conflicting prior backup.
+for(const detached of [false,true]) test('REG-PENDING-PREATTACH-DELETE: '+(detached?'detached':'active'),async()=>{
+  const {V6Workbench}=await import('../js/ui/v6-workbench-bridge.js');
+  const key='pending-delete',notes=new NoteStore(key,[],{storage:new LocalStorage(),enableSync:false});
+  const prior=encodeSessionSnapshot({version:SESSION_SCHEMA_VERSION,binaryKey:key,notes:{comments:{1:'old'}}}).bytes;
+  let writes=0;
+  const client={get:async()=>prior,put:async()=>{writes++;}};
+  const sp=new HexDbSessionPersistence({app:{notes},eventTarget:null,getHexdb:()=>client});
+  try{
+    notes.setComment(1,'',{save:false});
+    sp.attachBinary(key);
+    notes.setComment(2,'current',{save:false});
+    assert.equal(notes.canCapturePendingNotesMirror,true);
+    if(detached){
+      const payload=sp.takePendingSavePayload();
+      assert.ok(payload.pendingNotesMirror);
+      const bridge=Object.assign(Object.create(V6Workbench.prototype),{
+        sessionPersistence:sp,_openSessionClient:async()=>true});
+      await bridge._writeDetachedSession(payload,client);
+    }else{
+      assert.equal((await sp.flush()).ok,false);
+      assert.ok(sp.hasPendingSave());
+    }
+    assert.equal(writes,0);
+    assert.equal(notes.comment(1),null);
+  }finally{sp.dispose();notes.dispose();}
+});

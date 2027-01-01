@@ -6950,8 +6950,14 @@ export async function importProjectFromProduct(app) {
     if(!ready()){waitForRestore();return;}
     assertBinding?.();assertUnedited?.();
     const project=await app.importProjectFile(file);
-    const saved=app.notes?.memoryOnly || !app.workspace?.confirmImportedProjectSave
-      || await app.workspace.confirmImportedProjectSave(project);
+    // REG-IMPORT-RECEIPT-BINDING (#10298): a save can settle after another
+    // file was opened. Neither its success nor its warning belongs there.
+    if (app.workspace !== workspace) return;
+    const saved=app.notes?.memoryOnly || !workspace?.confirmImportedProjectSave
+      || await workspace.confirmImportedProjectSave(project);
+    if (app.workspace !== workspace) return;
+    try { assertBinding?.(); }
+    catch (error) { if (error?.code === 'HEX_WORKSPACE_STALE') return; throw error; }
     toast(app.notes?.memoryOnly ? temporaryImportMessage() : saved
       ? text('プロジェクトを復元しました。','Project restored.')
       : text('タブ内に復元しましたが、自動保存を確認できません。','Restored in this tab; autosave was not confirmed.'));

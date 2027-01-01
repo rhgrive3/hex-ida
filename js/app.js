@@ -522,7 +522,11 @@ function ordinaryMemoRecoveryWarning(app,error) {
   return !!(error&&notes&&(matches(notes.legacyMigrationRecoveryError)||matches(notes.ordinaryMemoRecoveryError)));
 }
 function currentPrimarySaveError(app) {
-  return app._pendingFallbackError?.() || app.notes?.lastSaveError || app.workspace?.lastAutosaveError;
+  // REG-DELTA-RECOVERY-STATUS (#10298): validation/size failures have no
+  // pending fallback. Keep the receipt scoped to the active file and slice.
+  const failure = app._deltaSaveFailure;
+  return app._pendingFallbackError?.() || app.notes?.lastSaveError || app.workspace?.lastAutosaveError ||
+    (failure && failure.epoch === app.backend?.gen && failure.key === app._currentDeltaKey() ? failure.error : null);
 }
 function ordinaryMemoRecoveryOnly(app,error=app._lastSaveError) {
   return ordinaryMemoRecoveryWarning(app,error)&&!currentPrimarySaveError(app);
@@ -1428,6 +1432,7 @@ export class App {
   }
 
   _clearSaveError({ force = false } = {}) {
+    if (force) this._deltaSaveFailure = null;
     // #10273 (browser-rtti-wiring): lightweight hosts also use this
     // badge reset without the optional delta-session binding.
     const pending = !force && (currentPrimarySaveError(this) || this.notes?.legacyMigrationRecoveryError || this.notes?.ordinaryMemoRecoveryError);
@@ -5042,9 +5047,16 @@ export class App {
       if (sourceEdits) reset.latestSourceSaveRequest = Promise.resolve(pending).then(Boolean, () => false);
       const saved = await pending;
       if (isCurrent()) {
-        if (!saved && this.deltaSession.lastError) this._reportSaveError(this.deltaSession.lastError);
-        else if (saved && (this._lastSaveError?.code === 'DELTA_FALLBACK_CONFLICT'
-            || this._lastSaveError?.code === 'DELTA_FALLBACK_UNVERIFIED')) this._clearSaveError();
+        if (!saved && this.deltaSession.lastError) {
+          this._deltaSaveFailure = { key: deltaKey, epoch, error: this.deltaSession.lastError };
+          this._reportSaveError(this.deltaSession.lastError);
+        } else if (saved) {
+          const previous = this._deltaSaveFailure;
+          this._deltaSaveFailure = null;
+          if ((previous && this._lastSaveError === previous.error) ||
+              this._lastSaveError?.code === 'DELTA_FALLBACK_CONFLICT' ||
+              this._lastSaveError?.code === 'DELTA_FALLBACK_UNVERIFIED') this._clearSaveError();
+        }
       }
       return saved;
     } catch (error) {

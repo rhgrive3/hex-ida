@@ -944,3 +944,46 @@ for(const change of ['already-present','empty-base','after-preview','after-defer
  }
  [old,dest].forEach(n=>n.dispose());
 });
+
+// #10298 REG-DELTA-RECOVERY-STATUS: recovery alone cannot settle a failed delta write.
+test('REG-DELTA-RECOVERY-STATUS: oversized delta survives recovery until a successful retry', async()=>{
+  const {App}=await import('../js/app.js');
+  const app=Object.create(App.prototype), info={}, error={code:'ENTRY_TOO_LARGE'};
+  const values={fileInfo:info}, notes={};
+  let saved=false;
+  Object.assign(app,{notes,backend:{gen:1},store:{get:k=>values[k],set:v=>Object.assign(values,v)},
+    dom:{stRight:{textContent:'Ready',title:'',classList:{add(){},remove(){}}}},
+    _lastSaveErrorToastAt:Date.now(),_currentDeltaKey:()=>'first',_isDeltaReady:()=>true,
+    _isEphemeralMode:()=>false,_resetBlocksDeltaSave:()=>false,_captureDeltaRecord:()=>({}),
+    deltaSession:{lastError:error,save:async()=>saved}});
+  assert.equal(await app.flushDeltaSave(),false);
+  assert.equal(app._lastSaveError,error);
+  notes.ordinaryMemoRecoveryError={code:'ORDINARY_MEMO_JOURNAL_READ'};
+  app._syncOrdinaryNoteRecoveryStatus();
+  assert.equal(app._lastSaveError,error);
+  notes.ordinaryMemoRecoveryError=null;
+  app._syncOrdinaryNoteRecoveryStatus();
+  assert.equal(app._lastSaveError,error);
+  saved=true;app.deltaSession.lastError=null;
+  assert.equal(await app.flushDeltaSave(),true);
+  assert.equal(app._saveErrorActive,false);
+});
+
+test('REG-JOURNAL-POST-CLEANUP (#10298): final read failure cannot confirm a snapshot',()=>{
+  const storage=new Storage(),a=notes(storage);
+  try{
+    a.setComment(1,'verified only after scanning',{save:false});
+    const cleanup=a._clearDeltas.bind(a);
+    let successes=0;
+    a.onSaveSuccess=()=>{successes++;};
+    a._clearDeltas=(...args)=>{
+      const result=cleanup(...args);
+      storage.fault=op=>op==='length';
+      return result;
+    };
+    assert.equal(a.save(),false);
+    assert.equal(a.lastSaveError?.code,'ORDINARY_MEMO_JOURNAL_READ');
+    assert.equal(a.lastMutationSaved,false);
+    assert.equal(successes,0);
+  }finally{storage.fault=null;a.dispose();}
+});

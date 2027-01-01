@@ -98,7 +98,12 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
       unreadable = false;
       conflicted = blocked.length > 0;
       return !conflicted;
-    } catch { return false; }
+    } catch {
+      // REG-SIDEBAR-WITHDRAW (#10298): a failed independent write must
+      // not pin a withdrawn collection over the peer's confirmed value.
+      read();
+      return false;
+    }
   };
   const warnNotSaved = () => toast(pick(
     'サイドバーの設定を保存できませんでした。変更は今回の表示にのみ適用しました。',
@@ -312,8 +317,12 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     const hadFocus = side.contains(document.activeElement);
     side.hidden = false;
     const width = side.offsetWidth;
+    const wasOpen = list.open;
     if (!save({ open })) warnNotSaved();
-    const moving = animate && !reduced?.matches && width > 0;
+    // REG-SIDEBAR-OPEN-RETRY (#10298): a withdrawn toggle can adopt the
+    // stored value. Visibility, focus and aria-expanded must agree.
+    open = list.open;
+    const moving = open !== wasOpen && animate && !reduced?.matches && width > 0;
     const release = moving ? holdContent(open ? 0 : width) : () => {};
     side.inert = !open;
     if (moving) {

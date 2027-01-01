@@ -3060,8 +3060,14 @@ export class NoteStore {
       this._localDirty.clear();
       this.lastSaveError = this._cleanupStatus(cleanup);
       this.lastMutationSaved = true;
-      if(memoTicket&&this._refreshOrdinaryMemoJournal().error?.code==='ORDINARY_MEMO_JOURNAL_CONFLICT'){
-        this.lastSaveError=this._ordinaryMemoRecoveryError;this.lastMutationSaved=false;
+      // REG-JOURNAL-POST-CLEANUP (#10298): a denied final read cannot
+      // confirm the journal any more than a conflicting receipt can.
+      const verification = memoTicket && this._refreshOrdinaryMemoJournal().error;
+      // A pending peer ticket may still be in its own preflight.
+      if (verification?.code === 'ORDINARY_MEMO_JOURNAL_CONFLICT' ||
+          verification?.code === 'ORDINARY_MEMO_JOURNAL_READ') {
+        this.lastSaveError = verification;
+        this.lastMutationSaved = false;
       }
       if (!this.lastSaveError) this.onSaveSuccess?.();
       this._broadcastSync({ op: 'save', replace, generation });

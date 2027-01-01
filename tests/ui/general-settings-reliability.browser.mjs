@@ -167,7 +167,20 @@ try {
       });
       await choice(p,'language','English').click();
       await check('R27','keyboard radio route replacement retains focus for next key',async()=>{
-        await choice(p,'language','English').focus();await p.keyboard.press('Home');await p.waitForTimeout(80);const first=await p.evaluate(()=>({text:document.activeElement?.textContent,group:document.activeElement?.closest('[data-setting-group]')?.dataset.settingGroup}));await p.keyboard.press('End');await p.waitForTimeout(80);const second=await selected(p,'language');assert.equal(first.group,'language');assert.equal(second,'English');return{first,second};
+        await choice(p,'language','English').focus();
+        const focused=()=>p.evaluate(()=>({text:document.activeElement?.textContent,group:document.activeElement?.closest('[data-setting-group]')?.dataset.settingGroup}));
+        await p.keyboard.press('Home');
+        await choice(p,'language','日本語').and(p.locator('[aria-checked=true]:focus')).waitFor();
+        const first=await focused();
+        assert.equal(first.group,'language');
+        assert.equal(first.text,'日本語');
+        assert.equal(await selected(p,'language'),'日本語');
+        await p.keyboard.press('End');
+        await choice(p,'language','English').and(p.locator('[aria-checked=true]:focus')).waitFor();
+        const second=await selected(p,'language');
+        assert.equal(second,'English');
+        assert.deepEqual(await focused(),{group:'language',text:'English'});
+        return {first,second};
       });
       await choice(p,'language','English').click();
       await check('R28','confirmed deletion restores focus inside remaining Settings control',async()=>{
@@ -192,6 +205,49 @@ try {
           await p.waitForFunction(k=>JSON.parse(localStorage.getItem(k)||'{}').navigationKeys?.help==='j',PREFS);
           await p.locator('.ui-action-row').filter({hasText:/^Help$/}).click();await p.waitForFunction(()=>window.__hexUi.router.current.fullPath==='/help');
           const immediate=await row.locator('kbd').allTextContents();assert.deepEqual(immediate,['J']);return {before,after,immediate};} finally{await p.evaluate(()=>window.releaseSettingsTest?.());}
+      });
+    } finally {await ctx.close();}
+  }
+  {
+    const {ctx,p}=await open(1280,900);
+    try {
+      await check('REG-SIDEBAR-WITHDRAW','a withdrawn collection follows its peer during another failed write',async()=>{
+        await openEditor(p);
+        await p.evaluate(async k=>{
+          const {defaultSourceList}=await import('/js/ui/source-list-layout.js');
+          const old=Storage.prototype.setItem;
+          window.confirmPeer=(field)=>{
+            const list=defaultSourceList();
+            if(field==='places')list.places.find(x=>x.id==='settings').on=true;
+            else list.open=false;
+            old.call(localStorage,k,JSON.stringify({version:1,list}));
+          };
+          Storage.prototype.setItem=function(key,value){
+            if(key===k)throw new DOMException('synthetic quota','QuotaExceededError');
+            return old.call(this,key,value);
+          };
+        },SOURCE);
+        const place=id=>editor(p).locator('[data-editor-control="places:'+id+'"]');
+        await place('help').click();
+        assert.equal(await place('help').isChecked(),true);
+        await mapSwitch(p).click();
+        await p.evaluate(()=>window.confirmPeer('places'));
+        await place('help').click();
+        assert.equal(await place('help').isChecked(),false);
+        assert.equal(await place('settings').isChecked(),true);
+        assert.equal(await mapSwitch(p).isChecked(),false);
+        assert.match(await editor(p).locator('.nt-edit-said').innerText(),/could not save/i);
+      });
+      await editor(p).locator('.sheet-done').click();
+      await check('REG-SIDEBAR-OPEN-RETRY','withdrawn open state also drives aria-expanded',async()=>{
+        const toggle=p.locator('.nt-side-toggle');
+        await toggle.click();
+        assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+        await p.evaluate(()=>window.confirmPeer('open'));
+        await toggle.click();
+        assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+        assert.equal(await toggle.getAttribute('aria-label'),'Show sidebar');
+        assert.equal(await p.locator('.nt-side-hidden').count(),1);
       });
     } finally {await ctx.close();}
   }
