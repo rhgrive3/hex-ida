@@ -53,8 +53,15 @@ for (const [name, width, height, touch] of [['iPad', 1180, 820, true], ['iPad up
   if (!touch) await check('REG-INDEX-STRIPES: colours follow logical rows and pseudocode is visible at rest', async () => {
     await go('/explorer/functions', row);
     await page.mouse.move(0, 0);
-    const buttons = page.locator(row + ' button.ui-row-pseudocode');
+    // #10302: the route can replace the first set of rows while the action
+    // buttons are fading in. Re-query on each frame until all are at rest.
+    const selector = row + ' button.ui-row-pseudocode';
+    const buttons = page.locator(selector);
     await buttons.first().waitFor();
+    await page.waitForFunction(selector => {
+      const nodes = document.querySelectorAll(selector);
+      return nodes.length > 0 && [...nodes].every(el => getComputedStyle(el).opacity === '1');
+    }, selector);
     assert.ok(await buttons.evaluateAll(nodes => nodes.length > 0 && nodes.every(el => getComputedStyle(el).opacity === '1')));
     for (const colorScheme of ['dark', 'light']) {
       await page.emulateMedia({ colorScheme });
