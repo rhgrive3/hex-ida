@@ -27,6 +27,7 @@ const words = [
   'HP', 'HealthCheck', 'Attack', 'Defence', 'Defense', 'Armor', 'Armour', 'Damage', 'Coin',
   'Gem', 'Gems', 'Reward', 'Gacha', 'InApp', 'In-App', 'In__App', 'In\tApp', 'Subscribe',
   'SignIn', 'Sign_In', 'UserId', 'Remove__Ads', 'no\t -ad', 'Ad-Free', 'Banner_Ad', 'SaveData',
+  'PlayerProfile::Save', 'GameState::Save', 'writeToDisk', 'writePreferences', 'overwriteData',
   'Save_Data', 'http://', 'https://', '/api/', '/v9/', 'Score', 'Medal', 'Medals', 'Medal_Balance',
   'Exp', 'LevelUp', 'Level_up', 'Stamina', 'Item_Id', 'Integrity', 'RootCheck', 'friday', 'frida',
   'MoveSpeed', 'Velocity', 'CoolDown', 'CD', 'License', 'Licence', 'Key', 'Serial', 'Record',

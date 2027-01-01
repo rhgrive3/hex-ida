@@ -199,10 +199,13 @@ export const GOALS = [
     id: 'save', ja: 'セーブ・保存', en: 'Save data', icon: '💾',
     // REG-SAVE-DATA: preserve GameState::Save and PlayerProfile::Save
     // without giving every unrelated "save" or progress indicator a vote.
-    strong: [/(?:game(?:state)?|player(?:state|profile)?|profile|settings|progress)[\s_:./-]+save\b/i,
+    // REG-RANK-MASK (tests/wasm-auto-rank.test.mjs): optional groups
+    // or a second separator disable the native prefilter for every preset.
+    strong: [/(?:gamestate|player|playerstate|profile|settings|progress|game)::save\b/i,
+      /(?:gamestate|player|playerstate|profile|settings|progress)[\s_-]*save\b/i,
       /save[\s_-]*(?:data|file|game|progress)/i, /game[\s_-]*save/i, /autosave/i, /nskeyedarchiv/i,
       /セーブ/, /保存/, /記録/],
-    weak: [/\bwrite[\s_-]*(?:to[\s_-]*)?(?:disk|file|data|preferences)/i, /persist/i,
+    weak: [/\b(?:write|writeto)[\s_-]*(?:disk|file|data|preferences)/i, /persist/i,
       /(?:game|player|load|save)[\s_-]*progress/i, /進行状況/, /user[\s_-]*defaults?/i, ...PERSISTENCE_STORES],
     avoid: [
       /restore|store[\s_-]*kit|store[\s_-]*front|store[\s_-]*view/i,
