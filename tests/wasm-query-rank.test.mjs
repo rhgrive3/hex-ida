@@ -183,11 +183,12 @@ test('REG-SAVE-DATA: saving an image or downloading a script is not game progres
     const lookup = automaticLookups(rankQueryDictionary(goal), [goal.id]).forGoal(autoQueryGoal(goal));
     for (const label of ['save location for downloading the JS file', 'forcing save of an unhandled chunk',
       'saveOperationIntoBuffer', 'saveRecentParametersWithNotificationRequest', 'saveNoticeInfos', 'ImageCache::saveData',
-      '^control_progress_move', 'progress_%02d_%02d', 'bad write retry', 'overwriteData', 'OverwriteFile', 'overwritePreferences']) {
+      '^control_progress_move', 'progress_%02d_%02d', 'bad write retry', 'write to log', 'write_to_console', 'GameStateXSave', 'overwriteData', 'OverwriteFile', 'overwritePreferences']) {
       assert.equal(matchText(goal, label), null, text + ' / ' + label);
       assert.equal(lookup.text(label), null, text + ' / ' + label);
     }
-    for (const label of ['saveGame', 'save_data', 'saveProgress', 'writePreferences', 'writeToDisk', 'Player::saveData', 'セーブデータ']) {
+    for (const label of ['saveGame', 'save_data', 'saveProgress', 'writePreferences', 'writeToDisk', 'write to disk',
+      'write_to_disk', 'write-to-disk', 'GameState.Save', 'GameState:Save', 'PlayerProfile/Save', 'Player::saveData', 'セーブデータ']) {
       assert.ok(lookup.text(label), label);
       assert.ok(matchText(goal, label), label);
     }

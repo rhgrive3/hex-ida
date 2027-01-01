@@ -201,14 +201,17 @@ export const GOALS = [
     // without giving every unrelated "save" or progress indicator a vote.
     // REG-RANK-MASK (tests/wasm-auto-rank.test.mjs): optional groups
     // or a second separator disable the native prefilter for every preset.
-    strong: [/(?:gamestate|player|playerstate|profile|settings|progress|game)::save\b/i,
+    strong: [/(?:gamestate|player|playerstate|profile|settings|progress|game)(?:::|:|\/|\.)save\b/i,
       /(?:gamestate|player|playerstate|profile|settings|progress)[\s_-]*save\b/i,
       /save[\s_-]*(?:data|file|game|progress)/i, /game[\s_-]*save/i, /autosave/i, /nskeyedarchiv/i,
       /セーブ/, /保存/, /記録/],
-    weak: [/\b(?:write|writeto)[\s_-]*(?:disk|file|data|preferences)/i, /persist/i,
+    weak: [/\bwrite[\s_-]*to\b/i, /\b(?:write|writeto)[\s_-]*(?:disk|file|data|preferences)/i, /persist/i,
       /(?:game|player|load|save)[\s_-]*progress/i, /進行状況/, /user[\s_-]*defaults?/i, ...PERSISTENCE_STORES],
     avoid: [
       /restore|store[\s_-]*kit|store[\s_-]*front|store[\s_-]*view/i,
+      // REG-SAVE-DATA: the mask admits "write to" with one variable
+      // separator. Check the destination here so "write to log" stays out.
+      /\bwrite[\s_-]*to\b(?![\s_-]*(?:disk|file|data|preferences))/i,
       // REG-QUERY-HOMONYM: "+[UICKeyChainStore dataForKey:]" forms
       // "store data" across its owner and selector. Block only the owner.
       /(?:key[\s_-]*chain|credential|password)[\s_-]*store/i,

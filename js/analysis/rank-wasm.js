@@ -39,9 +39,11 @@ export function compilePresetRules(branches) {
       forbidden = source.charCodeAt(source.length - 2);
       source = source.slice(0, -5);
     }
-    const term = /^([a-z0-9_:/]{2,})(?:\[\\s_-\]([*?])([a-z0-9]+))?$/.exec(source.replaceAll('\\/', '/'));
+    // REG-RANK-MASK (tests/wasm-auto-rank.test.mjs): the dot in
+    // GameState.Save is a literal byte. Never compile a wildcard as one.
+    const term = /^((?:[a-z0-9_:/]|\\\.){2,})(?:\[\\s_-\]([*?])([a-z0-9]+))?$/.exec(source.replaceAll('\\/', '/'));
     if (!term || !mask || mask >>> 31) return false;
-    const left = term[1], right = term[3] || '', literal = left + right;
+    const left = term[1].replaceAll('\\.', '.'), right = term[3] || '', literal = left + right;
     // The native matcher implements a boundary as an adjacent non-word.
     if (literal.length > 32 || (flags & 1 && !/^\w/.test(left)) || (flags & 2 && !/\w$/.test(literal))) return false;
     const offset = count++ * PATTERN_BYTES;
