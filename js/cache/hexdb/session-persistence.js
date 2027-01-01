@@ -757,9 +757,19 @@ export class HexDbSessionPersistence {
     this._saveTimer?.unref?.();
   }
 
+  // #10298 REG-SESSION-ONLY-OWNER: dirty drafts in explicitly unbacked
+  // stores have no primary snapshot to merge or replace. Keep their session
+  // capture and per-entry, non-destructive restore independent of the primary
+  // seed gate. Ordinary memo-only pending backups retain their stricter path.
+  _sessionOnlyNotes(notes) {
+    return notes !== EMPTY_NOTES && notes?.hasSessionOnlyNotesMirror === true &&
+      notes.canCaptureNotesMirror !== false;
+  }
+
   _mirrorReady(attachedStores) {
     const notes = attachedStores ? this._subscribedNotesRef : this._app?.notes;
-    return notes?.canCaptureNotesMirror !== false && (notes?.canRestoreNotesFromMirror !== false || notes.hasAuthoritativeNoteSnapshot === true);
+    return notes?.canCaptureNotesMirror !== false && (this._sessionOnlyNotes(notes) ||
+      notes?.canRestoreNotesFromMirror !== false || notes.hasAuthoritativeNoteSnapshot === true);
   }
 
   _pendingNotesMirrorReady(attachedStores) {
@@ -830,6 +840,7 @@ export class HexDbSessionPersistence {
       pendingNotesMirror,
       snapshotState: this._subscribedNotesRef?._snapshotState,
       canRestoreNotesFromMirror: this._subscribedNotesRef?.canRestoreNotesFromMirror !== false,
+      sessionOnlyNotes: this._sessionOnlyNotes(this._subscribedNotesRef),
       confirmedNotesSupplement: this._confirmedNotesSupplement(this._subscribedNotesRef),
       notesCleared: this._notesCleared,
       bookmarksCleared: this._bookmarksCleared,
@@ -886,7 +897,8 @@ export class HexDbSessionPersistence {
     // Carry the captured receipt, not a later live store's authority.
     Object.assign(notes, {
       hasAuthoritativeNoteSnapshot: payload.confirmedNotesSupplement === true,
-      canCaptureNotesMirror: payload.confirmedNotesSupplement === true,
+      hasSessionOnlyNotesMirror: payload.sessionOnlyNotes === true,
+      canCaptureNotesMirror: payload.confirmedNotesSupplement === true || payload.sessionOnlyNotes === true,
     });
     scratch._notesCleared = payload.notesCleared;
     scratch._bookmarksCleared = payload.bookmarksCleared;
@@ -1159,7 +1171,7 @@ export class HexDbSessionPersistence {
         }
       }
       if (notes && !this._notesCleared && notes.requiresAtomicMirrorSeed !== true
-          && (notes.canRestoreNotesFromMirror !== false || this._confirmedNotesSupplement(notes))) {
+          && (notes.canRestoreNotesFromMirror !== false || this._sessionOnlyNotes(notes) || this._confirmedNotesSupplement(notes))) {
         const snapNotes = isPlainObject(snapshot.notes) ? snapshot.notes : {};
         const canApplyEntry = (section, k) => {
           if (UNSAFE_KEYS.has(k)) return false;

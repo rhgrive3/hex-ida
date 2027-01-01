@@ -1123,10 +1123,21 @@ export class NoteStore {
     return true;
   }
 
+  // #10298 REG-SESSION-ONLY-OWNER (ordinary-session-persistence-regressions):
+  // A caller that explicitly disables the primary adapter, or deliberately
+  // supplies an unkeyed store, has no primary namespace to overwrite. The
+  // session owner may capture/merge its live draft without claiming a primary
+  // receipt. An inaccessible implicit adapter is NOT an intentional omission.
+  get hasSessionOnlyNotesMirror() {
+    return !this._idb && !this.memoryOnly && !this._enableSync && !this.legacyIds.length &&
+      (!this.id || (this._hasCustomStorage && this._customStorage === null));
+  }
+
   get canCaptureNotesMirror() {
     // REG-ORDINARY-FALLBACK-PRIMARY: an unreadable local primary is not
     // a complete automatic backup, nor a license to replace it with an older mirror.
-    if (!this._useIdb) return this.memoryOnly || (this._deltaScanComplete &&
+    if (!this._useIdb) return this.memoryOnly || ((this.hasSessionOnlyNotesMirror || this._storage() != null) &&
+      this._deltaScanComplete &&
       !['ORDINARY_MEMO_JOURNAL_CONFLICT','ORDINARY_MEMO_JOURNAL_PENDING','ORDINARY_MEMO_JOURNAL_READ'].includes(this._ordinaryMemoRecoveryError?.code) &&
       !this.legacyCandidate && this._snapshotState !== SNAPSHOT_INVALID && this._snapshotState !== SNAPSHOT_UNAVAILABLE);
     return (!this._restoringMirror && !this.needsMirrorSeedRecovery
@@ -1150,7 +1161,8 @@ export class NoteStore {
   // A read failure (or an in-flight first load) is not a confirmed empty
   // primary. Only a successful "not found" may seed IDB from an old mirror.
   get canRestoreNotesFromMirror() {
-    if (!this._useIdb) return this.memoryOnly || (this._snapshotState === SNAPSHOT_MISSING &&
+    if (!this._useIdb) return this.memoryOnly || ((this.hasSessionOnlyNotesMirror || this._storage() != null) &&
+      this._snapshotState === SNAPSHOT_MISSING &&
       this._deltaScanComplete && !this._ordinaryMemoRecoveryError && !this.legacyCandidate && !this.dirty && !this._localDirty.size);
     return (!this._legacyReadError && this._confirmedMissingPrimary && !this._authoritativeNotes && !this._restoringMirror
       && this._idbPendingWrites === 0 && [...this._localDirty.values()].every(edit => edit.pendingSeed));
@@ -1256,6 +1268,9 @@ export class NoteStore {
   // edit. Await exactly the captured writer queue and reject newer edits.
   async confirmPrimarySave({commentAddr = null} = {}) {
     if (!this._useIdb) {
+      // REG-SESSION-ONLY-OWNER (#10298): a successful session backup is
+      // never a receipt for a deliberately absent primary adapter.
+      if (this.hasSessionOnlyNotesMirror) return false;
       // REG-ORDINARY-RECEIPT (ordinary-notes-persistence-regressions.test.mjs):
       // B's successful point write does not confirm A's retained failed draft.
       if (this._disposed || this.lastMutationSaved === false || this._cleanupPending) return false;
@@ -2019,7 +2034,14 @@ export class NoteStore {
     this._legacyCandidateMemoSnapshot=null;
     if (!this.id) return;
     const storage = this._storage();
-    if (!storage) return;
+    if (!storage) {
+      // #10298 REG-SESSION-ONLY-OWNER: reappearance of an ambient adapter
+      // cannot turn an unattempted primary read into a confirmed miss.
+      if (!this._useIdb && !this.memoryOnly && !this.hasSessionOnlyNotesMirror) {
+        this._snapshotFailure(SNAPSHOT_UNAVAILABLE, new Error('Note storage unavailable'));
+      }
+      return;
+    }
     this._cleanupPending = false;
     let raw = null;
     try { raw = storage.getItem(PREFIX + this.id); }

@@ -283,3 +283,95 @@ for(const mode of ['absent','disjoint','overlap','replaced-store','unverified-pr
  if(replacement){assert.equal(replacement.comment(1),'different replacement draft');replacement.dispose();}
  sp.dispose();notes.dispose();
 });
+
+// #10298 REG-SESSION-ONLY-OWNER: the primary seed guard and session ownership
+// are separate. The absent adapter has no key to overwrite, but a real
+// unreadable/unknown primary must never silently become a session-only owner.
+for(const mode of ['explicit-disabled','explicit-disabled-sync','unkeyed','implicit-absent','implicit-denied','read-denied','checked-empty'])test('REG-SESSION-ONLY-OWNER: '+mode,async()=>{
+ const descriptor=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+ const allowed=mode==='explicit-disabled'||mode==='unkeyed';
+ const storage=new LocalStorage();
+ if(mode==='read-denied')storage.getItem=()=>{throw Error('primary denied')};
+ let notes,sp;
+ try{
+  Object.defineProperty(globalThis,'localStorage',mode==='implicit-denied'?
+   {configurable:true,get(){throw Error('primary getter denied')}}:
+   {configurable:true,value:undefined});
+  const opts={enableSync:mode==='explicit-disabled-sync'};
+  if(mode==='explicit-disabled'||mode==='explicit-disabled-sync')opts.storage=null;
+  if(mode==='read-denied'||mode==='checked-empty')opts.storage=storage;
+  notes=new NoteStore(mode==='unkeyed'?null:'ordinary-session-only-primary',[],opts);
+  assert.equal(notes.hasSessionOnlyNotesMirror,allowed);
+  if(allowed)assert.equal(await notes.confirmPrimarySave(),false,'an empty unbacked store has no primary receipt');
+  const unknown=mode==='implicit-absent'||mode==='implicit-denied'||mode==='read-denied'||mode==='explicit-disabled-sync';
+  assert.equal(notes.canRestoreNotesFromMirror,!unknown);
+  assert.equal(notes.canCaptureNotesMirror,!unknown);
+  const key='ordinary-session-only-owner';
+  sp=new HexDbSessionPersistence({app:{notes},eventTarget:null});
+  sp.attachBinary(key);
+  notes.setComment(1,'pending sample draft',{save:false});
+  assert.equal(notes.canRestoreNotesFromMirror,false);
+  // Distinct from the ordinary pending-memo route: a bookmark change must
+  // not bypass a real primary's outstanding memo receipt.
+  const bookmarks=new BookmarkStore();
+  sp._app.bookmarks=bookmarks;
+  sp.attachBinary(key);
+  bookmarks.toggle(5n,{name:'New sample bookmark'});
+  const previous={version:SESSION_SCHEMA_VERSION,binaryKey:key,
+   notes:{comments:{'1':'older sample note','2':'unrelated sample note'}}};
+  const payload=sp.takePendingSavePayload();
+  if(allowed){
+   assert(payload);assert.equal(payload.sessionOnlyNotes,true);
+   assert.equal(payload.canRestoreNotesFromMirror,false);
+   assert.equal(payload.pendingNotesMirror,false);
+   const merged=decodeSessionSnapshot(sp.mergePendingSave(payload,previous));
+   assert.deepEqual(merged.notes.comments,{'1':'pending sample draft','2':'unrelated sample note'});
+   assert.equal(merged.bookmarks.length,1);
+  }else{
+   assert.equal(payload,null);
+   assert(sp.hasPendingSave());
+  }
+  sp.applySessionSnapshot(previous);
+  assert.equal(notes.comment(1),'pending sample draft');
+  assert.equal(notes.comment(2),allowed?'unrelated sample note':null);
+  assert.equal(notes.dirty,true);
+  assert.equal(await notes.confirmPrimarySave(),false);
+  assert.equal(await notes.confirmPrimarySave({commentAddr:1}),false);
+ }finally{
+  sp?.dispose();notes?.dispose();
+  if(descriptor)Object.defineProperty(globalThis,'localStorage',descriptor);
+  else delete globalThis.localStorage;
+ }
+});
+
+test('REG-SESSION-ONLY-OWNER: ambient adapter reappearance is not a confirmed primary miss',()=>{
+ const descriptor=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+ const id='sample-returned-primary',storage=new LocalStorage();
+ let seeded,notes,sp;
+ try{
+  seeded=new NoteStore(id,[],{storage,enableSync:false});
+  seeded.setComment(2,'confirmed sample note',{save:false});
+  assert(seeded.save({replace:true}));
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:undefined});
+  notes=new NoteStore(id,[],{enableSync:false});
+  assert.equal(notes.canRestoreNotesFromMirror,false);
+  assert.equal(notes.canCaptureNotesMirror,false);
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:storage});
+  assert.equal(notes.canRestoreNotesFromMirror,false);
+  assert.equal(notes.canCaptureNotesMirror,false);
+  sp=new HexDbSessionPersistence({app:{notes},eventTarget:null});
+  sp.attachBinary('sample-returned-owner');
+  sp.applySessionSnapshot({version:SESSION_SCHEMA_VERSION,binaryKey:'sample-returned-owner',
+   notes:{comments:{'2':'older backup note'}}});
+  assert.equal(notes.comment(2),null);
+  notes.load();
+  assert.equal(notes.comment(2),'confirmed sample note');
+  assert.equal(notes.hasAuthoritativeNoteSnapshot,true);
+  assert.equal(notes.canCaptureNotesMirror,true);
+  assert.equal(notes.canRestoreNotesFromMirror,false);
+ }finally{
+  sp?.dispose();notes?.dispose();seeded?.dispose();
+  if(descriptor)Object.defineProperty(globalThis,'localStorage',descriptor);
+  else delete globalThis.localStorage;
+ }
+});
