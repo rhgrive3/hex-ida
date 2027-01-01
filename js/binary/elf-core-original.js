@@ -8,6 +8,7 @@ import { publishELFRelocationTargets, relocationFieldWidth } from './elf-relocat
 import { attachELFPltStubs } from './elf-plt-stubs.js';
 import { attachELFDebugIdentity } from './debug-identity.js';
 import { isRiscvMappingSymbolRecord, parseRiscvAttributes, parseRiscvMappingSymbol } from './riscv-isa.js';
+import { autoWasmRequired } from '../core/wasm-telemetry.js';
 import * as hexEngineBridge from '../core/hex-engine-bridge.js';
 
 const ELF_SYMBOL_UTF8_DECODER = new TextDecoder('utf-8', { fatal: false });
@@ -917,72 +918,58 @@ export function parseSymbols(r, table, sections, image, bits, elfType, budget, o
     budget.partial(`symbols:${table.index}:xindex-malformed`, `ELF SHT_SYMTAB_SHNDX for table ${table.index} is malformed`);
   }
 
-  let wasmView = null;
-  let wasmCount = 0;
-  if (
-    count > 0
-    && hexEngineBridge.getEngineMode?.(options) !== 'js'
-    && typeof hexEngineBridge.wasmExtractElfSymbols === 'function'
-  ) {
-    if (!(r.bytes instanceof Uint8Array)) {
-      hexEngineBridge.recordFallback?.('elf_symbols:non_uint8_backing');
-    } else if (!budget.stopped && (typeof budget.checkpoint !== 'function' || budget.checkpoint())) {
-      const remRecords = Number.isFinite(budget.limits?.records)
-        ? Math.max(0, Math.floor(budget.limits.records - (budget.used?.records ?? 0)))
-        : count;
-      const remInputBytes = Number.isFinite(budget.limits?.inputBytes)
-        ? Math.max(0, Math.floor(budget.limits.inputBytes - (budget.used?.inputBytes ?? 0)))
-        : count * ent;
-      const maxByBytes = ent > 0 ? Math.floor(remInputBytes / ent) : 0;
-      const remObjects = Number.isFinite(budget.limits?.objects)
-        ? Math.max(0, Math.floor(budget.limits.objects - (budget.used?.objects ?? 0)))
-        : count;
-      const remOps = Number.isFinite(budget.limits?.operations)
-        ? Math.max(0, Math.floor((budget.limits.operations - (budget.used?.operations ?? 0)) / 2))
-        : count;
-      const remHeap = Number.isFinite(budget.limits?.estimatedHeapBytes)
-        ? Math.max(0, Math.floor((budget.limits.estimatedHeapBytes - (budget.used?.estimatedHeapBytes ?? 0)) / 224))
-        : count;
-      const candidateCount = Math.min(count, remRecords, maxByBytes, remObjects, remOps, remHeap);
-      if (candidateCount > 0) {
-        const symSlice = r.bytes.subarray(tableStart, tableStart + candidateCount * ent);
-        const strSlice = r.bytes.subarray(strStart, strStart + strBytes);
-        const xindexSlice = xindexValid
-          ? r.bytes.subarray(Number(xindex.offset), Number(xindex.offset) + candidateCount * 4)
-          : null;
-        const isBigEndian = Boolean(r.be ?? (r.littleEndian === false));
-        const wasmRes = hexEngineBridge.wasmExtractElfSymbols(
-          symSlice,
-          ent,
-          candidateCount,
-          strSlice,
-          xindexSlice,
-          bits === 64,
-          isBigEndian,
-          options,
-        );
-        if (wasmRes) {
-          if (wasmRes.count === candidateCount && wasmRes.view instanceof DataView) {
-            wasmView = wasmRes.view;
-            wasmCount = candidateCount;
-          } else {
-            hexEngineBridge.recordFallback?.('elf_symbols:invalid_result');
-          }
-        }
-      }
+  // REG-ELF-SPARSE-WASM (tests/performance/wave16-hybrid-parity.test.mjs):
+  // source-backed tables used to skip WASM even on a cache hit. Never fault
+  // in a whole table, stride padding or unreferenced strings just to batch.
+  const useWasm = hexEngineBridge.getEngineMode(options) !== 'js';
+  const cached = (start, length) => r.bytes instanceof Uint8Array
+    ? r.bytes.subarray(start, start + length)
+    : r.bytes?.cachedSpan?.(start, start + length) ?? null;
+  const recordCost = { inputBytes:ent, records:1, objects:1, operations:2, estimatedHeapBytes:224 };
+  const readBatch = (first, p) => {
+    // The first record was charged by take(). Bound the additional work by
+    // the remaining metadata budget and keep the inputs + output under 1.5 MB.
+    let limit = Math.min(count - first, 8192, Math.floor((256 * 1024) / ent));
+    for (const [key, cost] of Object.entries(recordCost)) {
+      if (!Number.isFinite(budget.limits?.[key])) continue;
+      const left = budget.limits[key] - (budget.used?.[key] ?? 0);
+      limit = Math.min(limit, 1 + Math.floor(left / cost));
     }
-  }
-
+    const span = limit > 0 ? cached(p, limit * ent) : null;
+    const whole = Math.floor((span?.length ?? 0) / ent);
+    // A single header may cross cache pages, or have a multi-MiB stride.
+    const stride = whole ? ent : Number(minEnt);
+    const n = whole || 1;
+    const symbols = whole ? span.subarray(0, n * stride) : r.slice(p, stride);
+    // A missing or partial string prefix is legal. Validate the terminator
+    // inside that prefix or read the referenced name through the bounded reader.
+    const strings = cached(strStart, Math.min(strBytes, 512 * 1024, n * 256)) ?? new Uint8Array();
+    const aux = xindexValid ? cached(Number(xindex.offset) + first * 4, n * 4) : null;
+    const indices = aux?.length === n * 4 ? aux : null;
+    const result = hexEngineBridge.wasmExtractElfSymbols(
+      symbols, stride, n, strings, indices, bits === 64, Boolean(r.be ?? (r.littleEndian === false)), options,
+    );
+    if (result?.count !== n || !(result.view instanceof DataView) || result.view.byteLength !== n * 32) {
+      autoWasmRequired('elf_symbols', 'hex_elf_extract_symbols');
+    }
+    return { first, end:first + n, view:result.view, strings, hasXindex:!!indices };
+  };
+  let batch = null;
   const failedNameOffsets = new Set();
   const scan = { scanned: 0 };
   for (let i=0;i<count;i++) {
-    if (!budget.take({inputBytes:ent,records:1,objects:1,operations:2,estimatedHeapBytes:224},`symbols-${table.index}`)) { authoritative = false; break; }
+    if (!budget.take(recordCost,`symbols-${table.index}`)) { authoritative = false; break; }
     const p=tableStart+i*ent;
     let nameOff,info,other,shndx,value,size;
     let wasmNameLen = -1;
     let wasmXindexVal = -1;
-    if (wasmView && i < wasmCount) {
-      const wo = i * 32;
+    if (useWasm) {
+      if (!batch || i === batch.end) {
+        if (budget.checkpoint && !budget.checkpoint()) { authoritative = false; break; }
+        batch = readBatch(i, p);
+      }
+      const wasmView = batch.view;
+      const wo = (i - batch.first) * 32;
       value = wasmView.getBigUint64(wo, true);
       size = wasmView.getBigUint64(wo + 8, true);
       nameOff = wasmView.getUint32(wo + 16, true);
@@ -990,7 +977,7 @@ export function parseSymbols(r, table, sections, image, bits, elfType, budget, o
       const wShndx = wasmView.getUint32(wo + 24, true);
       info = wasmView.getUint8(wo + 28);
       other = wasmView.getUint8(wo + 29);
-      if (xindexValid) {
+      if (batch.hasXindex) {
         const rawShndx = bits === 64 ? r.u16(p + 6) : r.u16(p + 14);
         shndx = rawShndx;
         wasmXindexVal = wShndx;
@@ -1017,10 +1004,10 @@ export function parseSymbols(r, table, sections, image, bits, elfType, budget, o
     } else if (
       wasmNameLen >= 0
       && wasmNameLen < maxName
-      && nameOff + wasmNameLen < strBytes
-      && r.bytes[strStart + nameOff + wasmNameLen] === 0
+      && nameOff + wasmNameLen < batch.strings.length
+      && batch.strings[nameOff + wasmNameLen] === 0
     ) {
-      name = decodeElfSymbolUtf8(r.bytes, strStart + nameOff, wasmNameLen);
+      name = decodeElfSymbolUtf8(batch.strings, nameOff, wasmNameLen);
     } else {
       scan.scanned = 0;
       name = terminatedStringInTable(r,strStart,strBytes,nameOff,maxName,scan);

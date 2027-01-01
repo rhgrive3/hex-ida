@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { BinaryImage, openBinary, parseELF, parseMachO } from '../../js/binary/index.js';
+import { BinaryImage, openBinary, openBinarySource, parseELF, parseMachO } from '../../js/binary/index.js';
+import { resetHexEngineForTest } from '../../js/core/hex-engine-bridge.js';
 import { machOImageAuthority } from '../../js/binary/macho-core.js';
 import {
   executableELFRange,
@@ -41,6 +42,7 @@ const REAL_CORPUS_SPECS = [
 function loadRealCorpus() {
   return REAL_CORPUS_SPECS.map((spec) => ({
     id: spec.id,
+    file: spec.file,
     bytes: spec.bytes || new Uint8Array(fs.readFileSync(path.join(ROOT, spec.file))),
   }));
 }
@@ -327,6 +329,112 @@ test('Wave 16 synthetic ELF matrix: ELF32/64 LE/BE, SHN_XINDEX, custom entsize, 
   const autoObjExhausted = withEngineMode('auto', () => parseELF(bytes, { metadataLimits: { objects: 10 }, _engine: 'auto' }));
   assert.equal(autoObjExhausted.symbols.length, 0);
   assert.equal(getWasmCallCount('elf_symbols'), 0, 'exhausted objects budget must record 0 elf_symbols WASM calls');
+});
+
+// REG-ELF-SPARSE-WASM: opening the same ELF through the source loader used to
+// produce elf_symbols:non_uint8_backing for every table, including cache hits.
+test('REG-ELF-SPARSE-WASM: source and resident tables dispatch with identical records', async () => {
+  const fixtures = loadRealCorpus().filter(fx => fx.file?.endsWith('.elf'));
+  assert.equal(fixtures.length, 8);
+  for (const variant of [
+    { be:true, withXindex:true }, { is64:false, entsize:20, withXindex:true },
+    { is64:false, be:true, nonAsciiName:true }, { malformedXindex:true, withXindex:true },
+    { unterminatedStrtab:true }, {},
+  ]) fixtures.push({ id:JSON.stringify(variant), bytes:buildSyntheticElf(variant) });
+  for (const { id, bytes } of fixtures) {
+    const expected = openBinary(bytes, { _engine:'js', strings:false });
+    resetAllTelemetry();
+    const actual = await openBinarySource(bytes, { _engine:'auto', strings:false });
+    assert.ok(getWasmCallCount('elf_symbols') > 0, id);
+    assert.deepEqual(Object.keys(getFallbackCounts()).filter(k => k.startsWith('elf_symbols:')), [], id);
+    for (const key of ['symbols','functions','warnings','imports','exports']) {
+      assert.deepEqual(actual[key], expected[key], id + ' ' + key);
+    }
+    assert.deepEqual(actual.metadata.elfMetadata, expected.metadata.elfMetadata, id);
+  }
+});
+
+test('REG-ELF-SPARSE-WASM: charge reads only for requested records and names, even with a large stride', async () => {
+  // 4 x 2 MiB entries have just 24 meaningful bytes each. A 2 MiB string
+  // table also exceeds the WASM arena. Only the short names are referenced.
+  const seed = buildSyntheticElf({ withXindex:true });
+  const stride = 2 ** 21, start = 4096 + 57, strings = start + 4 * stride;
+  const bytes = new Uint8Array(strings + stride);
+  bytes.set(seed);
+  const header = new DataView(bytes.buffer);
+  const sym = 0x700 + 2 * 64, str = sym + 64;
+  header.setBigUint64(sym + 24, BigInt(start), true);
+  header.setBigUint64(sym + 32, BigInt(4 * stride), true);
+  header.setBigUint64(sym + 56, BigInt(stride), true);
+  header.setBigUint64(str + 24, BigInt(strings), true);
+  header.setBigUint64(str + 32, BigInt(stride), true);
+  bytes.set(seed.subarray(0x400, 0x440), strings);
+  for (let i = 0; i < 4; ++i) {
+    bytes.set(seed.subarray(0x200 + 24 * i, 0x200 + 24 * (i + 1)), start + stride * i);
+  }
+  // Separate the second name's terminator from both the first page and
+  // the bounded prefix passed to WASM for a single-entry batch.
+  header.setUint32(start + 2 * stride, 254, true);
+  bytes.set(new TextEncoder().encode('boundary_name\0'), strings + 254);
+  const expected = openBinary(bytes, { _engine:'js', strings:false });
+  resetAllTelemetry();
+  const direct = openBinary(bytes, { _engine:'auto', strings:false });
+  assert.ok(getWasmCallCount('elf_symbols') > 0);
+  assert.deepEqual(direct.symbols, expected.symbols);
+  assert.deepEqual(Object.keys(getFallbackCounts()).filter(k => k.startsWith('elf_symbols:')), []);
+  let read = 0;
+  const source = { size:BigInt(bytes.length), maxReadLength:64, async read(offset, length) {
+    read += length;
+    return bytes.subarray(Number(offset), Number(offset) + length);
+  } };
+  resetAllTelemetry();
+  const actual = await openBinarySource(source, { _engine:'auto', strings:false, prefetch:false,
+    ranges:{ pageSize:64, maxPageSize:64, maxCachedBytes:8192, maxReads:128 } });
+  assert.ok(read < 8192, 'padding or string table eagerly read: ' + read);
+  assert.ok(getWasmCallCount('elf_symbols') > 0);
+  assert.deepEqual(actual.symbols, expected.symbols);
+  assert.ok(actual.symbols.some(s => s.name === 'alpha' && s.sectionIndex === 1));
+  assert.ok(actual.symbols.some(s => s.name === 'boundary_name'));
+  assert.deepEqual(actual.metadata.elfMetadata, expected.metadata.elfMetadata);
+  assert.deepEqual(Object.keys(getFallbackCounts()).filter(k => k.startsWith('elf_symbols:')), []);
+});
+
+test('REG-ELF-SPARSE-WASM: explicit JS, exhaustion and cancellation do not dispatch', async () => {
+  const bytes = buildSyntheticElf();
+  resetAllTelemetry();
+  const manual = await openBinarySource(bytes, { _engine:'js', strings:false });
+  assert.ok(manual.symbols.some(s => s.name === 'alpha'));
+  const stopped = await openBinarySource(bytes, { _engine:'auto', metadataLimits:{ objects:10 }, strings:false });
+  assert.equal(stopped.symbols.length, 0);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(openBinarySource(bytes, { signal:controller.signal }), { name:'AbortError' });
+  assert.equal(getWasmCallCount('elf_symbols'), 0);
+  const options = { metadataLimits:{ records:12 }, strings:false };
+  const partial = await openBinarySource(bytes, { ...options, _engine:'auto' });
+  const reference = await openBinarySource(bytes, { ...options, _engine:'js' });
+  assert.ok(getWasmCallCount('elf_symbols') > 0);
+  assert.deepEqual(partial.symbols, reference.symbols);
+  assert.deepEqual(partial.metadata.elfMetadata, reference.metadata.elfMetadata);
+});
+
+test('REG-ELF-SPARSE-WASM: an unavailable engine cannot silently supply JS records', async () => {
+  const bytes = buildSyntheticElf();
+  const before = globalThis.__HEX_ENGINE_WASM_BYTES__;
+  try {
+    resetHexEngineForTest();
+    globalThis.__HEX_ENGINE_WASM_BYTES__ = Uint8Array.of(0);
+    await assert.rejects(openBinarySource(bytes, { _engine:'auto', strings:false }), {
+      code:'AUTO_WASM_REQUIRED', operation:'hex_elf_extract_symbols',
+    });
+    assert.throws(() => parseELF(bytes, { _engine:'auto' }), { code:'AUTO_WASM_REQUIRED' });
+    const manual = await openBinarySource(bytes, { _engine:'js', strings:false });
+    assert.ok(manual.symbols.some(s => s.name === 'alpha'));
+  } finally {
+    if (before === undefined) delete globalThis.__HEX_ENGINE_WASM_BYTES__;
+    else globalThis.__HEX_ENGINE_WASM_BYTES__ = before;
+    resetHexEngineForTest();
+  }
 });
 
 test('Wave 16 transparent lazy image.strings: enumerable, 0 calls before access, cached, writable, seal/freeze/prototype/drift safe', () => {
