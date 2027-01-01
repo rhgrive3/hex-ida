@@ -15,6 +15,7 @@ import {
 } from '../js/goals.js';
 import { createContextOnlyOwnerCheck, createPeripheralOwnerCheck } from '../js/purpose-scope.js';
 import { rankCandidates, rankQueryDictionary, rankRequestSteps } from '../js/rank.js';
+import { probabilityClassLabels } from '../js/analysis/auto-query.js';
 import { automaticLookups } from '../js/analysis/auto-rank-lookup.js';
 import { scanLexicon } from '../js/analysis/auto-rank-text.js';
 import { conditionedStateChecks, increaseLeads, virtualUpdates } from '../js/analysis/auto-operation-wasm.js';
@@ -159,17 +160,27 @@ test('REG-QUERY-HOMONYM: keep transport records and numbered effect assets as we
   assert.equal(createPeripheralOwnerCheck(compileGoal('damage request').goal)('DamageRequest'), false);
 });
 
+test('REG-DROP-CLASS-LABELS: optional suggestions do not require WebAssembly for a manual result', async () => {
+  const saved = globalThis.WebAssembly;
+  try {
+    globalThis.WebAssembly = undefined;
+    assert.deepEqual(await probabilityClassLabels([{ className:'CoinProbInfo' }], () => false), []);
+  } finally {
+    globalThis.WebAssembly = saved;
+  }
+});
+
 test('REG-QUERY-COMPOUND: drop probability requires both concepts across scripts and identifier boundaries', () => {
-  const yes = ['itemDropRate', 'loot_chance', 'dropItemChance', 'lootOdds', 'item_drop_probability',
+  const yes = ['item drop rates', 'ItemDropRates', 'LootChances', 'itemDropRate', 'loot_chance', 'dropItemChance', 'lootOdds', 'item_drop_probability',
     'ドロップの確率', 'ドロップ抽選率', 'アイテムドロップ率', 'packetDropRate and itemDropRate', 'フレームドロップ率・アイテムドロップ率'];
-  const no = ['droppedFrames', 'drop', 'sampleRate', 'probability', 'backdropRate', 'packetDropRate',
-    'Network::packetDropItemProbability', 'Packet::DropRate', 'Frame::DropRate', 'Video::DropRate',
+  const no = ['itemDropCount', 'packetDropRates', 'sampleRates', 'droppedFrames', 'drop', 'sampleRate', 'probability', 'backdropRate', 'packetDropRate',
+    'Network::packetDropItemProbability', 'Packet::DropRate', 'Frame::DropRate', 'Network::Metrics::DropRate', 'Video::DropRate',
     'パケットドロップ率', 'フレームドロップ率', 'frameDropRate', '抽選確率', 'ドロップフレーム率'];
   const labels = [...no, ...yes];
   const strings = labels.map((text, i) => ({ addr:0x9000n + BigInt(i * 64), text }));
   for (const text of ['ドロップ率', 'ドロップの確率を調べる', 'ﾄﾞﾛｯﾌﾟ　率', 'ドロップ率'.normalize('NFD'),
     'アイテムのドロップ率', 'drop rate', 'loot_chance', 'item drop rate', 'loot-drop rate', 'ＤＲＯＰ ＲＡＴＥ',
-    'drop rate?', 'what is the drop rate?', 'find the drop rate', 'item drop rates', 'ドロップ率を教えて', 'レアアイテムのドロップ率']) {
+    'drop rate?', 'what is the drop rate?', 'what are the drop rates?', 'find the drop rate', 'item drop rates', 'ドロップ率を教えて', 'レアアイテムのドロップ率']) {
     const query = compileGoal(text);
     assert.equal(query.text, text);
     assert.equal(query.goal.dropProbability, true, text);
@@ -180,7 +191,15 @@ test('REG-QUERY-COMPOUND: drop probability requires both concepts across scripts
     const hits = result => result.matchedStrings.map(row => row.text).sort();
     assert.deepEqual(hits(ranked), [...yes].sort(), text);
     assert.deepEqual(hits(rankCandidates(input)), hits(ranked), text);
-    for (const label of no) assert.equal(matchField(goal, label), null, text + ' / ' + label);
+    const lookup = automaticLookups(rankQueryDictionary(query.goal), [goal.id]).forGoal(autoQueryGoal(query.goal));
+    for (const label of no) {
+      assert.equal(matchField(query.goal, label), null, text + ' / ' + label);
+      assert.equal(lookup.field(label), null, text + ' / ' + label);
+    }
+    for (const label of ['ItemDropRates', 'LootChances', 'dropRate']) {
+      assert.ok(matchField(query.goal, label), label);
+      assert.deepEqual(rounded(lookup.field(label)), rounded(matchField(query.goal, label)));
+    }
   }
   for (const text of ['packet drop rate', 'フレームドロップ率']) assert.ok(!compileGoal(text).goal.dropProbability);
   const { goal } = compileGoal('「ドロップ率」');

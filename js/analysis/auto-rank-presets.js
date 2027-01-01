@@ -1,5 +1,5 @@
 // @ts-check
-import { BATTLE_FUNDS_CHECKS, GOALS, fieldVocab, goalFromPreset, isSegmentedLabel, presetRankLexicon } from '../goals.js';
+import { BATTLE_FUNDS_CHECKS, GOALS, fieldVocab, goalFromPreset, isSegmentedLabel, presetRankLexicon, useTypedFieldWords } from '../goals.js';
 import { presetScopeLexicon, requestedScopes } from '../purpose-scope.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { persistenceLexicon } from './persistence-intent.js';
@@ -54,7 +54,7 @@ export function queryDictionary(goal, rankChecks, operationCheck = null) {
   shared(rules, rankChecks);
   const text = typeof goal.text === 'string' ? goal.text : '';
   const restores = goal.persistenceDirection === 'input', battle = goal.id === 'battle-money';
-  const options = +!goal.isPreset | +!!fieldVocab(goal.id) << 1 | requestedScopes(text) << 2 |
+  const options = +useTypedFieldWords(goal) | +!!fieldVocab(goal.id) << 1 | requestedScopes(text) << 2 |
     +restores << 7 | +battle << 8 | +!!operationCheck << 9 | +!!(goal.literalLabel && isSegmentedLabel(goal.literalLabel)) << 10;
   rules.push([18, 0, text, options]);
   if (goal.literalLabel) rules.push([20, 0, goal.literalLabel]);

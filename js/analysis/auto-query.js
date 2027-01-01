@@ -30,7 +30,7 @@ export function requestTextScores(goal) {
 // Keep these names outside ranking, the verdict and the evidence store.
 export async function probabilityClassLabels(classes, isCancelled) {
   // Optional labels must not start an engine for an explicit JS request.
-  if (getEngineMode() === 'js' || isCancelled()) return [];
+  if (getEngineMode() === 'js' || typeof WebAssembly === 'undefined' || isCancelled()) return [];
   const labels = new Map();
   for (const cls of classes) {
     const name = cls?.className || cls?.name;

@@ -799,8 +799,12 @@ sink(*(uint32_t *)((uintptr_t)(a1) + 8));
 *(uint32_t *)((uintptr_t)(a1) + 8)--;
 return (void *)value;
 }`;
-  const { wasmOut } = assertReexecParity('ALIAS-EXPR', source);
-  assert.match(wasmOut.code, /return \(void \*\)value;/);
+  const shadowed = source.replace('extern uint64 foo;\n', '')
+    .replace('f(uint64 a1)', 'f(uint64 a1, uint64 size_t)').replace('foo * value;', 'size_t * value;');
+  for (const input of [source, shadowed]) {
+    const { wasmOut } = assertReexecParity('ALIAS-EXPR', input);
+    assert.match(wasmOut.code, /return \(void \*\)value;/);
+  }
 });
 
 test('REG-PHASE15-STRUCT', () => {
