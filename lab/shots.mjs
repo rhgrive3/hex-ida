@@ -18,7 +18,7 @@ const serve = (ROOT) => new Promise((done) => {
   s.listen(0, '127.0.0.1', () => done(s));
 });
 const [VIEW, THEME] = process.env.VIEW.split('-');
-const V = { desktop: [1440, 900, false, 1], tablet: [820, 1180, true, 1.5], tabletL: [1180, 820, true, 1.5], phone: [412, 892, true, 2] }[VIEW];
+const V = { desktop: [1440, 900, false, 1], tablet: [820, 1180, true, 1.5], tabletL: [1180, 820, true, 1.5], phone: [412, 892, true, 2], phoneS: [360, 740, true, 2], phoneL: [892, 412, true, 2] }[VIEW];
 let ONLY = null;
 const OUT = '/tmp/look'; fs.mkdirSync(OUT, { recursive: true });
 const browser = await chromium.launch({ args: ['--no-sandbox'] });
