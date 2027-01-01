@@ -27,11 +27,15 @@ const check=async(id,name,fn)=>{
   catch(e){failures++;console.log(JSON.stringify({id,name,result:'FAIL',error:String(e.message).slice(0,500)}));}
 };
 const SOURCE='hexviewer.source-list.v1', LAYOUT='hexviewer.layout-profiles.v1', PREFS='hexviewer.prefs.v1';
+// #10298 R08: reloading the no-store fixture fetches the whole application
+// again. Use the initial document budget for both loads, keeping the shorter
+// four-second deadline for individual sidebar actions.
+const documentLoad = {waitUntil:'domcontentloaded',timeout:20000};
 async function open(width=820,height=1180) {
   const ctx=await browser.newContext({viewport:{width,height},locale:'en-US',colorScheme:'light',reducedMotion:'reduce',serviceWorkers:'block'});
   await ctx.route('**/*',r=>new URL(r.request().url()).origin===origin?r.continue():r.abort());
   const p=await ctx.newPage(),errors=[];p.setDefaultTimeout(4000);p.on('pageerror',e=>errors.push(String(e)));
-  await p.goto(origin+'/#/settings',{waitUntil:'domcontentloaded',timeout:20000});
+  await p.goto(origin+'/#/settings',documentLoad);
   await p.waitForFunction(()=>!!window.__hexUi?.router?.current,{}, {timeout:20000});
   await p.locator('.sheet:not(.parked) .sheet-done').last().click({timeout:500}).catch(()=>{});
   await nav(p,'/settings');
@@ -198,7 +202,16 @@ try {
       await check('R08','failed sidebar save visible and next valid save retains pending edit',async()=>{
         await p.evaluate(k=>{const old=Storage.prototype.setItem;let first=true;Storage.prototype.setItem=function(key,v){if(first&&key===k){first=false;throw new DOMException('synthetic quota','QuotaExceededError')}return old.call(this,key,v)};},SOURCE);
         await mapSwitch(p).click();const failed=await mapState(p);await editor(p).locator('.nt-edit-label').filter({hasText:/^Help$/}).locator('input').click();const retried=await mapState(p);assert.equal(failed.checked,false);assert.equal(failed.shellOff,1);assert.match(failed.status,/could not|not saved|this visit/i);assert.equal(retried.checked,false);assert.equal(retried.shellOff,1);assert.equal(retried.stored,false);
-        await p.reload({waitUntil:'domcontentloaded'});await p.waitForFunction(()=>!!window.__hexUi?.router?.current);await nav(p,'/settings');await openEditor(p);const reopened=await mapState(p);assert.equal(reopened.checked,false);assert.equal(reopened.shellOff,1);assert.equal(reopened.stored,false);return {failed,retried,reopened};
+        await p.reload(documentLoad);
+        assert.equal(await p.evaluate(()=>performance.getEntriesByType('navigation')[0]?.type),'reload');
+        await p.waitForFunction(()=>!!window.__hexUi?.router?.current);
+        await nav(p,'/settings');
+        await openEditor(p);
+        const reopened=await mapState(p);
+        assert.equal(reopened.checked,false);
+        assert.equal(reopened.shellOff,1);
+        assert.equal(reopened.stored,false);
+        return {failed,retried,reopened};
       });
       // Ensure peer changes from a known persisted value independently of R08 assertion.
       if(await mapSwitch(p).isChecked())await mapSwitch(p).click();
