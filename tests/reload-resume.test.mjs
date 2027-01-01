@@ -624,6 +624,40 @@ test('REG-BOOKMARK-EDIT-WITNESS: compare only this bookmark and reject unseen me
   }finally{closeAllSheets();}
 });
 
+// The alternate ordinary bookmark note sheet must enforce the same
+// per-entry witness as the primary editor; surrounding UI is not exercised.
+for(const mode of ['replacement','deletion','unrelated','missing-created','store-swapped','unchanged multiline'])test('REG-BOOKMARK-ALTERNATE-WITNESS: '+mode,async()=>{
+  const [{editInstructionBookmarkNote},{BookmarkStore},{closeAllSheets}]=await Promise.all([
+    import('../js/panels-base.js'),import('../js/cache/delta-session.js'),import('../js/ui.js')]);
+  const changes=[],bookmarks=new BookmarkStore({onChange:e=>changes.push(e)}),app={bookmarks,canEditBookmarks:()=>true};
+  const overlay=document.getElementById('overlays'),addr=17n,original='alpha\r\nbeta';
+  if(mode!=='missing-created')bookmarks.setNote(addr,{name:'Sample bookmark',note:original});
+  try{
+    editInstructionBookmarkNote(app,addr);
+    const field=overlay.querySelector(mode==='missing-created'?'input':'textarea');assert.ok(field);
+    const draft=mode==='unchanged multiline'?field.value:'ordinary user draft';field.value=draft;
+    let focused=0;field.focus=()=>focused++;
+    if(mode==='replacement')bookmarks.restore([{addr:'17',name:'Imported bookmark',note:'imported confirmed memo'}]);
+    if(mode==='deletion')bookmarks.restore([]);
+    if(mode==='unrelated')bookmarks.setNote(19n,{name:'Other bookmark',note:'unrelated edit'});
+    if(mode==='missing-created')bookmarks.setNote(addr,{name:'Peer-created bookmark',note:'confirmed peer memo'});
+    if(mode==='store-swapped'){
+      const next=new BookmarkStore({onChange:e=>changes.push(e)});next.restore(bookmarks.list());app.bookmarks=next;
+    }
+    const expected=app.bookmarks.get(addr)?.note??null;changes.length=0;
+    overlay.querySelector('.chip').click();
+    if(mode==='unrelated'||mode==='unchanged multiline'){
+      assert.equal(app.bookmarks.get(addr).note,mode==='unrelated'?draft:original);
+      assert.equal(changes.length,1);if(mode==='unrelated')assert.equal(bookmarks.get(19n).note,'unrelated edit');
+    }else{
+      assert.equal(app.bookmarks.get(addr)?.note??null,expected,'stale editor must not overwrite or resurrect the current bookmark');
+      assert.equal(changes.length,0,'blocked draft must not publish a mutation');assert.equal(field.value,draft);
+      assert.ok(focused>0,'the preserved draft remains focused');assert.equal(overlay.querySelector(mode==='missing-created'?'input':'textarea'),field);
+      assert.match(overlay.querySelector('.bookmark-note-warning').textContent,/The bookmark changed|ブックマークが変更されました/);
+    }
+  }finally{closeAllSheets();}
+});
+
 // REG-BOOKMARK-ALTERNATE-ACTION: a result's ordinary user bookmark button
 // must not mutate during restore, nor toggle opposite an old displayed state.
 test('REG-BOOKMARK-ALTERNATE-ACTION actual Save button waits for restore and refreshes stale membership',async()=>{

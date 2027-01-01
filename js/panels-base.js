@@ -1358,8 +1358,10 @@ export function editInstructionBookmarkNote(app, addr) {
     return;
   }
   const file=app.store?.get?.('fileInfo'), generation=app.backend?.gen, slice=app.store?.get?.('sliceIndex');
-  const existing = app.bookmarks.get?.(addr)
-    ?? (app.bookmarks.list?.() || []).find((b) => { try { return BigInt(b.addr) === BigInt(addr); } catch { return false; } });
+  const bookmarkStore=app.bookmarks;
+  const readBookmark=()=>app.bookmarks?.get?.(addr)
+    ?? (app.bookmarks?.list?.() || []).find((b) => { try { return BigInt(b.addr) === BigInt(addr); } catch { return false; } });
+  const existing=readBookmark(), bookmarkWitness=existing?{...existing}:null;
   const sheet = new Sheet(pick('ブックマークメモを編集', 'Edit bookmark note'));
   const field = el('div', 'field');
   // REG-BOOKMARK-ALTERNATE-EDITOR (ordinary-project-reliability.browser):
@@ -1385,6 +1387,19 @@ export function editInstructionBookmarkNote(app, addr) {
     if (app.canEditBookmarks?.() === false) {
       warning.textContent=pick('ブックマークの復元が完了するまでお待ちください。入力は保持しています。',
         'Wait for bookmark restoration to finish. Your draft is still here.');
+      return;
+    }
+    // REG-BOOKMARK-ALTERNATE-WITNESS: a restore or import can replace this
+    // particular entry without changing file identity/readiness. Preserve
+    // the draft rather than overwrite or resurrect a bookmark unseen here.
+    const currentBookmark=readBookmark();
+    const sameBookmark=bookmarkWitness&&currentBookmark
+      ? ['addr','name','note','tag','folder','createdAt'].every(key=>bookmarkWitness[key]===currentBookmark[key])
+      : !bookmarkWitness&&!currentBookmark;
+    if(app.bookmarks!==bookmarkStore||!sameBookmark){
+      warning.textContent=pick('ブックマークが変更されました。入力は保持しています。必要ならコピーして、編集を開き直して確認してください。',
+        'The bookmark changed. Your draft is still here. Copy it if needed, then reopen the editor to review the current bookmark.');
+      input.focus();
       return;
     }
     const note=(input.value===displayedOriginal?original:input.value).trim();
