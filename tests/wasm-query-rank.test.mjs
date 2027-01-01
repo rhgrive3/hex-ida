@@ -108,7 +108,7 @@ test('REG-QUERY-HOMONYM: names and fields distinguish hit points, impacts and pe
     ['ダメージ', 'damage', ['applyDamageToHitPoints', 'criticalHit', 'base_damage'],
       ['MissionHitPoint2', 'hit_points', 'cacheHit', '_hitAreaBelowScrubber', 'hitTestView', 'hitRegion']],
     ['セーブデータ', 'save', ['saveGameProgress', 'storeData', 'DataStore', 'SessionStore', 'SceneStore::saveData'],
-      ['StoreScene::open', 'SceneStore', 'KeyChainStore', 'storeEnumTagSinglePayload', 'showProgressBar']],
+      ['StoreScene::open', 'SceneStore', 'KeyChainStore', '+[UICKeyChainStore dataForKey:]', 'storeEnumTagSinglePayload', 'showProgressBar']],
   ]) {
     for (const { goal } of [compileGoal(text), compileGoal('', { presetId })]) {
       const lookup = automaticLookups(rankQueryDictionary(goal), [goal.id]).forGoal(autoQueryGoal(goal));
@@ -164,7 +164,7 @@ test('REG-QUERY-HOMONYM: keep transport records and numbered effect assets as we
 
 test('REG-QUERY-NOISE: diagnostics and malformed short labels are not health or damage', () => {
   for (const [text, noise, wanted] of [
-    ['HP', ['Hp!v', 'GPR:HP`', 'ykʬHp'], ['HP', 'HP: %d', '残りHP', 'MaxHP']],
+    ['HP', ['Hp!v', 'GPR:HP`', 'ykʬHp', '$WHpPr[ZP#VHLE 1m =$'], ['HP', 'HP: %d', '残りHP', 'MaxHP', '$ HP + 3 $']],
     ['ダメージ', ['damaged LZ stream', 'sslv3 rollback attack', 'hitOrMissLogged',
       'Number of redirects hit maximum amount'], ['criticalHit', 'EnemyDamaged', 'hitEnemy', 'base_damage']],
   ]) {

@@ -59,6 +59,9 @@ export const GOALS = [
       // embedded in punctuation or phonetic byte noise (Hp!v, ykʬHp)
       // do not say HP. Leave Japanese prefixes and numeric formats intact.
       /hp(?:![a-z]|[`^|~])|[a-z][ɐ-˿]hp\b/i,
+      // REG-QUERY-NOISE: spaced dollar-wrapped data can contain a
+      // camel-case "Hp" by accident. Preserve ordinary "$ HP + 3 $" copy.
+      /^\$[^$\s]{4,}[#^~\[\]|][^$\r\n]+\$$/i,
       /battery[\s_-]*(?:health|life)/i,
       /(?:half|shelf)[\s_-]*life/i,
       /(?:hp|health|hit[\s_-]*points?|life)[\s_\\/-]*(bar|label|gauge|view|icon|meter|slider|text|ui|effects?|animation)\b/i,
@@ -203,6 +206,9 @@ export const GOALS = [
       /(?:game|player|load|save)[\s_-]*progress/i, /進行状況/, /user[\s_-]*defaults?/i, ...PERSISTENCE_STORES],
     avoid: [
       /restore|store[\s_-]*kit|store[\s_-]*front|store[\s_-]*view/i,
+      // REG-QUERY-HOMONYM: "+[UICKeyChainStore dataForKey:]" forms
+      // "store data" across its owner and selector. Block only the owner.
+      /(?:key[\s_-]*chain|credential|password)[\s_-]*store/i,
       /(?:app|play)[\s_-]*store/i,
       // REG-SAVE-DATA (tests/wasm-query-rank.test.mjs): image-cache
       // writes do not describe game progress. Keep an independent save.
