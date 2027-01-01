@@ -67,6 +67,7 @@ import {
   VALID_EXPLORER_SORTS,
   VALID_FUNCTION_TABS,
   makeDeltaKey,
+  deltaSliceMismatch,
   countDeltaItems,
   serializeDeltaJson,
   parseDeltaJson,
@@ -5153,6 +5154,11 @@ export class App {
     if (!parsed.ok) {
       return { ok: false, hashMismatch: false, error: parsed.error, savedCount: 0 };
     }
+    // DELTA-SLICE (wave5-app-panels-provenance.test.mjs): a hash match
+    // must not silently replace edits on a different slice of this file.
+    if (!parsed.hashMismatch && deltaSliceMismatch(this._currentDeltaFingerprint(), parsed.record.fingerprint)) {
+      return { ok:false, hashMismatch:false, error:'HEX_PROJECT_BINARY_MISMATCH', savedCount:0 };
+    }
     if (parsed.hashMismatch && !allowMismatch) {
       return {
         ok: false,
@@ -5168,6 +5174,10 @@ export class App {
     const epoch = this.backend.gen;
     const slice = this.store.get('sliceIndex');
     const notes = this.notes;
+    // REG-DELTA-LATE-SAVE (wave5-app-panels-provenance.test.mjs): if A's
+    // write completes after switching to B, never autosave or refresh B.
+    const sameTarget = () => epoch === this.backend.gen && slice === this.store.get('sliceIndex')
+      && info === this.store.get('fileInfo') && notes === this.notes && !this.store.get('fileLoading');
     // REG-DEVICE-RAW-IMPORT (workbench-columns.browser): only an explicit
     // import for these bytes may override a choice made while loading.
     const replaceRawChoice = Boolean(expectedSha256 && parsed.record.fingerprint?.sha256 === expectedSha256);
@@ -5192,7 +5202,7 @@ export class App {
     // #2622 (tests/issue-2622-startup-module-graph.mjs): load the preview
     // only on import. A file switch while loading must invalidate the request.
     const { deltaReplacementSummary } = await import('./cache/delta-replacement.js');
-    if (epoch !== this.backend.gen || slice !== this.store.get('sliceIndex') || notes !== this.notes || this.store.get('fileLoading')) {
+    if (!sameTarget()) {
       return { ok: false, error: 'delta-preview-changed' };
     }
     const current = this._captureDeltaRecord().delta;
@@ -5203,8 +5213,7 @@ export class App {
       }
       const before = stableStringify(current);
       if (await confirmReplace(summary) !== true) return { ok: false, cancelled: true };
-      if (epoch !== this.backend.gen || slice !== this.store.get('sliceIndex') || notes !== this.notes
-          || this.store.get('fileLoading') || before !== stableStringify(this._captureDeltaRecord().delta)) {
+      if (!sameTarget() || before !== stableStringify(this._captureDeltaRecord().delta)) {
         return { ok: false, error: 'delta-preview-changed' };
       }
     }
@@ -5224,15 +5233,16 @@ export class App {
     if (notes._useIdb) {
       const reviewed = stableStringify(current);
       const architecture = this.store.get('architecture');
-      const isCurrent = () => epoch === this.backend.gen && slice === this.store.get('sliceIndex')
-        && notes === this.notes && !this.store.get('fileLoading')
+      const isCurrent = () => sameTarget()
         && architecture === this.store.get('architecture') && reviewed === stableStringify(this._captureDeltaRecord().delta);
       const saved = await notes.saveAsync({ replace:true, pendingImport:{ delta:parsed.record.delta, isCurrent, publish } });
       if (!saved) return { ok:false, error:isCurrent() ? notes.lastSaveError?.code || 'STORAGE_ERROR' : 'delta-preview-changed' };
     } else if (!publish(false)) {
       return { ok: false, error: notes.lastSaveError?.code || 'STORAGE_ERROR' };
     }
+    if (!sameTarget()) return { ok:false, error:'delta-preview-changed' };
     await this.flushDeltaSave();
+    if (!sameTarget()) return { ok:false, error:'delta-preview-changed' };
     this.workspace?.autosave?.();
     this.viewer?.setSymbols?.(this.symbols);
     this.syncSymbolsStore();

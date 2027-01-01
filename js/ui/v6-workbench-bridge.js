@@ -856,6 +856,7 @@ export class V6Workbench {
       },
     });
     this.exportInteropController = createExportInteropController({
+      currentFingerprint: () => this.app?.store?.get?.('fileLoading') ? null : this.app?._currentDeltaFingerprint?.(),
       onImportApplied: (format, res) => {
         if (format === 'hexdb-delta-v2' && res?.state && typeof res.state === 'object') {
           this.importV2DeltaFields(res.state);
@@ -2241,7 +2242,7 @@ export class V6Workbench {
         notes: state.notes,
         pseudocodeByAddr: state.pseudocodeByAddr,
       },
-      deltaState: state.delta,
+      deltaState: { ...state.delta, fingerprint:this.app?._currentDeltaFingerprint?.() },
     });
     return this._mountPopover('export-interop', renderExportInteropModal, this.exportInteropController, options);
   }

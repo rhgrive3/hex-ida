@@ -880,3 +880,49 @@ test('REG-DEVICE-RAW-IDENTITY: before notes attach only a matching decoder choic
   assert.equal((await other.importDeltaJson(json, {allowMismatch:true})).hashMismatch, true);
   assert.equal(other.store.get('architecture'), 'unknown');
 });
+
+test('DELTA-SLICE: identical file hashes cannot authorize a different slice', async () => {
+  const app = rawSession();
+  app.store.set({ fileInfo:{ name:'fat', slices:[{info:{uuid:'aa'}}, {info:{uuid:'bb'}}] },
+    sliceIndex:0, architecture:'arm64' });
+  app.notes.names.set('4', 'from slice 0');
+  const { json } = app.exportDeltaJson();
+  app.notes.names.clear();
+  app.store.set({ sliceIndex:1 });
+  const writes = [];
+  app.deltaSession.save = async key => { writes.push(key); return true; };
+  for (const changes of [{}, {sliceIndex:1}, {uuid:'bb'}]) {
+    const other = JSON.parse(json);
+    Object.assign(other.fingerprint, changes);
+    const result = await app.importDeltaJson(JSON.stringify(other), { allowMismatch:true });
+    assert.equal(result.ok, false);
+    assert.equal(result.error, 'HEX_PROJECT_BINARY_MISMATCH');
+    assert.equal(app.notes.names.size, 0);
+    assert.equal(app._isDeltaReady(), false);
+    assert.equal(writes.length, 0);
+  }
+  app.store.set({ sliceIndex:0 });
+  const same = JSON.parse(json);
+  same.fingerprint.uuid = 'AA';
+  assert.equal((await app.importDeltaJson(JSON.stringify(same))).ok, true);
+  assert.equal(app.notes.names.get('4'), 'from slice 0');
+  assert.deepEqual(writes, [app._currentDeltaKey()]);
+});
+
+test('REG-DELTA-LATE-SAVE: finishing import A must not autosave or refresh B', async () => {
+  const app = rawSession();
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  app.deltaSession.save = () => { started.resolve(); return release.promise; };
+  const pending = app.importDeltaJson(app.exportDeltaJson().json);
+  await started.promise;
+  app.backend.gen++;
+  app.store.set({ fileInfo:{ name:'B' } });
+  const calls = [];
+  app.workspace = { autosave:() => calls.push('autosave') };
+  app.syncSymbolsStore = () => calls.push('symbols');
+  app.updateChrome = () => calls.push('chrome');
+  release.resolve(true);
+  const result = await pending;
+  assert.deepEqual(calls, []);
+  assert.equal(result.error, 'delta-preview-changed');
+});

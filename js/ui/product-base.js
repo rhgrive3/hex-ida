@@ -6923,6 +6923,9 @@ async function importDeltaFromProduct(app, router = null) {
     assertCurrent();
     const options = { confirmReplace: confirmDeltaReplacement };
     let res = await app.importDeltaJson(raw, options);
+    // REG-DELTA-LATE-SAVE (wave5-app-panels-provenance.test.mjs): a
+    // completed import for A must not show success or rerender B.
+    assertCurrent();
     if (res?.hashMismatch) {
       const importedName = String(res?.record?.fingerprint?.name || file.name || text('不明', 'unknown'));
       const importedHash = String(res?.record?.fingerprint?.sha256 || '').slice(0, 12) || '—';
@@ -6944,6 +6947,7 @@ async function importDeltaFromProduct(app, router = null) {
       }
       assertCurrent();
       res = await app.importDeltaJson(raw, { ...options, allowMismatch: true });
+      assertCurrent();
     }
     if (res?.cancelled) {
       toast(text('差分の読み込みをキャンセルしました。', 'Delta import cancelled.'));

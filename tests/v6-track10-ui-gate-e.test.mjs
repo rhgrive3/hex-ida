@@ -894,9 +894,11 @@ test('delta-session.js: v1->v2 migration, 512 KiB cap, prototype pollution, pinn
     onImportApplied: () => { applied++; },
   });
   modal.open({ format:'hexdb-delta-v2', deltaState:{ fingerprint } });
-  current = { ...fingerprint, sliceIndex:1, uuid:'BB' };
-  assert.equal(modal.applyImport(portable.json).ok, false);
-  assert.equal(applied, 0);
+  for (current of [null, { ...fingerprint, sha256:null }, { ...fingerprint, sha256:'1234' },
+    { ...fingerprint, sliceIndex:1 }, { ...fingerprint, uuid:'BB' }]) {
+    assert.equal(modal.applyImport(portable.json).ok, false);
+    assert.equal(applied, 0);
+  }
   current = { ...fingerprint, uuid:'aa' };
   assert.equal(modal.applyImport(portable.json).ok, true);
   assert.equal(applied, 1);

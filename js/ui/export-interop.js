@@ -20,6 +20,7 @@ import { canonicalRecoveryCollection } from '../cache/hexdb/session-persistence.
  */
 
 import { pick } from '../i18n.js';
+import { deltaSliceMismatch } from '../cache/delta-session.js';
 import { prettyName } from '../rtti.js';
 import { createControllerEvents, createDialogView } from './controller-view.js';
 import {
@@ -1527,6 +1528,17 @@ export function createExportInteropController(options = {}) {
     let res;
     if (state.format === 'hexdb-delta-v2') {
       res = importHexDbDeltaBundle(raw);
+      if (res.ok) {
+        // DELTA-SLICE (v6-track10-ui-gate-e.test.mjs): while B is loading,
+        // a missing live identity cannot authorize A's cached preview.
+        const live = typeof options.currentFingerprint === 'function';
+        const current = live ? options.currentFingerprint() : state.deltaState?.fingerprint;
+        const incoming = res.state.fingerprint;
+        if ((live && !current?.sha256) || deltaSliceMismatch(current, incoming)
+            || (current?.sha256 && incoming.sha256 && current.sha256.toLowerCase() !== incoming.sha256)) {
+          res = { ok:false, errors:[pick('対象のファイルとスライスを確認してください。', 'Check the active file and slice before importing.')] };
+        }
+      }
     } else if (state.format === 'interop-json') {
       res = importInteropJson(raw);
     } else if (state.format === 'binexport2') {
