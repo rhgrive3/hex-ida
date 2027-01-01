@@ -1755,6 +1755,9 @@ static bool resolve_call_arg_roots_v2(void* user,
         uint32_t mask = r->entry_gp_inputs;
         if (mask && !(mask & (mask + 1u)) && (r->reads & ~(1ULL << 30u)) == mask) {
           for (; mask; mask >>= 1u) ++out->callee_gp_end;
+        } else if (r->proven_sparse_gp_contract && r->proven_gp_mask != 0u &&
+                   (r->reads & ~(1ULL << 30u)) == r->proven_gp_mask) {
+          out->callee_sparse_gp_mask = r->proven_gp_mask;
         }
       }
     }

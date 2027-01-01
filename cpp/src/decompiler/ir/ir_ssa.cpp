@@ -11748,6 +11748,16 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           for (uint32_t r = 0u; r < gp_count; ++r)
             if (!info.selector_stub || r != 1u) mark_live(sn.gp[r]);
           for (uint32_t v = 0u; v < fp_count; ++v) mark_live(sn.vec[v]);
+          if (fn.num_blocks == 1u && ci.op == OP_TAILCALL && ci.subop == 0u &&
+              info.callee_sparse_gp_mask != 0u && !fp_count) {
+            for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
+              if (((info.callee_sparse_gp_mask >> r) & 1u) != 0u &&
+                  sn.gp[r] < ni && fn.insts[sn.gp[r]].op == OP_PARAM &&
+                  fn.insts[sn.gp[r]].slot == kSlotX0 + r) {
+                mark_live(sn.gp[r]);
+              }
+            }
+          }
         }
       }
     }

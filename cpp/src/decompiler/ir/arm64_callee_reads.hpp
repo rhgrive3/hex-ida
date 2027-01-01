@@ -15,6 +15,12 @@ struct Arm64CodeRegion {
   uint32_t count = 0u;
 };
 
+struct Arm64RodataRegion {
+  uint64_t va = 0u;
+  const uint8_t* bytes = nullptr;
+  uint32_t size = 0u;
+};
+
 // What one direct callee may observe of its caller's state at entry.
 // `reads` over-approximates: a clear bit proves that no path of the callee, or
 // of anything it calls, reads that entry register. X0..X30 are bits 0..30 and
@@ -83,7 +89,8 @@ bool verify_arm64_word_accessor(const Arm64CodeRegion& body);
 HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion* regions, uint32_t region_count,
                                      const uint64_t* targets, uint32_t target_count, Arm64CalleeReads* out,
                                      uint64_t* missing, uint32_t missing_cap, uint32_t* missing_count,
-                                     const Arm64KnownCallee* known = nullptr, uint32_t known_count = 0u);
+                                     const Arm64KnownCallee* known = nullptr, uint32_t known_count = 0u,
+                                     const Arm64RodataRegion* rodata = nullptr, uint32_t rodata_count = 0u);
 
 // Collects the distinct direct BL / external B targets of one function.
 uint32_t collect_arm64_direct_targets(const uint32_t* words, uint32_t word_count, uint64_t base,

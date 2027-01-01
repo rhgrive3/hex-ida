@@ -129,10 +129,107 @@ class MachoDisplayImports {
     return false;
   }
 
+  static constexpr uint32_t max_callee_const = 16u;
+  struct CalleeConstRegion {
+    const uint32_t* words = nullptr;
+    uint32_t count = 0u;
+    uint64_t va = 0u;
+  };
+  struct CalleeConstSlice {
+    uint64_t va = 0u;
+    const uint8_t* bytes = nullptr;
+    uint32_t size = 0u;
+  };
+  struct CalleeConstRequest {
+    const CalleeConstRegion* regions = nullptr;
+    uint32_t region_count = 0u;
+    CalleeConstSlice* out_slices = nullptr;
+    uint32_t max_slices = 0u;
+    uint32_t* out_slice_count = nullptr;
+  };
+
+  uint32_t callee_const_step(const CalleeConstRequest* req, const uint8_t* tail,
+                             uint32_t tail_len, uint32_t tail_cap, Range* extra) const {
+    if (req && req->out_slice_count) *req->out_slice_count = 0u;
+    if (!req || !req->regions || !req->region_count ||
+        !constants_.size || constants_.offset == UINT32_MAX) return 0u;
+    const uint64_t c_start = image_ + constants_.offset;
+    const uint64_t c_end = c_start + constants_.size;
+    Range slices[max_callee_const]{};
+    uint64_t slice_vas[max_callee_const]{};
+    uint32_t slice_n = 0u;
+    const uint32_t cap = (req->max_slices && req->max_slices < max_callee_const)
+                         ? req->max_slices : max_callee_const;
+    uint32_t jt_bytes = 0u;
+    for (uint32_t ri = 0u; ri < req->region_count && slice_n < cap; ++ri) {
+      const auto& reg = req->regions[ri];
+      if (!reg.words || reg.count < 4u) continue;
+      bool has_br = false;
+      for (uint32_t wi = 0u; wi < reg.count; ++wi) {
+        if ((reg.words[wi] & 0xFFFFFC1Fu) == 0xD61F0000u) { has_br = true; break; }
+      }
+      if (!has_br) continue;
+      for (uint32_t wi = 0u; wi + 1u < reg.count && slice_n < cap; ++wi) {
+        const uint32_t w0 = reg.words[wi];
+        if ((w0 & 0x9F000000u) != 0x90000000u) continue;  // ADRP Xd, #page
+        const uint32_t rd = w0 & 31u;
+        if (rd >= 31u) continue;
+        const uint64_t pc0 = reg.va + static_cast<uint64_t>(wi) * 4u;
+        const uint32_t immlo = (w0 >> 29u) & 3u;
+        const uint32_t immhi = (w0 >> 5u) & 0x7FFFFu;
+        const int32_t imm21 = static_cast<int32_t>(((immhi << 2u) | immlo) << 11u) >> 11;
+        const uint64_t page = (pc0 & ~0xFFFULL) + static_cast<uint64_t>(static_cast<int64_t>(imm21) << 12);
+        for (uint32_t j = 1u; j <= 4u && wi + j < reg.count; ++j) {
+          const uint32_t w1 = reg.words[wi + j];
+          if ((w1 & 0xFF800000u) == 0x91000000u && (w1 & 31u) == rd && ((w1 >> 5u) & 31u) == rd) {
+            const uint32_t imm12 = (w1 >> 10u) & 0xFFFu;
+            const uint32_t sh = (w1 >> 22u) & 1u;
+            const uint64_t va = page + (sh ? (imm12 << 12u) : imm12);
+            if (va >= c_start && va < c_end) {
+              bool dup = false;
+              for (uint32_t si = 0u; si < slice_n; ++si) {
+                if (slice_vas[si] == va) { dup = true; break; }
+              }
+              if (!dup) {
+                const uint64_t avail = c_end - va;
+                const uint32_t sz = avail > 256u ? 256u : static_cast<uint32_t>(avail);
+                if (sz <= tail_cap - jt_bytes) {
+                  slice_vas[slice_n] = va;
+                  slices[slice_n] = Range{static_cast<uint32_t>(va - image_), sz};
+                  ++slice_n;
+                  jt_bytes += sz;
+                }
+              }
+            }
+            break;
+          }
+          if ((w1 & 0x9F000000u) == 0x90000000u && (w1 & 31u) == rd) break;
+        }
+      }
+    }
+    if (!slice_n || !jt_bytes) return 0u;
+    if (extra) {
+      if (tail_len != 0u) return 0u;
+      for (uint32_t i = 0u; i < slice_n; ++i) extra[i] = slices[i];
+      return jt_bytes;
+    }
+    if (tail_len != jt_bytes) return 0u;
+    if (req->out_slices && req->out_slice_count) {
+      uint32_t off = 0u;
+      for (uint32_t i = 0u; i < slice_n; ++i) {
+        req->out_slices[i] = CalleeConstSlice{slice_vas[i], tail + off, slices[i].size};
+        off += slices[i].size;
+      }
+      *req->out_slice_count = slice_n;
+    }
+    return jt_bytes;
+  }
+
   // Fallback payload planner/loader for callers with a __DATA_CONST.__got BLR x16 candidate
   // but no resolved direct stubs. Keeps the exact 6-Range payload ABI.
   uint32_t run_got_only(const uint8_t* head, uint32_t size, Range* request,
-                        const uint8_t* bytes, uint32_t length, Caller caller) {
+                        const uint8_t* bytes, uint32_t length, Caller caller,
+                        Range* extra = nullptr, CalleeConstRequest* callee_const = nullptr) {
     *this = {};
     if (!head || size < 32 || !request || !caller.words || caller.count < 3u ||
         !parse(head, size) || (!has_got_blr_candidate(caller) && !tlv_vars_size_)) return 0;
@@ -146,6 +243,11 @@ class MachoDisplayImports {
     }
     if (!bytes) return total;
     if (length < total || length > payload_limit || !parse_chains()) return 0;
+    if (extra) {
+      return callee_const_step(callee_const, bytes + total, length - total, payload_limit - total, extra);
+    }
+    const uint32_t jt_added = callee_const_step(callee_const, bytes + total, length - total, payload_limit - total, nullptr);
+    if (length != total + jt_added) return 0;
     return length;
   }
 
@@ -153,7 +255,8 @@ class MachoDisplayImports {
                Range* request, const uint8_t* bytes, uint32_t length, Range* extra = nullptr,
                Caller caller = {nullptr, 0, 0},
                DirectDispatchProto* out_direct = nullptr, uint32_t max_direct = 0,
-               uint32_t* out_direct_count = nullptr) {
+               uint32_t* out_direct_count = nullptr,
+               CalleeConstRequest* callee_const = nullptr) {
     *this = {};
     if (out_direct_count) *out_direct_count = 0;
     if (!head || !rows || !count || count > max_targets || !request || size < 32 ||
@@ -248,15 +351,30 @@ class MachoDisplayImports {
       added += direct_added;
     }
     uint32_t nslog_added = 0;
+    uint32_t nslog_consumed = 0;
     if (want_nslog && !(format && !duplicate)) {
       const uint32_t prev_off = extra ? (sel_consumed + direct_consumed) : added;
       nslog_added = nslog_inputs(*nslog, caller,
           bytes + total + prev_off, length - total - prev_off, payload_limit - total - prev_off,
           extra, out_direct, max_direct, out_direct_count);
-      if (extra) return nslog_added;
-      added += nslog_added;
+      if (extra && nslog_added) return nslog_added;
+      if (extra) nslog_consumed = length - total - prev_off;
+      else added += nslog_added;
     }
-    if (extra) return added;
+    const bool allow_callee_const =
+        callee_const && !has_selector && !has_direct_objc && !want_nslog && !(format && !duplicate);
+    if (extra) {
+      if (added) return added;
+      if (allow_callee_const) {
+        return callee_const_step(callee_const, bytes + total,
+                                 length - total, payload_limit - total, extra);
+      }
+      return 0;
+    }
+    if (allow_callee_const && total + added <= length) {
+      added += callee_const_step(callee_const, bytes + total + added,
+                                 length - total - added, payload_limit - total - added, nullptr);
+    }
     if (length != total + added) return 0;
     resolved |= (has_selector && added != 0) || (has_direct_objc && direct_added != 0) ||
                 (want_nslog && nslog_added != 0) || (format && format->length);

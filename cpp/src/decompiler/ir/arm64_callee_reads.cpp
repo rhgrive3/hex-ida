@@ -67,6 +67,8 @@ struct State {
   uint8_t v0_bits = 0u;   // bitmask: 1=32-bit, 2=64-bit, 4=128-bit
   uint32_t x8_regs = 0u;  // MAY-hold incoming X8 (sret) pointer
   uint32_t off_inexact = 0u;  // bit r: off[r] is a negative upper bound, not exact
+  uint64_t active_saved = 0u;    // Callee-saved reg bit r spilled and not yet reloaded on this path.
+  uint64_t clobbered_slot = 0u;  // Spilled reg bit r whose spill slot was overwritten before reload.
   bool flags_defined = false;
 };
 
@@ -86,6 +88,8 @@ struct Ctx {
   uint32_t region_count;
   const Arm64KnownCallee* known = nullptr;
   uint32_t known_count = 0u;
+  const Arm64RodataRegion* rodata = nullptr;
+  uint32_t rodata_count = 0u;
   Node* nodes;
   uint32_t node_count;
   uint32_t* node_hash;  // 2 * kMaxNodes, index + 1
@@ -284,6 +288,7 @@ struct BodyWalk {
   uint32_t current = 0u;  // Leader being walked.
   uint64_t exit_written = kAll;
   uint64_t exit_clobbers = 0u;
+  uint64_t ever_clobbered_slot = 0u;
   int32_t exit_sp = kNoExit;
   uint8_t exit_x0_ret = 0u;
   uint8_t exit_x1_ret = 0u;
@@ -295,6 +300,10 @@ struct BodyWalk {
   static constexpr int64_t kSlots = 512;
   static constexpr uint8_t kManyOwners = 0xFFu;
   uint8_t slot_owner[kSlots]{};  // register + 1 that is spilled there
+  struct JtEdge { uint32_t from; uint32_t to; };
+  static constexpr uint32_t kMaxJtEdges = 512u;
+  JtEdge* jt_edges = nullptr;
+  uint32_t jt_edge_count = 0u;
   int32_t stack_hi = 0;
   bool abi_stack = false;
   bool uses_incoming_flags = false;
@@ -336,7 +345,14 @@ struct BodyWalk {
     }
     Leader& from = leaders[current];
     if (from.succ[0] == UINT32_MAX || from.succ[0] == l) from.succ[0] = l;
-    else from.succ[1] = l;
+    else if (from.succ[1] == UINT32_MAX || from.succ[1] == l) from.succ[1] = l;
+    else if (jt_edges && jt_edge_count < kMaxJtEdges) {
+      bool seen_e = false;
+      for (uint32_t ei = 0u; ei < jt_edge_count; ++ei) {
+        if (jt_edges[ei].from == current && jt_edges[ei].to == l) { seen_e = true; break; }
+      }
+      if (!seen_e) jt_edges[jt_edge_count++] = JtEdge{current, l};
+    }
     Leader& t = leaders[l];
     if (!t.reached) {
       t.in = s;
@@ -352,6 +368,14 @@ struct BodyWalk {
     }
     if ((s.clobbers & ~t.in.clobbers) != 0u) {
       t.in.clobbers |= s.clobbers;
+      changed = true;
+    }
+    if ((s.active_saved & ~t.in.active_saved) != 0u) {
+      t.in.active_saved |= s.active_saved;
+      changed = true;
+    }
+    if ((s.clobbered_slot & ~t.in.clobbered_slot) != 0u) {
+      t.in.clobbered_slot |= s.clobbered_slot;
       changed = true;
     }
     auto join = [&](int32_t& a, int32_t b) {
@@ -485,7 +509,7 @@ struct BodyWalk {
         stack_unbounded();
       } else if (n.stack_hi > 0) {
         touch(s.sp, 0, static_cast<uint32_t>(n.stack_hi));
-        stored(s.sp, static_cast<uint32_t>(n.stack_hi), kManyOwners);
+        stored(s, s.sp, static_cast<uint32_t>(n.stack_hi), kManyOwners);
       }
       return;
     }
@@ -494,7 +518,7 @@ struct BodyWalk {
       stack_unbounded();
     } else if (n.stack_hi > 0) {
       touch(s.sp, 0, static_cast<uint32_t>(n.stack_hi));
-      stored(s.sp, static_cast<uint32_t>(n.stack_hi), kManyOwners);
+      stored(s, s.sp, static_cast<uint32_t>(n.stack_hi), kManyOwners);
     }
     if (n.sp_exit == kUnknownStack) s.sp = kUnknownStack;
     else if (n.sp_exit != kNoExit) s.sp = shifted(s.sp, n.sp_exit);
@@ -550,6 +574,11 @@ struct BodyWalk {
           for (uint32_t n : t.succ)
             if (n != UINT32_MAX && leaders[n].returns) t.returns = changed = true;
         }
+        for (uint32_t ei = 0u; ei < jt_edge_count; ++ei) {
+          if (leaders[jt_edges[ei].to].returns && !leaders[jt_edges[ei].from].returns) {
+            leaders[jt_edges[ei].from].returns = changed = true;
+          }
+        }
       }
     }
     uint64_t out = 0u;
@@ -564,7 +593,8 @@ struct BodyWalk {
   // so do the registers it leaves unwritten, in case it does return.
   void leave(const State& s) {
     exit_written &= s.written;
-    const bool conforms = s.sp == 0 && s.clobbers == 0u;
+    const uint64_t eff_clob = s.clobbers | (s.clobbered_slot & kCalleeSaved);
+    const bool conforms = s.sp == 0 && eff_clob == 0u;
     if (conforms) leaders[current].returns = true;
     if (exit_conforms && !conforms) return;
     if (conforms && !exit_conforms) {
@@ -576,7 +606,7 @@ struct BodyWalk {
       exit_v0_ret = 0u;
       exit_v0_bits = 0u;
     }
-    exit_clobbers |= s.clobbers;
+    exit_clobbers |= eff_clob;
     exit_x0_ret |= s.x0_state;
     exit_x1_ret |= s.x1_state;
     exit_v0_ret |= s.v0_state;
@@ -590,43 +620,53 @@ struct BodyWalk {
   // register is spilled to each 8-byte slot below the entry SP. The walk visits
   // blocks in any order, so lost_saves() judges the slots after it. A store
   // whose offset is not known stays inside its own local object.
-  void stored(int32_t at, uint32_t bytes, uint8_t owner) {
-    if (at == kNotStack || at == kUnknownStack || bytes == 0u) return;
+  void stored(State& s, int32_t at, uint32_t bytes, uint8_t owner) {
+    if (at == kNotStack || at == kUnknownStack || bytes == 0u || at >= 0) return;
     const int64_t end = static_cast<int64_t>(at) + bytes;
-    for (int64_t i = end < 0 ? -end / 8 : 0; at < 0 && i <= (-static_cast<int64_t>(at) - 1) / 8 && i < kSlots; ++i)
-      slot_owner[i] = slot_owner[i] == 0u || slot_owner[i] == owner ? owner : kManyOwners;
+    for (uint32_t r = 19u; r < 48u; ++r) {
+      if (((s.active_saved >> r) & 1ULL) == 0u || r + 1u == owner) continue;
+      if (save_off[r] == kNotStack) continue;
+      const int64_t rs = save_off[r];
+      if (rs < end && rs + 8 > static_cast<int64_t>(at)) s.clobbered_slot |= (1ULL << r);
+    }
   }
   // When base offset is an upper bound (!rn_exact), a store may overwrite any
-  // callee-saved spill slot at or below upper_at + bytes.
-  void stored_inexact(int32_t upper_at, uint32_t bytes) {
+  // active callee-saved spill slot at or below upper_at + bytes.
+  void stored_inexact(State& s, int32_t upper_at, uint32_t bytes) {
     if (upper_at == kNotStack || bytes == 0u) return;
     const int64_t end = upper_at == kUnknownStack ? 0 : static_cast<int64_t>(upper_at) + bytes;
-    for (int64_t i = end < 0 ? -end / 8 : 0; i < kSlots; ++i) slot_owner[i] = kManyOwners;
-  }
-  uint64_t lost_saves() const {
-    uint64_t lost = 0u;
     for (uint32_t r = 19u; r < 48u; ++r) {
+      if (((s.active_saved >> r) & 1ULL) == 0u) continue;
       if (save_off[r] == kNotStack) continue;
-      const int64_t slot = (-static_cast<int64_t>(save_off[r]) - 1) / 8;
-      if (save_off[r] % 8 != 0 || slot >= kSlots || slot_owner[slot] != r + 1u) lost |= 1ULL << r;
+      if (upper_at == kUnknownStack || save_off[r] < end) s.clobbered_slot |= (1ULL << r);
     }
-    return lost;
   }
 
   // Moves callee-saved registers between their entry value and its spill slot.
   // A spill is no use of the caller's value, and only a reload from the same
-  // slot undoes a clobber.
+  // slot (without intervening overwrite) undoes a clobber.
   uint64_t spill_or_reload(State& s, uint32_t reg, int32_t at, bool load) {
     const uint64_t b = 1ULL << reg;
     if (at == kNotStack || at == kUnknownStack || at >= 0) return load ? b & kCalleeSaved : 0u;
     if (load) {
       for (uint32_t r = 19u; r < 48u; ++r)
-        if (r != reg && ((kCalleeSaved >> r) & 1ULL) && save_off[r] == at) reads |= 1ULL << r;
-      return save_off[reg] == at ? 0u : b & kCalleeSaved;
+        if (r != reg && ((kCalleeSaved >> r) & 1ULL) && ((s.active_saved >> r) & 1ULL) && save_off[r] == at)
+          reads |= 1ULL << r;
+      if (save_off[reg] != at) return b & kCalleeSaved;
+      if ((s.clobbered_slot & b) != 0u) ever_clobbered_slot |= (b & kCalleeSaved);
+      const bool ok = ((s.active_saved & b) != 0u) && ((s.clobbered_slot & b) == 0u);
+      s.active_saved &= ~b;
+      s.clobbered_slot &= ~b;
+      return ok ? 0u : b & kCalleeSaved;
     }
-    if ((b & kCalleeSaved) && !(s.written & b)) {
+    if ((b & kCalleeSaved) && !(s.clobbers & b)) {
       if (save_off[reg] == kNotStack) save_off[reg] = at;
-      return save_off[reg] == at ? b : 0u;
+      if (save_off[reg] == at && (at % 8 == 0)) {
+        s.active_saved |= b;
+        s.clobbered_slot &= ~b;
+        return b;
+      }
+      return 0u;
     }
     return 0u;
   }
@@ -658,10 +698,10 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
         // spilled again, for example on a second path with its own frame.
         const int32_t store_at = shifted(rn == 31u ? s.sp : s.off[rn], (post ? 0 : d.imm_s) + bytes * static_cast<int64_t>(k));
         if (!rn_exact) {
-          bw.stored_inexact(store_at, bytes);
+          bw.stored_inexact(s, store_at, bytes);
         } else {
           const bool spill = bytes == 8u && ((kCalleeSaved & ~s.clobbers) >> reg) & 1u;
-          bw.stored(store_at, bytes, spill ? static_cast<uint8_t>(reg + 1u) : BodyWalk::kManyOwners);
+          bw.stored(s, store_at, bytes, spill ? static_cast<uint8_t>(reg + 1u) : BodyWalk::kManyOwners);
         }
       }
       if (!fp && regs[k] == 31u) continue;
@@ -822,8 +862,8 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
         bw.touch(base_of(rn), 0, 64u);
         const bool rn_inex = rn != 31u && ((s.off_inexact & (1u << rn)) != 0u);
         if (((w >> 22u) & 1u) == 0u) {
-          if (rn_inex) bw.stored_inexact(base_of(rn), 64u);
-          else bw.stored(base_of(rn), 64u, BodyWalk::kManyOwners);
+          if (rn_inex) bw.stored_inexact(s, base_of(rn), 64u);
+          else bw.stored(s, base_of(rn), 64u, BodyWalk::kManyOwners);
         }
         if (((w >> 23u) & 1u) != 0u && base_of(rn) != kNotStack) {
           if (rn == 31u) s.sp = kUnknownStack;
@@ -834,8 +874,8 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       if (atomic) {
         bw.touch(base_of(rn), 0, 16u);
         const bool rn_inex = rn != 31u && ((s.off_inexact & (1u << rn)) != 0u);
-        if (rn_inex) bw.stored_inexact(base_of(rn), 16u);
-        else bw.stored(base_of(rn), 16u, BodyWalk::kManyOwners);
+        if (rn_inex) bw.stored_inexact(s, base_of(rn), 16u);
+        else bw.stored(s, base_of(rn), 16u, BodyWalk::kManyOwners);
         // STLR, STXP, SWP and CAS store Rt, Rt2 or Rs. Loads count as well.
         store_data(rd);
         store_data(rm);
@@ -1106,6 +1146,284 @@ static bool is_closed_swift_vwt_destroy_thunk(const Ctx& c, uint64_t entry) {
          w[12] == 0xd65f03c0u;   // ret
 }
 
+
+bool read_table_bytes(const Ctx& c, uint64_t va, uint8_t* dst, uint32_t len) {
+  if (!len) return false;
+  for (uint32_t i = 0u; i < c.rodata_count; ++i) {
+    const auto& ro = c.rodata[i];
+    if (!ro.bytes || !ro.size || va < ro.va) continue;
+    const uint64_t off = va - ro.va;
+    if (off <= ro.size && len <= ro.size - off) {
+      for (uint32_t k = 0u; k < len; ++k) dst[k] = ro.bytes[off + k];
+      return true;
+    }
+  }
+  for (uint32_t k = 0u; k < len; ++k) {
+    const uint64_t bva = va + k;
+    uint32_t w = 0u;
+    if (!fetch(c, bva & ~3ULL, &w)) return false;
+    dst[k] = static_cast<uint8_t>((w >> ((bva & 3ULL) * 8u)) & 0xFFu);
+  }
+  return true;
+}
+
+bool resolve_adrp_add_base(const Ctx& c, uint64_t start_pc, uint64_t end_pc, uint32_t reg, uint64_t* out_va) {
+  if (reg >= 31u || end_pc <= start_pc) return false;
+  // Scan backwards from end_pc - 4 down to start_pc for ADD reg, reg, #imm12 preceded by ADRP reg, #page.
+  bool found_add = false;
+  uint32_t add_imm = 0u;
+  uint64_t scan_pc = end_pc;
+  uint32_t steps = 0u;
+  while (scan_pc > start_pc && steps < 512u) {
+    scan_pc -= 4u;
+    ++steps;
+    uint32_t w = 0u;
+    if (!fetch(c, scan_pc, &w)) break;
+    // ADD Xd, Xn, #imm12 (sh=0 or sh=1)
+    if (!found_add && (w & 0xFF800000u) == 0x91000000u && (w & 31u) == reg && ((w >> 5u) & 31u) == reg) {
+      const uint32_t imm12 = (w >> 10u) & 0xFFFu;
+      const uint32_t sh = (w >> 22u) & 1u;
+      add_imm = sh ? (imm12 << 12u) : imm12;
+      found_add = true;
+      continue;
+    }
+    // ADRP Xd, #page
+    if ((w & 0x9F000000u) == 0x90000000u && (w & 31u) == reg) {
+      const uint32_t immlo = (w >> 29u) & 3u;
+      const uint32_t immhi = (w >> 5u) & 0x7FFFFu;
+      const int32_t imm21 = static_cast<int32_t>(((immhi << 2u) | immlo) << 11u) >> 11;
+      const uint64_t page = (scan_pc & ~0xFFFULL) + static_cast<uint64_t>(static_cast<int64_t>(imm21) << 12);
+      *out_va = page + (found_add ? add_imm : 0u);
+      return true;
+    }
+    DecInsn dd{};
+    if (decode_arm64_for_lifting(w, scan_pc, scan_pc, 1u, &dd)) {
+      const auto eff = arm64_reg_effects(w, dd);
+      if ((eff.may_write & gp(reg)) != 0u) return false;
+      if (steps > 16u && (is_return(dd) || is_indirect_jump(dd))) break;
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
+uint32_t resolve_callee_jump_table(const Ctx& c, uint64_t entry, uint64_t br_pc, uint32_t br_reg,
+                                   uint64_t* out_targets, uint32_t max_targets) {
+  if (br_reg >= 31u || br_pc < entry + 12u || !out_targets || !max_targets) return 0u;
+  // 1. Expect `add br_reg, anchor_reg, off_reg [, lsl #add_shift]` right before `br`.
+  uint32_t w_add = 0u;
+  if (!fetch(c, br_pc - 4u, &w_add)) return 0u;
+  if ((w_add & 0xFFE00000u) != 0x8B000000u) return 0u;  // ADD Xd, Xn, Xm{, LSL #imm6}
+  if ((w_add & 31u) != br_reg) return 0u;
+  const uint32_t add_shift = (w_add >> 10u) & 63u;
+  if (add_shift != 0u && add_shift != 2u) return 0u;
+  uint32_t anchor_reg = (w_add >> 5u) & 31u;
+  uint32_t off_reg = (w_add >> 16u) & 31u;
+  if (anchor_reg >= 31u || off_reg >= 31u) return 0u;
+
+  // 2. Scan backwards up to 16 insns from br_pc - 8 for:
+  //    - LDRB/LDRH/LDRSW off_reg, [base_reg, idx_reg (, lsl #ldr_shift)]
+  //    - ADR anchor_reg, #imm
+  bool found_ldr = false;
+  uint32_t elem_size = 0u;
+  bool elem_signed = false;
+  uint32_t base_reg = 31u, idx_reg = 31u;
+  uint64_t ldr_pc = 0u;
+  bool found_adr = false;
+  uint64_t anchor_va = 0u;
+
+  for (uint32_t k = 2u; k <= 16u; ++k) {
+    if (br_pc < entry + k * 4u) break;
+    const uint64_t pc = br_pc - k * 4u;
+    uint32_t w = 0u;
+    if (!fetch(c, pc, &w)) break;
+    // Check ADR anchor_reg, #imm
+    if (!found_adr && (w & 0x9F000000u) == 0x10000000u && (w & 31u) == anchor_reg) {
+      const uint32_t immlo = (w >> 29u) & 3u;
+      const uint32_t immhi = (w >> 5u) & 0x7FFFFu;
+      const int32_t imm21 = static_cast<int32_t>(((immhi << 2u) | immlo) << 11u) >> 11;
+      anchor_va = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm21);
+      found_adr = true;
+      if (found_ldr) break;
+      continue;
+    }
+    // Check register-offset loads into off_reg:
+    // LDRB Wt, [Xn, Xm]       : 0x38600800 (mask 0xFFE04C00 == 0x38604800 or 0x38606800)
+    // LDRH Wt, [Xn, Xm, lsl#1]: 0x78607800 (mask 0xFFE04C00 == 0x78604800/0x78606800/0x78607800)
+    // LDRSW Xt, [Xn, Xm, lsl#2]: 0xB8A07800 (mask 0xFFE0FC00 == 0xB8A07800)
+    if (!found_ldr && (w & 31u) == off_reg) {
+      const uint32_t op_hi = w & 0xFFE00C00u;
+      const uint32_t opt = (w >> 13u) & 7u;
+      const uint32_t s_bit = (w >> 12u) & 1u;
+      if (op_hi == 0x38600800u && (opt == 3u || opt == 2u)) {  // LDRB
+        elem_size = 1u; elem_signed = false;
+        base_reg = (w >> 5u) & 31u; idx_reg = (w >> 16u) & 31u;
+        ldr_pc = pc; found_ldr = true;
+        if (found_adr) break;
+        continue;
+      } else if (op_hi == 0x78600800u && (opt == 3u || opt == 2u) && s_bit == 1u) {  // LDRH lsl #1
+        elem_size = 2u; elem_signed = false;
+        base_reg = (w >> 5u) & 31u; idx_reg = (w >> 16u) & 31u;
+        ldr_pc = pc; found_ldr = true;
+        if (found_adr) break;
+        continue;
+      } else if (op_hi == 0xB8A00800u && (opt == 3u || opt == 2u) && s_bit == 1u) {  // LDRSW lsl #2
+        elem_size = 4u; elem_signed = true;
+        base_reg = (w >> 5u) & 31u; idx_reg = (w >> 16u) & 31u;
+        ldr_pc = pc; found_ldr = true;
+        if (found_adr) break;
+        continue;
+      }
+      return 0u;
+    }
+    DecInsn dd{};
+    if (!decode_arm64_for_lifting(w, pc, pc, 1u, &dd)) break;
+    if (is_return(dd) || is_indirect_jump(dd) || dd.kind == DEC_B || dd.kind == DEC_B_TAIL ||
+        dd.kind == DEC_BL || is_indirect_call(dd)) break;
+    if (is_cond_branch(dd.kind)) break;
+  }
+  if (!found_ldr || !found_adr || base_reg >= 31u || idx_reg >= 31u) return 0u;
+
+  // 3. Resolve table_va from ADRP+ADD on base_reg (local or loop-invariant from entry).
+  uint64_t table_va = 0u;
+  if (!resolve_adrp_add_base(c, entry, ldr_pc, base_reg, &table_va)) return 0u;
+
+  // 4. Prove upper bound on idx_reg (1 <= count <= 128).
+  uint32_t cur_idx = idx_reg;
+  uint32_t count = 0u;
+  bool saw_b_hi = false, saw_b_hs = false;
+  for (uint32_t k = 1u; k <= 16u; ++k) {
+    if (ldr_pc < entry + k * 4u) break;
+    const uint64_t pc = ldr_pc - k * 4u;
+    uint32_t w = 0u;
+    if (!fetch(c, pc, &w)) break;
+    // B.HI (cond=8) or B.HS (cond=2)
+    if ((w & 0xFF000010u) == 0x54000000u) {
+      const uint32_t cond = w & 15u;
+      if (cond == 8u) { saw_b_hi = true; continue; }
+      if (cond == 2u) { saw_b_hs = true; continue; }
+      break;
+    }
+    // CMP Wn/Xn, #imm12  (SUBS WZR/XZR, Rn, #imm12, sh=0)
+    if ((saw_b_hi || saw_b_hs) && (w & 0x7FC0001Fu) == 0x7100001Fu && ((w >> 5u) & 31u) == cur_idx) {
+      const uint32_t imm12 = (w >> 10u) & 0xFFFu;
+      count = saw_b_hi ? (imm12 + 1u) : imm12;
+      break;
+    }
+    // Follow simple MOV Wd, Wm / MOV Xd, Xm on cur_idx
+    if ((w & 0x7FE0FFE0u) == 0x2A0003E0u && (w & 31u) == cur_idx) {
+      const uint32_t rm = (w >> 16u) & 31u;
+      if (rm < 31u) { cur_idx = rm; continue; }
+      break;
+    }
+    // UBFM 64-bit: LSR Xd, Xn, #sh (imms==63) or UBFX Xd, Xn, #lsb, #width (imms>=immr)
+    if ((w & 0xFFC00000u) == 0xD3400000u && (w & 31u) == cur_idx) {
+      const uint32_t immr = (w >> 16u) & 63u;
+      const uint32_t imms = (w >> 10u) & 63u;
+      if (imms == 63u && immr >= 57u) {
+        count = 1u << (64u - immr);
+        break;
+      } else if (imms >= immr && (imms - immr + 1u) <= 7u) {
+        count = 1u << (imms - immr + 1u);
+        break;
+      }
+      break;
+    }
+    // UBFM 32-bit: LSR Wd, Wn, #sh (imms==31) or UBFX Wd, Wn, #lsb, #width
+    if ((w & 0xFFC00000u) == 0x53000000u && (w & 31u) == cur_idx) {
+      const uint32_t immr = (w >> 16u) & 31u;
+      const uint32_t imms = (w >> 10u) & 31u;
+      if (imms == 31u && immr >= 25u) {
+        count = 1u << (32u - immr);
+        break;
+      } else if (imms >= immr && (imms - immr + 1u) <= 7u) {
+        count = 1u << (imms - immr + 1u);
+        break;
+      }
+      break;
+    }
+    // ORR Wd, Wd, Wm where Wm comes from `mov Wm, #(1<<w); csel Wm, Wm, wzr, cond` and Wd from `ubfx(..., #w)`
+    if ((w & 0x7FE0FC00u) == 0x2A000000u && (w & 31u) == cur_idx && ((w >> 5u) & 31u) == cur_idx) {
+      const uint32_t mask_reg = (w >> 16u) & 31u;
+      if (mask_reg < 31u && pc >= entry + 16u) {
+        uint32_t w_csel = 0u, w_mov = 0u;
+        bool ok_mask = false;
+        uint32_t mask_bit = 0u;
+        if (fetch(c, pc - 4u, &w_csel) && fetch(c, pc - 8u, &w_mov) &&
+            (w_csel & 0x7FE00C00u) == 0x1A800000u && (w_csel & 31u) == mask_reg &&
+            ((w_csel >> 5u) & 31u) == mask_reg && ((w_csel >> 16u) & 31u) == 31u &&
+            (w_mov & 0x7F800000u) == 0x52800000u && (w_mov & 31u) == mask_reg) {
+          mask_bit = (w_mov >> 5u) & 0xFFFFu;
+          ok_mask = (mask_bit != 0u && mask_bit <= 64u && (mask_bit & (mask_bit - 1u)) == 0u);
+        }
+        if (ok_mask) {
+          // Find UBFX into cur_idx within the next 6 insns back
+          for (uint32_t j = 3u; j <= 8u && pc >= entry + j * 4u; ++j) {
+            uint32_t wu = 0u;
+            if (!fetch(c, pc - j * 4u, &wu)) break;
+            if ((wu & 0xFFC00000u) == 0xD3400000u && (wu & 31u) == cur_idx) {
+              const uint32_t immr = (wu >> 16u) & 63u;
+              const uint32_t imms = (wu >> 10u) & 63u;
+              if (imms >= immr && (imms - immr + 1u) <= 6u && (1u << (imms - immr + 1u)) == mask_bit) {
+                count = mask_bit * 2u;
+              }
+              break;
+            }
+          }
+          if (count) break;
+        }
+      }
+      break;
+    }
+    // Stop if cur_idx is overwritten by an unrecognized instruction
+    DecInsn dd{};
+    if (!decode_arm64_for_lifting(w, pc, pc, 1u, &dd)) break;
+    if (is_return(dd) || is_indirect_jump(dd) || dd.kind == DEC_B || dd.kind == DEC_B_TAIL ||
+        dd.kind == DEC_BL || is_indirect_call(dd)) break;
+    if ((arm64_reg_effects(w, dd).may_write & gp(cur_idx)) != 0u) break;
+  }
+  if (count == 0u || count > 128u) return 0u;
+
+  // 5. Read table bytes and compute validated, deduplicated branch targets.
+  uint8_t buf[512]{};
+  if (count * elem_size > sizeof(buf)) return 0u;
+  if (!read_table_bytes(c, table_va, buf, count * elem_size)) return 0u;
+
+  uint32_t out_n = 0u;
+  for (uint32_t i = 0u; i < count; ++i) {
+    int64_t delta = 0;
+    if (elem_size == 1u) {
+      delta = static_cast<int64_t>(buf[i]) << add_shift;
+    } else if (elem_size == 2u) {
+      const uint16_t v = static_cast<uint16_t>(buf[i * 2u]) | (static_cast<uint16_t>(buf[i * 2u + 1u]) << 8u);
+      delta = static_cast<int64_t>(v) << add_shift;
+    } else {
+      const uint32_t u = static_cast<uint32_t>(buf[i * 4u]) |
+                         (static_cast<uint32_t>(buf[i * 4u + 1u]) << 8u) |
+                         (static_cast<uint32_t>(buf[i * 4u + 2u]) << 16u) |
+                         (static_cast<uint32_t>(buf[i * 4u + 3u]) << 24u);
+      const int32_t sv = elem_signed ? static_cast<int32_t>(u) : static_cast<int32_t>(u);
+      delta = static_cast<int64_t>(sv) << add_shift;
+    }
+    const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(anchor_va) + delta);
+    if ((target & 3u) != 0u) return 0u;
+    const uint64_t dist = target >= entry ? (target - entry) : (entry - target);
+    if (dist > 0x4000ULL) return 0u;
+    uint32_t dummy = 0u;
+    if (!fetch(c, target, &dummy)) return 0u;
+    bool dup = false;
+    for (uint32_t j = 0u; j < out_n; ++j) {
+      if (out_targets[j] == target) { dup = true; break; }
+    }
+    if (!dup) {
+      if (out_n >= max_targets) return 0u;
+      out_targets[out_n++] = target;
+    }
+  }
+  return out_n;
+}
+
 bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   const uint64_t entry = c.nodes[self].target;
   if (is_closed_swift_vwt_destroy_thunk(c, entry)) {
@@ -1133,7 +1451,8 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   bw.leaders = c.scratch->alloc<Leader>(kMaxLeaders);
   bw.hash = hex::arena_alloc_zeroed<uint32_t>(*c.scratch, 2u * kMaxLeaders);
   bw.work = c.scratch->alloc<uint32_t>(kMaxLeaders + 1u);
-  if (!bw.leaders || !bw.hash || !bw.work) return false;
+  bw.jt_edges = c.scratch->alloc<BodyWalk::JtEdge>(BodyWalk::kMaxJtEdges);
+  if (!bw.leaders || !bw.hash || !bw.work || !bw.jt_edges) return false;
 
   for (auto& o : bw.save_off) o = kNotStack;
 
@@ -1166,6 +1485,16 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
           result->entry_gp_inputs |= static_cast<uint8_t>(effects.reads & unchanged_gp);
           unchanged_gp &= static_cast<uint8_t>(~effects.may_write);
         }
+      }
+      if (d.kind == DEC_BR) {
+        uint64_t jt[64]{};
+        const uint32_t jn = resolve_callee_jump_table(c, entry, pc, d.rn, jt, 64u);
+        if (jn > 0u) {
+          for (uint32_t ji = 0u; ji < jn; ++ji) {
+            if (bw.find(jt[ji], true) == UINT32_MAX) return false;
+          }
+        }
+        break;
       }
       if (is_return(d) || is_indirect_jump(d) || d.kind == DEC_TRAP) break;
       if (d.kind == DEC_BL) {
@@ -1252,6 +1581,17 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         break;
       }
       if (is_indirect_jump(d)) {
+        if (d.kind == DEC_BR) {
+          uint64_t jt[64]{};
+          const uint32_t jn = resolve_callee_jump_table(c, entry, pc, d.rn, jt, 64u);
+          if (jn > 0u) {
+            const uint64_t br_reads = arm64_reg_effects(w, d).reads;
+            if ((br_reads & static_cast<uint64_t>(s.x8_regs)) != 0u) bw.x8_bad_use = true;
+            bw.reads |= br_reads & ~s.written;
+            for (uint32_t ji = 0u; ji < jn; ++ji) bw.flow(jt[ji], s);
+            break;
+          }
+        }
         if (((kPassed | arm64_reg_effects(w, d).reads) & static_cast<uint64_t>(s.x8_regs)) != 0u) {
           bw.x8_bad_use = true;
         }
@@ -1390,7 +1730,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   if (bw.failed) return false;
   result->reads = bw.reads | bw.unpassed_reads();
   result->written = bw.exit_written;
-  result->clobbers = bw.exit_clobbers | (bw.exit_sp == kNoExit ? 0u : bw.lost_saves());
+  result->clobbers = bw.exit_clobbers | (bw.exit_sp == kNoExit ? 0u : bw.ever_clobbered_slot);
   result->sp_exit = bw.exit_sp;
   result->stack_hi = bw.stack_hi;
   result->abi_stack = bw.abi_stack;
@@ -1794,7 +2134,8 @@ bool verify_arm64_word_accessor(const Arm64CodeRegion& body) {
 HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion* regions, uint32_t region_count,
                                      const uint64_t* targets, uint32_t target_count, Arm64CalleeReads* out,
                                      uint64_t* missing, uint32_t missing_cap, uint32_t* missing_count,
-                                     const Arm64KnownCallee* known, uint32_t known_count) {
+                                     const Arm64KnownCallee* known, uint32_t known_count,
+                                     const Arm64RodataRegion* rodata, uint32_t rodata_count) {
   if (missing_count) *missing_count = 0u;
   if ((target_count && (!targets || !out)) || (region_count && !regions) || (known_count && !known)) {
     return HEX_ERR_INVALID_ARG;
@@ -1806,6 +2147,8 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
   c.scratch = &scratch;
   c.regions = regions;
   c.region_count = region_count;
+  c.rodata = rodata;
+  c.rodata_count = rodata_count;
   if (known && known_count > 1u) {
     auto* sorted_known = scratch.alloc<Arm64KnownCallee>(known_count);
     if (!sorted_known) return HEX_ERR_OOM;

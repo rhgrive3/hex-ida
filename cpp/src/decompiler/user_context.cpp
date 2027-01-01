@@ -246,6 +246,8 @@ void UserDecompileContext::reset() {
   objc_callsite_proto_count = 0u;
   extra_known_callees = nullptr;
   extra_known_callee_count = 0u;
+  callee_rodata = nullptr;
+  callee_rodata_count = 0u;
   func_name_len = 0u;
   ret_type_len = 0u;
   func_name[0] = '\0';

@@ -3391,7 +3391,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         if (ins.op == OP_CALL) s.word_accessor = proto.word_accessor && proto.callee_inferred;
         s.proven_leaf = proto.proven_leaf && proto.callee_inferred;
       }
-      const bool upgrade_inferred = resolved && !is_self_call && proto.callee_inferred && !s.word_accessor && !s.proven_leaf;
+      const bool upgrade_inferred =
+          resolved && proto.callee_inferred && !s.word_accessor && !s.proven_leaf &&
+          (!is_self_call || (self_reads_no_caller_stack_args && ins.op == OP_CALL));
       if ((!resolved || upgrade_inferred) &&
           callee_reads && callee_reads_count > 0u)
       if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, s.target)) {

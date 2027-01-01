@@ -736,6 +736,8 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
                     } else if (lp.ret.is_hfa == hex::abi::TriBool::TRUE_VAL &&
                                lp.ret.member_count >= 1u && lp.ret.member_count <= 4u) {
                       wmask = ((1ULL << lp.ret.member_count) - 1ULL) << 32u;
+                      if (lp.ret.members && lp.ret.members[0].bits == 32u) v0_bits = 1u;
+                      else if (lp.ret.members && lp.ret.members[0].bits == 64u) v0_bits = 2u;
                     } else if (rn != "void") {
                       wmask = 1ULL;
                     }
@@ -802,9 +804,13 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
           }
         }
       }
+      const auto* callee_ro = (uctx_ptr && uctx_ptr->callee_rodata && uctx_ptr->callee_rodata_count)
+          ? static_cast<const hex::decompiler::ir::Arm64RodataRegion*>(uctx_ptr->callee_rodata)
+          : nullptr;
+      const uint32_t callee_ro_n = callee_ro ? uctx_ptr->callee_rodata_count : 0u;
       if (reads && eff_regions && eff_count > 0u && hex::decompiler::ir::analyze_arm64_callee_reads(
               *scratch_arena, eff_regions, eff_count, targets, n, reads,
-              nullptr, 0u, nullptr, known, known_count) == HEX_OK) {
+              nullptr, 0u, nullptr, known, known_count, callee_ro, callee_ro_n) == HEX_OK) {
         v2_in.callee_reads = reads;
         v2_in.callee_reads_count = n;
       } else {

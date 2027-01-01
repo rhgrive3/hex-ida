@@ -916,8 +916,31 @@ uint32_t hex_engine_macho_selector_ranges(const uint32_t* words, uint32_t count,
   MachoImports::Range plan[MachoImports::Parts]{}, extra[MachoImports::batch + 1]{};
   if (!payload_size || !live_display_input(payload, payload_size) ||
       !live_display_input(ranges, sizeof(extra))) return 0;
+  const auto& cc = g_default_decomp_session.callee_code;
+  MachoImports::CalleeConstRegion cc_regs[128]{};
+  uint32_t cc_n = 0u;
+  for (uint32_t i = 0u; i < cc.count && cc_n < 128u; ++i) {
+    cc_regs[cc_n++] = {cc.regions[i].words, cc.regions[i].count, cc.regions[i].va};
+  }
+  MachoImports::CalleeConstRequest cc_req{cc_regs, cc_n, nullptr, MachoImports::max_callee_const, nullptr};
+  MachoImports::CalleeConstRequest* cc_ptr = cc_n ? &cc_req : nullptr;
   const auto n = macho_display_targets(words, count, base, header, file_size, rows);
-  const auto added = MachoImports().run(header, file_size, rows, n, plan, payload, payload_size, extra, {words, count, base});
+  const auto base_size = MachoImports().run(header, file_size, rows, n, plan, nullptr, 0);
+  uint32_t added = 0u;
+  if (base_size) {
+    added = MachoImports().run(header, file_size, rows, n, plan, payload, payload_size, extra, {words, count, base},
+                               nullptr, 0u, nullptr, cc_ptr);
+  } else if (cc_ptr) {
+    MachoImports::Row callee_rows[kMachoTargets]{};
+    const uint32_t cn = macho_callee_stub_rows(header, file_size, callee_rows, kMachoTargets);
+    if (cn && MachoImports().run(header, file_size, callee_rows, cn, plan, nullptr, 0)) {
+      added = MachoImports().run(header, file_size, callee_rows, cn, plan, payload, payload_size, extra, {words, count, base},
+                                 nullptr, 0u, nullptr, cc_ptr);
+    } else {
+      added = MachoImports().run_got_only(header, file_size, plan, payload, payload_size, {words, count, base},
+                                          extra, cc_ptr);
+    }
+  }
   if (added) hex::mem_copy(ranges, extra, sizeof(extra));
   return added;
 }
@@ -935,15 +958,26 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
   MachoImports::Range plan[MachoImports::Parts]{};
   MachoImports::DirectDispatchProto direct_protos[MachoImports::max_direct_dispatch_sites]{};
   uint32_t direct_proto_count = 0u;
+  const auto& cc_init = g_default_decomp_session.callee_code;
+  MachoImports::CalleeConstRegion cc_regs[128]{};
+  uint32_t cc_n = 0u;
+  for (uint32_t i = 0u; i < cc_init.count && cc_n < 128u; ++i) {
+    cc_regs[cc_n++] = {cc_init.regions[i].words, cc_init.regions[i].count, cc_init.regions[i].va};
+  }
+  MachoImports::CalleeConstSlice cc_slices[MachoImports::max_callee_const]{};
+  uint32_t cc_slice_count = 0u;
+  MachoImports::CalleeConstRequest cc_req{cc_regs, cc_n, cc_slices, MachoImports::max_callee_const, &cc_slice_count};
+  MachoImports::CalleeConstRequest* cc_ptr = cc_n ? &cc_req : nullptr;
   bool fixed_only = false;
   auto n = macho_display_targets(words, count, base, header, file_size, rows, &fixed_only);
   if (!imports.run(header, file_size, rows, n, plan, payload, payload_size, nullptr, {words, count, base},
-                   direct_protos, MachoImports::max_direct_dispatch_sites, &direct_proto_count)) {
+                   direct_protos, MachoImports::max_direct_dispatch_sites, &direct_proto_count, cc_ptr)) {
     MachoImports::Row callee_rows[kMachoTargets]{};
     const uint32_t cn = macho_callee_stub_rows(header, file_size, callee_rows, kMachoTargets);
     if (!cn ||
-        !imports.run(header, file_size, callee_rows, cn, plan, payload, payload_size, nullptr, {words, count, base})) {
-      if (!imports.run_got_only(header, file_size, plan, payload, payload_size, {words, count, base}))
+        !imports.run(header, file_size, callee_rows, cn, plan, payload, payload_size, nullptr, {words, count, base},
+                     nullptr, 0u, nullptr, cc_ptr)) {
+      if (!imports.run_got_only(header, file_size, plan, payload, payload_size, {words, count, base}, nullptr, cc_ptr))
         return emit();
     }
     n = 0;
@@ -1299,6 +1333,16 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       ctx.extra_known_callees = extra_known;
       ctx.extra_known_callee_count = extra_known_count;
     }
+    hex::decompiler::ir::Arm64RodataRegion callee_ro[MachoImports::max_callee_const]{};
+    for (uint32_t ci = 0u; ci < cc_slice_count; ++ci) {
+      callee_ro[ci] = {cc_slices[ci].va, cc_slices[ci].bytes, cc_slices[ci].size};
+    }
+    const void* prev_callee_ro = ctx.callee_rodata;
+    const uint32_t prev_callee_ro_count = ctx.callee_rodata_count;
+    if (cc_slice_count) {
+      ctx.callee_rodata = callee_ro;
+      ctx.callee_rodata_count = cc_slice_count;
+    }
     hex::decompiler::UserDecompileContext::ObjcCallSiteProto site_protos[MachoImports::max_direct_dispatch_sites]{};
     uint32_t site_proto_count = 0u;
     if (direct_proto_count && (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax) {
@@ -1333,6 +1377,8 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     g_default_decomp_session.abi = previous;
     ctx.objc_callsite_protos = prev_objc_site_protos;
     ctx.objc_callsite_proto_count = prev_objc_site_proto_count;
+    ctx.callee_rodata = prev_callee_ro;
+    ctx.callee_rodata_count = prev_callee_ro_count;
     ctx.extra_known_callees = prev_extra_known;
     ctx.extra_known_callee_count = prev_extra_known_count;
     ctx.chkstk_blr_pcs = prev_chkstk_pcs;

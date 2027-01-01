@@ -226,6 +226,10 @@ struct UserDecompileContext {
   // (hex::decompiler::ir::Arm64KnownCallee[]) called inside mapped callee_code regions.
   const void* extra_known_callees;
   uint32_t extra_known_callee_count;
+  // Scoped per-emission read-only data slices (hex::decompiler::ir::Arm64RodataRegion[])
+  // for bounded jump-table recovery inside mapped callee_code regions.
+  const void* callee_rodata;
+  uint32_t callee_rodata_count;
   bool is_chkstk_blr(uint64_t pc) const {
     if (!chkstk_blr_pcs || !pc) return false;
     for (uint32_t i = 0u; i < chkstk_blr_count; ++i) {
