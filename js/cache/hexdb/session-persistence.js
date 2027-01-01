@@ -853,6 +853,9 @@ export class HexDbSessionPersistence {
   mergePendingSave(payload, previous) {
     const local = decodeSessionSnapshot(payload.bytes);
     if (!local || !previous || (previous.binaryKey && previous.binaryKey !== payload.binaryKey)) return null;
+    // #10298 REG-SESSION-ONLY-BACKUP-READ: the only durable owner cannot
+    // adopt an unkeyed or unrelated prior envelope as a verified backup.
+    if (payload.sessionOnlyNotes && previous.binaryKey !== payload.binaryKey) return null;
     if (payload.pendingNotesMirror) {
       // The secondary-only receipt must never choose between two distinct
       // ordinary memo values, nor silently discard a prior ordinary memo.
@@ -939,6 +942,7 @@ export class HexDbSessionPersistence {
     }
     const binaryKey = this._binaryKey;
     const pendingNotes = attachedStores ? this._subscribedNotesRef : this._app?.notes;
+    const sessionOnlyNotes = this._sessionOnlyNotes(pendingNotes);
     const mirrorReady = this._mirrorReady(attachedStores);
     const pendingNotesMirror = !mirrorReady && this._pendingNotesMirrorReady(attachedStores);
     if (!mirrorReady && !pendingNotesMirror) {
@@ -971,6 +975,7 @@ export class HexDbSessionPersistence {
     }
     const storageKey = sessionStorageKey(binaryKey);
     const queued = this._enqueueHexdbOp && !hexdb ? this._savePayload(binaryKey, encoded.bytes, pendingNotesMirror) : null;
+    const sessionOnlyPayload = sessionOnlyNotes ? queued ?? this._savePayload(binaryKey, encoded.bytes) : null;
     const performPut = async (restoredAfterCapture = false) => {
       // Once started, a put is already ordered before close and must not replay.
       const retired = queued && !this._queuedSaves.delete(queued);
@@ -986,14 +991,14 @@ export class HexDbSessionPersistence {
         return { ok: false, reason: 'hexdb_unavailable' };
       }
       let captured = queued;
+      const failed = () => {
+        if (isLatest()) {
+          this._dirtyPending = true;
+          this._notifySaveFailure({binaryKey,reason:'notes_mirror_not_ready'});
+        }
+        return {ok:false,reason:'notes_mirror_not_ready'};
+      };
       if (pendingNotesMirror) {
-        const failed = () => {
-          if (isLatest()) {
-            this._dirtyPending = true;
-            this._notifySaveFailure({binaryKey,reason:'notes_mirror_not_ready'});
-          }
-          return {ok:false,reason:'notes_mirror_not_ready'};
-        };
         // Required read-before-write for this secondary-only draft. No
         // primary save callback, live restore or guessed conflict winner.
         if(typeof client.get!=='function')return failed();
@@ -1023,8 +1028,30 @@ export class HexDbSessionPersistence {
           this._dirtyPending = true;
         }
       }
-      const previous = captured?.previous ?? (this._pendingSnapshot?.binaryKey === binaryKey
+      let previous = captured?.previous ?? (this._pendingSnapshot?.binaryKey === binaryKey
         ? this._pendingSnapshot.snapshot : null);
+      if (sessionOnlyNotes) {
+        // #10298 REG-SESSION-ONLY-BACKUP-READ: an intentionally unbacked
+        // note owner has only this session backup. A write-only or unreadable
+        // client cannot prove that replacing the previous envelope is safe.
+        // Capture the ownership/clear flags before awaiting I/O. Ordered
+        // workbench saves already started may finish on their old document;
+        // an unordered direct save must not proceed after a newer generation.
+        const payload = captured ?? (restoredAfterCapture && isLatest()
+          ? this._savePayload(binaryKey, encoded.bytes) : sessionOnlyPayload);
+        if (!payload?.sessionOnlyNotes || typeof client.get !== 'function') return failed();
+        let raw;
+        try { raw = await client.get(SESSION_SHARD, storageKey); }
+        catch (error) { recordFallback('session-persistence:session-only-backup-read', error); return failed(); }
+        if (!queued && !isLatest()) return failed();
+        if (raw != null) {
+          const merged = this.mergePendingSave(payload, decodeSessionSnapshot(raw));
+          if (!merged) return failed();
+          encoded.bytes = merged;
+        }
+        // The fresh read supersedes any envelope observed during hydration.
+        previous = null;
+      }
       if (previous && !pendingNotesMirror) {
         const merged = this.mergePendingSave(captured ?? this._savePayload(binaryKey, encoded.bytes), previous);
         if (!merged) {

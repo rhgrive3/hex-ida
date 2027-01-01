@@ -375,3 +375,105 @@ test('REG-SESSION-ONLY-OWNER: ambient adapter reappearance is not a confirmed pr
   else delete globalThis.localStorage;
  }
 });
+
+// #10298 REG-SESSION-ONLY-BACKUP-READ: this owner has no primary adapter;
+// neither an active nor detached backup may overwrite an unreadable record.
+for(const detached of [false,true])for(const mode of ['absent','disjoint','missing-get','read-denied','corrupt','foreign','unkeyed'])
+test('REG-SESSION-ONLY-BACKUP-READ: '+(detached?'detached':'active')+' / '+mode,async()=>{
+ const {V6Workbench}=await import('../js/ui/v6-workbench-bridge.js');
+ const key='sample-only-owner',notes=new NoteStore('sample-only-primary',[],{storage:null,enableSync:false});
+ const prior={version:SESSION_SCHEMA_VERSION,binaryKey:mode==='foreign'?'other-owner':mode==='unkeyed'?undefined:key,
+  notes:{comments:{'2':'prior unrelated sample note'}},bookmarks:[{addr:'0x5',name:'Prior sample bookmark',note:'retain'}]};
+ let durable=mode==='absent'?null:mode==='corrupt'?new Uint8Array([1,2,3]):encodeSessionSnapshot(prior).bytes;
+ const original=durable;
+ let gets=0,puts=0;
+ const client={get:async()=>{gets++;if(mode==='read-denied')throw Error('backup read denied');return durable},
+  put:async(_shard,_key,bytes)=>{puts++;durable=bytes}};
+ if(mode==='missing-get')delete client.get;
+ const sp=new HexDbSessionPersistence({app:{notes},eventTarget:null,getHexdb:()=>client});
+ try{
+  sp.attachBinary(key);
+  notes.setComment(1,'pending sample note',{save:false});
+  const allowed=mode==='absent'||mode==='disjoint';
+  if(detached){
+   const payload=sp.takePendingSavePayload();
+   assert(payload?.sessionOnlyNotes);assert.equal(payload.deferred,false);
+   const bridge=Object.assign(Object.create(V6Workbench.prototype),{
+    sessionPersistence:sp,_openSessionClient:async()=>true});
+   if(mode==='read-denied')await assert.rejects(bridge._writeDetachedSession(payload,client),/backup read denied/);
+   else await bridge._writeDetachedSession(payload,client);
+  }else{
+   const result=await sp.flush();
+   assert.equal(result.ok,allowed);
+   if(!allowed){
+    assert.equal(result.reason,'notes_mirror_not_ready');assert(sp.hasPendingSave());
+    assert.equal(sp.lastSaveError?.reason,'notes_mirror_not_ready');
+   }
+  }
+  assert.equal(gets,mode==='missing-get'?0:1);
+  assert.equal(puts,allowed?1:0);
+  if(allowed){
+   const saved=decodeSessionSnapshot(durable);
+   assert.equal(saved.notes.comments['1'],'pending sample note');
+   if(mode==='disjoint'){
+    assert.equal(saved.notes.comments['2'],'prior unrelated sample note');
+    assert.equal(saved.bookmarks[0]?.name,'Prior sample bookmark');
+   }
+  }else assert.equal(durable,original);
+  assert.equal(notes.comment(1),'pending sample note');
+  assert.equal(notes.dirty,true);
+  assert.equal(await notes.confirmPrimarySave(),false);
+ }finally{sp.dispose();notes.dispose();}
+});
+
+test('REG-SESSION-ONLY-BACKUP-READ: started backup retains its old owner during a delayed read and detach',async()=>{
+ const {V6Workbench}=await import('../js/ui/v6-workbench-bridge.js');
+ const notes=new NoteStore('sample-started-owner',[],{storage:null,enableSync:false});
+ const app={notes,bookmarks:new BookmarkStore()};
+ let current=null,hold=false,enter,release;
+ const reached=new Promise(r=>enter=r),gate=new Promise(r=>release=r),ops=[];
+ const client={
+  async open({binaryKey}){current=binaryKey},
+  async get(){if(hold){enter();await gate}return null},
+  async put(_shard,_key,bytes){const snapshot=decodeSessionSnapshot(bytes);ops.push(['put',current,snapshot.binaryKey,snapshot.notes.comments['1']])},
+  async close(){ops.push(['close',current]);current=null},
+ };
+ const bridge=new V6Workbench(app,{hexdb:client,sessionEventTarget:null});
+ try{
+  bridge.onBinaryReady({sha256:'sample-started',sliceIndex:0});
+  await new Promise(r=>setTimeout(r,0));await bridge._hexdbLifecycleChain;
+  hold=true;
+  notes.setComment(1,'old owner sample draft',{save:false});
+  const saving=bridge.flushSessionPersistence();
+  await reached;
+  bridge.detach();
+  release();
+  assert.equal((await saving).ok,true);
+  await bridge._hexdbLifecycleChain;
+  assert.deepEqual(ops,[['put','sample-started|0|','sample-started|0|','old owner sample draft'],['close','sample-started|0|']]);
+ }finally{release();bridge.dispose();notes.dispose();}
+});
+
+test('REG-SESSION-ONLY-BACKUP-READ: unordered direct read cannot overwrite a newer save',async()=>{
+ const notes=new NoteStore('sample-direct-generation',[],{storage:null,enableSync:false});
+ let enter,release,reads=0,puts=0,durable=null;
+ const reached=new Promise(r=>enter=r),gate=new Promise(r=>release=r);
+ const client={get:async()=>{if(++reads===1){enter();await gate}return durable},
+  put:async(_shard,_key,bytes)=>{puts++;durable=bytes}};
+ const sp=new HexDbSessionPersistence({app:{notes},eventTarget:null,getHexdb:()=>client});
+ try{
+  sp.attachBinary('sample-direct-generation-owner');
+  notes.setComment(1,'first sample draft',{save:false});
+  const first=sp.flush();
+  await reached;
+  notes.setComment(1,'newer sample draft',{save:false});
+  assert((await sp.flush()).ok);
+  release();
+  assert.equal((await first).ok,false);
+  assert.equal(puts,1);
+  assert.equal(decodeSessionSnapshot(durable).notes.comments['1'],'newer sample draft');
+  assert.equal(notes.comment(1),'newer sample draft');
+  assert.equal(sp.hasPendingSave(),false);
+  assert.equal(await notes.confirmPrimarySave(),false);
+ }finally{release();sp.dispose();notes.dispose();}
+});

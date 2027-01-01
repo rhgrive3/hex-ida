@@ -3317,11 +3317,14 @@ export class V6Workbench {
     try {
       if (await this._openSessionClient(client, payload.binaryKey, () => true)) {
         let bytes = payload.bytes;
-        if (payload.pendingNotesMirror && typeof client.get !== 'function') {
+        // #10298 REG-SESSION-ONLY-BACKUP-READ: the detached owner must
+        // re-read its only durable backup even after previous hydration.
+        const requiresBackupRead = payload.pendingNotesMirror || payload.sessionOnlyNotes;
+        if (requiresBackupRead && typeof client.get !== 'function') {
           recordFallback('workbench:pending-notes-backup-read-unavailable');
           return;
         }
-        if ((payload.deferred || payload.pendingNotesMirror) && typeof client.get === 'function') {
+        if ((payload.deferred || requiresBackupRead) && typeof client.get === 'function') {
           const raw = await client.get(payload.shard, payload.key);
           if (raw != null) bytes = this.sessionPersistence.mergePendingSave(payload, decodeSessionSnapshot(raw));
         }
