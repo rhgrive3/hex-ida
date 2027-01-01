@@ -10,6 +10,7 @@ import {
   BRINGUP_SCHEMA,
   PINNED_BRINGUP_SHA,
   TRAP_BODY,
+  newTrapMarker,
   buildBringupDecompiledSource,
   executedFromTrap,
   confirmedTrapHit,
@@ -79,6 +80,14 @@ test('REG-BRINGUP-NOT-EXECUTED: a PASS of a function that never ran is counted a
   assert.equal(summary.executedRawWasmRate, 50);
   assert.deepEqual(summary.executedRawStates, { PASS: 1, RUN_FAIL: 1 });
   assert.equal(summary.executedCleanWasmRate, 0);
+  const mixed = summarizeBringupReceipts([
+    { ...wasm, executed: true, raw: 'PASS', clean: 'PASS' },
+    { ...wasm, engine: 'js', executed: true, raw: 'PASS', clean: 'RUN_FAIL' },
+  ]);
+  assert.equal(mixed.executed.yes, 2);
+  assert.equal(mixed.executedWasm, 1);
+  assert.equal(mixed.executedRawWasmRate, 100);
+  assert.equal(mixed.executedCleanWasmRate, 100);
 });
 
 test('REG-BRINGUP-NOT-EXECUTED: the replacement receives calls from its own object', (t) => {
@@ -89,7 +98,8 @@ test('REG-BRINGUP-NOT-EXECUTED: the replacement receives calls from its own obje
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const run = (...argv) => spawnSync(argv[0], argv.slice(1), { cwd: dir, encoding: 'utf8' });
   fs.writeFileSync(path.join(dir, 'app.c'), '__attribute__((noinline)) int f(int x) { return x + 1; }\nint main(int c, char **v) { (void)v; return f(c) != 2; }\n');
-  fs.writeFileSync(path.join(dir, 'trap.c'), buildBringupDecompiledSource(TRAP_BODY('f')));
+  const marker = newTrapMarker();
+  fs.writeFileSync(path.join(dir, 'trap.c'), buildBringupDecompiledSource(TRAP_BODY('f', marker)));
   for (const name of ['app', 'trap']) assert.equal(run(cc, '-O2', '-w', '-c', `${name}.c`, '-o', `${name}.o`).status, 0);
   assert.equal(run('objcopy', ...overrideSymbolArgs('f', 'app.o', 'weak.o')).status, 0);
   const link = run(cc, 'trap.o', 'weak.o', '-o', 'app');
@@ -97,9 +107,10 @@ test('REG-BRINGUP-NOT-EXECUTED: the replacement receives calls from its own obje
   const execute = (file) => spawnSync(file, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
   const result = execute('./app');
   assert.equal(result.status, 86, 'the original f still ran');
-  assert.equal(confirmedTrapHit(result), true);
-  assert.equal(confirmedTrapHit({ ...result, status: null, error: { code: 'ETIMEDOUT' } }), false);
-  assert.equal(confirmedTrapHit({ ...result, output: [] }), false);
+  assert.equal(confirmedTrapHit(result, marker), true);
+  assert.equal(confirmedTrapHit(result, newTrapMarker()), false);
+  assert.equal(confirmedTrapHit({ ...result, status: null, error: { code: 'ETIMEDOUT' } }, marker), false);
+  assert.equal(confirmedTrapHit({ ...result, output: [] }, marker), false);
 
   // REG-BRINGUP-ADDRESS: replacing f can change its printed address even
   // when only the address is taken. The marker must stay absent in that case.
@@ -115,8 +126,8 @@ test('REG-BRINGUP-NOT-EXECUTED: the replacement receives calls from its own obje
   assert.equal(address.status, 0);
   assert.ok(address.stdout.length > 0);
   assert.equal(address.output[3].length, 0);
-  assert.equal(confirmedTrapHit(address), false);
-  assert.equal(confirmedTrapHit({ ...address, status: 86 }), false);
+  assert.equal(confirmedTrapHit(address, marker), false);
+  assert.equal(confirmedTrapHit({ ...address, status: 86 }, marker), false);
 });
 
 test('bringup-bench-reexec.yml defines 10-shard matrix, exact-SHA check, and pinned BringUpBench SHA', () => {

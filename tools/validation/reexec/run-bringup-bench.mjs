@@ -86,6 +86,9 @@ export function summarizeBringupReceipts(receipts, meta = {}) {
   const executed = { yes: 0, no: 0, unknown: 0 };
   const executedRawStates = {};
   const executedCleanStates = {};
+  // PR #10300: a JS receipt must not dilute a WASM-only success rate.
+  // Preserve all-engine counts and the original full-suite denominator.
+  let executedWasm = 0;
   let executedRawWasmPass = 0;
   let executedCleanWasmPass = 0;
 
@@ -104,6 +107,7 @@ export function summarizeBringupReceipts(receipts, meta = {}) {
       if (eng === 'wasm' && cs === 'PASS') cleanWasmPass++;
       executed[r.executed === true ? 'yes' : r.executed === false ? 'no' : 'unknown']++;
       if (r.executed === true) {
+        if (eng === 'wasm') executedWasm++;
         executedRawStates[rs] = (executedRawStates[rs] || 0) + 1;
         executedCleanStates[cs] = (executedCleanStates[cs] || 0) + 1;
         if (eng === 'wasm' && rs === 'PASS') executedRawWasmPass++;
@@ -129,10 +133,11 @@ export function summarizeBringupReceipts(receipts, meta = {}) {
     rawStates,
     cleanStates,
     executed,
+    executedWasm,
     executedRawWasmPass,
     executedCleanWasmPass,
-    executedRawWasmRate: executed.yes > 0 ? Number(((executedRawWasmPass / executed.yes) * 100).toFixed(2)) : 0,
-    executedCleanWasmRate: executed.yes > 0 ? Number(((executedCleanWasmPass / executed.yes) * 100).toFixed(2)) : 0,
+    executedRawWasmRate: executedWasm > 0 ? Number(((executedRawWasmPass / executedWasm) * 100).toFixed(2)) : 0,
+    executedCleanWasmRate: executedWasm > 0 ? Number(((executedCleanWasmPass / executedWasm) * 100).toFixed(2)) : 0,
     executedRawStates,
     executedCleanStates,
     provenance: meta.provenance || null,
@@ -152,19 +157,21 @@ export function overrideSymbolArgs(sym, input, output) {
 // printing &f changes stdout after relinking even without calling f. Require
 // both a dedicated fd 3 marker and the probe exit code. An ordinary crash,
 // output mismatch or timeout proves nothing about the replacement's entry.
-const TRAP_MARKER = 'hex-ida:bringup:reached:v1';
+// PR #10300: bind the observed entry to this replacement. Another program
+// writing a previous probe's marker on fd 3 and exiting 86 is inconclusive.
+export const newTrapMarker = () => 'hex-ida:bringup:' + crypto.randomUUID();
 const TRAP_EXIT = 86;
-export const TRAP_BODY = (sym) => `
+export const TRAP_BODY = (sym, marker) => `
 #include <unistd.h>
 void ${sym}(void) {
-  static const char marker[] = "${TRAP_MARKER}";
+  static const char marker[] = "${marker}";
   if (write(3, marker, sizeof(marker) - 1) != sizeof(marker) - 1) _exit(87);
   _exit(${TRAP_EXIT});
 }`;
 
-export function confirmedTrapHit(result) {
-  return !result.error && !result.signal && result.status === TRAP_EXIT &&
-    result.output?.[3]?.toString() === TRAP_MARKER;
+export function confirmedTrapHit(result, marker) {
+  return !!marker && !result.error && !result.signal && result.status === TRAP_EXIT &&
+    result.output?.[3]?.toString() === marker;
 }
 
 export function executedFromTrap(state) {
@@ -189,13 +196,13 @@ function gitProvenance() {
   };
 }
 
-function runQemu(elfPath, timeoutMs = 20000, probe = false) {
+function runQemu(elfPath, timeoutMs = 20000, marker = null) {
   const res = spawnSync('qemu-aarch64', ['-L', '/usr/aarch64-linux-gnu', elfPath], {
     timeout: timeoutMs,
     maxBuffer: 32 * 1024 * 1024,
-    ...(probe && { stdio: ['ignore', 'pipe', 'pipe', 'pipe'] }),
+    ...(marker && { stdio: ['ignore', 'pipe', 'pipe', 'pipe'] }),
   });
-  if (probe && confirmedTrapHit(res)) return { status: 'TRAP_HIT' };
+  if (confirmedTrapHit(res, marker)) return { status: 'TRAP_HIT' };
   if (res.error && res.error.code === 'ETIMEDOUT') {
     return { status: 'TIMEOUT', exitCode: null, stdoutHash: null, stderr: 'timeout' };
   }
@@ -225,6 +232,7 @@ function evaluatePresentation({
   bringupDir,
   workDir,
   origStdoutHash,
+  marker,
   label,
 }) {
   const src = buildBringupDecompiledSource(code);
@@ -271,7 +279,7 @@ function evaluatePresentation({
     return { state: 'LINK_FAIL', log: String(ld.stderr || '').slice(0, 400) };
   }
 
-  const run = runQemu(relinkElf, 20000, label === 'trap');
+  const run = runQemu(relinkElf, 20000, marker);
   if (run.status === 'TRAP_HIT') return { state: 'TRAP_HIT', log: '' };
   if (run.status === 'TIMEOUT') return { state: 'RUN_TIMEOUT', log: 'qemu timeout' };
   if (run.status !== 'OK') {
@@ -468,7 +476,8 @@ function main() {
         subjErr = String(subj.stderr || subj.stdout || '').slice(0, 300);
       }
 
-      const evaluate = (code, label) => evaluatePresentation({
+      const evaluate = (code, label, marker = null) => evaluatePresentation({
+        marker,
         code,
         sym,
         ownerObj,
@@ -479,7 +488,8 @@ function main() {
         origStdoutHash: origRun.stdoutHash,
         label,
       });
-      const trapEval = evaluate(TRAP_BODY(sym), 'trap');
+      const marker = newTrapMarker();
+      const trapEval = evaluate(TRAP_BODY(sym, marker), 'trap', marker);
       const rawEval = rawCode ? evaluate(rawCode, 'raw') : { state: 'NO_OUTPUT', log: subjErr || 'empty raw' };
       const cleanEval = cleanCode ? evaluate(cleanCode, 'clean') : { state: 'NO_OUTPUT', log: subjErr || 'empty clean' };
 
