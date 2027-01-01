@@ -1,0 +1,58 @@
+From 4ff361a11d2512986adf6ba34160f41e9cf81df0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 09:43:17 +0000
+Subject: [PATCH] =?UTF-8?q?Draw=20the=20index=20as=20a=20striped=20table?=
+ =?UTF-8?q?=20and=20show=20=E7=96=91=E4=BC=BCC=20for=20the=20row=20in=20us?=
+ =?UTF-8?q?e?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ css/screens/library.css | 8 +++++++-
+ js/ui/primitives.js     | 2 ++
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/css/screens/library.css b/css/screens/library.css
+index 10c3ca5..1b0712f 100644
+--- a/css/screens/library.css
++++ b/css/screens/library.css
+@@ -38,6 +38,10 @@
+ 
+ .app .ui-screen[data-screen="explorer"] .ui-virtual-row { position: relative; padding: 0 12px; border: 0; background: none; }
+ .app .ui-screen[data-screen="explorer"] .ui-virtual-row::after { content: ""; position: absolute; inset: auto 20px 0; height: 1px; background: var(--nt-hair); pointer-events: none; }
++/* Where the window has columns the rows are told apart by stripes, as in a list
++   of files. They belong to the scrolled surface, so a row keeps its colour. */
++.app .ui-screen[data-screen="explorer"]:not([data-stacked]) .ui-virtual-row::after { content: none; }
++.app .ui-screen[data-screen="explorer"]:not([data-stacked]) .ui-virtual-row.is-even > .ui-list-row:not(:hover, :focus-visible, :active) { background: var(--nt-stripe); }
+ .app .ui-screen[data-screen="explorer"] .ui-virtual-row > .ui-list-row {
+   position: relative; min-height: 0; height: 100%; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; box-shadow: none;
+ }
+@@ -90,10 +94,12 @@
+ .app .ui-screen[data-screen="explorer"] .ui-index-row button:hover { background: var(--nt-fill-2); }
+ @media (hover: hover) and (pointer: fine) {
+   .app .ui-screen[data-screen="explorer"] .ui-virtual-row:not(:hover, :focus-within) .ui-row-star[aria-pressed="false"] { opacity: 0; }
++  /* 200 rows said 「疑似C」 in blue. A mouse sees it on the row it points at. */
++  .app .ui-screen[data-screen="explorer"] .ui-virtual-row:not(:hover, :focus-within) button.ui-row-pseudocode { opacity: 0; }
+ }
+ 
+ /* what stands behind a name: a guess, a note */
+-.app .ui-screen[data-screen="explorer"] .ui-index-row [data-cell="name"]:has(> .ui-fn-symbol) { display: flex; align-items: center; gap: 10px; }
++.app .ui-screen[data-screen="explorer"] .ui-index-row [data-cell="name"]:has(> .ui-fn-symbol) { display: flex; align-items: baseline; gap: 10px; }
+ .app .ui-screen[data-screen="explorer"] [data-cell="name"] > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+ .app .ui-screen[data-screen="explorer"] [data-cell="name"] > .ui-fn-symbol { flex: 0 1 auto; }
+ .app .ui-screen[data-screen="explorer"] [data-cell="name"] > :is(.ui-inferred-name, .ui-row-memo) { flex: 0 1000 auto; font: 400 12px var(--ui-sans); color: var(--nt-label-2); }
+diff --git a/js/ui/primitives.js b/js/ui/primitives.js
+index 185682f..a3a0502 100644
+--- a/js/ui/primitives.js
++++ b/js/ui/primitives.js
+@@ -1087,6 +1087,8 @@ export class VirtualList {
+       const item = h('div', 'ui-virtual-row');
+       item.setAttribute('role', 'listitem');
+       item.dataset.virtualIndex = String(index);
++      // For lists with stripes: :nth-child would change as rows are recycled.
++      if (index % 2) item.classList.add('is-even');
+       item.id = this.rowIdPrefix + index;
+       item.style.height = this.rowHeight + 'px'; // virtualization geometry
+       if (row.style) row.style.height = '100%';

@@ -19,12 +19,14 @@ const serve = (ROOT) => new Promise((done) => {
 });
 const [VIEW, THEME] = process.env.VIEW.split('-');
 const V = { desktop: [1440, 900, false, 1], tablet: [820, 1180, true, 1.5], tabletL: [1180, 820, true, 1.5], phone: [412, 892, true, 2] }[VIEW];
-const ONLY = process.env.ONLY ? new RegExp(process.env.ONLY) : null;
+let ONLY = null;
 const OUT = '/tmp/look'; fs.mkdirSync(OUT, { recursive: true });
 const browser = await chromium.launch({ args: ['--no-sandbox'] });
 const F = '0x1001A5384';
 let missed = 0;
-for (const variant of process.env.VARIANTS.split(/[ ,]+/).filter(Boolean)) {
+for (const spec of process.env.VARIANTS.split(/[ ,]+/).filter(Boolean)) {
+  const [variant, want = process.env.ONLY] = spec.split('=');
+  ONLY = want ? new RegExp(want) : null;
   let root = REPO;
   if (variant !== 'base') {
     root = `/tmp/v/${variant}`;
@@ -45,7 +47,7 @@ for (const variant of process.env.VARIANTS.split(/[ ,]+/).filter(Boolean)) {
   const shot = async (name, run = async () => {}, wait = 600) => {
     if (ONLY && !ONLY.test(name)) return;
     let note = 'ok';
-    try { const r = await run(); if (r !== undefined) note += ' ' + JSON.stringify(r); } catch (e) { missed++; note = 'MISS ' + String(e.message).split('\n').slice(0, 2).join(' | ').slice(0, 260); }
+    try { const r = await run(); if (r !== undefined) note += ' ' + JSON.stringify(r); } catch (e) { missed++; note = 'MISSED ' + String(e.message).split('\n').slice(0, 2).join(' | ').slice(0, 260); }
     await page.waitForTimeout(wait);
     await page.screenshot({ path: `${dir}/${process.env.VIEW}_${name}.jpg`, type: 'jpeg', quality: 82 }).catch((e) => console.log('  SHOT ' + e.message.slice(0, 120)));
     console.log(`${variant} ${process.env.VIEW} ${name} ${note}`);

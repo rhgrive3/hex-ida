@@ -1,0 +1,53 @@
+From abf032bcff72777de839f19982c7dc458e1cfc29 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 09:43:17 +0000
+Subject: [PATCH] Give the inferred name the room of the repeated sub_ in the
+ source list
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ css/native.css            |  7 +++++++
+ js/ui/function-sidebar.js | 12 ++++++++++--
+ 2 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/css/native.css b/css/native.css
+index 0eb748f..fe67131 100644
+--- a/css/native.css
++++ b/css/native.css
+@@ -1053,6 +1053,13 @@
+ .app .ui-function-list .ui-function-list-row.has-inferred { display: flex; align-items: center; gap: 8px; }
+ .app .ui-function-list-row.has-inferred > .ui-fn-symbol { flex: none; max-width: 100%; }
+ .app .ui-function-list-row.has-inferred > :is(.ui-fn-symbol, .ui-inferred-name) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++/* REG-SIDEBAR-PREFIX (js/ui/function-sidebar.js): beside a mouse the rows are
++   one line; a finger has two lines and keeps the whole symbol. */
++@media (min-width: 744px) and (pointer: fine) {
++  .ui-function-list-row .ui-fn-prefix { font-size: 0; }
++  .app .ui-function-list .ui-function-list-row.is-unnamed { font-size: 12px; }
++  .app .ui-function-list-row.has-inferred > .ui-inferred-name { flex: 1 1 0; font-family: var(--ui-sans); }
++}
+ .app .show-inferred-names .ui-function-list-row.has-inferred { flex-direction: column; align-items: flex-start; justify-content: center; gap: 1px; }
+ .app .show-inferred-names .ui-function-list-row.has-inferred > * { flex: none; max-width: 100%; line-height: 1.3; }
+ .app .ui-command-result-main:has(> .ui-command-result-title.mono) > .ui-command-result-note { max-width: 44ch; }
+diff --git a/js/ui/function-sidebar.js b/js/ui/function-sidebar.js
+index 7c7084d..e1893b2 100644
+--- a/js/ui/function-sidebar.js
++++ b/js/ui/function-sidebar.js
+@@ -114,8 +114,16 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
+         addNameBreaks(selector);
+       }
+       row.append(owner, selector);
+-    } else if (suggestion) row.append(h('span', 'ui-fn-symbol', label));
+-    else row.textContent = label;
++    } else {
++      // REG-SIDEBAR-PREFIX: every row began with the same four letters, and the
++      // inferred name behind the address was cut to 「推定 methodOf…」 at 244px.
++      // The prefix stays in the row for a screen reader and for copying.
++      const unnamed = /^(sub_)([0-9a-f]+)$/i.exec(label);
++      const symbol = suggestion ? h('span', 'ui-fn-symbol') : row;
++      if (unnamed) symbol.append(h('span', 'ui-fn-prefix', unnamed[1]), unnamed[2]);
++      else symbol.textContent = label;
++      if (suggestion) row.append(symbol);
++    }
+     if (suggestion) {
+       row.classList.add('has-inferred');
+       row.append(h('span', 'ui-inferred-name', suggestion));

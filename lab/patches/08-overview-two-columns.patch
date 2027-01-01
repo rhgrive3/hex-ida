@@ -1,0 +1,31 @@
+From 53439924db93a0ade3006014f30af0b279ea38f3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 09:43:18 +0000
+Subject: [PATCH] Stand the strings of a function beside its callers and
+ callees in a wide window
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ css/screens/function.css | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/css/screens/function.css b/css/screens/function.css
+index 1d42081..27d780b 100644
+--- a/css/screens/function.css
++++ b/css/screens/function.css
+@@ -209,6 +209,15 @@
+ 
+ .ui-overview-relations { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 20px 32px; align-items: start; margin-top: 20px; }
+ .ui-overview-relations > .ui-related-strings { grid-column: 1 / -1; }
++/* Thirteen short strings filled the window and the calls stood below its edge.
++   A wide window has both beside each other. */
++@container hex-shell (min-width: 1000px) {
++  .app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-overview { max-width: 1180px; }
++  .ui-overview-relations { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 20px 40px; }
++  .ui-overview-relations:has(> .ui-related-strings) { grid-template-rows: auto 1fr; }
++  .ui-overview-relations > .ui-related-strings { grid-area: 1 / 1 / span 2 / 2; }
++  .ui-overview-relations:has(> .ui-related-strings) > .ui-related:not(.ui-related-strings) { grid-column: 2; }
++}
+ .ui-overview .ui-related { min-width: 0; }
+ .ui-related-head { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+ .ui-related-head > h3 { font: 600 13px/1.4 var(--ui-sans); }

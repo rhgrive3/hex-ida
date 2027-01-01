@@ -1,0 +1,59 @@
+From aea85a7bd5acad9de0afaa21918df9b217f93be1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 09:43:18 +0000
+Subject: [PATCH] Name the structural leads by their function and mark how sure
+ a result is
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ css/screens/results.css   | 11 +++++++++--
+ js/ui/product-hardened.js |  7 +++++--
+ 2 files changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/css/screens/results.css b/css/screens/results.css
+index 5ac2281..f13b15a 100644
+--- a/css/screens/results.css
++++ b/css/screens/results.css
+@@ -198,7 +198,12 @@
+ .app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-title { font: 600 15px/1.4 var(--ui-sans); color: var(--nt-label); }
+ .app .ui-screen[data-screen="results"] .ui-finding-row :is(.ui-list-row-subtitle, .ui-finding-clue) { font: 400 13px/1.5 var(--ui-sans); color: var(--nt-label-2); }
+ .app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-tail { display: flex; flex: none; align-items: center; width: auto; min-width: 0; margin: 0; padding: 0; line-height: 21px; }
+-.app .ui-screen[data-screen="results"] .ui-finding-row .evidence-badge { font-size: 13px; line-height: 21px; }
++.app .ui-screen[data-screen="results"] .ui-finding-row .evidence-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; line-height: 21px; }
++/* The marks of the candidate rows (.cand-tie below): filled for what the code
++   shows, a ring for the rest. The word stays, so the colour is never alone. */
++.app .ui-screen[data-screen="results"] .ui-finding-row .evidence-badge::before { content: ""; flex: none; width: 7px; height: 7px; margin: 0; border: 0; border-radius: 50%; background: none; box-shadow: inset 0 0 0 1.5px var(--nt-label-3); }
++.app .ui-screen[data-screen="results"] .ui-finding-row .evidence-badge:is(.evidence-likely, .evidence-confirmed)::before { background: var(--nt-tint); box-shadow: none; }
++.app .ui-screen[data-screen="results"] .ui-finding-row .is-chosen .evidence-badge::before { background: currentColor; box-shadow: none; }
+ /* the name of the folded part already says this of every row in it */
+ .app .ui-screen[data-screen="results"] .auto-secondary .evidence-badge { display: none; }
+ .app .ui-screen[data-screen="results"] .ui-finding-row .ui-chevron { display: none; }
+@@ -207,7 +212,9 @@
+ }
+ .app .ui-screen[data-screen="results"] .auto-secondary > summary::after { content: none; }
+ .rs-count { margin-left: auto; font-weight: 400; font-variant-numeric: tabular-nums; white-space: pre; }
+-.app .ui-result-jump { display: flex; flex-wrap: wrap; gap: 0 8px; margin: 0; padding: 0 0 8px; }
++.app .ui-result-jump { display: flex; flex-wrap: wrap; gap: 0 16px; margin: 0; padding: 0 12px 4px; }
++/* Places further down this list, not commands: words, without plates. */
++.app .ui-result-jump > .ui-secondary-action { min-width: 0; padding-inline: 0; background: transparent; color: var(--nt-tint); font-size: 13px; }
+ 
+ .rs-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0; font: 400 13px/1.5 var(--ui-sans); color: var(--nt-label-2); }
+ .rs-notice > strong { font-weight: 600; color: var(--nt-label); }
+diff --git a/js/ui/product-hardened.js b/js/ui/product-hardened.js
+index 9c18b15..895d395 100644
+--- a/js/ui/product-hardened.js
++++ b/js/ui/product-hardened.js
+@@ -1276,8 +1276,11 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
+       const renderRow = (claim, lead = false) => {
+         const site = claimCodeSite(app, claim);
+         const row = listRow({
+-          title:claimTitle(claim),
+-          subtitle:claimLine(claim, nameOf),
++          // REG-LEAD-TITLE: eight rows in a row were called 「構造候補」, and what
++          // tells them apart stood small below. The function is the name here.
++          ...(claim.source?.structuralOnly && claimLine(claim, nameOf)
++            ? { title:claimLine(claim, nameOf), subtitle:claimTitle(claim) }
++            : { title:claimTitle(claim), subtitle:claimLine(claim, nameOf) }),
+           badge:claimBadge(claim),
+           onClick:() => {
+             if (!pane) { router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`); return; }

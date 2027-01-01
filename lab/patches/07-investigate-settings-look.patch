@@ -1,0 +1,66 @@
+From e4c62ef83add490b3122f7061cda90d6abbb2909 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 09:43:18 +0000
+Subject: [PATCH] Give Investigate the ground and the plates of Settings, with
+ coloured icons
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ css/screens/results.css | 25 +++++++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/css/screens/results.css b/css/screens/results.css
+index 5ac2281..3b889cd 100644
+--- a/css/screens/results.css
++++ b/css/screens/results.css
+@@ -6,6 +6,9 @@
+ /* ── Investigate: one question, then ways that need no typing ──────────────
+    js/ui/product-base.js renderInvestigate(). */
+ .app .ui-route-host > .ui-screen[data-screen="investigate"] { width: 100%; max-width: none; min-height: 0; margin: 0; padding: 24px 20px; }
++/* The same ground and plates as Settings and Help (css/screens/library.css). */
++.app .ui-screen[data-screen="investigate"] { --rs-plate: var(--nt-group); background: var(--nt-pane); }
++.app .ui-route-host:has(> .ui-screen[data-screen="investigate"]) { background: var(--nt-pane); }
+ .app .ui-screen[data-screen="investigate"] > .ui-screen-body.ui-screen-body { display: grid; gap: 28px; max-width: 960px; margin: 0; padding: 0; }
+ .app .ui-screen[data-screen="investigate"] > .ui-screen-body > :is(.ui-investigate-hero, .ui-mission-card).ui-card { margin: 0; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; overflow: visible; }
+ .app .ui-screen[data-screen="investigate"] :is(.ui-investigate-hero, .ui-mission-card) > .ui-card-body { display: block; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; overflow: visible; }
+@@ -36,8 +39,22 @@
+ .ui-purpose-section > .rs-group { flex: 1; }
+ .app :is(.ui-purpose-group, .rs-recent-title) { display: block; margin: 0 0 8px; padding: 0; font: 600 13px/1.4 var(--ui-sans); color: var(--nt-label-2); }
+ .app .ui-purpose-chip { position: relative; display: flex; align-items: center; justify-content: flex-start; gap: 12px; width: 100%; min-height: 44px; margin: 0; padding: 0 14px; border: 0; border-radius: 0; background: none; box-shadow: none; font: 400 15px/1.4 var(--ui-sans); color: var(--nt-label); text-align: left; }
+-.ui-purpose-chip > svg { flex: none; width: 20px; height: 20px; color: var(--nt-tint); }
+-.ui-purpose-chip + .ui-purpose-chip::before { content: ""; position: absolute; top: 0; left: 46px; right: 0; height: 1px; background: var(--nt-hair); }
++/* One tile for each purpose, white on a colour of its own, as in a settings list. */
++.ui-purpose-chip > svg { --tile: #8a8a8f; flex: none; box-sizing: border-box; width: 26px; height: 26px; padding: 4px; border-radius: 6px; background: var(--tile); color: #fff; }
++.ui-purpose-chip[data-goal-preset="hp"] > svg { --tile: #e5484d; }
++.ui-purpose-chip[data-goal-preset="attack"] > svg { --tile: #d9630b; }
++.ui-purpose-chip[data-goal-preset="damage"] > svg { --tile: #b7791f; }
++.ui-purpose-chip[data-goal-preset="cooldown"] > svg { --tile: #5b5bd6; }
++.ui-purpose-chip[data-goal-preset="speed"] > svg { --tile: #0b84c6; }
++.ui-purpose-chip[data-goal-preset="money"] > svg { --tile: #b7791f; }
++.ui-purpose-chip[data-goal-preset="battle-money"] > svg { --tile: #2f8f5b; }
++.ui-purpose-chip[data-goal-preset="item"] > svg { --tile: #96633c; }
++.ui-purpose-chip[data-goal-preset="purchase"] > svg { --tile: #0a64d8; }
++.ui-purpose-chip[data-goal-preset="level"] > svg { --tile: #2f8f5b; }
++.ui-purpose-chip[data-goal-preset="score"] > svg { --tile: #8a4fd0; }
++.ui-purpose-chip[data-goal-preset="medal"] > svg { --tile: #c2447c; }
++.ui-purpose-chip[data-goal-preset="ads"] > svg { --tile: #6b6b72; }
++.ui-purpose-chip + .ui-purpose-chip::before { content: ""; position: absolute; top: 0; left: 52px; right: 0; height: 1px; background: var(--nt-hair); }
+ @media (hover: hover) { .app :is(.ui-investigate-all, .ui-purpose-chip):hover { background: var(--nt-fill); } }
+ .app :is(.ui-investigate-all, .ui-purpose-chip):active { background: var(--nt-fill); }
+ .app :is(.ui-investigate-all, .ui-purpose-chip):focus-visible { outline-offset: -2px; }
+@@ -68,13 +85,13 @@
+   .app .ui-screen[data-screen="investigate"] > .ui-screen-body.ui-screen-body { gap: 24px; }
+   .app .ui-goal-suggestions.ui-purpose-presets { gap: 12px; margin-top: 24px; }
+   .app .ui-purpose-chip { gap: 10px; padding: 0 12px; }
+-  .ui-purpose-chip + .ui-purpose-chip::before { left: 42px; }
++  .ui-purpose-chip + .ui-purpose-chip::before { left: 48px; }
+   .app .ui-mission > .ui-mission-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+   .app .ui-investigate-all { padding: 10px 12px; }
+ }
+ @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+   .app[data-at="investigate"] > .ui-route-host { padding: 0 0 calc(45px + var(--nt-foot)); }
+-  .app .ui-route-host > .ui-screen[data-screen="investigate"] { padding: 16px; }
++  .app .ui-route-host > .ui-screen[data-screen="investigate"] { padding: 16px; --rs-plate: var(--nt-group); }
+   .app .ui-screen[data-screen="investigate"] > .ui-screen-body.ui-screen-body { gap: 20px; }
+   .app .rs-ask { font-size: 20px; }
+   .app .ui-goal-form { height: 48px; }

@@ -1,0 +1,30 @@
+From c1e3a62bc50b8492e2ac429bcb6ee3acb9ba8fa4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 09:43:17 +0000
+Subject: [PATCH] Show whole strings and data names in the phone index
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ css/screens/library.css | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/css/screens/library.css b/css/screens/library.css
+index 10c3ca5..1e5eede 100644
+--- a/css/screens/library.css
++++ b/css/screens/library.css
+@@ -114,6 +114,15 @@
+ /* REG-PHONE-COUNT-CUT (tests/ui/phone-mode-switch.browser.mjs): the count of methods and fields was cut off at 393px. */
+ @media (max-width: 743.98px) { .app .ui-screen[data-screen="explorer"][data-scope="classes"] .ui-index-row [data-cell="kind"].ui-list-row-subtitle { font-size: 12px; line-height: 16px; white-space: normal; } }
+ .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row [data-cell="address"] { grid-area: 2 / name; font-size: 11px; line-height: 14px; }
++/* REG-PHONE-INDEX-NAME (tests/ui/index-table.browser.mjs): at 412px a string had
++   76px beside its section and read 「RhgrMessa…」, and off_1022D37A8 lost the
++   symbol it points to. The section goes to the second line, after the address,
++   and the name has the width of both. */
++.app .ui-screen[data-screen="explorer"][data-stacked][data-columns~="section"] .ui-index-row [data-cell="name"] { grid-column: name / span 2; }
++.app .ui-screen[data-screen="explorer"][data-stacked][data-columns~="section"] .ui-index-row [data-cell="address"] { justify-self: start; }
++.app .ui-screen[data-screen="explorer"][data-stacked][data-columns~="section"] .ui-index-row [data-cell="section"][data-cell] {
++  grid-area: 2 / name / 3 / span 2; margin-left: calc(13ch + 10px); font-size: 11px; line-height: 14px;
++}
+ /* REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): a function without a
+    name is called after its address already. The guess takes the second line and
+    the room of the size and of 「疑似C」, so that it can be read at 320px. */

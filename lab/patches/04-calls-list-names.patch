@@ -1,0 +1,47 @@
+From 9fd1b0aff44da902820b974daf293dfc68a1ef70 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 09:43:17 +0000
+Subject: [PATCH] Keep the function names readable in the lists of Calls
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ css/screens/function.css | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/css/screens/function.css b/css/screens/function.css
+index 1d42081..31985f6 100644
+--- a/css/screens/function.css
++++ b/css/screens/function.css
+@@ -250,7 +250,7 @@
+ .app .ui-calls .ui-segmented > .ui-seg.is-active { background-color: var(--nt-fill-2); color: var(--nt-label); font-weight: 500; }
+ .app .ui-calls > .ui-actions > .ui-secondary-action { padding: 0 8px; border-color: transparent; background: transparent; box-shadow: none; color: var(--nt-tint); font: 400 13px var(--ui-sans); }
+ @media (any-pointer: coarse) { .app .ui-calls .ui-segmented > .ui-seg.ui-seg { height: 44px; border-block-width: 7px; border-radius: 7px / 14px; } }
+-.app .ui-calls .ui-call-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 16px 32px; margin: 0; padding: 12px 20px 8px; }
++.app .ui-calls .ui-call-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 16px 32px; margin: 0; padding: 12px 20px 8px; }
+ .app .ui-screen[data-screen="function"] .ui-calls .ui-call-summary > .ui-card { padding: 0; }
+ .app .ui-screen[data-screen="function"] .ui-calls .ui-card-title { padding: 8px 0 4px; font: 600 13px/1.4 var(--ui-sans); }
+ .app .ui-screen[data-screen="function"] .ui-calls .ui-card > .ui-card-body.ui-card-body, :root .app .ui-screen[data-screen="function"] .ui-calls .ui-call-summary .ui-list.ui-list { margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; overflow: visible; }
+@@ -259,8 +259,12 @@
+ .app .ui-calls .ui-call-summary .ui-list-row + .ui-list-row::before { content: ""; position: absolute; top: 0; left: 8px; right: 8px; height: 1px; background: var(--nt-hair); }
+ @media (hover: hover) { .app .ui-calls .ui-call-summary .ui-list-row:hover { background: var(--nt-fill); } }
+ .app .ui-calls .ui-call-summary .ui-list-row-main { flex: 1 1 auto; display: flex; flex-flow: row nowrap; align-items: baseline; gap: 8px; min-width: 0; }
+-.app .ui-calls .ui-call-summary .ui-list-row-title { flex: 1 1 auto; min-width: 0; overflow: hidden; font: 400 13px/1.5 var(--ui-mono); text-overflow: ellipsis; white-space: nowrap; }
+-.app .ui-calls .ui-call-summary .ui-list-row-subtitle { flex: none; font: 400 12px/1.5 var(--ui-mono); color: var(--nt-label-2); }
++/* REG-CALLS-NAMES: in a pane of 300px the remark 「推定 relatedToCryptoData」
++   kept its width and the name of every called function was cut to 「sub_…」.
++   The name has its width first; the remark takes what is left. */
++.app .ui-calls .ui-call-summary .ui-list-row-title { flex: 0 1 auto; min-width: min(100%, 13ch); overflow: hidden; font: 400 13px/1.5 var(--ui-mono); text-overflow: ellipsis; white-space: nowrap; }
++.app .ui-calls .ui-call-summary .ui-list-row-subtitle { flex: 1 1 0; min-width: 0; overflow: hidden; font: 400 12px/1.5 var(--ui-sans); color: var(--nt-label-2); text-align: right; text-overflow: ellipsis; white-space: nowrap; }
++.app .ui-calls .ui-call-summary .ui-list-row-tail { flex: none; }
+ .app .ui-calls .ui-call-paths { margin: 0; padding: 0 20px; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+ .app .ui-calls .ui-call-paths > summary { min-height: 44px; padding: 0; font: 400 13px/44px var(--ui-sans); color: var(--nt-label); }
+ .app .ui-calls > .ui-hint { margin: 0; padding: 8px 20px; border-bottom: 1px solid var(--nt-hair); font-size: 12px; color: var(--nt-label-2); }
+@@ -276,7 +280,7 @@
+   .app .ui-calls > .ui-actions { border-top: 1px solid var(--nt-hair); }
+ }
+ @container hex-shell (min-width: 1000px) {
+-  .app .ui-workspace-content > .ui-graph-shell.ui-calls { display: grid; grid-template: auto auto minmax(0, 1fr) auto / minmax(240px, 300px) minmax(0, 1fr); gap: 0; overflow: hidden; }
++  .app .ui-workspace-content > .ui-graph-shell.ui-calls { display: grid; grid-template: auto auto minmax(0, 1fr) auto / minmax(240px, 348px) minmax(0, 1fr); gap: 0; overflow: hidden; }
+   .app .ui-calls > .ui-hint { grid-area: 1 / 1 / 2 / -1; }
+   .ui-calls > .ui-call-side { grid-area: 2 / 1 / 5 / 2; min-height: 0; overflow: auto; border-right: 1px solid var(--nt-hair); }
+   .app .ui-calls .ui-call-summary { grid-template-columns: minmax(0, 1fr); }

@@ -1,0 +1,40 @@
+From 37e5d5c12aee6c16f302e4e4c53fd8d7000fcee8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 09:43:18 +0000
+Subject: [PATCH] Put the inferred name under the title of a function on phones
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ css/screens/function.css | 2 ++
+ js/ui/native-shell.js    | 5 ++++-
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/css/screens/function.css b/css/screens/function.css
+index 1d42081..e06c4eb 100644
+--- a/css/screens/function.css
++++ b/css/screens/function.css
+@@ -40,6 +40,8 @@
+ @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+   .app .ui-screen > .ui-workspace-head.has-inferred > .ui-inferred-label { margin-inline: -4px; flex-basis: calc(100% + 8px); }
+   .app .ui-inferred-label > .ui-note-button { padding-left: 16px; }
++  /* REG-PHONE-INFERRED-LINE (js/ui/native-shell.js): said under the title. */
++  .app .ui-screen > .ui-workspace-head.has-inferred:not(:has(#ui-function-panel-overview-tab[aria-selected="true"])) > .ui-inferred-label { display: none; }
+ }
+ @container hex-shell (min-width: 1000px) {
+   .app .ui-inferred-label { order: 1; flex: 0 1 auto; max-width: calc(100% - 590px); height: 100%; margin: 0; border: 0; }
+diff --git a/js/ui/native-shell.js b/js/ui/native-shell.js
+index 333af22..8ead0c8 100644
+--- a/js/ui/native-shell.js
++++ b/js/ui/native-shell.js
+@@ -462,7 +462,10 @@ export function installNativeShell(app, ui) {
+       if (shell.dataset.at !== at) shell.dataset.at = at;
+       if (shell.dataset.at === 'function') {
+         const tab = screen.querySelector('.ui-workspace-head .ui-tab.active')?.textContent.trim();
+-        if (!wide.matches && tab) set(sub, tab);
++        // REG-PHONE-INFERRED-LINE: the name had a row of 45px on every view,
++        // under the title and the tabs. The overview keeps that row and its ⓘ.
++        const inferred = screen.querySelector('.ui-inferred-label .ui-inferred-text')?.textContent;
++        if (!wide.matches && tab) set(sub, inferred ? `${tab} · ${pick('推定', 'Inferred')} ${inferred}` : tab);
+         if (!wide.matches) showFunctionSoon();
+       }
+     } else {
