@@ -1099,7 +1099,9 @@ export class VirtualList {
     const frag = document.createDocumentFragment();
     for (let index = first; index < last; index++) {
       const row = this.renderRow(sourceItem(this.items, index), index);
-      const item = h('div', 'ui-virtual-row');
+      // REG-INDEX-STRIPES (tests/ui/index-table.browser.mjs): DOM positions
+      // shift during scrolling. Use the one-based row number for striping.
+      const item = h('div', index % 2 ? 'ui-virtual-row is-even' : 'ui-virtual-row');
       item.setAttribute('role', 'listitem');
       item.dataset.virtualIndex = String(index);
       item.id = this.rowIdPrefix + index;

@@ -41,6 +41,10 @@
 .app .ui-screen[data-screen="explorer"] .ui-virtual-row > .ui-list-row {
   position: relative; min-height: 0; height: 100%; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; box-shadow: none;
 }
+/* REG-INDEX-STRIPES (tests/ui/index-table.browser.mjs): keep separators
+   on stacked rows and leave hover, focus and pressed colours in control. */
+.app .ui-screen[data-screen="explorer"]:not([data-stacked]) .ui-virtual-row::after { content: none; }
+.app .ui-screen[data-screen="explorer"]:not([data-stacked]) .ui-virtual-row.is-even > .ui-list-row:not(:hover, :focus-visible, :active) { background: var(--nt-stripe); }
 .app .ui-screen[data-screen="explorer"] .ui-virtual-row > .ui-list-row::after { content: none; }
 .app .ui-screen[data-screen="explorer"] .ui-virtual-row > .ui-index-row { display: grid; grid-template-columns: var(--index-cols); align-items: center; gap: 0; padding: 0; }
 .app .ui-screen[data-screen="explorer"] .ui-index-row :is(.ui-list-row-main, .ui-list-row-tail, .ui-row-actions) { display: contents; }

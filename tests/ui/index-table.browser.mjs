@@ -50,6 +50,44 @@ for (const [name, width, height, touch] of [['iPad', 1180, 820, true], ['iPad up
   };
   const closeView = async () => { await page.keyboard.press('Escape'); await page.locator('.ui-view-panel').waitFor({ state: 'detached' }); };
 
+  if (!touch) await check('REG-INDEX-STRIPES: colours follow logical rows and pseudocode is visible at rest', async () => {
+    await go('/explorer/functions', row);
+    await page.mouse.move(0, 0);
+    const buttons = page.locator(row + ' button.ui-row-pseudocode');
+    await buttons.first().waitFor();
+    assert.ok(await buttons.evaluateAll(nodes => nodes.length > 0 && nodes.every(el => getComputedStyle(el).opacity === '1')));
+    for (const colorScheme of ['dark', 'light']) {
+      await page.emulateMedia({ colorScheme });
+      const table = await page.locator(row).evaluateAll(nodes => ({
+        backgrounds: nodes.slice(0, 4).map(el => getComputedStyle(el).backgroundColor),
+        line: getComputedStyle(nodes[0].parentElement, '::after').content,
+      }));
+      const [plain, stripe] = table.backgrounds;
+      assert.notEqual(plain, stripe);
+      assert.deepEqual(table.backgrounds, [plain, stripe, plain, stripe]);
+      assert.equal(table.line, 'none');
+      // Exercise a window starting at an odd zero-based index, with the same
+      // row at two different DOM positions.
+      const recycled = await page.evaluate(async selector => {
+        const { VirtualList } = await import('/js/ui/primitives.js');
+        const el = document.querySelector(selector);
+        const list = new VirtualList({ items: Array.from({ length: 100 }, (_, i) => i),
+          overscan: 0, rowHeight: 44, renderRow: () => el.cloneNode(false) });
+        list.root.style.cssText = 'position:absolute; height:132px; width:320px; overflow:auto';
+        el.closest('.ui-explorer-content').append(list.root);
+        try {
+          const read = () => getComputedStyle(list.window.querySelector('[data-virtual-index="1"] > .ui-index-row')).backgroundColor;
+          list.render();
+          const before = read();
+          list.root.scrollTop = 44;
+          list.render();
+          return [before, list.window.firstElementChild.dataset.virtualIndex, read()];
+        } finally { list.dispose(); list.root.remove(); }
+      }, row);
+      assert.deepEqual(recycled, [stripe, '1', stripe]);
+    }
+  });
+
   if (!touch) await check('REG-INDEX-RESIZE: a narrow viewport has room for both lines and restores desktop density', async () => {
     for (const scope of ['strings', 'functions']) {
       await go('/explorer/' + scope, row);
