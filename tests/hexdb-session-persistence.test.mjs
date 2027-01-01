@@ -71,6 +71,24 @@ function makeMockApp({ notes = null, bookmarks = null } = {}) {
   };
 }
 
+// REG-ORDINARY-FALLBACK-PRIMARY (#10298): the ordinary backup capture tests
+// below need a genuinely confirmed primary, while the restore tests using
+// makeMockApp's default fixture must keep their initially missing primary.
+function makeConfirmedPrimaryNotes(id) {
+  const records = new Map();
+  const storage = {
+    get length() { return records.size; },
+    key: i => [...records.keys()][i] ?? null,
+    getItem: key => records.get(key) ?? null,
+    setItem: (key, value) => { records.set(key, String(value)); },
+    removeItem: key => { records.delete(key); },
+  };
+  const notes = new NoteStore(id, [], { storage, enableSync: false });
+  assert.equal(notes.save({ replace: true }), true);
+  assert.equal(notes.hasAuthoritativeNoteSnapshot, true);
+  return notes;
+}
+
 test('SessionPersistence saves to dedicated session_state shard and auto-restores without polluting _localDirty', async () => {
   const bus = createEventBus();
   const restoredEvents = [];
@@ -554,7 +572,7 @@ test('SessionPersistenceController skips v2Delta restore when local v2Delta was 
 });
 
 test('HexDbSessionPersistence restores _dirtyPending when flush fails or hexdb is unavailable', async () => {
-  const notes = new NoteStore('flush-fail-test', [], { storage: null, enableSync: false });
+  const notes = makeConfirmedPrimaryNotes('flush-fail-test');
   let failPut = false;
   let client = null;
   const sp = new HexDbSessionPersistence({
@@ -621,7 +639,7 @@ test('captureSnapshot excludes live bookmarks from decimal tombstones.bookmarks'
 
 for (const mode of ['dispose', 'replace', 'flush']) {
   test(`#9993: pending ${mode} saves belong to the attached document, not replacement stores`, async (t) => {
-    const app = makeMockApp();
+    const app = makeMockApp({ notes: makeConfirmedPrimaryNotes('test-bin') });
     const bus = createEventBus();
     const sp = new HexDbSessionPersistence({ app, eventTarget: bus });
     t.after(() => sp.dispose());
@@ -631,7 +649,7 @@ for (const mode of ['dispose', 'replace', 'flush']) {
     app.notes.setComment(32n, 'ripe', { save: false });
     app.bookmarks.toggle(64n, { name: 'basket' });
     app.notes.dispose();
-    const other = makeMockApp();
+    const other = makeMockApp({ notes: makeConfirmedPrimaryNotes('other-test-bin') });
     other.notes.setName(16n, 'orange', { save: false });
     other.bookmarks.toggle(64n, { name: 'crate' });
     app.notes = mode === 'dispose' ? EMPTY_NOTES : other.notes;

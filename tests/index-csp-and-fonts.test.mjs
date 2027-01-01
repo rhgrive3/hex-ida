@@ -145,6 +145,10 @@ test('both web build modes preserve the CSP-pinned iframe and worker bootstrap b
     const crlfRoot = join(tmp, 'crlf');
     fs.mkdirSync(join(crlfRoot, 'js'), { recursive: true });
     fs.writeFileSync(join(crlfRoot, 'index.html'), indexHtml);
+    // REG-WEB-CSS-PUBLISH: the copied index advertises a local stylesheet.
+    // Keep this CRLF-only fixture complete under the real build contract; the
+    // missing stylesheet rejection is tested separately in static-product-reliability.
+    fs.cpSync(new URL('../css/', import.meta.url), join(crlfRoot, 'css'), { recursive: true });
     const sandbox = fs.readFileSync(new URL('../js/sandbox.js', import.meta.url), 'utf8');
     fs.writeFileSync(join(crlfRoot, 'js/sandbox.js'), sandbox.replace(/\r?\n/g, '\r\n'));
     for (const minify of [false, true]) {

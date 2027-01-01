@@ -26,25 +26,63 @@ export function createAssistantExtensionHost(standardEngine, context = getAuthCo
     destroy() { destroyed = true; unsubscribe(); try { mounted?.destroy?.(); } catch { recordFallback('assistant-host:catch_L24'); } mounted = null; },
   });
 }
+// REG-ORDINARY-LOGOUT-REMOUNT: ordinary cookie logout can outlive one panel
+// mount. Preserve only the pending/failed UI state for that exact context;
+// do not retain a bearer, change auth lifetime, or share with a new context.
+const cookieLogoutUi = new WeakMap();
+function accountLogoutUi(context) {
+  if (context.canRetryLogoutAfterFailure !== true) return { pending: false, failed: false, listeners: new Set() };
+  let state = cookieLogoutUi.get(context);
+  if (!state) { state = { pending: false, failed: false, listeners: new Set() }; cookieLogoutUi.set(context, state); }
+  return state;
+}
 export function installAccountControl(panel, context = getAuthContext()) {
+  const documentRef = document;
   const root = document.createElement('div'); root.className = 'ai-account';
   const label = document.createElement('span'), button = document.createElement('button'); button.type = 'button'; button.className = 'ai-chip ai-account-action';
   const status = document.createElement('span'); status.setAttribute('role', 'status');
   root.append(label, button, status);
   const target = panel.root.querySelector('.ai-composer-bar') || panel.root.querySelector('.ai-context-bar') || panel.root;
   target.append(root);
+  const logoutUi = accountLogoutUi(context);
+  let destroyed = false;
+  const retryLogout = () => logoutUi.failed && context.canRetryLogoutAfterFailure === true;
+  const notifyLogoutUi = () => {
+    for (const listener of logoutUi.listeners) {
+      try { listener(); } catch { recordFallback('assistant-host:logout-ui-notify'); }
+    }
+  };
   const render = () => {
     const identity = context.auth.getIdentity();
     label.textContent = identity.authenticated ? `${identity.username || identity.discordId} · ${identity.role} ` : '';
-    button.textContent = identity.authenticated ? pick('ログアウト', 'Log out') : pick('Discord でログイン', 'Log in with Discord');
+    // REG-ORDINARY-LOGOUT-RETRY: a failed logout already clears the local
+    // identity. Its next action is still logout, not a new login.
+    button.textContent = logoutUi.pending ? pick('ログアウト中…', 'Logging out…')
+      : retryLogout() ? pick('ログアウトを再試行', 'Retry logout')
+        : identity.authenticated ? pick('ログアウト', 'Log out') : pick('Discord でログイン', 'Log in with Discord');
+    button.disabled = logoutUi.pending;
+    // REG-ORDINARY-LOGOUT-UNCERTAIN: an error is not an authoritative
+    // logout receipt. Keep retry available and explain another way to check
+    // the session without interpreting a 401/403 as successful logout.
+    status.textContent = logoutUi.failed && !logoutUi.pending
+      ? retryLogout()
+        ? pick('ログアウトできませんでした。再試行するか、再読み込みしてセッションを確認してください。', 'Could not log out. Retry, or reload to check your session.')
+        : pick('ログアウトできませんでした。接続を確認してください。', 'Could not log out. Check your connection.')
+      : '';
   };
   button.onclick = async () => {
-    status.textContent = '';
-    if (!context.auth.getIdentity().authenticated) { context.login(); return; }
-    button.disabled = true;
-    try { await context.logout(); } catch { status.textContent = pick('ログアウトできませんでした。接続を確認してください。', 'Could not log out. Check your connection.'); }
-    finally { button.disabled = false; render(); }
+    if (logoutUi.pending || destroyed) return;
+    if (!retryLogout() && !context.auth.getIdentity().authenticated) { logoutUi.failed = false; notifyLogoutUi(); context.login(); return; }
+    logoutUi.pending = true; notifyLogoutUi();
+    try { await context.logout(); logoutUi.failed = false; } catch { logoutUi.failed = true; }
+    finally { logoutUi.pending = false; notifyLogoutUi(); }
   };
-  const unsubscribe = context.auth.subscribe(render); render();
-  return { destroy() { unsubscribe(); button.onclick = null; root.remove(); } };
+  const unsubscribe = context.auth.subscribe(render); logoutUi.listeners.add(render); render();
+  // REG-ORDINARY-ACCOUNT-LOCALE: Settings changes language independently of
+  // identity notifications; refresh this ordinary account control as well.
+  documentRef.addEventListener?.('hex:language-changed', render);
+  return { destroy() {
+    if (destroyed) return;
+    destroyed = true; unsubscribe(); logoutUi.listeners.delete(render); documentRef.removeEventListener?.('hex:language-changed', render); button.onclick = null; root.remove();
+  } };
 }

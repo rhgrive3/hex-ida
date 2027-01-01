@@ -510,6 +510,31 @@ const isStubRegion = (r) => r.stubs === true || [r.section, r.name].some((n) => 
 /** @type {WeakMap<object, any[]>} what the Objective-C names in these symbols were read from */
 const objcReads = new WeakMap();
 
+// REG-ORDINARY-MEMO-RECOVERY-BADGE: a separately retained recovery
+// warning does not by itself mean the current primary autosave failed.
+// Only classify the active note store's own recovery warning this way.
+function ordinaryMemoRecoveryWarning(app,error) {
+  const notes=app.notes;
+  // Recovery reads may replace the warning object with a fresh instance.
+  // The active note store must still own the same recovery category, and
+  // any actual primary save error takes precedence in the caller.
+  const matches=warning=>!!(warning&&(error===warning||(typeof error?.code==='string'&&error.code===warning.code)));
+  return !!(error&&notes&&(matches(notes.legacyMigrationRecoveryError)||matches(notes.ordinaryMemoRecoveryError)));
+}
+function currentPrimarySaveError(app) {
+  // REG-DELTA-RECOVERY-STATUS (#10298): validation/size failures have no
+  // pending fallback. Keep the receipt scoped to the active file and slice.
+  const failure = app._deltaSaveFailure;
+  return app._pendingFallbackError?.() || app.notes?.lastSaveError || app.workspace?.lastAutosaveError ||
+    (failure && failure.epoch === app.backend?.gen && failure.key === app._currentDeltaKey() ? failure.error : null);
+}
+function ordinaryMemoRecoveryOnly(app,error=app._lastSaveError) {
+  return ordinaryMemoRecoveryWarning(app,error)&&!currentPrimarySaveError(app);
+}
+function saveErrorBadgeLabel(app) {
+  return t(ordinaryMemoRecoveryOnly(app)?'status.memoRecovery':'status.saveFailed');
+}
+
 export class App {
   get analysisEpoch() { return this.backend ? this.backend.analysisEpoch : -1; }
 
@@ -582,6 +607,7 @@ export class App {
     this._lastSaveError = null;
     this._lastSaveErrorMessage = '';
     this._saveErrorBadgeText = '';
+    this._saveErrorRecoveryOnly = false;
     this._deltaSaveTimer = null;
     this._welcomeTimer = null;
     this._resizeTimer = null;
@@ -904,7 +930,7 @@ export class App {
         const top = this.viewer.topRow();
         const rowStatus = rowStatusText(this, top, total);
         if (this._saveErrorActive) {
-          const badge = t('status.saveFailed');
+          const badge = saveErrorBadgeLabel(this);
           this._saveErrorBadgeText = badge;
           this.dom.stRight.textContent = `${rowStatus} · ${badge}`;
         } else {
@@ -913,7 +939,7 @@ export class App {
       }
     }
     if (this._saveErrorActive && this.dom?.stRight) {
-      const nextBadge = t('status.saveFailed');
+      const nextBadge = saveErrorBadgeLabel(this);
       const prevBadge = this._saveErrorBadgeText;
       let currentText = String(this.dom.stRight.textContent || '');
       if (prevBadge && prevBadge !== nextBadge) {
@@ -931,7 +957,8 @@ export class App {
         const msg = formatProjectError(this._lastSaveError, lang());
         this._lastSaveErrorMessage = msg;
         this.dom.stRight.title = msg;
-        this.store?.set?.({ saveError: msg || null });
+        this._saveErrorRecoveryOnly = ordinaryMemoRecoveryOnly(this);
+        this.store?.set?.({ saveError: msg || null, saveErrorRecoveryOnly: this._saveErrorRecoveryOnly });
       }
     }
   }
@@ -1328,16 +1355,18 @@ export class App {
   }
 
   _reportSaveError(error) {
+    if(ordinaryMemoRecoveryWarning(this,error)) error=currentPrimarySaveError(this)||error;
     const msg = formatProjectError(error, lang());
     this._saveErrorActive = true;
     this._lastSaveError = error;
     this._lastSaveErrorMessage = msg;
-    this.store?.set?.({ saveError: msg || null });
+    this._saveErrorRecoveryOnly = ordinaryMemoRecoveryOnly(this,error);
+    this.store?.set?.({ saveError: msg || null, saveErrorRecoveryOnly: this._saveErrorRecoveryOnly });
     const stRight = this.dom?.stRight;
     if (stRight) {
       stRight.classList?.add('status-save-error');
       stRight.title = msg;
-      const badge = t('status.saveFailed');
+      const badge = saveErrorBadgeLabel(this);
       const prevBadge = this._saveErrorBadgeText;
       let currentText = String(stRight.textContent || '');
       if (prevBadge && prevBadge !== badge) {
@@ -1392,26 +1421,39 @@ export class App {
 
   _hasPendingFallbackError() { return Boolean(this._pendingFallbackError()); }
 
+  // REG-ORDINARY-MEMO-JOURNAL: a fallback recovery receipt can be
+  // discovered while constructing a fresh note store, before its App
+  // callbacks own the current attachment. Report only the active store.
+  _syncOrdinaryNoteRecoveryStatus(notes = this.notes) {
+    if (!notes || notes !== this.notes) return;
+    const recovery = notes.ordinaryMemoRecoveryError || notes.legacyMigrationRecoveryError;
+    if (recovery) this._reportSaveError(currentPrimarySaveError(this) || recovery);
+    else this._clearSaveError();
+  }
+
   _clearSaveError({ force = false } = {}) {
+    if (force) this._deltaSaveFailure = null;
     // #10273 (browser-rtti-wiring): lightweight hosts also use this
     // badge reset without the optional delta-session binding.
-    const pending = !force && (this._pendingFallbackError?.() || this.notes?.lastSaveError);
+    const pending = !force && (currentPrimarySaveError(this) || this.notes?.legacyMigrationRecoveryError || this.notes?.ordinaryMemoRecoveryError);
     if (pending) {
       // Another mirror can report success, even after an unrelated error
       // replaced the status text. Restore the current file's unresolved
       // fallback warning instead of clearing it.
-      if (!this._saveErrorActive || this._lastSaveError !== pending) this._reportSaveError(pending);
+      if (!this._saveErrorActive || this._lastSaveError !== pending ||
+          this._saveErrorRecoveryOnly !== ordinaryMemoRecoveryOnly(this,pending)) this._reportSaveError(pending);
       return;
     }
     if (!this._saveErrorActive) return;
     this._saveErrorActive = false;
     this._lastSaveError = null;
     this._lastSaveErrorMessage = '';
-    this.store?.set?.({ saveError: null });
+    this._saveErrorRecoveryOnly = false;
+    this.store?.set?.({ saveError: null, saveErrorRecoveryOnly: false });
     const badges = [];
     if (this._saveErrorBadgeText) badges.push(this._saveErrorBadgeText);
-    const currentBadge = t('status.saveFailed');
-    if (currentBadge && !badges.includes(currentBadge)) badges.push(currentBadge);
+    for (const currentBadge of [t('status.saveFailed'),t('status.memoRecovery')])
+      if (currentBadge && !badges.includes(currentBadge)) badges.push(currentBadge);
     this._saveErrorBadgeText = '';
     const stRight = this.dom?.stRight;
     if (stRight) {
@@ -1669,7 +1711,7 @@ export class App {
       : this.viewer.totalRows;
     const rowStatus = rowStatusText(this, row, total);
     if (this._saveErrorActive) {
-      const badge = t('status.saveFailed');
+      const badge = saveErrorBadgeLabel(this);
       this._saveErrorBadgeText = badge;
       this.dom.stRight.textContent = rowStatus ? `${rowStatus} · ${badge}` : badge;
     } else {
@@ -4310,12 +4352,17 @@ export class App {
       // REG-COMMENT-UNDO-RECEIPT (#10285, tests/fe-sweep-r3-track-04.test.mjs):
       // a replay already committed before an unrelated edit interrupted its
       // confirmation. Move history without submitting the same write twice.
-      if (before === value && canonical === value) return true;
+      // REG-ORDINARY-HISTORY-RETRY: fallback can hold the intended value
+      // in memory after a failed point write. Retry that dirty row, never
+      // advance Undo/Redo on a matching value alone.
+      const retryFallback = !notes.requiresAtomicMirrorSeed &&
+        (notes.hasUnconfirmedComment?.(addr) ?? notes._localDirty?.has?.('comments:'+String(addr))) === true;
+      if (before === value && canonical === value && !retryFallback) return true;
       // REG-COMMENT-UNDO-RECEIPT: an older local draft must not overwrite an
       // unrelated peer value. A failed replay can be retried only if its
       // primary predecessor is still the expected text. Undo can also cancel
       // an uncommitted draft whose canonical text already equals the target.
-      if ((before !== expected && !(before === value && canonical === expected)) ||
+      if ((before !== expected && !(before === value && (canonical === expected || retryFallback))) ||
           (canonical !== expected && canonical !== value)) {
         toast(pick('メモが別の編集で変更されたため、履歴を適用していません。', 'The comment was changed by another edit. History was not applied.'));
         return false;
@@ -4920,6 +4967,13 @@ export class App {
     }
   }
 
+  // REG-BOOKMARK-RESTORING: ordinary bookmark controls must wait until
+  // both project metadata and the automatic backup have settled.
+  canEditBookmarks() {
+    if(this.workspace?.canEditBookmarkMetadata?.()===false)return false;
+    return Boolean(this._isEphemeralMode?.() || this.sampleOpen || this._isDeltaReady());
+  }
+
   _isDeltaReady() {
     return this._deltaReadyEpoch === this.backend.gen && this._deltaReadySlice === this.store.get('sliceIndex');
   }
@@ -4993,9 +5047,16 @@ export class App {
       if (sourceEdits) reset.latestSourceSaveRequest = Promise.resolve(pending).then(Boolean, () => false);
       const saved = await pending;
       if (isCurrent()) {
-        if (!saved && this.deltaSession.lastError) this._reportSaveError(this.deltaSession.lastError);
-        else if (saved && (this._lastSaveError?.code === 'DELTA_FALLBACK_CONFLICT'
-            || this._lastSaveError?.code === 'DELTA_FALLBACK_UNVERIFIED')) this._clearSaveError();
+        if (!saved && this.deltaSession.lastError) {
+          this._deltaSaveFailure = { key: deltaKey, epoch, error: this.deltaSession.lastError };
+          this._reportSaveError(this.deltaSession.lastError);
+        } else if (saved) {
+          const previous = this._deltaSaveFailure;
+          this._deltaSaveFailure = null;
+          if ((previous && this._lastSaveError === previous.error) ||
+              this._lastSaveError?.code === 'DELTA_FALLBACK_CONFLICT' ||
+              this._lastSaveError?.code === 'DELTA_FALLBACK_UNVERIFIED') this._clearSaveError();
+        }
       }
       return saved;
     } catch (error) {
@@ -5388,6 +5449,13 @@ export class App {
       }
       if (!removed) return false;
       reset.hasNewEdits = null;
+      // REG-DELTA-RESET-STATUS (#10298): the discarded draft no longer
+      // needs a retry. Settle it before the mirror wait allows new edits.
+      const failure = this._deltaSaveFailure;
+      if (failure?.key === deltaKey && failure.epoch === epoch) {
+        this._deltaSaveFailure = null;
+        if (this._lastSaveError === failure.error) this._clearSaveError();
+      }
     }
     if (!isCurrent()) return false;
     this._deltaReadyEpoch = epoch;
@@ -5658,6 +5726,10 @@ export class App {
         return null;
       }
       notes.onChange = (event) => {
+        if (event?.kind === 'ordinary-memo-recovery' || event?.kind === 'legacy-memo-recovery') {
+          this._syncOrdinaryNoteRecoveryStatus(notes);
+          return;
+        }
         if (event?.remote || event?.kind === 'remote-sync') {
           if (this.symbols && this.symbols !== EMPTY_INDEX) {
             this._applySymbolRenames(notes.nameEntries(), { replace: true });
@@ -5675,6 +5747,7 @@ export class App {
       };
       if (this.notes && this.notes !== notes) this.notes.dispose?.();
       this.notes=notes;
+      if (notes.ordinaryMemoRecoveryError || notes.legacyMigrationRecoveryError) this._syncOrdinaryNoteRecoveryStatus(notes);
       if (this.symbols && this.symbols !== EMPTY_INDEX) {
         this._applySymbolRenames(notes.nameEntries(), { replace: true });
         this.viewer.setSymbols(this.symbols);

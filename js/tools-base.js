@@ -24,7 +24,7 @@ import {
   Sheet, el, button, list, groupRow, kvRow, tapRow, para, heading, noteBox,
   codeBlock, block, disclosure, toast, alertDialog, copyText, menu, userError,
 } from './ui.js';
-import { cleanName, cleanComment, MAX_NAME_LENGTH } from './names.js';
+import { cleanName, cleanComment, MAX_NAME_LENGTH, MAX_COMMENT_LENGTH } from './names.js';
 import { addrHex } from './format.js';
 import { arm64DisplayOptions, decompile, decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
@@ -1687,6 +1687,10 @@ function commentSaved(app, message = pick('メモを保存しました', 'Commen
 
 function notePersistenceFailure(app, action = pick('変更', 'Changes')) {
   const code = app.notes?.lastSaveError?.code || 'STORAGE_ERROR';
+  const journalHint = String(code).startsWith('ORDINARY_MEMO_JOURNAL_') ? pick(
+    '\n通常の保存結果は確認できていません。回復用コピーがある場合は「保存した名前とメモ」で別途確認できます。',
+    '\nThe ordinary save is not confirmed. Any available recovery copies can be reviewed separately in "Saved names & notes".',
+  ) : '';
   alertDialog(
     pick('保存できませんでした', 'Could not save'),
     pick(
@@ -1694,7 +1698,7 @@ function notePersistenceFailure(app, action = pick('変更', 'Changes')) {
       '「保存した名前とメモ」を開くと保存の再試行と書き出しができます。ページを閉じる前にバックアップしてください。',
       `${action} remain active in this view, but could not be saved locally (${code}).\n` +
       'Open "Saved names & notes" to retry saving or export a backup before closing the page.',
-    ),
+    ) + journalHint,
   );
 }
 
@@ -1725,7 +1729,10 @@ function confirmCommentReceipt(app, sheet, commentAddr, sourceCurrent, feedback,
       feedback.textContent = app.notes.lastSaveError?.code === 'NOTES_COMMENT_CONFLICT'
         ? pick('別の場所でメモが変更されました。入力中のメモは保存できていません。再度「保存」を押すと確定済みのメモを上書きします。',
           'Another editor changed this comment. Your draft has not been saved. Press Save again to replace the confirmed comment.')
-        : pick('メモはこの画面には反映されていますが、保存できていません。', 'The comment is applied here but has not been saved.');
+        : String(app.notes.lastSaveError?.code || '').startsWith('ORDINARY_MEMO_JOURNAL_')
+          ? pick('通常の保存結果は確認できていません。「保存した名前とメモ」で回復用コピーを確認し、必要ならバックアップしてください。',
+            'The ordinary save is not confirmed. Check for separate recovery copies in "Saved names & notes" and keep a backup if needed.')
+          : pick('メモはこの画面には反映されていますが、保存できていません。', 'The comment is applied here but has not been saved.');
       return;
     }
     const message = receipt === 'tab-only'
@@ -2007,12 +2014,34 @@ export function showComment(app, addr) {
   const memoGuard = memoEditorGuard(app.notes, addr);
   sheet.body.append(el('div', 'hint', addrHex(addr) + '\n' + noteScopeHint(app, pick('この行についてのメモを残します。', 'Attach a note to this address.'))));
   const memo = textArea(before, 5);
+  // REG-ORDINARY-COMMENT-AX (ordinary-quality-regressions.browser.mjs):
+  // the sheet's accessible title does not name its textarea.
+  memo.setAttribute('aria-label', pick('メモ', 'Comment'));
   const feedback = el('div', 'hint');
   feedback.setAttribute('role', 'status');
+  memo.addEventListener('input', () => {
+    if (!memo.hasAttribute('aria-invalid')) return;
+    memo.removeAttribute('aria-invalid');
+    feedback.textContent = '';
+  });
   let saving = false;
   let pendingMemoHistory = null;
   const saveValue = (value) => {
     if (saving || !guardEdit()) return;
+    // REG-ORDINARY-COMMENT-LIMIT (ordinary-quality-regressions.browser.mjs):
+    // cleanComment caps at MAX_COMMENT_LENGTH; approving a longer draft would
+    // silently discard its tail (potentially half a surrogate pair). Reject
+    // before changing the live note, primary save or undo history.
+    if (value.length > MAX_COMMENT_LENGTH) {
+      feedback.textContent = pick(
+        `メモが長すぎます（${value.length} / ${MAX_COMMENT_LENGTH} UTF-16単位）。短くしてから保存してください。`,
+        `Comment too long (${value.length} / ${MAX_COMMENT_LENGTH} UTF-16 units). Shorten it before saving.`,
+      );
+      memo.setAttribute('aria-invalid', 'true');
+      memo.focus();
+      return;
+    }
+    memo.removeAttribute('aria-invalid');
     const after = cleanComment(value);
     if (!memoGuard.accepts(after, feedback)) return;
     const history = planCommentHistory(app, addr, after, pendingMemoHistory);
@@ -2053,15 +2082,238 @@ export function showComment(app, addr) {
   setTimeout(() => { memo.focus(); memo.select?.(); }, 50) // clock-ok: UI focus timer;
 }
 
+// REG-ORDINARY-MEMO-JOURNAL: an independently retained copy is not a
+// canonical save receipt. Only explicitly copied, witnessed records may be
+// acknowledged. Ordinary notes and legacy sources are never auto-merged or
+// modified here; management also exposes inactive copies to free capacity.
+function appendOrdinaryMemoRecovery(notes, body, current, refresh, state) {
+  if (typeof notes.ordinaryMemoRecoveryRecords !== 'function') return;
+  let snapshot;
+  const read = (notify=false) => {
+    try { return notes.ordinaryMemoRecoveryRecords({notify,readOnly:!notify}); }
+    catch { return { records:[], error:{code:'ORDINARY_MEMO_JOURNAL_READ'} }; }
+  };
+  snapshot = read();
+  const records = Array.isArray(snapshot?.records) ? snapshot.records : [];
+  const codeOf = error => typeof error === 'string' ? error : error?.code;
+  const code = codeOf(snapshot?.error) || codeOf(notes.ordinaryMemoRecoveryError);
+  const unreadable = code === 'ORDINARY_MEMO_JOURNAL_READ';
+  const activeRecord = r => r.phase === 'confirmed' && r.conflict && !r.superseded;
+  const active = records.filter(activeRecord);
+  const other = records.filter(r => !activeRecord(r));
+  if (!active.length && !records.length && !code) { state.copied.clear(); return; }
+  const byId = new Map(records.map(r => [r.id, r.witness]));
+  for (const [id,witness] of state.copied) if (byId.get(id) !== witness) state.copied.delete(id);
+
+  const changed = () => {
+    refresh(true);
+    toast(pick('回復用コピーが変わったか、確認できません。最新のコピーを取り直してください。',
+      'The recovery copy changed or could not be verified. Copy the latest record and retry.'));
+  };
+  const verified = r => {
+    const latest = read();
+    if (codeOf(latest?.error) === 'ORDINARY_MEMO_JOURNAL_READ') return false;
+    return latest?.records?.some(row => row.id === r.id && row.witness === r.witness) === true;
+  };
+  const addRecord = (parent,r) => {
+    const num = records.indexOf(r) + 1;
+    const predecessors = r.acknowledgeable === false ||
+      (Array.isArray(r.blockedBy) && r.blockedBy.length > 0) ||
+      (Array.isArray(r.supersedes) && r.supersedes.some(id => byId.has(id)));
+    const label = r.phase !== 'confirmed' ? pick('保存未確認の下書き', 'Unconfirmed draft')
+      : r.superseded ? pick('置き換え済みの確認用コピー', 'Superseded recovery copy')
+      : r.conflict ? pick('ブラウザの予備保存領域と異なる確定済みコピー', 'Confirmed copy differs from browser fallback storage')
+      : pick('ブラウザの予備保存領域と一致するコピー', 'Copy matches browser fallback storage');
+    const row = el('div','ordinary-memo-recovery-record');
+    const desc = el('div');
+    desc.style.overflowWrap = 'anywhere';
+    desc.append(el('div',null,pick(`回復用コピー ${num}: ${label}`, `Recovery copy ${num}: ${label}`)));
+    if (r.beforeIncomplete === true) desc.append(el('div','hint',pick('変更前のメモは完全には確認できていません。','The previous memo state could not be verified completely.')));
+    if (predecessors) desc.append(el('div','hint',pick('このコピーを確認済みにするには、置き換えた古い回復用コピーを先にコピーして確認済みにしてください。','Copy and acknowledge the older recovery copies this record supersedes first.')));
+    if (typeof r.after === 'string' && r.after) desc.append(el('div','hint',r.after.slice(0,160)));
+    row.append(desc);
+    const actions = el('div','chips');
+    const ack = button(pick('確認済みにする','Acknowledge copy'),'chip',() => {
+      if (!current() || !row.isConnected || state.copied.get(r.id) !== r.witness || !verified(r)) { if (current()) changed(); return; }
+      alertDialog(pick('この回復用コピーを削除しますか？','Remove this recovery copy?'),pick(
+        'コピーした内容を安全な場所に保存しましたか？確認済みにすると、この回復用コピーだけを削除します。通常のメモと旧保存領域は変更しません。',
+        'Have you saved the copied content somewhere safe? Acknowledging removes only this recovery copy. Your current notes and any legacy data are not changed.',
+      ), {focusCancel:true,confirmLabel:pick('確認済みとして削除','Remove copied record'),onConfirm:() => {
+        if (!current()) return;
+        let acknowledged = false;
+        try { acknowledged = state.copied.get(r.id) === r.witness && verified(r) && notes.acknowledgeOrdinaryMemoRecovery?.(r.id,r.witness) === true; }
+        catch { recordFallback('tools-base:ordinary-memo-recovery-ack'); }
+        if (!acknowledged) { changed(); return; }
+        state.copied.delete(r.id);
+        refresh(true);
+      }});
+    });
+    ack.setAttribute('aria-label',pick(`回復用コピー ${num} を確認済みにする`,`Acknowledge recovery copy ${num}`));
+    ack.disabled = unreadable || predecessors || typeof r.witness !== 'string' || state.copied.get(r.id) !== r.witness;
+    const copy = button(pick('コピー','Copy'),'chip',async() => {
+      if (!current() || !row.isConnected || copy.disabled) return;
+      if (typeof r.witness !== 'string' || !verified(r)) { changed(); return; }
+      copy.disabled = true;
+      // Only the ordinary memo record schema, never a raw project payload.
+      const payload = {format:'hex-ordinary-memo-recovery-v1',record:{id:r.id,kind:r.kind,generation:r.generation,key:r.key,
+        before:r.before,after:r.after,phase:r.phase,conflict:r.conflict,superseded:r.superseded,
+        writer:r.writer,supersedes:r.supersedes,beforeIncomplete:r.beforeIncomplete}};
+      let copied = false;
+      try { copied = await copyText(JSON.stringify(payload),pick('回復用コピー','Recovery copy')); }
+      catch { if (current()) toast(pick('回復用コピーをコピーできませんでした。','Could not copy the recovery record.')); }
+      if (!current()) return;
+      if (row.isConnected) copy.disabled = false;
+      if (!copied) return;
+      if (!verified(r)) { changed(); return; }
+      state.copied.set(r.id,r.witness);
+      if (row.isConnected) ack.disabled = predecessors;
+      else refresh();
+    });
+    copy.setAttribute('aria-label',pick(`回復用コピー ${num} をコピー`,`Copy recovery copy ${num}`));
+    copy.disabled = unreadable || typeof r.witness !== 'string';
+    actions.append(copy,ack); row.append(actions); parent.append(row);
+  };
+  // A full recovery journal may contain thousands of records. Bound the
+  // rendered controls without hiding any record from manual recovery.
+  const addPage = (parent,rows,which) => {
+    const pageSize = 40;
+    const pages = Math.max(1,Math.ceil(rows.length/pageSize));
+    const page = state[which] = Math.min(state[which],pages-1);
+    for (const r of rows.slice(page*pageSize,(page+1)*pageSize)) addRecord(parent,r);
+    if (pages <= 1) return;
+    const controls = el('div','chips');
+    const previous = button(pick('前の回復用コピー','Previous recovery copies'),'chip',() => {
+      if (current()) { state[which]--; refresh(true); }
+    });
+    previous.disabled = page === 0;
+    const next = button(pick('次の回復用コピー','Next recovery copies'),'chip',() => {
+      if (current()) { state[which]++; refresh(true); }
+    });
+    next.disabled = page === pages-1;
+    controls.append(previous,el('span','hint',`${page+1}/${pages}`),next); parent.append(controls);
+  };
+
+  if (active.length || code) {
+    const warning = noteBox(records.length ? pick(
+      '通常の保存内容とは別の回復用コピーがあります。通常の書き出しには含まれません。自動で結合・復元することはありません。',
+      'Recovery copies are separate from the current saved notes and are not included in the ordinary export. They are never automatically merged or restored.',
+    ) : pick('回復用コピーの状態を確認してください。通常の書き出しとは別に管理され、自動で結合・復元することはありません。',
+      'Check the recovery-copy status. Recovery records are separate from ordinary exports and are never automatically merged or restored.'),'warn');
+    warning.setAttribute('role','status');
+    if (unreadable) warning.append(el('p','hint',pick('回復用コピーを完全に読み取れません。再試行してください。','Could not read all recovery copies. Retry reading them.')));
+    if (code === 'ORDINARY_MEMO_JOURNAL_CAPACITY') warning.append(el('p','hint',pick(
+      '回復用コピーの容量不足などにより、新しい保存結果は確認できません。必要なコピーを安全な場所に保存してから確認済みにし、保存を再試行してください。',
+      'Recovery storage is full or unavailable, so the new save is not confirmed. Save needed copies somewhere safe, acknowledge them, then retry saving.',
+    )));
+    if (code === 'ORDINARY_MEMO_JOURNAL_PENDING') warning.append(el('p','hint',pick('保存が確認できていない下書きもあります。下書きのコピーは通常の保存済みデータではありません。','Some drafts are unconfirmed. A draft recovery copy is not a confirmed ordinary save.')));
+    warning.append(button(pick('回復用コピーを再読み込み','Refresh recovery copies'),'chip',() => {
+      if (!current()) return;
+      read(true);
+      refresh(true);
+    }));
+    addPage(warning,active,'activePage');
+    body.append(warning);
+  }
+  if (other.length) {
+    const details = el('details','ordinary-memo-recovery-management');
+    details.open = state.open;
+    details.addEventListener('toggle',() => { if (details.isConnected) state.open = details.open; });
+    details.append(el('summary',null,pick(`その他の回復用コピーを管理（${other.length}件）`,`Manage other recovery copies (${other.length})`)));
+    if (snapshot?.capacity && Number.isFinite(snapshot.capacity.count) && Number.isFinite(snapshot.capacity.limit)) details.append(el('p','hint',pick(
+      `回復用コピー ${snapshot.capacity.count}/${snapshot.capacity.limit} 件。手動で削除する場合はコピーして確認済みにしてください。`,
+      `${snapshot.capacity.count}/${snapshot.capacity.limit} recovery copies. To remove a retained record manually, copy and explicitly acknowledge it.`,
+    )));
+    addPage(details,other,'otherPage');
+    body.append(details);
+  }
+}
+
 export function showNotes(app) {
   const current = captureNoteEditorScope(app);
   let retrying = false;
   let unsubNotes = null;
+  const journalState = {copied:new Map(),open:false,activePage:0,otherPage:0};
+  const legacyCopy = {pending:false,token:null,epoch:0};
   const sheet = new Sheet(pick('保存した名前とメモ', 'Saved names & notes'), {
-    onClose: () => { unsubNotes?.(); unsubNotes = null; },
+    onClose: () => { unsubNotes?.(); unsubNotes = null; journalState.copied.clear(); legacyCopy.token=null; legacyCopy.epoch++; },
   });
   const render = () => {
     body.replaceChildren();
+    if (!current() || !app.notes.legacyMigrationRecoveryError) {
+      if (legacyCopy.token || legacyCopy.pending) legacyCopy.epoch++;
+      legacyCopy.token=null;
+    }
+    if (current() && app.notes.legacyMigrationRecoveryError) {
+      // REG-ORDINARY-LEGACY-RECOVERY: ordinary project export contains only
+      // the chosen primary. Expose the preserved memo list separately.
+      const notes = app.notes;
+      const recovery = noteBox(notes.legacyMigrationRecoveryError.code === 'LEGACY_MIGRATION_RECOVERY_READ' ? pick(
+        '旧メモの回復状態を確認できません。読み取りを再試行してください。',
+        'The legacy memo recovery reminder could not be checked. Retry reading it.',
+      ) : pick(
+        '旧保存領域のメモは現在の書き出しに含まれません。別にコピーして確認してください。旧メモ一覧にない項目は旧側に存在しない項目です。自動で結合や削除はしません。',
+        'The preserved legacy memos are not included in the current export. Copy them separately for comparison. Missing entries are absent in the legacy copy; nothing is automatically merged or deleted.',
+      ), 'warn');
+      const actions = el('div','chips');
+      // REG-ORDINARY-LEGACY-COPY-RECEIPT: reading is only a witness,
+      // not evidence the user obtained a copy. A false/rejected clipboard
+      // result or another snapshot read must never dismiss the reminder.
+      const copyLabel=()=>legacyCopy.pending ? pick('コピー中…','Copying…') : notes.legacyMigrationRecoveryError?.code === 'LEGACY_MIGRATION_RECOVERY_READ'
+        ? pick('再試行して旧メモをコピー','Retry and copy legacy memos')
+        : pick('旧メモ一覧をコピー','Copy preserved memo list');
+      const copy = button(copyLabel(),'chip',async() => {
+        if (legacyCopy.pending || !current() || !sheet.root.isConnected) return;
+        legacyCopy.pending=true;legacyCopy.token=null;
+        const epoch=++legacyCopy.epoch;
+        copy.disabled=ack.disabled=true;
+        copy.textContent=pick('コピー中…','Copying…');
+        const previous = notes.legacyMigrationRecoveryError?.code;
+        let backup=null;
+        try { backup=notes.legacyMemoRecoveryBackup?.({withWitness:true}); }
+        catch { recordFallback('tools-base:legacy-memo-recovery-read'); }
+        if (!backup || typeof backup.text!=='string' || !backup.token) {
+          legacyCopy.pending=false;
+          render();
+          if (!notes.legacyMigrationRecoveryError) return;
+          toast(pick('旧メモの読み込みを確認できません。旧保存領域を残し、再試行してください。','The legacy memo copy could not be read completely. Leave it intact and retry.'));
+          return;
+        }
+        if (previous !== notes.legacyMigrationRecoveryError?.code) render();
+        let copied=false;
+        try { copied=await copyText(backup.text,pick('旧メモ一覧','Legacy memo list'))===true; }
+        catch { recordFallback('tools-base:legacy-memo-recovery-copy'); }
+        finally { legacyCopy.pending=false; }
+        if (!current() || !sheet.root.isConnected) return;
+        if (copied && epoch===legacyCopy.epoch && notes.legacyMigrationRecoveryError) legacyCopy.token=backup.token;
+        if (copy.isConnected && ack.isConnected && previous===notes.legacyMigrationRecoveryError?.code) {
+          copy.disabled=false;copy.textContent=copyLabel();ack.disabled=!legacyCopy.token;
+        } else render();
+        if (!copied) toast(pick('旧メモのコピーを確認できませんでした。もう一度コピーしてください。','The legacy memo copy was not confirmed. Copy it again before dismissing the reminder.'));
+        else if (!legacyCopy.token && notes.legacyMigrationRecoveryError) toast(pick('旧メモの回復状態が変わりました。最新のコピーを取り直してください。','The legacy recovery state changed. Copy the latest memos again.'));
+      });
+      copy.disabled=legacyCopy.pending;
+      const ack = button(pick('確認済みにする','Mark recovery handled'),'chip',() => {
+        if (legacyCopy.pending || !legacyCopy.token || !current() || !sheet.root.isConnected) return;
+        const token=legacyCopy.token;
+        alertDialog(pick('回復案内を閉じますか？','Dismiss recovery reminder?'),pick(
+          '両方のメモを確認して必要なバックアップを取りましたか？旧保存領域のデータは削除されません。',
+          'Have you inspected both copies and kept the backups you need? No data in the legacy copy will be deleted.',
+        ), {focusCancel:true,onConfirm:() => {
+          if (legacyCopy.pending || !current() || !sheet.root.isConnected) return;
+          let acknowledged=false;
+          try { acknowledged=legacyCopy.token===token && notes.acknowledgeLegacyMigrationRecovery?.(token)===true; }
+          catch { recordFallback('tools-base:legacy-memo-recovery-ack'); }
+          legacyCopy.token=null;
+          render();
+          if (!acknowledged) toast(pick('旧メモの最新のコピーまたは案内の解除を確認できません。旧メモを再度コピーして再試行してください。','Could not verify the latest legacy copy or dismiss its reminder. Copy the legacy memos again and retry.'));
+        }});
+      });
+      ack.disabled=legacyCopy.pending||!legacyCopy.token;
+      actions.append(copy,ack);
+      recovery.append(actions);body.append(recovery);
+    }
+    if (current()) appendOrdinaryMemoRecovery(app.notes,body,() => current() && sheet.root.isConnected,
+      focus => { render(); if (focus) sheet.root.focus(); },journalState);
     if (app.notes.dirty && !app.notes.memoryOnly) {
       const warning = noteBox(pick(
         '未保存の変更があります。ページを閉じる前に保存を再試行するか、「書き出す」でバックアップしてください。',

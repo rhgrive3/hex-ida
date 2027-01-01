@@ -33,13 +33,10 @@ function radioGroup(label, id, cls = 'ui-list') {
     else return;
     event.preventDefault();
     options[target].click();
-    // Language changes replace the whole route; other choices rebuild the body.
-    // A later frame must not steal focus back from the next control.
-    const afterClick = document.activeElement;
-    requestAnimationFrame(() => {
-      if (document.activeElement !== afterClick) return;
-      document.querySelector(`[data-setting-group="${id}"] [aria-checked="true"]`)?.focus({ preventScroll: true });
-    });
+    // REG-JAN01-R27 (general-settings-reliability.browser): Home on
+    // English replaces Settings; focus the newly selected radio before the
+    // route host's deferred announcement can take it. No later focus steal.
+    document.querySelector(`[data-setting-group="${id}"] [aria-checked="true"]`)?.focus({ preventScroll: true });
   });
   return root;
 }
@@ -58,9 +55,11 @@ function settingRow(label, id, options, selected, onSelect) {
 }
 
 // A queued storage write can finish after Settings has rebuilt its controls.
-// Notify only the mounted shortcut cards; no global listener or full rerender.
+// Notify mounted Settings and Help shortcut cards without a global listener or full rerender.
+// REG-JAN01-R39 (general-settings-reliability.browser): a delayed lock may
+// resolve after Help opens; its shortcuts must reflect the committed binding.
 function notifyNavigationKeySettings(app, actionId, outcome) {
-  for (const root of document.querySelectorAll('.ui-navigation-key-settings')) {
+  for (const root of document.querySelectorAll('.ui-navigation-key-settings, .ui-shortcuts-card')) {
     root.dispatchEvent(new CustomEvent('hex:nav-key-save', {
       detail: { app, actionId, outcome },
     }));
@@ -164,8 +163,23 @@ function codePreview(app, plainOnly) {
 
 function renderSettings(app, router) {
   const s = screen(pick('設定', 'Settings'), { id: 'settings' });
+  let onboardingPending = false;
+  // REG-JAN01-R07 (general-settings-reliability.browser): an independent
+  // appearance change must not discard an unsubmitted preset name.
+  const captureLayoutDraft = () => {
+    const input = s.body.querySelector('.ui-layout-name');
+    return input ? { value: input.value, start: input.selectionStart, end: input.selectionEnd } : null;
+  };
+  const restoreLayoutDraft = (body, draft) => {
+    const input = body?.querySelector('.ui-layout-name');
+    if (input && draft) {
+      input.value = draft.value;
+      if (draft.start != null && draft.end != null) input.setSelectionRange(draft.start, draft.end);
+    }
+  };
 
   const render = (selectedLayout = '') => {
+    const layoutDraft = captureLayoutDraft();
     const focusedGroup = document.activeElement?.closest('[data-setting-group]')?.dataset.settingGroup;
     const focusedToggle = document.activeElement?.matches('.ui-choice-row.toggle');
     s.body.replaceChildren();
@@ -183,8 +197,10 @@ function renderSettings(app, router) {
       settingRow(pick('言語', 'Language'), 'language', [
         ['ja', '日本語'], ['en', 'English'],
       ], app.prefs?.lang || lang() || 'ja', (key) => {
+        const layoutDraft = captureLayoutDraft();
         reportAppearanceSave(app.setLanguage(key));
         router.navigate('/settings?lang=' + key, { replace: true });
+        if (router.current?.route?.id === 'settings') restoreLayoutDraft(document.querySelector('.ui-screen[data-screen="settings"]'), layoutDraft);
       }),
     ]));
 
@@ -237,15 +253,22 @@ function renderSettings(app, router) {
       build,
       actionRow(pick('ヘルプ', 'Help'), () => router.navigate('/help'), { opens: true }),
       actionRow(pick('初回ガイドをもう一度表示', 'Show onboarding again'), async () => {
+        // REG-ORDINARY-GUIDE-REPEAT (ordinary-quality-regressions.browser.mjs):
+        // several clicks during the same lazy import must open just one guide.
+        if (onboardingPending) return;
+        onboardingPending = true;
         try {
           const { showWelcome } = await import('../panels.js');
           if (s.root.isConnected) showWelcome(app, true);
         } catch {
-          toast(pick('ガイドを開けませんでした。', 'Could not open the guide.'));
+          if (s.root.isConnected) toast(pick('ガイドを開けませんでした。', 'Could not open the guide.'));
+        } finally {
+          onboardingPending = false;
         }
       }, { cls: 'is-link' }),
     ], { note: pick('解析は端末内で行います。AIへの質問だけが外部サービスを使います。', 'Analysis stays on this device. Only AI questions use an external service.') }));
 
+    restoreLayoutDraft(s.body, layoutDraft);
     if (selectedLayout) s.body.querySelector('.ui-layout-row.is-chosen button')?.focus({ preventScroll: true });
     else if (focusedGroup) s.body.querySelector(`[data-setting-group="${focusedGroup}"] [aria-checked="true"]`)?.focus({ preventScroll: true });
     else if (focusedToggle) s.body.querySelector('.ui-choice-row.toggle')?.focus({ preventScroll: true });
@@ -299,14 +322,16 @@ function renderHelp(app, router) {
     actionRow(pick('サンプルを開く', 'Open sample'), () => app.openSample(), { glyph: 'sample' }),
   ]);
 
-  const savedKeys = readNavBindings(app.prefs?.navigationKeys);
-  const navigationRows = NAV_ACTIONS.map(a => {
-    const keys = navActionKeys(savedKeys, a).map(k => k.toUpperCase());
-    if (a.id === 'search') keys.unshift('Ctrl/Cmd+K', 'Ctrl/Cmd+G');
-    return [keys.join(' · '), a.ja, a.en];
-  }).filter(([keys]) => keys);
-  const shortcutItems = [
-    ...navigationRows,
+  const shortcutRows = h('dl', 'ui-rows-list ui-shortcuts');
+  const refreshShortcutRows = () => {
+    const savedKeys = readNavBindings(app.prefs?.navigationKeys);
+    const navigationRows = NAV_ACTIONS.map(a => {
+      const keys = navActionKeys(savedKeys, a).map(k => k.toUpperCase());
+      if (a.id === 'search') keys.unshift('Ctrl/Cmd+K', 'Ctrl/Cmd+G');
+      return [keys.join(' · '), a.ja, a.en];
+    }).filter(([keys]) => keys);
+    const shortcutItems = [
+      ...navigationRows,
     ['Alt+←/→ · ⌘[/]', '戻る / 進む', 'Back / Forward'],
     ['N', 'リネーム', 'Rename function or symbol'],
     [';', 'メモを追加・編集', 'Add or edit comment'],
@@ -323,17 +348,21 @@ function renderHelp(app, router) {
     ['Ctrl/Cmd+Z', '元に戻す（名前・メモ・パッチ）', 'Undo rename, comment or patch'],
     ['Ctrl/Cmd+F', '現在の画面内を検索', 'Find in current view'],
   ];
-  const shortcutRows = h('dl', 'ui-rows-list ui-shortcuts');
-  for (const [keys, ja, en] of shortcutItems) {
-    const row = h('div', 'ui-row ui-shortcut');
-    const combo = h('dd', 'ui-key-caps');
-    // "A · / · B" are alternatives; "Alt+←/→" stays one key cap.
-    for (const key of keys.split(' · ')) combo.append(h('kbd', null, key));
-    row.append(h('dt', 'ui-row-words', pick(ja, en)), combo);
-    shortcutRows.append(row);
-  }
+    shortcutRows.replaceChildren(...shortcutItems.map(([keys, ja, en]) => {
+      const row = h('div', 'ui-row ui-shortcut');
+      const combo = h('dd', 'ui-key-caps');
+      // "A · / · B" are alternatives; "Alt+←/→" stays one key cap.
+      for (const key of keys.split(' · ')) combo.append(h('kbd', null, key));
+      row.append(h('dt', 'ui-row-words', pick(ja, en)), combo);
+      return row;
+    }));
+  };
+  refreshShortcutRows();
   const shortcuts = rowGroup(pick('キーボードショートカット', 'Keyboard shortcuts'), [], { cls: 'ui-shortcuts-card' });
   shortcuts.querySelector('.ui-rows-list').replaceWith(shortcutRows);
+  shortcuts.addEventListener('hex:nav-key-save', ({ detail }) => {
+    if (detail.app === app) refreshShortcutRows();
+  });
 
   const faq = rowGroup(pick('よくある質問', 'Frequently asked questions'), FAQ.map(([q, a]) => {
     const item = h('details', 'ui-faq-item');

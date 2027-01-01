@@ -90,6 +90,50 @@ export function saveSourceList(storage, change) {
   return list;
 }
 
+/**
+ * REG-JAN01-R08 (general-settings-reliability.browser): only retry a
+ * previously failed field if its saved basis is still current. A peer may
+ * have confirmed a different place in the same ordered collection. Keep
+ * that peer value and leave the conflicting local edit pending; unrelated
+ * fields may still save, without inventing an item/order conflict policy.
+ * @param {Pick<Storage, 'getItem' | 'setItem'>} storage
+ * @param {Partial<SourceList>} change
+ * @param {Partial<SourceList>} retryBasis
+ */
+export function retrySourceList(storage, change, retryBasis) {
+  const latest = readSourceList(storage);
+  const { change: safe, blocked } = reconcileSourceListPending(latest, change, retryBasis);
+  for (const key of blocked) delete safe[key];
+  const list = { ...latest, ...safe };
+  if (!validList(list)) throw new Error('invalid');
+  if (Object.keys(safe).length) storage.setItem(SOURCE_LIST_KEY, JSON.stringify({ version: 1, list }));
+  return { list, blocked };
+}
+
+/**
+ * REG-JAN01-REV03 (general-settings-reliability.browser): if a peer has
+ * already confirmed the desired value, or the user has withdrawn a failed
+ * field by returning to its original basis, there is no pending edit to
+ * overlay or replay. Compare complete ordered collections without merging
+ * independent item/order changes. Call only against validated saved state.
+ * @param {SourceList} latest
+ * @param {Partial<SourceList>} pending
+ * @param {Partial<SourceList>} retryBasis
+ */
+export function reconcileSourceListPending(latest, pending, retryBasis) {
+  const same = (a, b) => Array.isArray(a) && Array.isArray(b)
+    ? a.length === b.length && a.every((item, i) => item.id === b[i].id && item.on === b[i].on)
+    : a === b;
+  const change = { ...pending };
+  const blocked = [];
+  for (const key of Object.keys(retryBasis)) {
+    if (!Object.hasOwn(change, key)) continue;
+    if (same(latest[key], change[key]) || same(retryBasis[key], change[key])) delete change[key];
+    else if (!same(latest[key], retryBasis[key])) blocked.push(key);
+  }
+  return { change, blocked };
+}
+
 /** 「既定に戻す」. The only way unreadable data is dropped, and only on request. */
 export function resetSourceList(storage) {
   storage.removeItem(SOURCE_LIST_KEY);

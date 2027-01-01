@@ -188,6 +188,7 @@ const STRINGS = {
     'status.rowOf': '{cur} / {total}',
     'status.data': 'データ',
     'status.saveFailed': '自動保存に失敗',
+    'status.memoRecovery': 'メモの復旧',
 
     /* ── ファイル情報 ── */
     'file.title': 'ファイル情報',
@@ -715,6 +716,7 @@ const STRINGS = {
     'status.rowOf': '{cur} / {total}',
     'status.data': 'data',
     'status.saveFailed': 'Autosave failed',
+    'status.memoRecovery': 'Memo recovery',
 
     'file.title': 'File',
     'file.group.file': 'FILE',

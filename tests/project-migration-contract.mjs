@@ -263,3 +263,15 @@ function cloneWithBigInt(value) {
 }
 
 console.log("All HexProject contract tests PASS!");
+
+// REG-PROJECT-LONG-HISTORY-CURSOR: trim history and rebase the selected row once.
+{
+  const history=Array.from({length:520},(_,i)=>({label:'Sample '+i,key:'ordinary-'+i}));
+  const input=createHexProject({binaryHash:'synthetic',navigation:{history,cursorIndex:490}});
+  assert.equal(input.navigation.history.length,500);
+  assert.equal(input.navigation.cursorIndex,470);
+  assert.equal(input.navigation.history[input.navigation.cursorIndex].label,'Sample 490');
+  const parsed=parseHexProject(serializeHexProject(input));
+  assert.equal(parsed.navigation.cursorIndex,470);
+  assert.equal(parsed.navigation.history[470].label,'Sample 490');
+}

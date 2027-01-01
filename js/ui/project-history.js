@@ -1,5 +1,5 @@
 // @ts-check
-import { Sheet, el, button, alertDialog } from '../ui.js';
+import { Sheet, el, button, alertDialog, toast } from '../ui.js';
 import { serializeVersionProject, packVersion, listVersions, saveVersion, readVersion, deleteVersion } from '../project/named-versions.js';
 import { captureEditHistory, undoThrough } from '../project/edit-history.js';
 
@@ -19,7 +19,13 @@ export function openProjectHistory(app, t) {
   };
   const s = new Sheet(title, { onPark: invalidate, onClose: invalidate }), body = s.body, ws = app.workspace;
   const status = el('p', 'muted'); status.setAttribute('role', 'status');
-  let ctx, db, busy = false, ready = false;
+  // REG-SNAPSHOT-VISIBLE-FEEDBACK: a 32-row list must not hide the Save
+  // result. Keep the live region beside the save action, visible on scroll.
+  status.style.position='sticky';
+  status.style.top='0';
+  status.style.zIndex='1';
+  status.style.background='var(--nt-sheet, var(--nt-pane, var(--bg)))';
+  let ctx, busy = false, ready = false;
   try { ctx = ws.historyBinding(); } catch {
     body.append(el('p', 'muted', t('ファイルの読み込み後にもう一度開いてください。','Reopen after the file finishes loading.')));
     return s;
@@ -29,8 +35,15 @@ export function openProjectHistory(app, t) {
     if (!s.root.isConnected || (expected != null &&
         (revision !== expected || s.root.classList.contains('parked')))) throw Object.assign(new Error('closed'), {code:'HEX_WORKSPACE_STALE'});
   };
+  const openDb = async guard => {
+    // REG-NAMED-DB-REOPEN: a live sheet must not retain an invalid raw
+    // connection after the backend has reacquired a handle.
+    const db=await ws.idb.open();
+    guard();
+    return db;
+  };
   const problem = error => {
-    if (error.code === 'HEX_WORKSPACE_STALE' || error.code === 'HEX_HISTORY_CHANGED')
+    if (error.code === 'HEX_WORKSPACE_STALE' || error.code === 'HEX_HISTORY_CHANGED' || error.code === 'HEX_PROJECT_EDIT_CHANGED')
       return t('ファイルまたは履歴が変わりました。この画面を開き直してください。','The file or history changed. Reopen this panel.');
     if (error.code === 'HEX_HISTORY_SINGLE_STEP') return t('この範囲には一括で戻せない編集があります。通常のUndoを使ってください。','This range includes edits that cannot be undone together. Use single-step Undo.');
     if (error.code === 'HEX_UNDO_CONFLICT') return t('競合したため、編集履歴は変更していません。','An edit conflicted. The history jump was rolled back.');
@@ -44,6 +57,7 @@ export function openProjectHistory(app, t) {
       return t('保存世代のデータが不完全または破損しているため、復元できませんでした。現在の編集は変更していません。別の保存世代または .hexproj のバックアップを使ってください。','This snapshot is incomplete or damaged and could not be restored. Your current edits have not changed. Use another snapshot or a .hexproj backup.');
     if (error.code === 'HEX_VERSION_REPAIR_MARK_FAILED')
       return t('保存世代のデータの破損を確認しましたが、保存領域にその情報を記録できませんでした。現在の編集は変更していません。ブラウザの保存領域を確認して再試行するか、別の保存世代または .hexproj のバックアップを使ってください。','The snapshot is damaged, but browser storage could not record the damage. Your current edits have not changed. Check browser storage and retry, or use another snapshot or a .hexproj backup.');
+    if (error.code === 'HEX_PROJECT_BACKUP_INCOMPLETE') return t('復元が完了していません。以前のバックアップを保持し、ファイルを開き直してください。','Project restoration is incomplete. Keep the previous backup and reopen the file.');
     if (error.code === 'HEX_VERSION_FULL') return t('保存上限です。不要な世代を削除して再試行してください。','Snapshot limit reached. Delete an older snapshot and try again.');
     if (error.code === 'HEX_PROJECT_TOO_LARGE') return t('プロジェクトが16 MiBを超えています。','The project exceeds 16 MiB.');
     if (error.name === 'QuotaExceededError' || error.code === 'QUOTA_EXCEEDED') return t('ブラウザの空き容量が不足しています。','The browser has insufficient free storage.');
@@ -107,17 +121,23 @@ export function openProjectHistory(app, t) {
         button(t('復元','Restore'),'chip',() => confirm(t('この世代に戻しますか？','Restore this snapshot?'),
           row.name + '\n' + t('保存対象の編集を置き換え、Undo履歴をクリアします。型の固定状態は復元されません。','This replaces saved project edits and clears undo history. Type pinning is not restored.'),
           async guard => {
-            const beforeApply = () => { guard(); assertSnapshotScope(); };
+            const unedited=ws.captureImportEditGuard?.();
+            const beforeApply = () => { guard(); unedited?.(); assertSnapshotScope(); };
             beforeApply();
+            const db=await openDb(guard);
             const raw = await readVersion(db,ctx.owner,row.id,guard); beforeApply();
-            await app.importProjectFile(raw, {beforeApply});
+            const project=await app.importProjectFile(raw, {beforeApply});
             // Once the import commits, finish its persistence even if the sheet
-            // is no longer visible; never start importing from a stale sheet.
-            ctx.guard(); const saved = await ws.flushAutosave(); ctx.guard(); drawEdits();
+            // is no longer visible. Never certify it with a previous receipt.
+            ctx.guard();
+            const saved=ws.confirmImportedProjectSave
+              ? await ws.confirmImportedProjectSave(project)
+              : await ws.flushAutosave();
+            ctx.guard(); drawEdits();
             status.textContent = saved ? t('復元して保存しました。','Restored and saved.') : t('タブ内に復元しましたが、自動保存を確認できません。','Restored in this tab; autosave was not confirmed.');
           })),
         button(t('削除','Delete'),'chip',() => confirm(t('保存世代を削除しますか？','Delete snapshot?'),row.name,
-          async guard => { const rows = await deleteVersion(db,ctx.owner,row.id,guard); ctx.guard(); drawVersions(rows); status.textContent=t('削除しました。','Deleted.'); })));
+          async guard => { const db=await openDb(guard); const rows = await deleteVersion(db,ctx.owner,row.id,guard); ctx.guard(); drawVersions(rows); status.textContent=t('削除しました。','Deleted.'); })));
       list.append(line);
     }
   };
@@ -125,16 +145,16 @@ export function openProjectHistory(app, t) {
     const submittedRevision = nameRevision, submittedName = name.value;
     const label = submittedName.trim();
     if (!label) { status.textContent = t('保存世代の名前を入力してください。','Enter a snapshot name.'); name.focus(); return; }
-    assertSnapshotScope();
+    assertSnapshotScope();ws.assertCompleteBackup?.();
     const packed = await packVersion(serializeVersionProject(ws.snapshot()));
-    guard(); const rows = await saveVersion(db,ctx.owner,label,packed,guard);
+    guard();const db=await openDb(guard); const rows = await saveVersion(db,ctx.owner,label,packed,guard);
     ctx.guard();
     // REG-SNAPSHOT-NAME-DRAFT: an edit during saving belongs to the next snapshot.
     if (nameRevision === submittedRevision && name.value === submittedName) name.value = '';
     drawVersions(rows); status.textContent=t('保存しました。','Saved.');
   }));
   save.disabled=true;
-  body.append(name,save,list,el('h3','',t('このセッションの編集履歴','Session edit history')));
+  body.append(name,save,status,list,el('h3','',t('このセッションの編集履歴','Session edit history')));
   const edits = el('div','field');
   const labels = {name:t('名前','Name'),comment:t('メモ','Comment'),patch:t('パッチ','Patch'),'patch-toggle':t('パッチ切替','Patch toggle'),var:t('変数','Variable')};
   const drawEdits = () => {
@@ -148,19 +168,27 @@ export function openProjectHistory(app, t) {
       option.value=String(i+1);picker.append(option);
     });
     const apply=button(t('選択した時点に戻す','Undo to selected point'),'chip',()=>run(async guard=>{
-      const count=Number(picker.value), done=await undoThrough(app,entries,count,guard);
       guard();
-      drawEdits(); status.textContent=done===count?t(`${done}件を元に戻しました。`,`Undid ${done} edits.`):t(`競合で停止：${done}/${count}件を元に戻しました。`,`Conflict: undid ${done} of ${count} edits.`);
+      // REG-BULK-HISTORY-VISIBILITY: once requested, closing this sheet is
+      // not a cancellation of a durable multi-step history operation.
+      // Only the actual workspace owner changing may stop it.
+      const count=Number(picker.value), done=await undoThrough(app,entries,count,ctx.guard);
+      ctx.guard();
+      const message=done===count?t(`${done}件を元に戻しました。`,`Undid ${done} edits.`):t(`競合で停止：${done}/${count}件を元に戻しました。`,`Conflict: undid ${done} of ${count} edits.`);
+      if(s.root.isConnected&&!s.root.classList.contains('parked')) {drawEdits();status.textContent=message;}
+      else toast(message);
+    },revision,error=>{
+      if(!s.root.isConnected||s.root.classList.contains('parked'))toast(problem(error));
     }));
     edits.append(picker,apply);
   };
-  drawEdits(); body.append(edits,status);
+  drawEdits(); body.append(edits);
   // REG-SNAPSHOT-LOAD-RETRY: a transient opening/listing failure must not
   // strand a name typed while loading. Retry in the same sheet, with the
   // current visibility epoch and the normal operation lock.
   const retry = button(t('保存世代の再読み込み','Retry loading snapshots'),'chip',() => loadSnapshots());
   const loadSnapshots = (expected = revision) => run(async guard => {
-    db = await ws.idb.open(); guard();
+    const db=await openDb(guard);
     const rows = await listVersions(db,ctx.owner,guard); guard();
     drawVersions(rows); ready = true;
     retry.remove(); status.textContent = '';
