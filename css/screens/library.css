@@ -41,6 +41,10 @@
 .app .ui-screen[data-screen="explorer"] .ui-virtual-row > .ui-list-row {
   position: relative; min-height: 0; height: 100%; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; box-shadow: none;
 }
+/* REG-INDEX-STRIPES (tests/ui/index-table.browser.mjs): keep separators
+   on stacked rows and leave hover, focus and pressed colours in control. */
+.app .ui-screen[data-screen="explorer"]:not([data-stacked]) .ui-virtual-row::after { content: none; }
+.app .ui-screen[data-screen="explorer"]:not([data-stacked]) .ui-virtual-row.is-even > .ui-list-row:not(:hover, :focus-visible, :active) { background: var(--nt-stripe); }
 .app .ui-screen[data-screen="explorer"] .ui-virtual-row > .ui-list-row::after { content: none; }
 .app .ui-screen[data-screen="explorer"] .ui-virtual-row > .ui-index-row { display: grid; grid-template-columns: var(--index-cols); align-items: center; gap: 0; padding: 0; }
 .app .ui-screen[data-screen="explorer"] .ui-index-row :is(.ui-list-row-main, .ui-list-row-tail, .ui-row-actions) { display: contents; }
@@ -114,6 +118,13 @@
 /* REG-PHONE-COUNT-CUT (tests/ui/phone-mode-switch.browser.mjs): the count of methods and fields was cut off at 393px. */
 @media (max-width: 743.98px) { .app .ui-screen[data-screen="explorer"][data-scope="classes"] .ui-index-row [data-cell="kind"].ui-list-row-subtitle { font-size: 12px; line-height: 16px; white-space: normal; } }
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row [data-cell="address"] { grid-area: 2 / name; font-size: 11px; line-height: 14px; }
+/* REG-PHONE-INDEX-NAME (tests/ui/index-table.browser.mjs): at 412px
+   share the first line only when section follows name. Spanning a reordered
+   star or references column would put text under a live control. */
+.app .ui-screen[data-screen="explorer"][data-stacked][data-columns^="name section"] .ui-index-row [data-cell="name"] { grid-column: name / span 2; }
+.app .ui-screen[data-screen="explorer"][data-stacked][data-columns^="name section"] .ui-index-row [data-cell="section"][data-cell] {
+  grid-area: 2 / section; font-size: 11px; line-height: 14px;
+}
 /* REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): a function without a
    name is called after its address already. The guess takes the second line and
    the room of the size and of 「疑似C」, so that it can be read at 320px. */

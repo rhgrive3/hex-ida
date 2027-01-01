@@ -1275,9 +1275,15 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       // function that prints 「波動耐性:%d %d%%」.
       const renderRow = (claim, lead = false) => {
         const site = claimCodeSite(app, claim);
+        // REG-LEAD-TITLE (tests/ui/results-screens.browser.mjs): identical
+        // structural lead headings hid the function that distinguishes each row.
+        const kind = claimTitle(claim);
+        const line = claimLine(claim, nameOf);
+        const byFunction = claim.source?.structuralOnly && line;
+        const title = byFunction ? line : kind;
         const row = listRow({
-          title:claimTitle(claim),
-          subtitle:claimLine(claim, nameOf),
+          title,
+          subtitle:byFunction ? kind : line,
           badge:claimBadge(claim),
           onClick:() => {
             if (!pane) { router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`); return; }
@@ -1287,7 +1293,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         });
         if (lead) {
           const clue = claimEvidence(claim)[0]?.text;
-          if (clue && clue !== claimLine(claim, nameOf)) row.querySelector('.ui-list-row-main')?.append(h('span', 'ui-finding-clue', clue));
+          if (clue && clue !== line) row.querySelector('.ui-list-row-main')?.append(h('span', 'ui-finding-clue', clue));
         }
         rowClaims.set(row, claim);
         if (pane) markRow(row, claim);
@@ -1297,7 +1303,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         // wide window has that button in the pane.
         if (site && !pane) wrap.append(uiButton(text('コード', 'Code'), {
           cls:'ui-secondary-action ui-finding-code', icon:'code', iconOnly:true,
-          ariaLabel:text(`${claimTitle(claim)}のコードを開く`, `Open code for ${claimTitle(claim)}`),
+          ariaLabel:text(`${title}のコードを開く`, `Open code for ${title}`),
           onClick:() => openClaimCode(app, router, site),
         }));
         return wrap;
@@ -1487,7 +1493,6 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
   let disposed = false;
   let queryController = null;
   let virtual = null;
-  let renderedRow = null;
 
   // REG-STRINGS-DRAIN (tests/fe-sweep-r1-track-03.test.mjs): at 390 px
   // native.css hides direct status children as redundant table counts.
@@ -1677,8 +1682,8 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           onClick:bigAddr != null ? () => { void openDataOrXrefTarget(app, router, bigAddr, { region: item.region, label: item.text }); } : null,
         }));
       };
-      renderedRow = renderRow;
-      virtual = new VirtualList({ items, rowHeight:indexRowHeight(), dense:indexRowHeight() < 44, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
+      const rowHeight = indexRowHeight();
+      virtual = new VirtualList({ items, rowHeight, measureRowHeight:indexRowHeight, dense:rowHeight < 44, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
       const nodes = [];
       if (result.completeness !== 'complete' && !result.displayLimited) {
         nodes.push(partialRow = buildPartialNotice());
@@ -1722,18 +1727,12 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     }
   };
 
-  // Another row height needs a new list, but not a new search.
+  // Keep the query and its scroll anchor when the reader changes density.
   const onViewChanged = (event) => {
     if (disposed) return;
     view = /** @type {any} */ (event).detail || readIndexView();
     columns.apply();
-    const old = virtual;
-    if (!old || !renderedRow || old.rowHeight === indexRowHeight()) return;
-    const state = old.getState();
-    virtual = new VirtualList({ items:old.items, rowHeight:indexRowHeight(), dense:indexRowHeight() < 44, ariaLabel:text('文字列検索結果', 'String search results'), renderRow:renderedRow });
-    old.root.replaceWith(virtual.root);
-    old.dispose();
-    virtual.restoreState({ ...state, scrollTop:Math.round(state.scrollTop * virtual.rowHeight / old.rowHeight) });
+    virtual?.syncRowHeight();
   };
   document.addEventListener(INDEX_VIEW_EVENT, onViewChanged);
   const indexSearch = bindIndexSearch(search, () => {

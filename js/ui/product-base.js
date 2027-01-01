@@ -3170,7 +3170,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       if (!page) note.dataset.resultCount = resultCountText(counted, text, { atLeast });
       (foot ? foot.words : output).append(note);
     }
-    if (!retain) virtual = new VirtualList({ items, rowHeight, dense: rowHeight < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
+    if (!retain) virtual = new VirtualList({ items, rowHeight, measureRowHeight: indexRowHeight, dense: rowHeight < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     // Column titles sort the table of functions; the others have one order.
     output.append(indexColumns(scope, scope === 'functions' ? { sort: sortMode, onSort: setSort } : {}));
     if (retain) {
@@ -6256,6 +6256,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           showFailure();
         }
       }
+      // REG-CALLS-ADDRESS (#10302, tests/ui/function-overview.browser.mjs):
+      // keep an address readable on touch even when the symbol is very long.
+      const callRow = (target, options) => {
+        const subtitle = callSubtitle(app, target);
+        const row = listRow({ ...options, subtitle });
+        if (subtitle === addressText(target)) row.classList.add('has-call-address');
+        row.title = options.title + '\n' + subtitle;
+        return row;
+      };
       const appendCalls = (body, list) => {
         body.append(list);
         const remaining = list.children.length - 4;
@@ -6287,9 +6296,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         for (const item of callers) {
           const target = safeBigInt(item.addr) ?? safeBigInt(item.site);
           if (target == null) continue;
-          list.append(listRow({
+          list.append(callRow(target, {
             title: item.addr != null ? functionName(app, target) : bookmarkLabel(app, target),
-            subtitle: callSubtitle(app, target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => (item.addr != null ? openAddressTarget(app, router, target) : openAddressInPseudocode(app, router, target)),
           }));
@@ -6316,9 +6324,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         for (const item of callees) {
           const target = safeBigInt(item.addr);
           if (target == null) continue;
-          list.append(listRow({
+          list.append(callRow(target, {
             title: functionName(app, target),
-            subtitle: callSubtitle(app, target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => openAddressTarget(app, router, target),
           }));

@@ -1053,6 +1053,12 @@
 .app .ui-function-list .ui-function-list-row.has-inferred { display: flex; align-items: center; gap: 8px; }
 .app .ui-function-list-row.has-inferred > .ui-fn-symbol { flex: none; max-width: 100%; }
 .app .ui-function-list-row.has-inferred > :is(.ui-fn-symbol, .ui-inferred-name) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* REG-SIDEBAR-PREFIX (tests/ui/inferred-names.browser.mjs): keep sub_
+   visible and give the suggestion the remainder of the single-line row. */
+@media (min-width: 744px) and (pointer: fine) {
+  .app .ui-function-list-row.is-unnamed.has-inferred > .ui-fn-symbol { font-size: 12px; }
+  .app .ui-function-list-row.has-inferred > .ui-inferred-name { flex: 1 1 0; font-family: var(--ui-sans); }
+}
 .app .show-inferred-names .ui-function-list-row.has-inferred { flex-direction: column; align-items: flex-start; justify-content: center; gap: 1px; }
 .app .show-inferred-names .ui-function-list-row.has-inferred > * { flex: none; max-width: 100%; line-height: 1.3; }
 .app .ui-command-result-main:has(> .ui-command-result-title.mono) > .ui-command-result-note { max-width: 44ch; }
