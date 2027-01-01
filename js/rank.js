@@ -366,7 +366,10 @@ function useOperationEvidence(goal) {
     !/\b(?:logs?|diagnostics?|logging|assertions?)\b|ログ|診断/i.test(goal.text ?? '');
 }
 
-const ASSET_FILENAME_RE = /^[\w./\\%+-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|ktx|astc|mp3|wav|ogg|m4a|caf|aac|acb|awb|mp4|mov|webm|json|xml|plist|csv|dat|bin|pak|bundle|unity3d|asset|prefab|mat|anim|fnt|ttf|otf|shader|glsl|metal|spv|csb|csd|ccbi|skel|atlas)$/i;
+// REG-QUERY-HOMONYM (tests/wasm-query-rank.test.mjs): hit_eff%d
+// outranked base_damage. Numbered asset keys, like filenames, are weak
+// display evidence. A format such as "damage %d" keeps its normal score.
+const ASSET_FILENAME_RE = /^[\w./\\%+-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|ktx|astc|mp3|wav|ogg|m4a|caf|aac|acb|awb|mp4|mov|webm|json|xml|plist|csv|dat|bin|pak|bundle|unity3d|asset|prefab|mat|anim|fnt|ttf|otf|shader|glsl|metal|spv|csb|csd|ccbi|skel|atlas)$|^[\w./\\+-]+[_-](?:eff|vfx|sfx|fx|anim|sprite|icon)[_-]?(?:%0?\d*d|\d+)$/i;
 
 const RANK_CHECKS = [
   ASSERT_OR_SOURCE_RE, SHORT_CMP_EXCL_RE, SHORT_CMP_TAG_RE, SHORT_CMP_ASSERT_RE,

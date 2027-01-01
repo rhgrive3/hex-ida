@@ -31,10 +31,21 @@ import { rustV0Callable } from './rtti.js';
  */
 const STATISTICS_TEXT = /(?:プレイ|バトル|ゲーム|試合|1戦)(?:あたり|での)[^\r\n]{0,80}(?:平均|最高|合計|最多)[^\r\n]{0,40}|(?:\b|_)(?:average|total|most|highest|best)(?:\b|_)[^\r\n]{0,40}(?:\b|_)per[\s_-]+(?:game|play|match|battle|run)(?:\b|_)/i;
 
+// REG-QUERY-HOMONYM (tests/wasm-query-rank.test.mjs): SceneStore
+// could outrank saveGameProgress. Require a persistence object for
+// "store" in names and fields, including typed query expansions.
+const PERSISTENCE_STORES = [
+  /\b(?:data|state|progress|preferences?|session)[\s_-]*store\b/i,
+  /\bstore[\s_-]*(?:data|state|progress|preferences?|session)\b/i,
+];
+
 export const GOALS = [
   {
     id: 'hp', ja: 'HP・体力', en: 'HP / health', icon: '❤️',
-    strong: [/\bhp\b/i, /ＨＰ/, /health/i, /\blife\b/i, /体力/, /ライフ/, /耐久/],
+    // REG-QUERY-HOMONYM (tests/wasm-query-rank.test.mjs): MissionHitPoint2
+    // names HP like the field vocabulary does. Leave hitPointer unrelated.
+    strong: [/\bhp\b/i, /ＨＰ/, /\bhit[\s_-]*points?\b/i, /\bhit[\s_-]*points?\d/i,
+      /ヒットポイント/, /health/i, /\blife\b/i, /体力/, /ライフ/, /耐久/],
     weak: [/damage/i, /ダメージ/, /heal/i, /revive/i, /回復/, /死亡/, /\bdie\b/i],
     /*
      * health は体力とは限らない。広告 SDK の死活監視（healthCheck）や
@@ -46,7 +57,7 @@ export const GOALS = [
       /life[\s_-]*(cycle|time|span|line)/i,
       /battery[\s_-]*(?:health|life)/i,
       /(?:half|shelf)[\s_-]*life/i,
-      /(?:hp|health)[\s_-]*(bar|label|gauge|view|icon|meter|slider|text|ui)\b/i,
+      /(?:hp|health|hit[\s_-]*points?|life)[\s_\\/-]*(bar|label|gauge|view|icon|meter|slider|text|ui|effects?|animation)\b/i,
       STATISTICS_TEXT,
     ],
     expects: { numeric: true, store: true, compare: true },
@@ -87,7 +98,9 @@ export const GOALS = [
     strong: [/damage/i, /\bdmg\b/i, /ダメージ/, /被弾/],
     weak: [/critical/i, /\bhit\b/i, /attack/i, /クリティカル/, /命中/],
     avoid: [
-      /hit[\s_-]*(?:test|slop)/i,
+      // REG-QUERY-HOMONYM: only exclude the hit-point span, so
+      // applyDamageToHitPoints still matches its independent damage term.
+      /hit[\s_-]*(?:test|slop|points?)/i,
       /white|hitch|match[\s_-]*iterator/i,
       /cache[\s_-]*hit/i,
       /critical[\s_-]*(?:section|error|log|alert|failure|level)/i,
@@ -173,12 +186,13 @@ export const GOALS = [
   },
   {
     id: 'save', ja: 'セーブ・保存', en: 'Save data', icon: '💾',
-    strong: [/save_?data/i, /savefile/i, /autosave/i, /userdefault/i, /nskeyedarchiv/i,
+    strong: [/save[\s_-]*(?:data|file|game|progress)/i, /game[\s_-]*save/i, /autosave/i, /nskeyedarchiv/i,
       /セーブ/, /保存/, /記録/],
-    weak: [/\bwrite\b/i, /\bstore\b/i, /persist/i, /progress/i, /進行/],
+    weak: [/\bwrite\b/i, /persist/i, /progress/i, /進行/, /user[\s_-]*defaults?/i, ...PERSISTENCE_STORES],
     avoid: [
       /restore|store[\s_-]*kit|store[\s_-]*front|store[\s_-]*view/i,
       /(?:app|play)[\s_-]*store/i,
+      /progress[\s_-]*(?:bar|view|indicator|animation|label)/i,
       /(?:power|battery|energy)[\s_-]*sav(?:e|ing)/i,
       /save[\s_-]*(?:g[\s_-]*state|graphics|context|matrix|transform)/i,
     ],
@@ -551,7 +565,7 @@ const FIELD_VOCAB = {
   save: {
     strong: [/\bsave\b/, /\bsave ?data\b/, /\bpersist\b/, /\barchive\b/, /\buser ?defaults?\b/,
       /セーブ/, /保存/],
-    weak: [/\bstorage\b/, /\bcache\b/, /\bfile\b/],
+    weak: [/\bstorage\b/, /\bcache\b/, /\bfile\b/, ...PERSISTENCE_STORES],
     type: 'any', prefer: ['plain'],
   },
   network: {
@@ -908,7 +922,7 @@ const SYNONYMS = [
   [/ログイン|login|認証|\bauth(?:enticat\w*|oriz\w*|n|z)?\b/i, ['login', 'auth', 'signin', 'ログイン']],
   [/広告(?:を)?(?:消|非表示|削除|オフ|除去|なし|カット|ブロック)|remove[\s_-]*ads?|no[\s_-]*ads?|ad[\s_-]*free/i, ['noAds', 'removeAds', 'adFree', 'ad', 'ads', '広告']],
   [/広告|\bads?\b/i, ['ad', 'ads', 'interstitial', 'rewarded', '広告']],
-  [/セーブ|保存|save/i, ['save', 'store', 'persist', 'セーブ']],
+  [/セーブ|保存|save/i, ['save', 'persist', 'セーブ']],
   [/通信|サーバ|server|network|\bapi\b/i, ['http', 'api', 'request', 'session', '通信']],
   [/スコア|score|得点/i, ['score', 'point', 'スコア']],
   [/メダル|\bmedals?\b|medal[\s_-]*(?:count|amount|total|balance)/i, ['medal', 'medals', 'medalCount', 'メダル']],
@@ -1041,11 +1055,37 @@ export function presetLabelId(text) {
   return presetLabels.get(labelKey(text)) ?? null;
 }
 
+// REG-QUERY-COMPOUND (tests/wasm-query-rank.test.mjs): expanding "drop rate"
+// as independent words returned sampleRate. Keep the compound together in
+// the engine dictionary, including its exclusions and supplemental terms.
+const DROP_LABEL = /(?:drop|loot)[\s_-]*(?:item[\s_-]*)?(?:rate|chance|probability|prob|odds)/i;
+const DROP_JA = /(?:ドロップ|ﾄﾞﾛｯﾌﾟ)\s*(?:の\s*)?(?:率|確率|抽選率)/;
+const DROP_QUERY = new RegExp('^(?:(?:(?:レア)?アイテム\\s*(?:の\\s*)?)?' + DROP_JA.source
+  + '|(?:(?:items?|loot)[\\s_-]+)?' + DROP_LABEL.source + ')$', 'i');
+
 export function parseGoal(text) {
   const raw = String(text || '').trim();
   if (!raw) return null;
   const literal = quotedGoal(raw);
   if (literal) return literal;
+  // REG-QUERY-COMPOUND: keep a short question such as "drop rate?"
+  // together without stripping a subject such as "packet" or "frame".
+  const compound = raw.normalize('NFKC').replace(/[?。!]+$/u, '').trimEnd()
+    .replace(/^(?:what(?: is|'s)|find|show)\s+(?:the\s+)?/i, '')
+    .replace(/を\s*(?:調べる|探す|知りたい|確認する|教えて(?:ください)?)$/u, '').trimEnd()
+    .replace(/(rate|chance)s$/i, '$1');
+  if (DROP_QUERY.test(compound)) {
+    return {
+      id:'free', text:raw, free:true, isPreset:false, expects:{}, scopedTerms:true, dropProbability:true,
+      strong:[new RegExp('(?<![a-z])' + DROP_LABEL.source + '(?![a-z])', 'i'), DROP_JA],
+      // REG-QUERY-COMPOUND: Frame::DropRate and フレームドロップ率 are
+      // transport/display names. Exclude only the matching span.
+      avoid:[new RegExp('(?:frame|packet|network|buffer|message|audio|video|パケット|フレーム|通信|映像)[\\s_:./-]*(?:の)?(?:'
+        + DROP_LABEL.source + '|' + DROP_JA.source + ')', 'i')],
+      weak:[], extraTerms:[],
+      searchTerms:['ドロップ率', 'ドロップ確率', 'dropRate', 'dropChance', 'dropProbability', 'lootRate', 'lootChance', 'lootOdds'],
+    };
+  }
 
   // プリセットの語が入っていれば、その目的として扱う（期待する命令の形まで使える）
   const battleFunds = /(?:戦闘中|バトル中|試合中)[^。！？]{0,18}(?:お金|所持金|資金)|\b(?:battle|combat|in[ -]match) (?:funds?|cash|money|currency)\b/i.test(raw);

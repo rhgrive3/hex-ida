@@ -2710,11 +2710,11 @@ function classMethodRow(app, sheet, ownerName, m) {
 }
 
 /** クラス 1 つ。ここが「どれがどの処理か」のいちばん分かりやすい単位。 */
-export function showClass(app, className, kind = null) {
-  if (openClassSheet(app, className, kind) !== false) tagOpenSheet({ kind:'class', name:className, type:kind });
+export function showClass(app, className, kind = null, sourceClass = null) {
+  if (openClassSheet(app, className, kind, sourceClass) !== false) tagOpenSheet({ kind:'class', name:className, type:kind });
 }
 
-function openClassSheet(app, className, kind) {
+function openClassSheet(app, className, kind, sourceClass) {
   const def = kind === 'dwarf' ? app.symbols?.dwarfTypeByName?.(className) : null;
   if (def) {
     const sheet = new Sheet(className);
@@ -2736,8 +2736,12 @@ function openClassSheet(app, className, kind) {
     sheet.body.append(rows);
     return;
   }
-  const info = resolveObjcClassInfo(app, className);
-  const swiftType = findSwiftTypeInfo(app, className);
+  // REG-DROP-CLASS-LABELS (investigation-candidate-presentation): query
+  // RTTI may precede the workbench. Use the selected class even if another
+  // language has a class of the same name.
+  const selected = kind === 'cxx' && (sourceClass?.className || sourceClass?.name) === className ? sourceClass : null;
+  const info = selected ? null : resolveObjcClassInfo(app, className);
+  const swiftType = selected ? null : findSwiftTypeInfo(app, className);
 
   if (swiftType && (!info || demangleSwiftObjcBridgeName(info.name))) {
     renderSwiftTypeSheet(app, swiftType, info);
@@ -2751,7 +2755,7 @@ function openClassSheet(app, className, kind) {
     const rttiClasses = Array.isArray(cxxRtti?.classes) ? cxxRtti.classes : [];
     // The short name is only a guess for a name no list row has: with the
     // symbol class `Foo` open, the slots of `Ns::Foo` are another class's.
-    const cxxClass = rttiClasses.find((c) => c && (c.className || c.name) === className)
+    const cxxClass = selected || rttiClasses.find((c) => c && (c.className || c.name) === className)
       || (cxxSymClass ? null : rttiClasses.find((c) => c && c.shortClassName === className)) || null;
     const resolvedName = cxxClass?.className || cxxSymClass?.name || className;
     const classLayout = app.v6Workbench?.getClassFields?.(resolvedName)

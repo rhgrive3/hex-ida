@@ -89,6 +89,9 @@ export function splitIdentifierTokens(segment) {
  * separating user-typed primary terms (`goal.text`) from expanded synonyms (`extraTerms`).
  */
 export function extractGoalTerms(goal) {
+  // REG-QUERY-COMPOUND (tests/wasm-query-rank.test.mjs): SampleRate
+  // matches one word only. Score scoped phrases using the whole dictionary.
+  if (goal?.free && goal.scopedTerms) return { primary:[], secondary:[], all:[] };
   const primarySet = new Set();
   const secondarySet = new Set();
   const addTokens = (val, targetSet) => {
