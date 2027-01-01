@@ -1064,7 +1064,7 @@ it('REG-ORDINARY-REMOTE-EDIT-EPOCH repeated equal ordinary hydration is not a ne
 
 // REG-EXPORT-FIRST-EDIT: the first IndexedDB write is also the transition
 // from a confirmed empty primary to an authoritative note snapshot.
-for (const outcome of ['commit', 'failure', 'rebind', 'replace notes']) {
+for (const outcome of ['commit', 'failure', 'successor edit', 'rebind', 'replace notes']) {
   it('REG-EXPORT-FIRST-EDIT: immediate project export during first memo ' + outcome, async t => {
     const { App } = await import('../js/app.js');
     const app = createMockApp(), gate = Promise.withResolvers();
@@ -1080,7 +1080,8 @@ for (const outcome of ['commit', 'failure', 'rebind', 'replace notes']) {
     const pending = App.prototype.exportProjectFile.call(app);
     const check = outcome === 'commit'
       ? pending.then(async file => assert.equal(JSON.parse(await file.text()).user.comments[0].value, 'first edit'))
-      : assert.rejects(pending, { code: outcome === 'failure' ? 'HEX_PROJECT_BACKUP_INCOMPLETE' : 'HEX_WORKSPACE_STALE' });
+      : assert.rejects(pending, { code: ['failure', 'successor edit'].includes(outcome) ? 'HEX_PROJECT_BACKUP_INCOMPLETE' : 'HEX_WORKSPACE_STALE' });
+    if (outcome === 'successor edit') notes.setComment(4097n, 'second edit');
     if (outcome === 'rebind') await ws.bind();
     if (outcome === 'replace notes') app.notes = original;
     if (outcome === 'failure') gate.reject(new Error('write rejected'));

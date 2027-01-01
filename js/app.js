@@ -6464,10 +6464,15 @@ export class App {
     if(notes?.canCaptureNotesMirror && !notes.hasAuthoritativeNoteSnapshot &&
        notes.canRestoreNotesFromMirror===false && notes.confirmPrimarySave){
       const {guard}=ws.historyBinding();
-      await notes.confirmPrimarySave();
+      const confirmed=await notes.confirmPrimarySave();
       guard();
       if(this.workspace!==ws || this.notes!==notes || this.store.get('sliceIndex')!==slice){
         throw Object.assign(new Error('workspace-binding-changed'),{code:'HEX_WORKSPACE_STALE'});
+      }
+      // A newer edit may have superseded this receipt even though the
+      // first write already made the primary authoritative.
+      if(!confirmed){
+        throw Object.assign(new Error('Project backup could not confirm the first edit.'),{code:'HEX_PROJECT_BACKUP_INCOMPLETE'});
       }
     }
     return ws.exportProject();
