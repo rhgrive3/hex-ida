@@ -100,7 +100,7 @@ export const GOALS = [
     avoid: [
       // REG-QUERY-HOMONYM: only exclude the hit-point span, so
       // applyDamageToHitPoints still matches its independent damage term.
-      /hit[\s_-]*(?:test|slop|points?)/i,
+      /hit[\s_-]*(?:test|slop|points?|area|region|rect|bounds)/i,
       /white|hitch|match[\s_-]*iterator/i,
       /cache[\s_-]*hit/i,
       /critical[\s_-]*(?:section|error|log|alert|failure|level)/i,
@@ -192,6 +192,9 @@ export const GOALS = [
     avoid: [
       /restore|store[\s_-]*kit|store[\s_-]*front|store[\s_-]*view/i,
       /(?:app|play)[\s_-]*store/i,
+      // REG-SAVE-DATA (tests/wasm-query-rank.test.mjs): image-cache
+      // writes do not describe game progress. Keep an independent save.
+      /(?:image|texture|thumbnail)[\s_-]*cache[\s_:.\/-]*save[\s_-]*(?:data|file)/i,
       /progress[\s_-]*(?:bar|view|indicator|animation|label)/i,
       /(?:power|battery|energy)[\s_-]*sav(?:e|ing)/i,
       /save[\s_-]*(?:g[\s_-]*state|graphics|context|matrix|transform)/i,
@@ -645,13 +648,6 @@ const FIELD_VOCAB = {
   },
 };
 
-// REG-QUERY-COMPOUND (tests/wasm-query-rank.test.mjs): two of the three
-// words in "item drop rate" also match itemDropCount. Use only the compound
-// dictionary for these fields, including in the engine's Asked option.
-export function useTypedFieldWords(goal) {
-  return !goal.isPreset && !goal.dropProbability;
-}
-
 export function fieldVocab(goalId) { return Object.hasOwn(FIELD_VOCAB, goalId) ? FIELD_VOCAB[goalId] : null; }
 
 /**
@@ -742,7 +738,7 @@ export function matchField(goal, name) {
    * 比較は normalizeFieldName どうしで行う。`adController` は
    * 「ad controller」に開かれるので、文字列のまま比べても永久に一致しない。
    */
-  const asked = useTypedFieldWords(goal) ? normalizeFieldName(goal.text) : '';
+  const asked = goal.isPreset ? '' : normalizeFieldName(goal.text);
   if (asked && asked.length >= 2) {
     if (norm === asked) {
       const rawName = stripLeadingUnderscores(name);
@@ -1068,7 +1064,7 @@ export function presetLabelId(text) {
 const DROP_LABEL = /(?:drop|loot)[\s_-]*(?:item[\s_-]*)?(?:rates?|chances?|probability|prob|odds)/i;
 const DROP_JA = /(?:ドロップ|ﾄﾞﾛｯﾌﾟ)\s*(?:の\s*)?(?:率|確率|抽選率)/;
 const DROP_QUERY = new RegExp('^(?:(?:(?:レア)?アイテム\\s*(?:の\\s*)?)?' + DROP_JA.source
-  + '|(?:(?:items?|loot)[\\s_-]+)?' + DROP_LABEL.source + ')$', 'i');
+  + '|(?:(?:items?|loot)[\\s_-]*)?' + DROP_LABEL.source + ')$', 'i');
 
 export function parseGoal(text) {
   const raw = String(text || '').trim();
@@ -1080,13 +1076,21 @@ export function parseGoal(text) {
   const compound = raw.normalize('NFKC').replace(/[?。!]+$/u, '').trimEnd()
     .replace(/^(?:what(?: is| are|'s)|find|show)\s+(?:the\s+)?/i, '')
     .replace(/を\s*(?:調べる|探す|知りたい|確認する|教えて(?:ください)?)$/u, '').trimEnd();
+  // REG-SAVE-DATA: expanding the generic save action as a standalone
+  // term also surfaced download locations and PNG encoder messages.
+  if (/^(?:セーブ(?:データ)?|save[ _-]+data)$/i.test(compound)) {
+    return { ...goalFromPreset('save'), text:raw, scopedTerms:true };
+  }
   if (DROP_QUERY.test(compound)) {
     return {
       id:'free', text:raw, free:true, isPreset:false, expects:{}, scopedTerms:true, dropProbability:true,
       strong:[new RegExp('(?<![a-z])' + DROP_LABEL.source + '(?![a-z])', 'i'), DROP_JA],
-      // REG-QUERY-COMPOUND: Frame::DropRate and フレームドロップ率 are
-      // transport/display names. Exclude only the matching span.
-      avoid:[new RegExp('(?:frame|packet|network|buffer|message|audio|video|パケット|フレーム|通信|映像)(?:::[a-z0-9_]+)*[\\s_:./-]*(?:の)?(?:'
+      // REG-QUERY-COMPOUND: keep exact spelling priority for _dropRate.
+      // Block partial word coverage (itemDropCount for item drop rate)
+      // only when there is no compound anywhere in the field.
+      avoid:[new RegExp('^(?!.*(?:' + DROP_LABEL.source + '|' + DROP_JA.source + ')).+$', 'i'),
+        // Frame::DropRate and フレームドロップ率 are transport/display labels.
+        new RegExp('(?:frame|packet|network|buffer|message|audio|video|パケット|フレーム|通信|映像)(?:::[a-z0-9_]+)*[\\s_:./-]*(?:の)?(?:'
         + DROP_LABEL.source + '|' + DROP_JA.source + ')', 'i')],
       weak:[], extraTerms:[],
       searchTerms:['ドロップ率', 'ドロップ確率', 'dropRate', 'dropChance', 'dropProbability', 'lootRate', 'lootChance', 'lootOdds'],

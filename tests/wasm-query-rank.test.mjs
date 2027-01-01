@@ -106,7 +106,7 @@ test('REG-QUERY-HOMONYM: names and fields distinguish hit points, impacts and pe
     ['HP', 'hp', ['MissionHitPoint2', 'updateHitPoints', 'hit_point', 'ヒットポイント', '生命体力'],
       ['attachLifeEffect', 'renderHitPointBar', 'hitPointer', 'panel\\hp\\bar\\レイヤー', 'BatteryHealth']],
     ['ダメージ', 'damage', ['applyDamageToHitPoints', 'criticalHit', 'base_damage'],
-      ['MissionHitPoint2', 'hit_points', 'cacheHit']],
+      ['MissionHitPoint2', 'hit_points', 'cacheHit', '_hitAreaBelowScrubber', 'hitTestView', 'hitRegion']],
     ['セーブデータ', 'save', ['saveGameProgress', 'storeData', 'DataStore', 'SessionStore', 'SceneStore::saveData'],
       ['StoreScene::open', 'SceneStore', 'KeyChainStore', 'storeEnumTagSinglePayload', 'showProgressBar']],
   ]) {
@@ -160,6 +160,22 @@ test('REG-QUERY-HOMONYM: keep transport records and numbered effect assets as we
   assert.equal(createPeripheralOwnerCheck(compileGoal('damage request').goal)('DamageRequest'), false);
 });
 
+test('REG-SAVE-DATA: saving an image or downloading a script is not game progress', () => {
+  for (const text of ['セーブデータ', 'セーブ', 'save data']) {
+    const { goal } = compileGoal(text);
+    const lookup = automaticLookups(rankQueryDictionary(goal), [goal.id]).forGoal(autoQueryGoal(goal));
+    for (const label of ['save location for downloading the JS file', 'forcing save of an unhandled chunk',
+      'saveOperationIntoBuffer', 'saveRecentParametersWithNotificationRequest', 'saveNoticeInfos', 'ImageCache::saveData']) {
+      assert.equal(matchText(goal, label), null, text + ' / ' + label);
+      assert.equal(lookup.text(label), null, text + ' / ' + label);
+    }
+    for (const label of ['saveGame', 'save_data', 'saveProgress', 'Player::saveData', 'セーブデータ']) {
+      assert.ok(lookup.text(label), label);
+      assert.ok(matchText(goal, label), label);
+    }
+  }
+});
+
 test('REG-DROP-CLASS-LABELS: optional suggestions do not require WebAssembly for a manual result', async () => {
   const saved = globalThis.WebAssembly;
   try {
@@ -200,6 +216,17 @@ test('REG-QUERY-COMPOUND: drop probability requires both concepts across scripts
       assert.ok(matchField(query.goal, label), label);
       assert.deepEqual(rounded(lookup.field(label)), rounded(matchField(query.goal, label)));
     }
+  }
+  for (const text of ['dropRate', 'lootChance', 'itemDropRate', 'drop_item_chance']) {
+    const { goal } = compileGoal(text);
+    const lookup = automaticLookups(rankQueryDictionary(goal), [goal.id]).forGoal(autoQueryGoal(goal));
+    const exact = matchField(goal, '_' + text);
+    assert.equal(exact?.exactTier, 'spelling', text);
+    assert.equal(exact.score, 1); // both matchers cap field scores at one
+    assert.equal(exact.literal, true);
+    assert.deepEqual(lookup.field('_' + text), exact);
+    assert.equal(lookup.field('itemDropCount'), null);
+    assert.equal(lookup.field('dropItemCount'), null);
   }
   for (const text of ['packet drop rate', 'フレームドロップ率']) assert.ok(!compileGoal(text).goal.dropProbability);
   const { goal } = compileGoal('「ドロップ率」');
