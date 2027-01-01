@@ -1416,8 +1416,11 @@ export class InvestigationService {
           ? (address, length) => requestWithSignal(backend.readAt(address, length, false), options.signal) : null,
         check:() => abortIfNeeded(options.signal) });
     });
-    const [strings, program, shapes, cryptoScan, collected, cxxEvidence, usedStrings] =
-      await Promise.all([stringsP, programP, shapesP, cryptoScanP, metadataP, cxxEvidenceP, evidenceP]);
+    // #2502–2522: keep the independent producers together. The derived
+    // text view runs alongside them and consumes the same rows and program.
+    const producersP = Promise.all([stringsP, programP, shapesP, cryptoScanP, metadataP, cxxEvidenceP]);
+    const [[strings, program, shapes, cryptoScan, collected, cxxEvidence], usedStrings] =
+      await Promise.all([producersP, evidenceP]);
     abortIfNeeded(options.signal);
     // "Widget" needs no metadata scan. Sample its fields with the other
     // bindings, after discovery can publish a new index. Changes while
