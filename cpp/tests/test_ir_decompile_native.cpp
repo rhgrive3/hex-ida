@@ -3906,12 +3906,19 @@ static void test_consumed_x0_does_not_hide_fp_result() {
   run_return_bank_case(unoptimized, 28u, true, nullptr);
   // REG-FP-DUAL-USE: GCC 14 -O2/-O3 w2e. D0 is read by FSUB but also
   // returns p->f. X0 holds the stored q[1], not the function's result.
-  const uint32_t both_used[] = {
+  uint32_t both_used[] = {
       0xa9401023u, 0xfd40045fu, 0xfd400c00u, 0xf9400002u, // ldp; ldr d31; ldr d0; ldr x2
       0x1e603bffu, 0xd1000c63u, 0x92400842u, 0xfd00101fu, // fsub; sub; and; str d31
       0x9b040c40u, 0xf9000420u, 0xd65f03c0u,              // madd x0; str x0; ret
   };
   run_return_bank_case(both_used, 11u, true, "__possible_fp_return");
+  // PR #10300: FMAX, FMIN, FMAXNM and FMINNM d31, d31, d0 consume
+  // the same return candidate as FSUB. Keep the stored GP result too.
+  const uint32_t extrema[] = {0x1e604bffu, 0x1e605bffu, 0x1e606bffu, 0x1e607bffu};
+  for (uint32_t op : extrema) {
+    both_used[4] = op;
+    run_return_bank_case(both_used, 11u, true, "__possible_fp_return");
+  }
   // A plain D0 memory copy is not arithmetic evidence for a floating result.
   const uint32_t copy_and_count[] = {
       0xfd400020u, 0xfd000420u, 0x91000400u, 0xf9000040u, 0xd65f03c0u,
@@ -3935,6 +3942,13 @@ static void test_consumed_x0_does_not_hide_fp_result() {
 }
 
 static void test_moved_argument_is_not_hidden_by_fp_leftover() {
+  // PR #10300, corpus 1050 reduced: X1 survives a conditional call in X19.
+  // No instruction defines a scalar FP result on either path.
+  const uint32_t conditional_call[] = {
+      0xaa0103f3u, 0xb4000060u, 0xaa1303e1u, 0x94000100u, // mov; cbz; mov; bl
+      0xaa1303e0u, 0xd65f03c0u,                         // mov x0,x19; ret
+  };
+  run_return_bank_case(conditional_call, 6u, false, "int64_t sub_");
   // REG-FP-LEFTOVER-MOVED-X0: GCC 13.3 -O1 output of
   // unsigned long f(S* p, double* d, unsigned long x) {
   //   d[0] = d[0] * p->f; p->c = p->b * p->c + (d[1] >= 3.0); return x; }

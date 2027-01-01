@@ -6773,7 +6773,11 @@ static HexStatus build_arm64_ssa_sized(
           if (v == kNoVal || v >= out->num_insts) return;
           if (u.op == OP_CALL_CLOBBER && is_src0_only) return;
           if (u.op == OP_MEM_STORE && u.src1 == v) gp_xfer_flags[v] |= kStoredValue;
-          if (is_scalar_fp_compute(u.op)) gp_xfer_flags[v] |= kFpOperand;
+          // PR #10300 (test_ir_decompile_native, extrema): FMAX d31,d31,d0
+          // also reads the return candidate. This is operand evidence only,
+          // independent of the rules for an FP result computed for RET.
+          if (is_scalar_fp_compute(u.op) || u.op == OP_FP_MAX || u.op == OP_FP_MIN ||
+              u.op == OP_FP_MAXNM || u.op == OP_FP_MINNM) gp_xfer_flags[v] |= kFpOperand;
           if (is_src0_only && u.op == OP_FP_MOV && u.subop == FP_MOV_FROM_GP) {
             gp_xfer_flags[v] |= kXferHasFmov;
           } else if (is_src0_only && (u.op == OP_FP_UCVTF || u.op == OP_FP_SCVTF)) {
@@ -8948,14 +8952,20 @@ static HexStatus build_arm64_ssa_sized(
       };
       // D0/S0 at a RET defined by explicit scalar FP leaves (through COPY
       // and PHI) none of which has any use besides the return.
-      auto is_unused_explicit_scalar_fp = [&](uint32_t root_id, const IrInst* conversion = nullptr) -> bool {
+      // PR #10300, G-RECOMPILE 1050 (test_moved_argument_is_not_hidden_by_fp_leftover):
+      // A call on just one branch creates a D0 PHI of incoming and clobbered
+      // registers. Neither is a local FP definition competing with MOV X0,X19.
+      // Reuse the bounded reachable-leaf walk, keeping real or unknown cases.
+      enum class FpLeaves { UnusedScalar, ImplicitOnly };
+      auto fp_leaves_match = [&](uint32_t root_id, FpLeaves kind, const IrInst* conversion) -> bool {
         uint32_t walk[32] = {root_id};
         uint32_t wcnt = 1u;
         bool saw_leaf = false;
         for (uint32_t j = 0u; j < wcnt; ++j) {
           const uint32_t id = walk[j];
           if (id >= out->num_insts) return false;
-          if ((((flag_used[id >> 5u] | non_flag_used[id >> 5u]) >> (id & 31u)) & 1u) != 0u) {
+          if (kind == FpLeaves::UnusedScalar &&
+              (((flag_used[id >> 5u] | non_flag_used[id >> 5u]) >> (id & 31u)) & 1u) != 0u) {
             return false;
           }
           const IrInst& fpi = out->insts[id];
@@ -8987,6 +8997,12 @@ static HexStatus build_arm64_ssa_sized(
             }
             continue;
           }
+          if (kind == FpLeaves::ImplicitOnly) {
+            if (fpi.op != OP_PARAM && !(fpi.op == OP_CALL_CLOBBER && fpi.src0 < out->num_insts &&
+                !(call_ret_is_scalar_fp && call_ret_is_scalar_fp[fpi.src0] && fpi.imm == 0u))) return false;
+            saw_leaf = true;
+            continue;
+          }
           if (fpi.reg_class != REG_CLASS_VEC ||
               (fpi.vec_subview != VEC_SUB_S && fpi.vec_subview != VEC_SUB_D) ||
               (fpi.width != 32u && fpi.width != 64u) ||
@@ -9001,6 +9017,9 @@ static HexStatus build_arm64_ssa_sized(
           if (!conversion || &fpi == conversion) saw_leaf = true;
         }
         return saw_leaf;
+      };
+      auto is_unused_explicit_scalar_fp = [&](uint32_t root_id, const IrInst* conversion = nullptr) {
+        return fp_leaves_match(root_id, FpLeaves::UnusedScalar, conversion);
       };
       // D0/S0 at a RET computed (FP arithmetic, select, conversion or FP
       // constant, through COPY and PHI) for nothing but the return. A leaf
@@ -9150,7 +9169,8 @@ static HexStatus build_arm64_ssa_sized(
           for (uint32_t hop = 0u; rv < out->num_insts && hop < 64u && out->insts[rv].op == OP_COPY; ++hop)
             rv = out->insts[rv].src0;
           if (rv < out->num_insts && out->insts[rv].op != OP_PARAM &&
-              out->insts[rv].op != OP_CALL_CLOBBER) {
+              out->insts[rv].op != OP_CALL_CLOBBER &&
+              !(out->insts[rv].op == OP_PHI && fp_leaves_match(rv, FpLeaves::ImplicitOnly, nullptr))) {
             if (!reads_through_phi) {
               reads_through_phi = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words);
               if (!reads_through_phi) return HEX_ERR_OOM;
