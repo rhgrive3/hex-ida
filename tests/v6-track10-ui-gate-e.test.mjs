@@ -880,6 +880,27 @@ test('Export Interop: C header & Frida injection defense, 64-bit BigInt VAs, dee
 /* ── 5. delta-session.js v1->v2, 512 KiB, Proto Pollution & Mutual Round-Trip */
 
 test('delta-session.js: v1->v2 migration, 512 KiB cap, prototype pollution, pinnedMasks & export-interop round-trip', () => {
+  // DELTA-SLICE: the alternate export dialog must retain the same slice
+  // identity and reject an import after a live switch without publishing it.
+  const fingerprint = { sha256:'abcdef0123456789', sliceIndex:0, uuid:'AA', architecture:'arm64' };
+  const portable = exportHexDbDeltaBundle({ fingerprint });
+  const restored = importHexDbDeltaBundle(portable.json);
+  assert.equal(restored.state.fingerprint.sliceIndex, 0);
+  assert.equal(restored.state.fingerprint.uuid, 'AA');
+  let current = fingerprint;
+  let applied = 0;
+  const modal = createExportInteropController({
+    currentFingerprint: () => current,
+    onImportApplied: () => { applied++; },
+  });
+  modal.open({ format:'hexdb-delta-v2', deltaState:{ fingerprint } });
+  current = { ...fingerprint, sliceIndex:1, uuid:'BB' };
+  assert.equal(modal.applyImport(portable.json).ok, false);
+  assert.equal(applied, 0);
+  current = { ...fingerprint, uuid:'aa' };
+  assert.equal(modal.applyImport(portable.json).ok, true);
+  assert.equal(applied, 1);
+
   // 1. Mutual round-trip: exportHexDbDeltaBundle -> parseDeltaJson -> serializeDeltaJson -> importHexDbDeltaBundle
   const exported = exportHexDbDeltaBundle({
     binarySha256: 'abcdef0123456789',
