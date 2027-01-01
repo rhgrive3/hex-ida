@@ -1,20 +1,39 @@
-From aea85a7bd5acad9de0afaa21918df9b217f93be1 Mon Sep 17 00:00:00 2001
+From f20652244ae82c002ea659385312a8620edf1106 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Fri, 1 Jan 2027 09:43:18 +0000
+Date: Fri, 1 Jan 2027 09:53:05 +0000
 Subject: [PATCH] Name the structural leads by their function and mark how sure
  a result is
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- css/screens/results.css   | 11 +++++++++--
+ css/screens/results.css   | 19 ++++++++++++++++---
  js/ui/product-hardened.js |  7 +++++--
- 2 files changed, 14 insertions(+), 4 deletions(-)
+ 2 files changed, 21 insertions(+), 5 deletions(-)
 
 diff --git a/css/screens/results.css b/css/screens/results.css
-index 5ac2281..f13b15a 100644
+index 5ac2281..3e2eab8 100644
 --- a/css/screens/results.css
 +++ b/css/screens/results.css
-@@ -198,7 +198,12 @@
+@@ -108,6 +108,7 @@
+ .rs-detail-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+ .rs-detail-title { margin: 0; min-width: 0; font: 700 22px/1.3 var(--ui-sans); letter-spacing: -.01em; overflow-wrap: anywhere; }
+ .rs-detail p.rs-conclusion { margin: 6px 0 16px; max-width: 40em; font: 400 15px/1.6 var(--ui-sans); color: var(--nt-label); overflow-wrap: anywhere; }
++.app .rs-detail > .rs-conclusion + .ui-hint { margin: -6px 0 16px; max-width: 48em; line-height: 1.6; }
+ 
+ .rs-group { margin: 0; padding: 0; overflow: hidden; border-radius: 10px; background: var(--rs-plate); }
+ .app .rs-label { margin: 24px 0 8px; padding: 0; font: 600 13px/1.4 var(--ui-sans); color: var(--nt-label-2); }
+@@ -193,12 +194,22 @@
+   display: grid; grid-template-columns: minmax(0, 1fr) auto; flex: 1; align-items: start; gap: 0 10px; width: 100%; min-width: 0; min-height: 60px; height: auto; margin: 0; padding: 10px 12px;
+   border: 0; border-radius: 8px; background: none; box-shadow: none; text-align: left; align-content: center;
+ }
+-.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main { display: block; min-width: 0; }
++/* The line under the name goes on below the badge: 「AnalyticsPaymentPro…」 had
++   the width the badge left, in the lines where there is no badge. */
++.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main { display: contents; }
++.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main > * { grid-column: 1 / -1; min-width: 0; }
++.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main > .ui-list-row-title { grid-area: 1 / 1; }
++.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-tail { grid-area: 1 / 2; }
+ .app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main > * { display: block; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
  .app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-title { font: 600 15px/1.4 var(--ui-sans); color: var(--nt-label); }
  .app .ui-screen[data-screen="results"] .ui-finding-row :is(.ui-list-row-subtitle, .ui-finding-clue) { font: 400 13px/1.5 var(--ui-sans); color: var(--nt-label-2); }
  .app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-tail { display: flex; flex: none; align-items: center; width: auto; min-width: 0; margin: 0; padding: 0; line-height: 21px; }
@@ -28,7 +47,7 @@ index 5ac2281..f13b15a 100644
  /* the name of the folded part already says this of every row in it */
  .app .ui-screen[data-screen="results"] .auto-secondary .evidence-badge { display: none; }
  .app .ui-screen[data-screen="results"] .ui-finding-row .ui-chevron { display: none; }
-@@ -207,7 +212,9 @@
+@@ -207,7 +218,9 @@
  }
  .app .ui-screen[data-screen="results"] .auto-secondary > summary::after { content: none; }
  .rs-count { margin-left: auto; font-weight: 400; font-variant-numeric: tabular-nums; white-space: pre; }

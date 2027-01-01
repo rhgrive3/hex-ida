@@ -1,6 +1,6 @@
-From 9fd1b0aff44da902820b974daf293dfc68a1ef70 Mon Sep 17 00:00:00 2001
+From 5ffb1edffe877e9173c2016d7d93d1166e8227a2 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Fri, 1 Jan 2027 09:43:17 +0000
+Date: Fri, 1 Jan 2027 09:53:05 +0000
 Subject: [PATCH] Keep the function names readable in the lists of Calls
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

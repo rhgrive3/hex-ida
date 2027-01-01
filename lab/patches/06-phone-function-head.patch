@@ -1,13 +1,14 @@
-From 37e5d5c12aee6c16f302e4e4c53fd8d7000fcee8 Mon Sep 17 00:00:00 2001
+From 8425bef4856557aa651bc31d16564f7fb3cd66d5 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Fri, 1 Jan 2027 09:43:18 +0000
+Date: Fri, 1 Jan 2027 09:53:05 +0000
 Subject: [PATCH] Put the inferred name under the title of a function on phones
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- css/screens/function.css | 2 ++
- js/ui/native-shell.js    | 5 ++++-
- 2 files changed, 6 insertions(+), 1 deletion(-)
+ css/screens/function.css            |  2 ++
+ js/ui/native-shell.js               |  5 ++++-
+ tests/ui/inferred-names.browser.mjs | 11 +++++++++++
+ 3 files changed, 17 insertions(+), 1 deletion(-)
 
 diff --git a/css/screens/function.css b/css/screens/function.css
 index 1d42081..e06c4eb 100644
@@ -38,3 +39,39 @@ index 333af22..8ead0c8 100644
          if (!wide.matches) showFunctionSoon();
        }
      } else {
+diff --git a/tests/ui/inferred-names.browser.mjs b/tests/ui/inferred-names.browser.mjs
+index deebabe..b5faf46 100644
+--- a/tests/ui/inferred-names.browser.mjs
++++ b/tests/ui/inferred-names.browser.mjs
+@@ -8,6 +8,9 @@
+  * other views. It is one label in the head on every view, whose ⓘ holds the
+  * grounds. What each check protects is unchanged: named as inferred, with its
+  * reason, never the title, once, and not under the code.
++ *
++ * REG-PHONE-INFERRED-LINE: on a phone the overview keeps that label. The other
++ * views say the name as inferred in the line under the title.
+  */
+ import assert from 'node:assert/strict';
+ import fs from 'node:fs';
+@@ -145,6 +148,13 @@ for (const [width, height] of [[1440, 900], [320, 720]]) {
+   for (const tab of ['pseudocode', 'flow', 'calls', 'evidence', 'runtime']) await check(`${width}: ${tab} has the same label in the head, above the content`, async () => {
+     await go(page, `/function/${target.addr}/${tab}`);
+     if (tab === 'pseudocode') await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
++    if (width < 744) {
++      await page.waitForFunction(name => document.querySelector('.nt-title-sub')?.textContent.endsWith(`· 推定 ${name}`), NAME);
++      assert.equal(await label.isVisible(), false, 'said once');
++      assert.doesNotMatch(await page.locator('.ui-screen-title').first().textContent(), /getCoinField/, 'the title stays the symbol');
++      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
++      return;
++    }
+     await label.waitFor();
+     assert.equal(await label.count(), 1);
+     const at = await page.evaluate(() => {
+@@ -156,6 +166,7 @@ for (const [width, height] of [[1440, 900], [320, 720]]) {
+     assert.deepEqual(at, { above:true, apart:true, inside:true, page:true });
+   });
+   await check(`${width}: 「この名前を使う」 opens the editor with the name, and saves it only when asked`, async () => {
++    if (width < 744) { await go(page, `/function/${target.addr}/overview`); await label.waitFor(); }
+     await label.locator('.ui-note-button').click();
+     await label.locator('.ui-inferred-use').click();
+     const field = page.locator('#overlays .sheet:not(.parked) input').first();
