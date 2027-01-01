@@ -1908,6 +1908,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ir-v2-unk-table-extent.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/issue-1142-cil-stack-validation.mjs",
       "runner": "node-script",
       "lane": "pr-fast"

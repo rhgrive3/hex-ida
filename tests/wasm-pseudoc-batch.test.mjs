@@ -823,9 +823,11 @@ test('REG-IR-V2-UNK-EXTENTS: one lease preserves discovery, typed and byte offse
   const before = getWasmCallCount('ida_unk_extents');
   const expected = run({ _engine: 'js' });
   assert.equal(getWasmCallCount('ida_unk_extents'), before);
+  // REG-UNK-TABLE-EXTENT: unk_2000 and unk_5000 are also used without a read,
+  // so their whole section is copied instead of the typed constant prefix.
   assert.deepEqual(expected.calls.slice(0, 7), [
-    [0x1000n, 96], [0x2000n, 160], [0x3000n, 256], [0x4000n, 256],
-    [0x5000n, 96], [0xa000n, 64], [0xa000n, 256],
+    [0x1000n, 96], [0x2000n, 256], [0x3000n, 256], [0x4000n, 256],
+    [0x5000n, 256], [0xa000n, 64], [0xa000n, 256],
   ]);
   assert.equal(expected.result.unresolvedUnkCount, 2);
   assert.deepEqual(run({ autoWasm: true }), expected);
