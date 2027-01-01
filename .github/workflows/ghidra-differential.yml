@@ -14,6 +14,7 @@ on:
       # #10178 / tests/issue-458-ghidra-trigger.mjs: the automatic
       # overlay reads NoteStore and its transitive dependencies.
       - 'js/names.js'
+      - 'js/platform/ordinary-memo-journal.js'
       - 'js/binary/source.js'
       - 'js/platform/hash.js'
       - 'js/project/limits.js'
