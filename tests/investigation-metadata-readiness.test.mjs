@@ -771,3 +771,50 @@ test('REG-OVERVIEW-STRING-WINDOW: explicit whole-file requests drain the shared 
   assert.equal(requests[3].completeScan, true);
   assert.ok(requests.every(r => r.signal === signal));
 });
+
+test('REG-QUESTION-START: a phrase binds the fields published during discovery, never a replacement during snapshot', async () => {
+  const { app, service } = fixture();
+  app.fields = { generation:1 };
+  const current = { generation:2 };
+  service.buildProgram = async () => {
+    app.fields = current;
+    return app.program;
+  };
+  const prepared = await service.prepareGoal(goal);
+  assert.equal(prepared.fields, current);
+  assert.equal(prepared.metadata.fields, current);
+  app.analysisQueries.snapshot = async () => {
+    app.fields = { generation:3 };
+    return { snapshotId:'late-fields' };
+  };
+  await assert.rejects(service.prepareGoal(goal), { code:'ANALYSIS_SNAPSHOT_STALE' });
+});
+
+test('REG-QUESTION-START: evidence reads can run while the class table is still loading', async () => {
+  const { app, service } = fixture();
+  const rows = Object.assign([{ addr:nameVa, text:'6Widget', byteLength:7,
+    region:{ section:'__const', vmAddr:nameVa } }], { complete:true });
+  service.collectStrings = async () => rows;
+  Object.assign(app.program, { refFrom:BigUint64Array.of(textVa), refTo:BigUint64Array.of(nameVa + 1n), refKind:Uint8Array.of(0) });
+  let release, started;
+  const hold = new Promise(resolve => { release = resolve; });
+  const reading = new Promise(resolve => { started = resolve; });
+  const slice = app.backend.file.slice;
+  app.backend.file.slice = (start, end) => ({ arrayBuffer:async () => {
+    started();
+    await hold;
+    return slice(start, end).arrayBuffer();
+  } });
+  let reads = 0;
+  app.backend.readAt = async () => {
+    reads++;
+    return { bytes:new TextEncoder().encode('6Widget') };
+  };
+  const result = service.prepareGoal(goal);
+  await reading;
+  const overlapped = reads;
+  release();
+  const prepared = await result;
+  assert.equal(prepared.cxxRtti.byFunction.get(textVa)?.primaryOwner, 'Widget');
+  assert.ok(overlapped > 0);
+});

@@ -8,12 +8,14 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { collectCxxRttiGoalSeeds } from '../js/analysis/cxx/rtti-goal-seeder.js';
 import { compileGoal } from '../js/goalc.js';
 import {
   GOALS, autoQueryGoal, matchField, matchName, matchText, numericSymbolRole,
 } from '../js/goals.js';
 import { createContextOnlyOwnerCheck, createPeripheralOwnerCheck } from '../js/purpose-scope.js';
 import { rankCandidates, rankQueryDictionary, rankRequestSteps } from '../js/rank.js';
+import { probabilityClassLabels } from '../js/analysis/auto-query.js';
 import { automaticLookups } from '../js/analysis/auto-rank-lookup.js';
 import { scanLexicon } from '../js/analysis/auto-rank-text.js';
 import { conditionedStateChecks, increaseLeads, virtualUpdates } from '../js/analysis/auto-operation-wasm.js';
@@ -97,6 +99,171 @@ test('REG-QUERY-RANK: a request without any preset word is ranked in the engine,
   assert.equal(matchText(goal, 'mana_points').score, matchText(bound, 'mana_points').score);
   // The timers do not belong to this request, and nobody may add them.
   assert.ok(!ranked.candidates.some(c => c.reasons.some(r => r.code === 'countdown')));
+});
+
+test('REG-QUERY-HOMONYM: names and fields distinguish hit points, impacts and persistent data', () => {
+  for (const [text, presetId, yes, no] of [
+    ['HP', 'hp', ['MissionHitPoint2', 'updateHitPoints', 'hit_point', 'ヒットポイント', '生命体力'],
+      ['attachLifeEffect', 'renderHitPointBar', 'hitPointer', 'panel\\hp\\bar\\レイヤー', 'BatteryHealth']],
+    ['ダメージ', 'damage', ['applyDamageToHitPoints', 'criticalHit', 'base_damage'],
+      ['MissionHitPoint2', 'hit_points', 'cacheHit', '_hitAreaBelowScrubber', 'hitTestView', 'hitRegion']],
+    ['セーブデータ', 'save', ['saveGameProgress', 'storeData', 'DataStore', 'SessionStore', 'SceneStore::saveData'],
+      ['StoreScene::open', 'SceneStore', 'KeyChainStore', '+[UICKeyChainStore dataForKey:]', 'storeEnumTagSinglePayload', 'showProgressBar']],
+  ]) {
+    for (const { goal } of [compileGoal(text), compileGoal('', { presetId })]) {
+      const lookup = automaticLookups(rankQueryDictionary(goal), [goal.id]).forGoal(autoQueryGoal(goal));
+      for (const label of [...yes, ...no]) {
+        const where = text + ' / ' + label;
+        assert.equal(!!lookup.name(label), yes.includes(label), where);
+        assert.deepEqual(rounded(lookup.name(label)), rounded(matchName(goal, label)), where);
+        assert.deepEqual(rounded(lookup.field(label)), rounded(matchField(goal, label)), where);
+        if (no.includes(label)) assert.equal(lookup.field(label), null, where);
+        if (['storeData', 'SessionStore', 'DataStore'].includes(label)) assert.ok(lookup.field(label), where);
+      }
+    }
+  }
+});
+
+test('REG-QUERY-HOMONYM: specific labels outrank display and preference helpers in both modes', () => {
+  for (const [text, ...names] of [
+    ['HP', 'bombDamage', 'updateHitPoints'],
+    ['ダメージ', 'DamageEffect::calculateDamage', 'Combat::calculateDamage'],
+    ['セーブデータ', 'SDKUserDefaults', 'SaveEventInfo', 'Profile::saveGameProgress'],
+    ['save data', 'SDKUserDefaults', 'GameState::Save'],
+    ['セーブデータ', 'SDKUserDefaults', 'PlayerProfile::Save'],
+  ]) {
+    const functions = names.map((name, i) => ({ addr:at + BigInt(i * 64), name }));
+    const input = { goal:compileGoal(text).goal, program:program(functions), strings:[],
+      symbols:{ symbolCount:names.length, functionCount:names.length, addrs:functions.map(f => f.addr), names,
+        nameAt:va => functions.find(f => f.addr === va)?.name ?? null, isFunctionStart:() => true } };
+    const { ranked } = runSteps(rankRequestSteps(input));
+    assert.deepEqual(summary(ranked.candidates), summary(rankCandidates(input).candidates));
+    assert.equal(ranked.candidates[0]?.name, names.at(-1), text);
+    assert.ok(ranked.candidates[0].score > ranked.candidates[1].score, text);
+  }
+  assert.equal(createPeripheralOwnerCheck(compileGoal('damage effects').goal)('DamageEffect'), false);
+});
+
+test('REG-QUERY-HOMONYM: keep transport records and numbered effect assets as weaker clues', () => {
+  const owners = ['DamageLabel', 'DamageRequest', 'DamageCalculator'];
+  const classOwners = new Map(owners.map((name, i) => [at + BigInt(i * 64), name]));
+  const strings = ['hit_eff%d', 'event/damage/icon.png', 'base_damage', 'damage %d']
+    .map((text, i) => ({ addr:0x9000n + BigInt(i * 64), text }));
+  const input = { goal:compileGoal('ダメージ').goal, classOwners, strings };
+  for (const result of [rankCandidates(input), runSteps(rankRequestSteps(input)).ranked]) {
+    assert.equal(result.candidates[0].classOwner, 'DamageCalculator');
+    assert.ok(result.candidates[0].score > result.candidates[1].score);
+    assert.equal(result.candidates.length, owners.length);
+    const scores = new Map(result.matchedStrings.map(s => [s.text, s.effectiveScore]));
+    assert.ok(scores.get('damage %d') > scores.get('base_damage'));
+    assert.ok(scores.get('base_damage') > scores.get('hit_eff%d'));
+    assert.ok(scores.get('base_damage') > scores.get('event/damage/icon.png'));
+  }
+  assert.equal(createPeripheralOwnerCheck(compileGoal('damage request').goal)('DamageRequest'), false);
+});
+
+test('REG-QUERY-NOISE: diagnostics and malformed short labels are not health or damage', () => {
+  for (const [text, noise, wanted] of [
+    ['HP', ['Hp!v', 'GPR:HP`', 'ykʬHp', '$WHpPr[ZP#VHLE 1m =$'], ['HP', 'HP: %d', '残りHP', 'MaxHP', 'HP|MP', 'HP|%d', 'HP~100', 'HP^2', '$ HP + 3 $']],
+    ['ダメージ', ['damaged LZ stream', 'sslv3 rollback attack', 'hitOrMissLogged',
+      'Number of redirects hit maximum amount'], ['criticalHit', 'EnemyDamaged', 'hitEnemy', 'base_damage']],
+  ]) {
+    const { goal } = compileGoal(text);
+    const lookup = automaticLookups(rankQueryDictionary(goal), [goal.id]).forGoal(autoQueryGoal(goal));
+    for (const label of [...noise, ...wanted]) {
+      assert.equal(!!lookup.text(label), wanted.includes(label), label);
+      assert.equal(!!matchText(goal, label), wanted.includes(label), label);
+    }
+  }
+});
+
+test('REG-SAVE-DATA: saving an image or downloading a script is not game progress', () => {
+  for (const text of ['セーブデータ', 'セーブ', 'save data']) {
+    const { goal } = compileGoal(text);
+    const lookup = automaticLookups(rankQueryDictionary(goal), [goal.id]).forGoal(autoQueryGoal(goal));
+    for (const label of ['save location for downloading the JS file', 'forcing save of an unhandled chunk',
+      'saveOperationIntoBuffer', 'saveRecentParametersWithNotificationRequest', 'saveNoticeInfos', 'ImageCache::saveData',
+      '^control_progress_move', 'progress_%02d_%02d', 'bad write retry', 'write to log', 'write_to_console', 'GameStateXSave', 'overwriteData', 'OverwriteFile', 'overwritePreferences']) {
+      assert.equal(matchText(goal, label), null, text + ' / ' + label);
+      assert.equal(lookup.text(label), null, text + ' / ' + label);
+    }
+    for (const label of ['saveGame', 'save_data', 'saveProgress', 'writePreferences', 'writeToDisk', 'write to disk',
+      'write_to_disk', 'write-to-disk', 'GameState.Save', 'GameState:Save', 'PlayerProfile/Save', 'Player::saveData', 'セーブデータ']) {
+      assert.ok(lookup.text(label), label);
+      assert.ok(matchText(goal, label), label);
+    }
+  }
+});
+
+test('REG-DROP-CLASS-LABELS: optional suggestions do not require WebAssembly for a manual result', async () => {
+  const saved = globalThis.WebAssembly;
+  try {
+    globalThis.WebAssembly = undefined;
+    assert.deepEqual(await probabilityClassLabels([{ className:'CoinProbInfo' }], () => false), []);
+  } finally {
+    globalThis.WebAssembly = saved;
+  }
+});
+
+test('REG-QUERY-COMPOUND: drop probability requires both concepts across scripts and identifier boundaries', () => {
+  const yes = ['item drop rates', 'ItemDropRates', 'LootChances', 'itemDropRate', 'loot_chance', 'dropItemChance', 'lootOdds', 'item_drop_probability',
+    'ドロップの確率', 'ドロップ抽選率', 'アイテムドロップ率', 'packetDropRate and itemDropRate', 'フレームドロップ率・アイテムドロップ率'];
+  const no = ['itemDropCount', 'packetDropRates', 'sampleRates', 'droppedFrames', 'drop', 'sampleRate', 'probability', 'backdropRate', 'packetDropRate',
+    'Network::packetDropItemProbability', 'Packet::DropRate', 'Frame::DropRate', 'Network::Metrics::DropRate', 'Video::DropRate',
+    'パケットドロップ率', 'フレームドロップ率', 'frameDropRate', '抽選確率', 'ドロップフレーム率'];
+  const labels = [...no, ...yes];
+  const strings = labels.map((text, i) => ({ addr:0x9000n + BigInt(i * 64), text }));
+  for (const text of ['ドロップ率', 'ドロップの確率を調べる', 'ﾄﾞﾛｯﾌﾟ　率', 'ドロップ率'.normalize('NFD'),
+    'アイテムのドロップ率', 'drop rate', 'loot_chance', 'item drop rate', 'loot-drop rate', 'ＤＲＯＰ ＲＡＴＥ',
+    'drop rate?', 'what is the drop rate?', 'what are the drop rates?', 'find the drop rate', 'item drop rates', 'ドロップ率を教えて', 'レアアイテムのドロップ率']) {
+    const query = compileGoal(text);
+    assert.equal(query.text, text);
+    assert.equal(query.goal.dropProbability, true, text);
+    assert.ok(query.entity.terms.includes('dropRate'));
+    assert.ok(query.entity.terms.every(term => !no.includes(term)));
+    const input = { goal:query.goal, strings, program:program([]) };
+    const { ranked, goal } = runSteps(rankRequestSteps(input));
+    const hits = result => result.matchedStrings.map(row => row.text).sort();
+    assert.deepEqual(hits(ranked), [...yes].sort(), text);
+    assert.deepEqual(hits(rankCandidates(input)), hits(ranked), text);
+    const lookup = automaticLookups(rankQueryDictionary(query.goal), [goal.id]).forGoal(autoQueryGoal(query.goal));
+    for (const label of no) {
+      assert.equal(matchField(query.goal, label), null, text + ' / ' + label);
+      assert.equal(lookup.field(label), null, text + ' / ' + label);
+    }
+    for (const label of ['ItemDropRates', 'LootChances', 'dropRate']) {
+      assert.ok(matchField(query.goal, label), label);
+      assert.deepEqual(rounded(lookup.field(label)), rounded(matchField(query.goal, label)));
+    }
+  }
+  for (const text of ['dropRate', 'lootChance', 'itemDropRate', 'drop_item_chance']) {
+    const { goal } = compileGoal(text);
+    const lookup = automaticLookups(rankQueryDictionary(goal), [goal.id]).forGoal(autoQueryGoal(goal));
+    const exact = matchField(goal, '_' + text);
+    assert.equal(exact?.exactTier, 'spelling', text);
+    assert.equal(exact.score, 1); // both matchers cap field scores at one
+    assert.equal(exact.literal, true);
+    assert.deepEqual(lookup.field('_' + text), exact);
+    assert.equal(lookup.field('itemDropCount'), null);
+    assert.equal(lookup.field('dropItemCount'), null);
+  }
+  for (const text of ['packet drop rate', 'フレームドロップ率']) assert.ok(!compileGoal(text).goal.dropProbability);
+  const { goal } = compileGoal('「ドロップ率」');
+  assert.ok(!goal.dropProbability);
+  assert.equal(matchText(goal, 'lootChance'), null);
+  assert.ok(matchText(goal, 'ドロップ率'));
+});
+
+test('REG-QUERY-COMPOUND: RTTI token scoring cannot reintroduce partial or excluded drop labels', () => {
+  const goal = compileGoal('drop rate').goal;
+  const classes = ['SampleRate', 'PacketDropRate', 'ItemDropRate', 'LootChance'].map((className, i) =>
+    ({ className, methods:[{ addr:at + BigInt(i * 64) }] }));
+  const opts = { cxxRtti:{ classes }, matchText };
+  const bound = runSteps(rankRequestSteps({ goal, strings:[], program:program([]) })).goal;
+  for (const autoWasm of [false, true]) {
+    const seeds = collectCxxRttiGoalSeeds(autoWasm ? bound : goal, { ...opts, autoWasm });
+    assert.deepEqual(seeds.map(seed => seed.className).sort(), ['ItemDropRate', 'LootChance']);
+  }
 });
 
 test('REG-QUERY-LABEL-LIFE: the matched label is the label, in names with other letters too', () => {
