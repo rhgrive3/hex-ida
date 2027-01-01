@@ -858,6 +858,25 @@ test('REG-IR-V2-UNK-EXTENTS: typed and raw executable offsets, escaped addresses
   compare('((int*)unk_1000)[' + '9'.repeat(400) + '];', 0);
 });
 
+test('PR #10300: the WASM extent packet distinguishes code reads from address escapes', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const ex = getHexEngineExports();
+  const ptr = ex.hex_engine_scratch_alloc(2048);
+  assert.ok(ptr);
+  try {
+    const text = '*(uint32_t *)((uint64_t)unk_1000 + 24 + 8); /* unk_1000 */ &((_OWORD *)unk_2000)[32];';
+    const source = new TextEncoder().encode(text);
+    new Uint8Array(ex.memory.buffer, ptr + 12, source.length).set(source);
+    assert.equal(ex.hex_ida_cleanup(ptr, 2048, 3, source.length, 26), 2);
+    const [rows, refs, n] = new Uint32Array(ex.memory.buffer, ptr, 3);
+    const entries = new Uint32Array(ex.memory.buffer, ptr + rows, 20);
+    assert.equal(entries[2] >>> 4, 36);
+    assert.equal(entries[2] & 8, 0);
+    assert.equal(entries[12] & 8, 8);
+    assert.ok(new Uint32Array(ex.memory.buffer, ptr + refs, n).includes(512));
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
 test('REG-IR-V2-UNK-EXTENTS: bounded packet, scratch exhaustion and cancellation before another read', async () => {
   const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
   const ex = getHexEngineExports();

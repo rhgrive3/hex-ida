@@ -5,6 +5,8 @@ import { buildSemanticModel } from '../js/blocks.js';
 import { materializeIrV2UnkGlobals } from '../js/core/hex-engine-bridge.js';
 
 /*
+ * PR #10300: these regressions originated in standalone reproductions
+ * without a tracker issue. Keep their REG identifiers stable across ports.
  * REG-UNK-TABLE-EXTENT: executable C carries a copy of the constants it reads.
  * `static const unsigned long tab[64]; return tab[i & 63];` copied 16 bytes of
  * the 512-byte table, since only the constant before the index was counted.
@@ -80,6 +82,16 @@ for (const [name, engine] of engines) {
     }
   });
 
+  test(`PR #10300: ${name} uses the typed offset for an escaping element address`, () => {
+    const sections = [{ address: PAGE, size: 512 }, { address: PAGE + 512n, size: 512 }];
+    for (const type of ['_OWORD', 'signed __int128', 'unsigned __int128']) {
+      const source = `void *f(void) { return &((${type} *)unk_2000)[32]; }`;
+      const out = materializeIrV2UnkGlobals(source, { ...engine, readBytes, sections });
+      assert.equal(out.unresolvedUnkCount, 0);
+      assert.equal(copied(out.text, 'unk_2000')(1023), value(PAGE + 1023n), type);
+    }
+  });
+
   test(`REG-UNK-TABLE-EXTENT: ${name} reaches the section behind the one that holds the page`, () => {
     const source = 'extern unsigned char unk_2000[];\nuint64_t f(uint64_t a1) { return *(uint64_t *)((uint64_t)unk_2000 + 1024 + ((a1 & 63) << 3)); }';
     const sections = [{ address: 0x1000n, size: 0x1400 }, { address: 0x2400n, size: 0x800 }];
@@ -88,6 +100,14 @@ for (const [name, engine] of engines) {
     assert.equal(copied(out.text, 'unk_2000')(1024 + 511), value(0x2400n + 511n));
     sections[0].size = 0x1200; // a hole between the sections
     assert.equal(materializeIrV2UnkGlobals(source, { ...engine, readBytes, sections }).unresolvedUnkCount, 1);
+  });
+
+  test(`PR #10300: ${name} declines unbounded reads into the preceding section`, () => {
+    const source = 'uint8_t f(int a1) { return *((uint8_t *)unk_2000 + ((a1 & 15) - 16)); }';
+    const sections = [{ address: 0x1000n, size: 4096 }, { address: PAGE, size: 256 }];
+    const out = materializeIrV2UnkGlobals(source, { ...engine, readBytes, sections });
+    assert.equal(out.unresolvedUnkCount, 1);
+    assert.equal(out.text, source);
   });
 
   test(`REG-UNK-TABLE-EXTENT: ${name} claims nothing when the section is over the 64 KiB limit`, () => {
@@ -113,6 +133,23 @@ test('REG-UNK-TABLE-EXTENT: live storage is bound by address, whatever the size 
   const out = materializeIrV2UnkGlobals(source, { fileBytes: file, linkedImageStorage: true, sections });
   assert.equal(out.unresolvedUnkCount, 0);
   assert.match(out.text, /__hex_live_30000\[\] __asm__\("unk_30000"\)/);
+  // PR #10300: even the first page has 100 KB of writable storage after it.
+  const indexed = 'extern unsigned char unk_20000[];\ndouble f(uint64_t a1) { return ((double *)unk_20000)[a1]; }';
+  for (const [, engine] of engines) {
+    const opts = { ...engine, fileBytes: file, linkedImageStorage: true, sections };
+    const first = materializeIrV2UnkGlobals(indexed, opts);
+    assert.equal(first.unresolvedUnkCount, 0);
+    assert.match(first.text, /__hex_live_20000\[\] __asm__\("unk_20000"\)/);
+    assert.equal(materializeIrV2UnkGlobals(indexed, { ...opts, linkedImageStorage: false }).unresolvedUnkCount, 1);
+    const tls = new Uint8Array(64 + 112);
+    tls.set(file);
+    const ph = new DataView(tls.buffer);
+    ph.setUint16(56, 2, true);
+    ph.setUint32(120, 7, true);
+    ph.setBigUint64(136, 0x35000n, true);
+    ph.setBigUint64(160, 16n, true);
+    assert.equal(materializeIrV2UnkGlobals(indexed, { ...opts, fileBytes: tls }).unresolvedUnkCount, 1);
+  }
 });
 
 test('REG-UNK-TABLE-EXTENT: display keeps the table external, with and without a symbol', () => {

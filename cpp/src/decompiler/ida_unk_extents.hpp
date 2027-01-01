@@ -2,7 +2,7 @@
 // comments and literals. Only the exact extern lines have been blanked.
 #pragma once
 namespace ida_cleanup::unk_extents {
-enum Flag : U { Defined=1, Scaled=2, Dynamic=4 };
+enum Flag : U { Defined=1, Scaled=2, Dynamic=4, Escapes=8 };
 enum Kind : U { Index, Cast, Raw };
 struct Entry {
   U start,length,flags,uses,accesses,exact,padded;
@@ -11,31 +11,32 @@ struct Entry {
 struct Ref { U offset,prev; };
 static_assert(sizeof(Entry)==40 && sizeof(Ref)==8);
 
-// cElemByteSizeForUnkCast: remove const and volatile as whole words.
-// Unknown types (including malformed casts) use the existing 8-byte default.
-inline U element(Str type) {
+// PR #10300 (ir-v2-unk-table-extent.test.mjs): &((_OWORD*)unk_2000)[32]
+// points into the next section at 0x2200. Use the same width for addresses
+// and loads. Only the legacy offset scan guesses 8 for unknown types.
+inline U element(Str type,U unknown=8) {
   Str first{},second{};
   Cursor c{type};
   for (;;) {
     c.space();
     if (c.i==type.n) break;
     const Str id=c.id();
-    if (!id.n) return 8;
+    if (!id.n) return unknown;
     if (any(id,"const volatile")) continue;
     if (!first.n) first=id;
     else if (!second.n) second=id;
-    else return 8;
+    else return unknown;
   }
   if (second.n) {
-    if (eq(first,"unsigned") && eq(second,"__int128")) return 16;
-    if (!any(first,"signed unsigned") || !any(second,"char short int")) return 8;
+    if (!any(first,"signed unsigned") || !any(second,"char short int long __int128")) return unknown;
     first=second;
   }
-  if (any(first,"int8_t uint8_t int8 uint8 char")) return 1;
-  if (any(first,"int16_t uint16_t int16 uint16 short")) return 2;
-  if (any(first,"int32_t uint32_t int32 uint32 int float")) return 4;
-  if (any(first,"int128_t uint128_t int128 uint128 __int128")) return 16;
-  return 8;
+  if (any(first,"int8_t uint8_t int8 uint8 char bool _Bool _BYTE")) return 1;
+  if (any(first,"int16_t uint16_t int16 uint16 short _WORD")) return 2;
+  if (any(first,"int32_t uint32_t int32 uint32 int float _DWORD")) return 4;
+  if (any(first,"int64_t uint64_t int64 uint64 long double uintptr_t size_t _QWORD")) return 8;
+  if (any(first,"int128_t uint128_t int128 uint128 __int128 _OWORD")) return 16;
+  return unknown;
 }
 
 inline bool before(Str text,U& i,char ch) {
@@ -139,8 +140,110 @@ inline void classify(Str text,U start,U lastBracket,Entry& e,Refs& refs) {
   else if (c.take("8ULL")) { c.space(); if (c.take('*')) e.flags|=Scaled; }
 }
 
+// PR #10300: mode 3 adds the exact read end and address-escape decision
+// to the single materialization plan. Mode 1 preserves the old wire format.
+// The first scan retains all occurrences for legacy reference accounting.
+// This second scan sees code only, so comments cannot force a section copy.
+constexpr U ReadShift=4;
+inline bool addressTaken(Str t,U i) {
+  while (before(t,i,'(')) {}
+  if (!before(t,i,'&')) return false;
+  while (i && is_ws(t.p[i-1])) --i;
+  if (!i) return true;
+  const char prev=t.p[i-1];
+  if (prev==']' || prev=='&') return false;
+  if (is_word(prev)) {
+    const U end=i;
+    while (i && is_word(t.p[i-1])) --i;
+    return eq(sub(t,i,end),"return");
+  }
+  // A parenthesized identifier before '&' might be a cast.
+  if (prev!=')') return true;
+  const U end=--i;
+  while (i && (is_word(t.p[i-1]) || is_ws(t.p[i-1]) || t.p[i-1]=='*')) --i;
+  Cursor c{sub(t,i,end)};
+  c.space();
+  if (!i || t.p[i-1]!='(' || !c.id().n) return false;
+  c.space();
+  while (c.take('*')) c.space();
+  return c.i==c.t.n;
+}
+
+inline U readCast(Str t,U& i) {
+  if (!before(t,i,')') || !before(t,i,'*')) return 0;
+  U end=i;
+  bool pointer=false;
+  while (i && t.p[i-1]!='(' && t.p[i-1]!=')') {
+    if (t.p[--i]=='*') pointer=true;
+  }
+  if (!i || t.p[i-1]!='(') return 0;
+  const Str type=sub(t,i,end);
+  --i;
+  return pointer ? 8 : element(type,0);
+}
+
+inline bool constant(Cursor& c,U& value) {
+  c.space();
+  if (!is_digit(c.at())) return false;
+  value=number(c);
+  if (value==Nonfinite) return false;
+  while (c.take('U') || c.take('u') || c.take('L') || c.take('l')) {}
+  c.space();
+  return true;
+}
+
+// Match the printer's four load forms. Unrecognized uses can pass an address
+// elsewhere, in which case a constant prefix cannot bound the object's size.
+inline U readEnd(Str text,U line,U start,U length) {
+  const Str left=sub(text,line,start);
+  U i=left.n;
+  Cursor c{text,start+length};
+  c.space();
+  U width=0,off=0;
+  if (const U typed=readCast(left,i)) {
+    width=typed;
+    if (before(left,i,'(')) {
+      if (c.take(')')) {
+        c.space();
+        if (c.take('[')) {
+          if (!constant(c,off) || !c.take(']')) return 0;
+        } else if (!before(left,i,'*')) return 0;
+      } else {
+        if (!before(left,i,'*') || !c.take('+') || !constant(c,off) || !c.take(')')) return 0;
+      }
+      off*=width;
+    } else {
+      if (!before(left,i,'*')) return 0;
+      const char ch=c.at();
+      if (ch && ch!=';' && ch!=',' && ch!=')' && ch!='-' && ch!='+' && ch!='*' &&
+          ch!='/' && ch!='%' && ch!='<' && ch!='>' && ch!='=' && ch!='!' &&
+          ch!='&' && ch!='|' && ch!='^' && ch!='?' && ch!=':') return 0;
+    }
+  } else {
+    i=left.n;
+    if (before(left,i,')')) {
+      const U end=i;
+      while (i && left.p[i-1]!='(') --i;
+      Cursor cast{sub(left,i,end)};
+      cast.space();
+      if (!i || !cast.take("uint64_t") || !cast.end()) return 0;
+      --i;
+    }
+    if (!before(left,i,'(') || !(width=readCast(left,i)) || !before(left,i,'*') ||
+        !c.take('+') || !constant(c,off)) return 0;
+    if (c.take('+')) {
+      U extra=0;
+      if (!constant(c,extra)) return 0;
+      off+=extra;
+    }
+    if (!c.take(')')) return 0;
+  }
+  if (addressTaken(left,i)) return 0;
+  return off+width>65536 ? 65537 : off+width;
+}
+
 inline int32_t run(U* buffer,U bytes,U mode,U length) {
-  if (mode!=1 || bytes<12 || length>bytes-12) return -1;
+  if ((mode!=1 && mode!=3) || bytes<12 || length>bytes-12) return -1;
   Arena a{reinterpret_cast<char*>(buffer),12+length,bytes};
   char* source=a.data+12;
   const Str text{source,length};
@@ -178,6 +281,26 @@ inline int32_t run(U* buffer,U bytes,U mode,U length) {
     ++e.uses;
     classify(text,start,lastBracket,e,refs);
   });
+  if (a.failed) return -1;
+  if (mode==3 && count) {
+    auto* visible=a.alloc<char>(length);
+    if (!visible) return -1;
+    __builtin_memcpy(visible,source,length);
+    unk_globals::mask(visible,length);
+    const Str code{visible,length};
+    U line=0,scanned=0;
+    unk_globals::words(code,[&](Str word,U start) {
+      if (!unk_globals::unknown(word)) return;
+      const U id=ids.get(word);
+      if (!id) return;
+      Entry& e=rows[id-1];
+      if (e.flags&(Defined|Escapes)) return;
+      while (scanned<start) if (code.p[scanned++]=='\n') line=scanned;
+      const U end=readEnd(code,line,start,word.n);
+      if (!end) e.flags|=Escapes;
+      else if (end>(e.flags>>ReadShift)) e.flags=(e.flags&15u)|(end<<ReadShift);
+    });
+  }
   auto* offsets=a.alloc<U>(refs.n);
   if (a.failed) return -1;
   // Unwind each list backwards into the three original JS scan orders.

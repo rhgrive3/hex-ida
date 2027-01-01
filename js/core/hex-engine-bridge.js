@@ -5972,7 +5972,8 @@ function irV2ExtentPacket(ex, text) {
     // separator), costs at most two 8-byte refs and two u32 offsets.
     // Each distinct spelling reserves one 40-byte row and <4 table slots.
     const bound = Math.ceil(text.length / 6);
-    const size = Math.min(UNK_BYTES, 128 + 3 * text.length + 24 * bound + 136 * Math.min(bound, 32768));
+    // Mode 3 keeps a masked copy so only code contributes read bounds.
+    const size = Math.min(UNK_BYTES, 128 + 6 * text.length + 24 * bound + 136 * Math.min(bound, 32768));
     const ptr = allocEngineScratch(ex, size);
     if (!ptr) return null;
     const header = new Uint32Array(ex.memory.buffer, ptr, 3);
@@ -5980,7 +5981,7 @@ function irV2ExtentPacket(ex, text) {
     header.fill(0);
     const { read, written } = textEncoder.encodeInto(text, source);
     if (read !== text.length) return null;
-    const count = ex.hex_ida_cleanup(ptr, size, 1, written, 26);
+    const count = ex.hex_ida_cleanup(ptr, size, 3, written, 26);
     const rows = header[0], offsets = header[1], total = header[2];
     if (!Number.isInteger(count) || count < 0 || count > Math.min(bound, 32768) ||
         rows < 12 + written || offsets < rows + 40 * count || total > 2 * bound ||
@@ -5994,13 +5995,17 @@ function irV2ExtentPacket(ex, text) {
       const allUses = table[i + 3], accessUses = table[i + 4];
       const exact = table[i + 5], padded = table[i + 6];
       const indexEnd = table[i + 7], castEnd = table[i + 8], end = table[i + 9];
-      if (start < previous || start + length > written || flags > 7 || !allUses || accessUses > allUses ||
+      // PR #10300: mode 3 returns read evidence for every name in the
+      // batch. Older engines reject this mode and may only serve manual JS.
+      const readEnd = flags >>> 4;
+      if (start < previous || start + length > written || readEnd > 65537 || !allUses || accessUses > allUses ||
           !exact || padded < Math.max(exact, 64) || from > indexEnd || indexEnd > castEnd ||
           castEnd > end || end > total) return null;
       const ident = unkDecoder.decode(source.subarray(start, start + length));
       if (!/^unk_[0-9a-fA-F]+$/.test(ident) || map.has(ident)) return null;
       map.set(ident, {
         pageVa: BigInt('0x' + ident.slice(4)), defined: flags & 1, scaled: flags & 2, hasDynamicAccess: flags & 4,
+        reads: { escapes: !!(flags & 8), end: readEnd },
         allUses, accessUses, exact, padded, referencedOffs: new Set(refs.subarray(from, end)),
         rawOffsets: refs.slice(castEnd, end),
       });
@@ -6074,6 +6079,7 @@ function unkConstantReads(text, ident) {
 
 // Explicit JS and compatibility with older manual engines only.
 function irV2UnkExtentsJs(text) {
+  const visibleText = maskCCodeForUnkScan(text);
   const unkMap = new Map();
   const unkRe = /\bunk_([0-9a-fA-F]+)\b/g;
   let m;
@@ -6152,7 +6158,7 @@ function irV2UnkExtentsJs(text) {
     }
     const allUses = text.match(new RegExp(`\\b${ident}\\b`, 'g'))?.length ?? 0;
     const accessUses = text.match(new RegExp(`\\b${ident}\\s*(?:\\[|\\+|\\)\\s*\\[)`, 'g'))?.length ?? 0;
-    Object.assign(use, { scaled, hasDynamicAccess, exact: maxExactNeeded, padded: maxConstNeeded,
+    Object.assign(use, { reads: unkConstantReads(visibleText, ident), scaled, hasDynamicAccess, exact: maxExactNeeded, padded: maxConstNeeded,
       referencedOffs, rawOffsets, allUses, accessUses });
   }
   return unkMap;
@@ -6516,7 +6522,6 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
   const objectSizes = linkedReadOnlyObjectSizes(fileBytes, elfInfo, bareObjectUses);
   let unresolvedUnkCount = 0;
   const candidates = [];
-  let visibleText = null; // without comments and literals
   const linkedImage = options.linkedImageStorage === true && loadSegs?.length > 0 &&
     [2, 3].includes(new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength).getUint16(16, true));
   for (const [ident, use] of unkMap) {
@@ -6537,7 +6542,7 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
     // The masked-table and object-size proofs above already bound their reads,
     // and live storage (REG-IR-LIVE-ELF-GLOBAL) is bound by address, not copied.
     const live = linkedImage && rangeIsWritable(pageVa, 1);
-    const reads = maskedEnd || objectSize || live ? { escapes: false, end: 0 } : unkConstantReads(visibleText ??= maskCCodeForUnkScan(text), ident);
+    const reads = maskedEnd || objectSize || live ? { escapes: false, end: 0 } : use.reads;
     // REG-IR-LIVE-RO-OBJECT refuses to size an escaped object outside a static
     // ET_EXEC. A 64-byte copy of it is not a proof either, so leave it out.
     if (reads.escapes && bareObjectUses.has(pageVa)) {
@@ -6565,6 +6570,14 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
       if (exactNeed > maxExactNeeded) maxExactNeeded = exactNeed;
       if (need > maxConstNeeded) maxConstNeeded = need;
     }
+    // PR #10300: unk_2000 + ((i & 15) - 16) can read the preceding
+    // section. With no constant base or proven lower bound, an array that
+    // starts at the next section is not a valid backing for negative indices.
+    if (!live && use.hasDynamicAccess && !referencedOffs.size && pageVa > 0n &&
+        sectionRangeAt(pageVa)?.[0] === pageVa && sectionRangeAt(pageVa - 1n)) {
+      unresolvedUnkCount += 1;
+      continue;
+    }
     if (referencedOffs.size === 0) referencedOffs.add(0);
 
     // A bare use of the page value (not indexed, not offset) escapes the address
@@ -6584,8 +6597,14 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
 
     // Fail closed if dynamic indexing/arithmetic could access beyond 64 KiB (or unmapped span).
     const backingSpan = fullBackingSpanFrom(pageVa);
+    // PR #10300 (ir-v2-unk-table-extent): an indexed access at the
+    // beginning of a 100 KB writable PT_LOAD binds the live address.
+    // Limit snapshots to 64 KiB, but retain the full TLS exclusion range
+    // even when only the fixed prefix needs a mapping check.
+    const largeLive = live && backingSpan > 65536 && loadSegs.some(seg =>
+      (seg.flags & 2) !== 0 && pageVa >= seg.vaddr && pageVa + 65536n < seg.vaddr + seg.memsz);
     let dynSpan = 0, startVa = pageVa;
-    if (hasDynamicAccess) {
+    if (hasDynamicAccess && !largeLive) {
       dynSpan = backingSpan;
       if (dynSpan === 0 || dynSpan > 65536) {
         unresolvedUnkCount += 1;
@@ -6620,7 +6639,7 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
       continue;
     }
 
-    const wrSpan = writableSpanEnd(pageVa, Math.max(maxExactNeeded, dynSpan));
+    const wrSpan = largeLive ? 0 : writableSpanEnd(pageVa, Math.max(maxExactNeeded, dynSpan));
     if (wrSpan > 65536) {
       unresolvedUnkCount += 1;
       continue;
@@ -6650,7 +6669,7 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
       startVa,
       endVa: pageVa + BigInt(cappedLen),
       cappedLen,
-      requiredEnd: pageVa + BigInt(Math.max(1, maxExactNeeded, dynSpan)),
+      requiredEnd: pageVa + BigInt(Math.max(1, maxExactNeeded, largeLive ? backingSpan : dynSpan)),
       isWritable: rangeIsWritable(pageVa, cappedLen),
     });
   }
