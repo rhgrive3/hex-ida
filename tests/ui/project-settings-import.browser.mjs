@@ -586,18 +586,28 @@ async function run() {
     // not a reason to substitute every a1/a2 token in pseudo-C and its copy.
     await page.reload();
     await page.waitForFunction(() => !!window.__hexUi);
-    const add = await page.evaluate(async () => {
+    const openPrototypeFile = () => page.evaluate(async () => {
       const app = window.__app;
       const bytes = (await import('/js/sample.js')).buildSampleBinary();
       await app.openFile(new File([bytes, Uint8Array.of(0x52, 0x42)], 'prototype-readback.bin'));
       await app.analysisResumeReady; await app.symbolsReady;
       await app.ensureFunctions(app.codeRegion());
+    });
+    await openPrototypeFile();
+    const add = await page.evaluate(() => {
+      const app = window.__app;
       const fn = app.symbols.functionList(app.codeRegion(), 20).find(f => f.name === '_add');
       app.v6.openTypeEditPopover({ va:fn.addr, kind:'function', name:fn.name });
       return String(fn.addr);
     });
     await page.locator('.hex-type-edit-input:visible').fill('int add(int left, int right)');
     await page.locator('.hex-btn-apply:visible').click();
+    // REG-TYPE-PRIMARY-SAVE: the editor closes only once the type is saved,
+    // and the type is still there after the page and the file open again.
+    await page.locator('.hex-type-edit-popover').waitFor({state:'detached', timeout:5000});
+    await page.reload();
+    await page.waitForFunction(() => !!window.__hexUi);
+    await openPrototypeFile();
     await page.evaluate(addr => window.__hexUi.router.navigate('/function/' + addr + '/pseudocode'), add);
     const notice = page.locator('.ui-user-prototype code');
     await notice.waitFor({state:'visible'});

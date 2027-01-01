@@ -10,7 +10,15 @@ export class ProjectMigrationError extends Error {
 
 export const PROJECT_MIGRATIONS = Object.freeze({
   1(project) {
-    const sourceUser = project?.user && typeof project.user === 'object' && !Array.isArray(project.user) ? project.user : {};
+    // REG-PROJECT-V1-USER-SECTION (tests/project-migration-contract.mjs):
+    // user: [] in a v1 project must be rejected, not erased by migration.
+    const user = project?.user;
+    if (user != null && (typeof user !== 'object' || Array.isArray(user))) {
+      throw new ProjectMigrationError('project.user must be an object', {
+        code: 'HEX_PROJECT_INVALID_SECTION', fromVersion: 1, toVersion: 2,
+      });
+    }
+    const sourceUser = user ?? {};
     const hasVars = Object.prototype.hasOwnProperty.call(sourceUser, 'vars') || Object.prototype.hasOwnProperty.call(sourceUser, 'varNames');
     return {
       ...project,

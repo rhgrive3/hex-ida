@@ -8,6 +8,7 @@ import {
   normalizeHexProjectV1,
   serializeHexProject,
   parseHexProject,
+  importHexProject,
   createHexProject,
   migrateHexProject,
   ProjectMigrationError,
@@ -101,6 +102,29 @@ function cloneWithBigInt(value) {
   assert.equal(parsed.user.varsPresent, false);
   assert.deepEqual(parsed.user.vars, []);
   console.log("  ok Case 4b legacy v1 migrates to current v2");
+}
+
+// REG-PROJECT-V1-USER-SECTION: a corrupted v1 user section did not
+// reach validation because migration erased it. Reject rather than load an
+// apparently valid, empty project; null and omitted optional data stay valid.
+{
+  for (const version of [1, 2]) {
+    const base = { format: "hexproj", version, binary: { hash: "synthetic", embedded: false } };
+    for (const user of [[], "damaged notes", 42, false]) {
+      const text = JSON.stringify({ ...base, user });
+      const invalid = (err) => err instanceof ProjectFormatError && err.code === "HEX_PROJECT_INVALID_SECTION";
+      assert.throws(() => parseHexProject(text), invalid,
+        `v${version}: malformed user section ${JSON.stringify(user)} must not be erased`);
+      await assert.rejects(importHexProject(new Blob([text])), invalid);
+    }
+    for (const user of [undefined, null, {}]) {
+      assert.deepEqual(parseHexProject(JSON.stringify({ ...base, user })).user.comments, []);
+    }
+    assert.equal(parseHexProject(JSON.stringify({
+      ...base, user: { comments: [{ address: "42", text: "kept" }] },
+    })).user.comments[0].text, "kept");
+  }
+  console.log("  ok malformed user sections fail equally across schema versions");
 }
 
 // Case 5 — future version remains rejected

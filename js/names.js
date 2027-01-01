@@ -337,6 +337,8 @@ export class NoteStore {
     this._confirmedMissingPrimary = false;
     this._authoritativeNotes = false;
     this._restoringMirror = false;
+    this._ownSeedReceipt = null;
+    this._durableOwnSeedNames = new Set();
     this._deferredSnapshot = 0;
     this._fullNoteReadFailed = false;
     this._mirrorRefreshRequired = false;
@@ -356,6 +358,7 @@ export class NoteStore {
     this._pendingVarHistory = new Set();
     this._hydrateSeq = 0;
     this._localDirty = new Map();
+    this._typeWrites = new WeakSet(); // marked type rows with a write under way
     this._pingKey = this.id ? `${PREFIX}ping.${this.id}` : null;
     this._disposed = false;
     /** @type {Promise<boolean | void>} Serialized write receipts; the initial queue has no receipt. */
@@ -437,6 +440,8 @@ export class NoteStore {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    this._durableOwnSeedNames.clear();
+    this._ownSeedReceipt = null;
     if (this._windowObj && this._onStorage && typeof this._windowObj.removeEventListener === 'function') {
       try { this._windowObj.removeEventListener('storage', this._onStorage); } catch { recordFallback('names:catch_L394'); /* ignore */ }
     }
@@ -540,6 +545,7 @@ export class NoteStore {
     if (!this.canRestoreNotesFromMirror) return { seeded:false, refreshed:false };
     if (!migration && this.hasPendingProjectMirror) snapshot = this._pendingProjectMirror;
     const revision = this._revCounter;
+    const epoch = this._commentClearEpoch;
     const current = () => !this._disposed && revision === this._revCounter && guard();
     this._restoringMirror = true;
     this._confirmedMissingPrimary = false;
@@ -557,6 +563,13 @@ export class NoteStore {
         guard:current, pending, localStructs, baseStructs:this._idbSnapshot.structs,
       });
       if (this._disposed || !guard()) return { ...result, detached:true, refreshed:false };
+      if (result.seeded && Number.isSafeInteger(result.revision) && result.revision > 0 &&
+          epoch === this._commentClearEpoch) {
+        // REG-NOTES-OWN-SEED-SUCCESSOR: record only local names/memos
+        // inserted by this seed, not a peer's winning primary or backup-only rows.
+        this._ownSeedReceipt = { revision: result.revision, epoch, guard,
+          rows: new Map([...pending].filter(([, edit]) => edit.kind === 'names' || edit.kind === 'comments')) };
+      }
       if ((result.seeded || (result.empty && current())) && (pending.size || localStructs)) {
         // Only a matching local basis may be refreshed by the complete read.
         if (localStructs) this._idbSnapshot.structs = localStructs;
@@ -872,6 +885,32 @@ export class NoteStore {
       if (typeof loaded.meta?.generation === 'string' && loaded.meta.generation) {
         this._snapshotGeneration = loaded.meta.generation;
       }
+      // REG-NOTES-OWN-SEED-SUCCESSOR (tests/notes-idb.test.mjs):
+      // a newer local draft remains dirty until a complete read sees the
+      // exact receipt and predecessor row from our own committed seed.
+      // Never rebase a held edit over a peer's changed primary or a clear.
+      const seed = this._ownSeedReceipt;
+      this._ownSeedReceipt = null;
+      if (seed && seed.guard() && seed.epoch === this._commentClearEpoch &&
+          seed.revision === loadedRev && !this._commentFenceRevision && !loaded.meta?.cleared) {
+        for (const [dirtyKey, edit] of this._localDirty) {
+          const prior = seed.rows.get(dirtyKey);
+          if (!prior || (!edit.pendingSeed && edit.kind !== 'comments')) continue;
+          if (prior.deleted ? tombstones.get(dirtyKey)?.rev !== seed.revision
+            : loaded.entries?.[prior.kind]?.get?.(prior.key) !== prior.value) continue;
+          if (edit.kind === 'comments' && this._commentRevisions.get(edit.key) !== seed.revision) continue;
+          if (edit.pendingSeed && edit.kind === 'names') {
+            edit.ownSeedWitness = { entryRevision: seed.revision, fenceRevision: this._commentFenceRevision };
+          }
+          edit.pendingSeed = false;
+          if (edit.kind === 'comments' && edit.commentBasis) {
+            edit.commentBasis.entryRevision = seed.revision;
+            edit.commentBasis.fenceRevision = this._commentFenceRevision;
+            edit.commentBasis.clearTicket = null;
+            edit.commentBasis.witness = null;
+          }
+        }
+      }
       // If another tab created the primary, only retry disjoint point edits.
       // putDelta checks the row and clear fence again in its own transaction.
       if (this.hasPendingPointWrites && !this._commentFenceRevision) {
@@ -882,6 +921,7 @@ export class NoteStore {
         await this._idbQueue;
         if (this._disposed || seq !== this._hydrateSeq || !guard()) return { found:false, migrated:false };
       }
+      this._durableOwnSeedNames.clear();
       this._notifyChange('remote-sync', { source: 'idb-hydrate' });
       return { found: true, migrated: false };
     }
@@ -1866,6 +1906,11 @@ export class NoteStore {
         return this._saveFailure('INVALID_SNAPSHOT', error);
       }
       const dirtySnapshot = new Map(this._localDirty);
+      // Preserve this omission even if a later complete hydration retires
+      // the live suppression set before this captured save executes.
+      if (!replace) for (const name of this._durableOwnSeedNames) {
+        if (!dirtySnapshot.has('names:' + name)) delete snapshot.names[name];
+      }
       // REG-HISTORY-SNAPSHOT (tests/a3-type-var-edit-undo.test.mjs):
       // a full save queued behind fixed → delete must include delete only
       // if that write committed. Preserve edits made after this save request.
@@ -1885,6 +1930,18 @@ export class NoteStore {
           }
           for(const [key, edit] of dirtySnapshot) {
             if(edit.kind==='comments'&&Number.isSafeInteger(edit.committedRevision))dirtySnapshot.delete(key);
+            // REG-NOTES-OWN-SEED-QUEUED (tests/notes-idb.test.mjs): this exact
+            // name edit committed in an earlier queued save. Do not replay
+            // its stale captured value as a dirty or passive row.
+            if (!replace && edit.kind === 'names' && Number.isSafeInteger(edit.ownSeedCommittedRevision)) {
+              dirtySnapshot.delete(key);
+              delete snapshot.names[edit.key];
+            }
+          }
+          // REG-NOTES-OWN-SEED-QUEUED: these names are already durable;
+          // a later disjoint save must not replay stale passive values.
+          if (!replace) for (const name of this._durableOwnSeedNames) {
+            if (!dirtySnapshot.has('names:' + name)) delete snapshot.names[name];
           }
           for(const edit of dirtySnapshot.values()) if(edit.commentBasis) {
             const basis=edit.commentBasis;
@@ -1921,6 +1978,10 @@ export class NoteStore {
           let commentsCommitted=false;
           for (const [k, meta] of dirtySnapshot) {
             const cur = this._localDirty.get(k);
+            if (meta.kind === 'names' && meta.ownSeedWitness && Number.isSafeInteger(result?.revision)) {
+              meta.ownSeedCommittedRevision = result.revision;
+              this._durableOwnSeedNames.add(meta.key);
+            }
             if(meta.kind==='comments'&&Number.isSafeInteger(result?.revision)){
               meta.committedRevision=result.revision;
               commentsCommitted=true;
@@ -2218,6 +2279,26 @@ export class NoteStore {
     return meta;
   }
 
+  /**
+   * REG-TYPE-PRIMARY-SAVE (tests/notes-idb.test.mjs): the workbench writes
+   * "0x100000440" → "int add(int left, int right)" straight into the map and
+   * only marks it. Once #10285 required a primary receipt, that edit always
+   * read "has not been saved" and was gone after a reload. Write every marked
+   * row that has no write under way; a failed row can be tried again.
+   */
+  saveTypeEdits() {
+    if (this._transactionDepth > 0) return true;
+    let ok = true;
+    for (const edit of [...this._localDirty.values()]) {
+      if (edit.kind !== 'types' || this._typeWrites.has(edit)) continue;
+      if (!this._persistDelta('types', edit.key, edit.value, edit)) { ok = false; continue; }
+      if (!this._useIdb) continue;
+      this._typeWrites.add(edit);
+      void this._idbQueue.then((saved) => { if (saved === false) this._typeWrites.delete(edit); });
+    }
+    return ok;
+  }
+
   setType(func, k, type, { save = true } = {}) {
     const kk = key(func) + ':' + k;
     if (!key(func)) return this._saveFailure('INVALID_KEY');
@@ -2244,6 +2325,7 @@ export class NoteStore {
     this.structs.length = 0;
     this._localDirty.clear();
     this._commentClearEpoch++;
+    this._ownSeedReceipt = null;
     this._commentRevisions.clear();
     this._commentCanonical.clear();
     this.dirty = true;
