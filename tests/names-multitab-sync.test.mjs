@@ -9,6 +9,7 @@ import {
   cleanName,
   findLegacyV3NoteKey,
 } from '../js/names.js';
+import { getFallbackCount } from '../js/core/wasm-telemetry.js';
 import { MAX_PROJECT_BYTES } from '../js/project/limits.js';
 import { NotesIdbBackend } from '../js/platform/notes-idb.js';
 
@@ -905,4 +906,131 @@ test('NoteStore.dispose() lets already-queued IDB writes finish while suppressin
   assert.equal(persisted.entries.names.get('4096'), 'must_not_be_lost', 'queued IDB write must complete even after dispose()');
   assert.equal(saveSuccessCount, 0, 'onSaveSuccess must be suppressed after dispose()');
   assert.equal(saveErrorCount, 0, 'onSaveError must be suppressed after dispose()');
+});
+
+test('NOTES-IDB-INCOMPLETE-MIGRATION preserves a temporarily unreadable delta until a complete reload', async () => {
+  const storage = new MockStorage();
+  const idb = new NotesIdbBackend({ indexedDB: createInMemoryIdbFactory().factory });
+  const id = 'migration-read-failure';
+  const seed = new NoteStore(id, [], { storage, enableSync: false });
+  seed.setName(4096n, 'base_name');
+  seed.setComment(4096n, 'only_in_delta');
+  const deltaKey = 'hex.notes.' + id + '.delta.comments.4096';
+  const raw = storage.getItem(deltaKey);
+  assert.ok(raw);
+  const read = storage.getItem.bind(storage);
+  storage.getItem = (key) => {
+    if (key === deltaKey) throw new Error('temporary read failure');
+    return read(key);
+  };
+  const errors = [];
+  const notes = new NoteStore(id, [], { storage, idb, enableSync: false, onSaveError: e => errors.push(e) });
+  storage.getItem = read;
+  assert.equal(notes.comment(4096n), null);
+  const result = await notes.hydrateFromIdb();
+  assert.equal(storage.getItem(deltaKey), raw, 'migration must not delete the unread comment');
+  assert.equal(result.migrated, false);
+  assert.equal(result.error.code, 'DELTA_SCAN_INCOMPLETE');
+  assert.equal(errors.at(-1).recoveryRequired, true);
+  assert.equal(notes.canCaptureNotesMirror, false);
+  assert.equal(notes.canRestoreNotesFromMirror, false);
+  assert.equal((await notes.restoreNotesFromMirror({ names: { 4096: 'old_backup' } })).seeded, false);
+  // #10297: a replacement preview cannot include the unread comment.
+  let published = 0;
+  const pendingImport = {
+    delta:{ names:{ 8192:'imported' }, comments:{}, vars:{}, types:{}, structs:[] },
+    isCurrent:() => true, publish:() => { published++; return true; },
+  };
+  assert.equal(await notes.saveAsync({ replace:true, pendingImport }), false);
+  assert.equal(notes.lastSaveError.code, 'DELTA_SCAN_INCOMPLETE');
+  assert.equal(notes.lastSaveError.recoveryRequired, true);
+  assert.equal(published, 0);
+  assert.equal((await idb.loadStore(id)).found, false);
+  assert.equal(storage.getItem(deltaKey), raw);
+  assert.equal(notes.setName(8192n, 'pending_edit'), false);
+  assert.equal(await notes.saveAsync(), false);
+  assert.equal((await idb.loadStore(id)).found, false, 'partial IDB writes would mask the source on reopen');
+
+  const reopened = new NoteStore(id, [], { storage, idb, enableSync: false });
+  assert.equal((await reopened.hydrateFromIdb()).migrated, true);
+  const migrated = await idb.loadStore(id);
+  assert.equal(migrated.entries.names.get('4096'), 'base_name');
+  assert.equal(migrated.entries.comments.get('4096'), 'only_in_delta');
+  assert.equal(storage.getItem(deltaKey), null);
+
+  // An existing IDB store is authoritative even if the legacy overlay is broken.
+  storage.setItem(deltaKey, '{broken');
+  const current = new NoteStore(id, [], { storage, idb, enableSync: false });
+  assert.equal((await current.hydrateFromIdb()).found, true);
+  assert.equal(current.setName(8192n, 'saved_edit'), true);
+  assert.equal(await current.saveAsync(), true);
+  assert.equal((await idb.loadStore(id)).entries.names.get('8192'), 'saved_edit');
+  assert.equal(await current.saveAsync({ replace:true, pendingImport }), true);
+  assert.equal(published, 1);
+  assert.equal((await idb.loadStore(id)).entries.names.get('8192'), 'imported');
+  await idb.close();
+});
+
+for (const timing of ['before migration', 'after commit']) {
+  test('NOTES-MIGRATION-SOURCE preserves legacy edits made ' + timing, async () => {
+    const storage = new MockStorage();
+    const idb = new NotesIdbBackend({ indexedDB:createInMemoryIdbFactory().factory });
+    const id = 'migration-race';
+    const legacy = new NoteStore(id, [], { storage, enableSync:false });
+    legacy.setName(4n, 'base');
+    legacy.setComment(4n, 'first');
+    const current = new NoteStore(id, [], { storage, idb, enableSync:false });
+    const edit = () => {
+      legacy.setComment(4n, 'updated');
+      legacy.setComment(8n, 'new');
+    };
+    if (timing === 'before migration') edit();
+    else {
+      const seed = idb.seedIfMissing.bind(idb);
+      idb.seedIfMissing = async (...args) => {
+        const result = await seed(...args);
+        edit();
+        return result;
+      };
+    }
+    const result = await current.hydrateFromIdb();
+    const reopened = new NoteStore(id, [], { storage, enableSync:false });
+    assert.equal(reopened.comment(4n), 'updated');
+    assert.equal(reopened.comment(8n), 'new');
+    assert.equal(result.error?.recoveryRequired, true);
+    const loaded = await idb.loadStore(id);
+    if (timing === 'before migration') {
+      assert.equal(loaded.found, false);
+      assert.equal(current.canCaptureNotesMirror, false);
+      const fresh = new NoteStore(id, [], { storage, idb, enableSync:false });
+      assert.equal((await fresh.hydrateFromIdb()).migrated, true);
+      assert.equal(fresh.comment(4n), 'updated');
+      assert.equal(fresh.comment(8n), 'new');
+    } else {
+      assert.equal(loaded.entries.comments.get('4'), 'first');
+    }
+    await idb.close();
+  });
+}
+
+test('REG-MIGRATION-READ (#10297) distinguishes unreadable legacy notes from a concurrent edit', async () => {
+  const storage = new MockStorage();
+  const idb = new NotesIdbBackend({ indexedDB:createInMemoryIdbFactory().factory });
+  const id = 'migration-read';
+  const legacy = new NoteStore(id, [], { storage, enableSync:false });
+  legacy.setName(4n, 'base');
+  const current = new NoteStore(id, [], { storage, idb, enableSync:false });
+  const reason = 'names:migration-source-read';
+  const before = getFallbackCount(reason);
+  legacy.setComment(8n, 'new');
+  assert.equal(current._sameMigrationSource(current._migrationSource), false);
+  assert.equal(getFallbackCount(reason), before);
+  const saved = new Map(storage.map);
+  storage.getItem = () => { throw new Error('storage unavailable'); };
+  const result = await current.hydrateFromIdb();
+  assert.equal(result.error?.recoveryRequired, true);
+  assert.equal((await idb.loadStore(id)).found, false);
+  assert.deepEqual(storage.map, saved);
+  assert.ok(getFallbackCount(reason) > before);
+  await idb.close();
 });

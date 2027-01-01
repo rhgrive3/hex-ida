@@ -519,7 +519,17 @@ export class NoteStore {
     return this._useIdb && !this._authoritativeNotes && !this._commentClearTicket
       && (this._restoringMirror || this.needsMirrorSeedRecovery || this._awaitingDelta?.());
   }
-  get needsMirrorSeedRecovery() { return this.hasPendingProjectMirror || this.hasPendingMirrorEdits || this._fullNoteReadFailed || this._mirrorSeedFailed || this._mirrorRefreshRequired; }
+  // NOTES-IDB-INCOMPLETE-MIGRATION (tests/names-multitab-sync.test.mjs):
+  // a transient read failure on delta.comments.4096 must leave it available
+  // for reload. A partial seed deletes it in _clearDeltas, and a mirror or
+  // first point write would hide it by creating a new primary.
+  get _legacyReadError() {
+    if (!this._useIdb || this._authoritativeNotes || this._snapshotState === SNAPSHOT_TOMBSTONE) return null;
+    if (this._snapshotState === SNAPSHOT_INVALID) return 'INVALID_SNAPSHOT';
+    if (this._snapshotState === SNAPSHOT_UNAVAILABLE) return 'SNAPSHOT_READ_ERROR';
+    return this._deltaScanComplete ? null : 'DELTA_SCAN_INCOMPLETE';
+  }
+  get needsMirrorSeedRecovery() { return !!this._legacyReadError || this.hasPendingProjectMirror || this.hasPendingMirrorEdits || this._fullNoteReadFailed || this._mirrorSeedFailed || this._mirrorRefreshRequired; }
   get requiresAtomicMirrorSeed() { return this._useIdb; }
   get canCaptureNotesMirror() {
     return !this._useIdb || (!this._restoringMirror && !this.needsMirrorSeedRecovery
@@ -529,7 +539,7 @@ export class NoteStore {
   // A read failure (or an in-flight first load) is not a confirmed empty
   // primary. Only a successful "not found" may seed IDB from an old mirror.
   get canRestoreNotesFromMirror() {
-    return !this._useIdb || (this._confirmedMissingPrimary && !this._authoritativeNotes && !this._restoringMirror
+    return !this._useIdb || (!this._legacyReadError && this._confirmedMissingPrimary && !this._authoritativeNotes && !this._restoringMirror
       && this._idbPendingWrites === 0 && [...this._localDirty.values()].every(edit => edit.pendingSeed));
   }
 
@@ -546,7 +556,8 @@ export class NoteStore {
     if (!migration && this.hasPendingProjectMirror) snapshot = this._pendingProjectMirror;
     const revision = this._revCounter;
     const epoch = this._commentClearEpoch;
-    const current = () => !this._disposed && revision === this._revCounter && guard();
+    const current = () => !this._disposed && revision === this._revCounter && guard()
+      && (!migration || this._sameMigrationSource(this._migrationSource));
     this._restoringMirror = true;
     this._confirmedMissingPrimary = false;
     this._hydrateSeq++; // invalidate any read initiated before this seed
@@ -802,6 +813,7 @@ export class NoteStore {
       this._snapshotState=SNAPSHOT_MISSING;
     }
     if (loaded?.found) {
+      this._migrationSource = null;
       this._authoritativeNotes = true;
       this._mirrorRefreshRequired = false;
       this._mirrorSeedFailed = false;
@@ -925,6 +937,13 @@ export class NoteStore {
       this._notifyChange('remote-sync', { source: 'idb-hydrate' });
       return { found: true, migrated: false };
     }
+    if (this._legacyReadError) {
+      this._confirmedMissingPrimary = false;
+      const error = { code: this._legacyReadError, message: this._snapshotLoadError?.message || 'Incomplete local notes read', recoveryRequired: true };
+      this._mirrorSaveError = this.lastSaveError = error;
+      this.onSaveError?.(error);
+      return { found:false, migrated:false, error };
+    }
     // #10290 (tests/notes-idb.test.mjs): a read-only miss after a failed
     // migration must not authorize an older mirror to replace local rows.
     // A held point edit is not a standalone legacy snapshot.
@@ -935,12 +954,24 @@ export class NoteStore {
     if (hasLocalData && migrate && this.canRestoreNotesFromMirror) {
       try {
         const structs = copyStructs(this.structs);
+        const source = this._migrationSource;
         // Automatic localStorage migration obeys the same atomic seed rule.
         const res = await this.restoreNotesFromMirror({ ...this._snapshotObject(), structs, migratedFromLocalStorage:true }, { guard, migration:true });
         if (this._disposed) return { found:false, migrated:false };
-        if (!res.seeded) return { found:res.primaryPresent===true, migrated:false, ...(res.error ? { error:res.error } : {}) };
-        this._clearDeltas();
-        return { found:false, migrated:true };
+        // A competing IDB seed owns its own cleanup. If the legacy source
+        // changed after our commit, preserve it and surface the conflict.
+        if (!res.seeded && (res.primaryPresent || res.error)) {
+          return { found:res.primaryPresent===true, migrated:false, ...(res.error ? { error:res.error } : {}) };
+        }
+        if (!this._sameMigrationSource(source) || (res.seeded && source && !this._clearDeltas(source).ok)) {
+          this._deltaScanComplete = false;
+          this._confirmedMissingPrimary = false;
+          const error = { code:'DELTA_SCAN_INCOMPLETE', message:'Legacy notes changed during migration', recoveryRequired:true };
+          this._mirrorSaveError = this.lastSaveError = error;
+          this.onSaveError?.(error);
+          return { found:false, migrated:!!res.seeded, error };
+        }
+        return { found:false, migrated:!!res.seeded };
       } catch (error) {
         this.lastSaveError = normalizeSaveError(error);
         this.onSaveError?.(this.lastSaveError);
@@ -1228,6 +1259,7 @@ export class NoteStore {
       this._loadDeltas({ apply: false });
       return;
     }
+    this._migrationSource = this._useIdb && raw !== null ? { raw, deltas:new Map() } : null;
     if (raw !== null) {
       try {
         const bytes = new TextEncoder().encode(raw).byteLength;
@@ -1332,6 +1364,7 @@ export class NoteStore {
         continue;
       }
       if (raw == null) continue;
+      this._migrationSource?.deltas.set(storageKey, raw);
       const preserve = preserveRecoveryKeys?.get(storageKey) === raw;
       try {
         const bytes = new TextEncoder().encode(raw).byteLength;
@@ -1608,12 +1641,36 @@ export class NoteStore {
     return false;
   }
 
-  _clearDeltas() {
+  // NOTES-MIGRATION-SOURCE (tests/names-multitab-sync.test.mjs): an old
+  // tab can replace comment 4 and add comment 8 between load and IDB seed.
+  // Check the original bytes at the write boundary and again before cleanup.
+  _sameMigrationSource(source) {
+    if (!source) return true;
+    const storage = this._storage();
+    try {
+      if (storage?.getItem(PREFIX + this.id) !== source.raw) return false;
+      let count = 0;
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (!key?.startsWith(this._deltaPrefix)) continue;
+        if (source.deltas.get(key) !== storage.getItem(key)) return false;
+        count++;
+      }
+      return count === source.deltas.size;
+    } catch (error) {
+      // REG-MIGRATION-READ (#10297, tests/names-multitab-sync.test.mjs):
+      // a denied read must preserve the legacy copy and remain diagnosable.
+      recordFallback('names:migration-source-read', error);
+      return false;
+    }
+  }
+
+  _clearDeltas(source = null) {
     const storage = this._storage();
     const remaining = new Map();
     const failedKeys = [];
     const keysToDelete = new Map(this._deltaBytes);
-    if (this._deltaPrefix && storage && typeof storage.length === 'number' && typeof storage.key === 'function') {
+    if (!source && this._deltaPrefix && storage && typeof storage.length === 'number' && typeof storage.key === 'function') {
       try {
         const discovered = [];
         for (let i = 0; i < storage.length; i++) {
@@ -1626,7 +1683,14 @@ export class NoteStore {
       } catch { recordFallback('names:catch_L1254'); /* fallback to tracked delta keys */ }
     }
     for (const [storageKey, bytes] of keysToDelete) {
-      try { storage?.removeItem(storageKey); }
+      try {
+        if (source && storage.getItem(storageKey) !== source.deltas.get(storageKey)) {
+          remaining.set(storageKey, bytes);
+          failedKeys.push(storageKey);
+          continue;
+        }
+        storage?.removeItem(storageKey);
+      }
       catch {
         remaining.set(storageKey, bytes);
         failedKeys.push(storageKey);
@@ -1660,6 +1724,7 @@ export class NoteStore {
     const rev = meta?.rev ?? ++this._revCounter;
     const updatedAt = meta?.updatedAt ?? Date.now();
     if (this._useIdb) {
+      if (this._legacyReadError) return this._saveFailure(this._legacyReadError, this._snapshotLoadError, { recoveryRequired:true });
       const generation = this._snapshotGeneration || nextNoteGeneration();
       this._snapshotGeneration = generation;
       this._snapshotState = SNAPSHOT_VALID;
@@ -1711,8 +1776,11 @@ export class NoteStore {
           // or adopt the new draft and erase its pending clear ticket.
           if(result?.commentSuperseded || (commentBasis && commentEpoch!==this._commentClearEpoch))return;
           const cur = this._localDirty.get(dirtyKey);
+          // REG-NOTES-PASSIVE-ROW (tests/notes-idb.test.mjs): queued saves
+          // share the submitted edit object, even after a newer edit replaces it.
+          if (pointEdit?.rev === rev && Number.isSafeInteger(result?.revision))
+            pointEdit.committedRevision = result.revision;
           if(commentBasis&&Number.isSafeInteger(result?.revision)){
-            if(submittedEdit?.rev===rev)submittedEdit.committedRevision=result.revision;
             const newer=(this._commentRevisions.get(String(recordKey))||0)>result.revision || this._commentFenceRevision>result.revision;
             if(!newer){
               this._commentFenceRevision=Math.max(this._commentFenceRevision,result.commentFenceRevision||0);
@@ -1879,6 +1947,9 @@ export class NoteStore {
     if (!this.id) return this._saveFailure('NO_ID');
     if (this.memoryOnly) return this._commitInMemory('save');
     if (this._useIdb) {
+      // #10297 (NOTES-IDB-INCOMPLETE-MIGRATION, tests/names-multitab-sync.test.mjs):
+      // an import at revision zero would mask unread comment 4096 on reload.
+      if (this._legacyReadError) return this._saveFailure(this._legacyReadError, this._snapshotLoadError, { recoveryRequired:true });
       if (replace && pendingImport) return this._queueImport(pendingImport);
       // #10290 (notes-idb.test.mjs): Retry save after renaming 42 must
       // not create a partial primary that hides memo 7. A peer may already
@@ -1929,7 +2000,9 @@ export class NoteStore {
             dirtySnapshot.delete(pending.dirtyKey);
           }
           for(const [key, edit] of dirtySnapshot) {
-            if(edit.kind==='comments'&&Number.isSafeInteger(edit.committedRevision))dirtySnapshot.delete(key);
+            // REG-NOTES-PASSIVE-ROW: only unacknowledged edits may override a newer peer.
+            if ((edit.kind === 'comments' || !replace)
+                && Number.isSafeInteger(edit.committedRevision)) dirtySnapshot.delete(key);
             // REG-NOTES-OWN-SEED-QUEUED (tests/notes-idb.test.mjs): this exact
             // name edit committed in an earlier queued save. Do not replay
             // its stale captured value as a dirty or passive row.
@@ -1978,12 +2051,12 @@ export class NoteStore {
           let commentsCommitted=false;
           for (const [k, meta] of dirtySnapshot) {
             const cur = this._localDirty.get(k);
+            if (Number.isSafeInteger(result?.revision)) meta.committedRevision = result.revision;
             if (meta.kind === 'names' && meta.ownSeedWitness && Number.isSafeInteger(result?.revision)) {
               meta.ownSeedCommittedRevision = result.revision;
               this._durableOwnSeedNames.add(meta.key);
             }
             if(meta.kind==='comments'&&Number.isSafeInteger(result?.revision)){
-              meta.committedRevision=result.revision;
               commentsCommitted=true;
               const newer=(this._commentRevisions.get(meta.key)||0)>result.revision||this._commentFenceRevision>result.revision;
               if(cur?.rev===meta.rev){

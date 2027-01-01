@@ -432,14 +432,19 @@ async function run() {
     } finally {
       await page.evaluate(() => { delete window.__app.deltaSession.remove; });
     }
-    const chooseDelta = async () => {
+    const chooseDelta = async (raw = deltaJson) => {
       const chooser = page.waitForEvent('filechooser', { timeout: 5000 });
       await page.getByText('Import changes (.json)', { exact: true }).click({ timeout: 5000 });
-      await (await chooser).setFiles({ name: 'backup.hexdelta.json', mimeType: 'application/json', buffer: Buffer.from(deltaJson) });
+      await (await chooser).setFiles({ name: 'backup.hexdelta.json', mimeType: 'application/json', buffer: Buffer.from(raw) });
       const dialog = page.getByRole('alertdialog');
       await dialog.waitFor({ timeout: 4000 });
       return dialog;
     };
+    // #10297: warn about the unknown target as well as any edit counts.
+    const legacy = await chooseDelta(JSON.stringify({ ...JSON.parse(deltaJson), fingerprint:{} }));
+    assert.match(await legacy.innerText(), /cannot verify.*file and slice/i);
+    await legacy.getByRole('button', { name: 'Cancel' }).click();
+    assert.deepEqual(await readEdits(), localEdits);
     const preview = await chooseDelta();
     const message = await preview.innerText();
     assert.match(message, /Add 1.*overwrite 1.*delete 2/i);

@@ -673,6 +673,30 @@ function hydrateDeltaRecord(stored) {
 
 /* ── Exported Pure Helpers ───────────────────────────────────── */
 
+// DELTA-SLICE (wave5-app-panels-provenance.test.mjs): fat slices 0 and 1
+// share a file hash but use separate delta keys. Compare declared identity
+// fields, retaining older exports that omit a slice number or UUID.
+export function deltaSliceMismatch(current, imported) {
+  if (!current || !imported) return false;
+  const a = normalizeFingerprint(current);
+  const b = normalizeFingerprint(imported);
+  if (b.sliceIndex >= 0 && b.sliceIndex !== a.sliceIndex) return true;
+  if (a.uuid && b.uuid) return a.uuid.toLowerCase() !== b.uuid.toLowerCase();
+  return Boolean(a.architecture && b.architecture
+    && a.architecture.toLowerCase() !== b.architecture.toLowerCase());
+}
+
+// REG-DELTA-UNVERIFIED (#10297, tests/wave5-app-panels-provenance.test.mjs,
+// tests/v6-track10-ui-gate-e.test.mjs): an old workbench export containing
+// only displayHints must require consent in both importers. Check known
+// mismatches separately before considering incomplete identity.
+export function deltaTargetUnverified(current, imported) {
+  const a = normalizeFingerprint(current);
+  const b = normalizeFingerprint(imported);
+  return !a.sha256 || !b.sha256
+    || (a.sliceIndex >= 0 && b.sliceIndex < 0 && !(a.uuid && b.uuid));
+}
+
 export function makeDeltaKey(fingerprint) {
   if (!fingerprint || typeof fingerprint !== 'object') return null;
   const sha256 = typeof fingerprint.sha256 === 'string' ? fingerprint.sha256.trim().toLowerCase() : '';

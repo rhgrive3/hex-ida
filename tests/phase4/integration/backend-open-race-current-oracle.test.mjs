@@ -45,6 +45,12 @@ const openB=backend.open(fileB);
 await tick();
 const platformB=getPlatform();
 assert.equal(platformB.sent.some((m)=>m.t==='detect'&&m.file===fileB),false);
+// REG-REJECTED-CANCEL: a rejected search owns no worker request.
+const rejectedSearch = backend.search({});
+const staleSearch = assert.rejects(rejectedSearch, { stale:true });
+assert.equal(backend.cancelSearch(rejectedSearch), false);
+await staleSearch;
+assert.equal(platformB.sent.some(m => m.t === 'cancel' && m.requestId === backend.lastRequestId), false);
 const platformOpenB=find(platformB,(m)=>m.t==='open'&&m.file===fileB);
 platformB.reply(platformOpenB,{formatId:'pe',detection:{formatId:'pe'},capability:{architecture:'x86_64'},slices:[],raw:{id:'raw-b'}});
 await openB;

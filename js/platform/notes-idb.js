@@ -91,7 +91,9 @@ function txDone(tx) {
       fn(arg);
     };
     tx.oncomplete = () => finish(resolve);
-    tx.onerror = () => finish(reject, normalizeNotesIdbError(tx.error, 'IndexedDB transaction failed'));
+    // NOTES-ATOMIC-REPLACE (tests/notes-idb.test.mjs): the metadata put
+    // can bubble QuotaExceededError before abort has set tx.error.
+    tx.onerror = event => finish(reject, normalizeNotesIdbError(tx.error ?? event?.target?.error, 'IndexedDB transaction failed'));
     tx.onabort = () => finish(reject, normalizeNotesIdbError(tx.error, 'IndexedDB transaction aborted'));
   });
 }
@@ -154,12 +156,12 @@ function sameCommentWitness(meta, row, basis) {
 // REG-NOTES-BULK-CLEAR (tests/notes-idb.test.mjs): clear may commit
 // between two bulk batches. Check its durable watermark in the SAME
 // transaction as every subsequent put/delete/publication, including the last
-// metadata write. A losing task owns no post-clear rows and does no cleanup.
-async function writeBulkBatch(db, id, plannedMeta, withEntries, apply) {
-  const stores = withEntries ? [NOTES_STORE_META, NOTES_STORE_ENTRIES] : [NOTES_STORE_META];
-  const tx = db.transaction(stores, 'readwrite');
+// metadata write. A losing task may remove only its own staging records.
+async function writeBulkBatch(db, id, plannedMeta, apply) {
+  const tx = db.transaction([NOTES_STORE_META, NOTES_STORE_ENTRIES], 'readwrite');
   const done = txDone(tx);
   let conflict = null, cause;
+  const abort = error => { cause = error; tx.abort(); };
   const schedule = () => {
     const meta = tx.objectStore(NOTES_STORE_META);
     const req = meta.get(id);
@@ -169,13 +171,103 @@ async function writeBulkBatch(db, id, plannedMeta, withEntries, apply) {
       // Never put an older metadata revision. Otherwise a later clear can
       // reuse the same revision as a snapshot taken before that clear.
       if ((actual?.revision ?? 0) !== (plannedMeta?.revision ?? 0)) { conflict = 'notes-snapshot-changed'; return; }
-      try { apply(withEntries ? tx.objectStore(NOTES_STORE_ENTRIES) : meta); }
-      catch (error) { cause = error; tx.abort(); }
+      try { apply(tx.objectStore(NOTES_STORE_ENTRIES), meta, abort); }
+      catch (error) { abort(error); }
     };
   };
   try { schedule(); } catch (error) { cause = error; tx.abort(); }
   try { await done; } catch (err) { throw cause || err; }
   if (conflict) throw new Error(conflict);
+}
+
+// REG-NOTES-STAGE-OPEN (#10297, tests/notes-idb.test.mjs): closing a
+// tab after batch one skips the catch cleanup. Hold a shared Web Lock
+// across all batches so another tab can sweep only when no save is live.
+// Without cross-tab coordination leave private rows alone.
+function stageLockName(db) {
+  return 'hex.notes.staging:' + db.name;
+}
+
+async function collectAbandonedStages(db) {
+  try {
+    const locks = globalThis.navigator?.locks;
+    if (!locks) return;
+    await locks.request(stageLockName(db), { mode:'exclusive', ifAvailable:true }, async lock => {
+      if (!lock) return;
+      const tx = db.transaction(NOTES_STORE_ENTRIES, 'readwrite');
+      // IndexedDB sorts array store IDs after every public (string) ID.
+      // Delete by primary key range without materializing any note values.
+      tx.objectStore(NOTES_STORE_ENTRIES).delete(IDBKeyRange.lowerBound([[]]));
+      await txDone(tx);
+    });
+  } catch (error) {
+    recordFallback('notes-idb:open-stage-cleanup', error);
+  }
+}
+
+// NOTES-ATOMIC-REPLACE (tests/notes-idb.test.mjs): with chunkSize 1,
+// failing after overwriting names:1 but before names:2 exposed the new
+// name under the old revision. Stage batches under array IDs (all public
+// store IDs are strings), then change live rows and metadata atomically.
+async function publishBulkSnapshot(db, id, existingMeta, nextMeta, records, staleKeys, batchSize) {
+  const count = Math.max(records.length, staleKeys.length);
+  const publish = () => commitBulkSnapshot(db, id, existingMeta, nextMeta, records, staleKeys, batchSize);
+  const locks = count > batchSize && globalThis.navigator?.locks;
+  return locks ? locks.request(stageLockName(db), { mode:'shared' }, publish) : publish();
+}
+
+async function commitBulkSnapshot(db, id, existingMeta, nextMeta, records, staleKeys, batchSize) {
+  const staged = [];
+  const count = Math.max(records.length, staleKeys.length);
+  try {
+    if (count > batchSize) {
+      const stageId = [id, crypto.getRandomValues(new Uint32Array(4)).join('-')];
+      for (let i = 0; i < count; i += batchSize) {
+        const chunk = {
+          storeId: stageId, kind: 'stage', key: i,
+          puts: records.slice(i, i + batchSize),
+          deletes: staleKeys.slice(i, i + batchSize),
+        };
+        await writeBulkBatch(db, id, existingMeta, entries => entries.put(chunk));
+        staged.push([stageId, chunk.kind, i]);
+      }
+    }
+    await writeBulkBatch(db, id, existingMeta, (entries, meta, abort) => {
+      function write(puts, deletes) {
+        for (const record of puts) entries.put(record);
+        for (const key of deletes) entries.delete(key);
+      }
+      // Queue each batch inside an active request callback so WebKit
+      // cannot auto-commit the transaction between batches.
+      function publish(index) {
+        if (index === staged.length) {
+          meta.put(nextMeta);
+          return;
+        }
+        const key = staged[index];
+        const request = entries.get(key);
+        request.onsuccess = () => {
+          try {
+            entries.delete(key);
+            write(request.result.puts, request.result.deletes);
+            publish(index + 1);
+          } catch (error) { abort(error); }
+        };
+      }
+      if (!staged.length) write(records, staleKeys);
+      publish(0);
+    });
+  } catch (error) {
+    if (staged.length) {
+      try {
+        const cleanup = db.transaction([NOTES_STORE_ENTRIES], 'readwrite');
+        const entries = cleanup.objectStore(NOTES_STORE_ENTRIES);
+        for (const key of staged) entries.delete(key);
+        await txDone(cleanup);
+      } catch { recordFallback('notes-idb:bulk-stage-cleanup'); }
+    }
+    throw error;
+  }
 }
 
 function normalizeChunkSize(value) {
@@ -309,8 +401,9 @@ export class NotesIdbBackend {
         }
       };
 
-      req.onsuccess = () => {
+      req.onsuccess = async () => {
         const db = req.result;
+        if (!settled && !this._closed) await collectAbandonedStages(db);
         if (settled || this._closed) {
           try { db?.close?.(); } catch { recordFallback('notes-idb:catch_L223'); }
           if (!settled) {
@@ -684,9 +777,7 @@ export class NotesIdbBackend {
         const localDirty = toRecordMap(snapshot?.localDirty);
 
         if (replace) {
-          // Read existing meta & entry keys, write new records in chunks first
-          // (so a mid-write QuotaExceededError never wipes existing data),
-          // then delete stale keys in chunks, and commit meta last.
+          // Every batch and final publication recheck this revision.
           const readTx = db.transaction([NOTES_STORE_META, NOTES_STORE_ENTRIES], 'readonly');
           const readDone = txDone(readTx);
           // REG-NOTES-REPLACE-READ-ERROR: observe the receipt before issuing requests.
@@ -788,20 +879,7 @@ export class NotesIdbBackend {
           if (Number.isFinite(snapshot?.baseRevision) && expectedClear > 0 && expectedClear > snapshot.baseRevision) {
             throw new Error('notes-snapshot-cleared');
           }
-          for (let i = 0; i < toWrite.length; i += batchSize) {
-            await writeBulkBatch(db, id, existingMeta, true, store => {
-              const end = Math.min(toWrite.length, i + batchSize);
-              for (let j = i; j < end; j++) store.put(toWrite[j]);
-            });
-          }
-          for (let i = 0; i < staleKeys.length; i += batchSize) {
-            await writeBulkBatch(db, id, existingMeta, true, store => {
-              const end = Math.min(staleKeys.length, i + batchSize);
-              for (let j = i; j < end; j++) store.delete(staleKeys[j]);
-            });
-          }
-          await writeBulkBatch(db, id, existingMeta, false, meta => meta.put(nextMeta));
-
+          await publishBulkSnapshot(db, id, existingMeta, nextMeta, toWrite, staleKeys, batchSize);
           return { revision: nextRevision, commentFenceRevision:nextRevision, commentKeys:toWrite.filter(row=>row.kind==='comments').map(row=>row.key) };
         }
 
@@ -888,11 +966,13 @@ export class NotesIdbBackend {
             for (const [compKey, item] of incomingLive.entries()) {
               if (handled.has(compKey)) continue;
               const existing = existingByComp.get(compKey);
-              // A point receipt on another key is not an observation of this
-              // passive comment. Also forbid restoring rows removed by a
-              // later full replacement, even if that key is absent now.
-              const visibleBase = item.kind==='comments' ? Math.max(commentViewRevision, commentRevisions?.get(item.key) ?? 0) : baseRev;
-              if (item.kind==='comments' && commentFence(existingMeta)>0 && commentFence(existingMeta)>visibleBase) continue;
+              // REG-NOTES-PASSIVE-ROW (tests/notes-idb.test.mjs): a point
+              // receipt on another key does not refresh this row's snapshot.
+              // A replacement can remove a key without leaving a tombstone.
+              const visibleBase = item.kind === 'comments'
+                ? Math.max(commentViewRevision, commentRevisions?.get(item.key) ?? 0)
+                : Math.min(baseRev, snapshotRev);
+              if (commentFence(existingMeta) > 0 && commentFence(existingMeta) > visibleBase) continue;
               if (existing) {
                 const existingRev = Number.isFinite(existing.rev) ? existing.rev : 0;
                 if (existingRev > visibleBase) {
@@ -972,11 +1052,11 @@ export class NotesIdbBackend {
           try {
             const metaStore = tx.objectStore(NOTES_STORE_META);
             const entryStore = tx.objectStore(NOTES_STORE_ENTRIES);
-            const metaReq = metaStore.get(id);
-            const rowsReq = entryStore.index(NOTES_INDEX_BY_STORE).getAll(id);
-            const [existingMeta, existingRows] = await Promise.all([
-              requestToPromise(metaReq), requestToPromise(rowsReq),
-            ]);
+            // NOTES-ATOMIC-REPLACE: a Promise.all continuation after both
+            // reads can run after auto-commit, losing the metadata failure.
+            // Keep the next request on the immediate continuation.
+            const existingMeta = await requestToPromise(metaStore.get(id));
+            const existingRows = await requestToPromise(entryStore.index(NOTES_INDEX_BY_STORE).getAll(id));
             const { nextRevision, recordsToPut, nextMeta, commentConflict } = buildMergedRecords(existingMeta, existingRows);
             if (commentConflict) result = { revision:nextRevision, commentConflict:true };
             else {
@@ -1006,14 +1086,7 @@ export class NotesIdbBackend {
 
         const { nextRevision, recordsToPut, nextMeta, commentConflict } = buildMergedRecords(existingMeta, existingRows);
         if (commentConflict) return { revision:nextRevision, commentConflict:true };
-        for (let i = 0; i < recordsToPut.length; i += batchSize) {
-          await writeBulkBatch(db, id, existingMeta, true, store => {
-            const end = Math.min(recordsToPut.length, i + batchSize);
-            for (let j = i; j < end; j++) store.put(recordsToPut[j]);
-          });
-        }
-        await writeBulkBatch(db, id, existingMeta, false, meta => meta.put(nextMeta));
-
+        await publishBulkSnapshot(db, id, existingMeta, nextMeta, recordsToPut, [], batchSize);
         return { revision: nextRevision, commentFenceRevision:commentFence(nextMeta), commentKeys:recordsToPut.filter(row=>row.kind==='comments').map(row=>row.key) };
       } catch (err) {
         throw normalizeNotesIdbError(err, 'Failed to replace store in IndexedDB');

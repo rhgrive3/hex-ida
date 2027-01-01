@@ -557,17 +557,19 @@ test('rejected legacy delta survives restore, edits, and a pagehide flush', asyn
   assert.equal(records.get(deltaSession._lsKey('file1')), raw);
 });
 
-// PR #10214: an additions-only delta never enters the confirmation path.
-// A switch while loading the preview must still stop the import before
-// the old file's note at 0x1000 reaches the new workspace.
-test('additions-only delta rechecks the workspace after loading the preview', async () => {
-  const json = serializeDeltaJson({ delta: { comments: { 4096: 'incoming' } } });
+// #10214 / #10297: only a verified additions-only delta skips confirmation.
+// A switch while loading the preview must stop both paths before the old
+// file's note at 0x1000 reaches a prompt or the new workspace.
+for (const verified of [true, false]) {
+test('additions-only delta rechecks the workspace after loading the preview ' + (verified ? '(verified)' : '(legacy)'), async () => {
+  const fingerprint = verified ? { sha256:'a'.repeat(64), sliceIndex:0 } : null;
+  const json = serializeDeltaJson({ fingerprint, delta: { comments: { 4096: 'incoming' } } });
   for (const change of ['file', 'slice', 'notes', 'loading', 'unchanged']) {
     const state = { fileInfo: {}, sliceIndex: 0, fileLoading: false };
     const events = [];
     const app = Object.assign(Object.create(App.prototype), {
       backend: { gen: 1 }, store: { get: key => state[key] }, notes: { id: 'notes' },
-      _currentDeltaFingerprint: () => null,
+      _currentDeltaFingerprint: () => fingerprint,
       _captureDeltaRecord: () => ({ delta: { comments: {} } }),
       _applyDeltaRecord(record) { events.push(record.delta.comments[4096]); return true; },
       clearUndoHistory() { events.push('clear'); },
@@ -585,10 +587,12 @@ test('additions-only delta rechecks the workspace after loading the preview', as
     const result = await pending;
     if (change === 'unchanged') {
       assert.equal(result.ok, true);
-      assert.deepEqual(events, ['incoming', 'clear', 'save']);
+      if (verified) assert.deepEqual(events, ['incoming', 'clear', 'save']);
+      else assert.deepEqual(events, ['confirm', 'incoming', 'clear', 'save']);
     } else {
       assert.deepEqual(result, { ok: false, error: 'delta-preview-changed' }, change);
       assert.deepEqual(events, [], change);
     }
   }
 });
+}

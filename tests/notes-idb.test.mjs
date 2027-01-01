@@ -153,7 +153,7 @@ function createMockIndexedDB({ failQuotaOnPut = false, failErrorOnOpen = null, f
                 const req = new MockRequest();
                 enqueueOp(() => {
                   if (!isWrite) throw new Error('ReadOnlyError');
-                  if (stats.failQuotaOnPut || stats.puts >= stats.failPutAfter) {
+                  if (stats.failQuotaOnPut || stats.puts >= stats.failPutAfter || (stats.failMetaPut && name === NOTES_STORE_META)) {
                     throw makeQuotaError();
                   }
                   stats.puts++;
@@ -169,7 +169,11 @@ function createMockIndexedDB({ failQuotaOnPut = false, failErrorOnOpen = null, f
                   if (!isWrite) throw new Error('ReadOnlyError');
                   stats.deletes++;
                   const k = keyToString(def.keyPath, key);
-                  def.records.delete(k);
+                  if (key?.privateStages) {
+                    for (const [pk, row] of def.records) {
+                      if (Array.isArray(row.storeId)) def.records.delete(pk);
+                    }
+                  } else def.records.delete(k);
                   return { req, result: undefined };
                 });
                 return req;
@@ -217,6 +221,8 @@ function createMockIndexedDB({ failQuotaOnPut = false, failErrorOnOpen = null, f
                 if (def) def.records = snap;
               }
             }
+            // A request error can bubble before abort populates tx.error.
+            if (stats.bubbleRequestError) tx.onerror?.({ target: { error: failedError } });
             tx.error = failedError;
             if (typeof tx.onerror === 'function') tx.onerror({ target: tx });
             else if (typeof tx.onabort === 'function') tx.onabort({ target: tx });
@@ -440,7 +446,7 @@ test('replaceStore with replace: true chunks 12,500 entries across multiple tran
   }, { chunkSize: 2000, replace: true });
 
   assert.equal(res.revision, 2);
-  // 1 delete tx (stale) + ceil(12500 / 2000) = 7 put txs + 1 meta tx = 9 write txs.
+  // Seven staging transactions plus one atomic publication, including stale deletion.
   const writeTxsUsed = stats.writeTxCount - writeTxBefore;
   assert.ok(writeTxsUsed >= 8, `expected chunked write transactions, got ${writeTxsUsed}`);
 
@@ -2552,4 +2558,176 @@ for(const post of ['hydrate','clear','dispose','replace']) test('REG-NOTES-OWN-S
     notes.setName('43','independent',{save:false});assert.equal(await notes.saveAsync({replace:true}),true);const r=await db.loadStore(id);assert.equal(r.entries.names.get('42'),'own-successor');assert.equal(r.entries.names.get('43'),'independent');
   }
  }finally{db.seedIfMissing=seed;notes.dispose();await db.close();}
+});
+
+test('NOTES-ATOMIC-REPLACE a failed chunk cannot overwrite existing notes or expose a partial migration', async () => {
+  const { factory, stats, databases } = createMockIndexedDB();
+  const backend = new NotesIdbBackend({ indexedDB: factory });
+  await backend.putDelta('notes', 'names', '1', 'old');
+  await backend.putDelta('notes', 'comments', '1', 'keep until commit');
+  const original = await backend.loadStore('notes');
+  const entries = databases.get(NOTES_IDB_NAME).stores.get(NOTES_STORE_ENTRIES);
+  const snapshot = { names: { 1: 'changed', 2: 'new' }, generation: 'replacement' };
+
+  for (const id of ['notes', 'migration']) {
+    stats.failPutAfter = stats.puts + 1;
+    await assert.rejects(backend.replaceStore(id, snapshot, { replace: true, chunkSize: 1 }),
+      { code: 'QUOTA_EXCEEDED' });
+    assert.deepEqual(await backend.loadStore('notes'), original);
+    assert.equal((await backend.loadStore('migration')).found, false);
+    assert.equal(entries.records.size, 2, 'staging data is removed even while puts fail');
+  }
+  stats.failPutAfter = Infinity;
+  const saved = await backend.replaceStore('notes', snapshot, { replace: true, chunkSize: 1 });
+  assert.equal(saved.revision, original.meta.revision + 1);
+  const result = await backend.loadStore('notes');
+  assert.deepEqual(Object.fromEntries(result.entries.names), snapshot.names);
+  assert.equal(result.entries.comments.size, 0);
+  assert.equal(entries.records.size, 2);
+  await backend.close();
+});
+
+test('NOTES-ATOMIC-REPLACE metadata quota failure rolls back overwrites, inserts and stale deletes', async () => {
+  for (const [replace, chunkSize] of [[true, 1], [true, 2000], [false, 1], [false, 2000]]) {
+    const { factory, stats } = createMockIndexedDB();
+    const backend = new NotesIdbBackend({ indexedDB: factory });
+    await backend.putDelta('notes', 'names', '1', 'old');
+    await backend.putDelta('notes', 'comments', '1', 'still here');
+    const original = await backend.loadStore('notes');
+    stats.failMetaPut = true;
+    stats.bubbleRequestError = true;
+    await assert.rejects(backend.replaceStore('notes', { names: { 1: 'changed', 2: 'new' } }, { replace, chunkSize }),
+      { code: 'QUOTA_EXCEEDED' });
+    assert.deepEqual(await backend.loadStore('notes'), original);
+    await backend.close();
+  }
+});
+
+test('NOTES-ATOMIC-REPLACE a failed large merge cannot expose uncommitted rows', async () => {
+  const { factory, stats } = createMockIndexedDB();
+  const backend = new NotesIdbBackend({ indexedDB: factory });
+  await backend.putDelta('merge', 'names', '1', 'original');
+  const original = await backend.loadStore('merge');
+  stats.failPutAfter = stats.puts + 1;
+  await assert.rejects(backend.replaceStore('merge', { names: { 1: 'changed', 2: 'new' } },
+    { chunkSize: 1 }), { code: 'QUOTA_EXCEEDED' });
+  assert.deepEqual(await backend.loadStore('merge'), original);
+  await backend.close();
+});
+
+for (const [kind, key, set] of [
+  ['names', '7', (notes, value, save) => notes.setName('7', value, { save })],
+  ['vars', '7:a1', (notes, value, save) => notes.setVarName(7n, 'a1', value, { save })],
+  ['types', '7:t', (notes, value, save) => notes.setType(7n, 't', value, { save })],
+]) {
+  test(`REG-NOTES-PASSIVE-ROW: a disjoint receipt cannot authorize stale ${kind} after peer edits`, async () => {
+    const { NoteStore } = await import('../js/names.js');
+    const { factory } = createMockIndexedDB();
+    const a = new NotesIdbBackend({ indexedDB: factory });
+    const b = new NotesIdbBackend({ indexedDB: factory });
+    for (const operation of ['rename', 'delete', 'replace']) {
+      const id = 'passive-name-' + operation;
+      await b.putDelta(id, kind, key, 'old');
+      const notes = new NoteStore(id, [], { idb: a, enableSync: false, storage: null });
+      await notes.hydrateFromIdb();
+      if (operation === 'replace') await b.replaceStore(id, { names: { 21: 'replacement' } }, { replace: true });
+      else await b.putDelta(id, kind, key, operation === 'rename' ? 'peer' : null);
+      notes.setName('9', 'mine');
+      await notes.flush();
+      assert.equal(await notes.saveAsync(), true);
+      const { entries } = await b.loadStore(id);
+      assert.equal(entries[kind].get(key), operation === 'rename' ? 'peer' : undefined, operation);
+      assert.equal(entries.names.get('9'), 'mine');
+      if (operation === 'replace') assert.equal(entries.names.get('21'), 'replacement');
+      assert.equal(set(notes, 'local_change', false), true);
+      assert.equal(await notes.saveAsync(), true);
+      assert.equal((await b.loadStore(id)).entries[kind].get(key), 'local_change');
+      notes.dispose();
+    }
+    await a.close();
+    await b.close();
+  });
+
+  test(`REG-NOTES-PASSIVE-ROW: queued snapshot cannot replay acknowledged ${kind} over a successor`, async () => {
+    const { NoteStore } = await import('../js/names.js');
+    for (const point of [true, false]) {
+      const { factory } = createMockIndexedDB();
+      const a = new NotesIdbBackend({ indexedDB: factory });
+      const b = new NotesIdbBackend({ indexedDB: factory });
+      const id = 'queued-name';
+      await b.putDelta(id, kind, key, 'old');
+      const notes = new NoteStore(id, [], { idb: a, enableSync: false, storage: null });
+      await notes.hydrateFromIdb();
+      const method = point ? 'putDelta' : 'replaceStore';
+      const write = a[method].bind(a);
+      a[method] = async (...args) => {
+        a[method] = write;
+        const receipt = await write(...args);
+        await b.putDelta(id, kind, key, 'peer');
+        return receipt;
+      };
+      assert.equal(set(notes, 'mine', point), true);
+      if (!point) notes.save();
+      assert.equal(await notes.saveAsync(), true);
+      assert.equal((await b.loadStore(id)).entries[kind].get(key), 'peer', method);
+      notes.dispose();
+      await a.close();
+      await b.close();
+    }
+  });
+}
+
+test('REG-NOTES-STAGE-OPEN (#10297) collects crashed batches without racing a live tab', async () => {
+  const { factory, databases } = createMockIndexedDB();
+  const client = () => new NotesIdbBackend({ indexedDB:factory });
+  const writer = client();
+  await writer.putDelta('live', 'names', '1', 'original');
+  const entries = databases.get(NOTES_IDB_NAME).stores.get(NOTES_STORE_ENTRIES).records;
+  const stages = () => [...entries.values()].filter(row => Array.isArray(row.storeId));
+  const held = new Set();
+  const locks = {
+    async request(name, options, run) {
+      if (options.mode === 'shared') {
+        held.add(name);
+        try { return await run({ name }); } finally { held.delete(name); }
+      }
+      assert.equal(options.ifAvailable, true);
+      return run(held.has(name) ? null : { name });
+    },
+  };
+  const previous = Object.getOwnPropertyDescriptor(navigator, 'locks');
+  const range = Object.getOwnPropertyDescriptor(globalThis, 'IDBKeyRange');
+  Object.defineProperty(navigator, 'locks', { configurable:true, value:locks });
+  Object.defineProperty(globalThis, 'IDBKeyRange', { configurable:true, value:{
+    lowerBound(key) { assert.deepEqual(key, [[]]); return { privateStages:true }; },
+  } });
+  try {
+    const block = await pauseCommittedBatch(writer);
+    const save = writer.replaceStore('other', { names:{ 2:'two', 3:'three' } }, { chunkSize:1 });
+    await block.paused;
+    const [orphan] = stages();
+    assert.equal(orphan.kind, 'stage');
+    try {
+      const reader = client();
+      await reader.open();
+      assert.deepEqual(stages(), [orphan]);
+      await reader.close();
+    } finally { block.release(); }
+    await save;
+    assert.equal(stages().length, 0);
+    // Restore the exact committed chunk left by closing before publication.
+    entries.set(JSON.stringify([orphan.storeId, orphan.kind, orphan.key]), orphan);
+    const reopened = client();
+    await reopened.open();
+    assert.equal(stages().length, 0);
+    assert.equal((await reopened.loadStore('live')).entries.names.get('1'), 'original');
+    assert.deepEqual(Object.fromEntries((await reopened.loadStore('other')).entries.names), { 2:'two', 3:'three' });
+    await reopened.close();
+  } finally {
+    if (previous) Object.defineProperty(navigator, 'locks', previous);
+    else delete navigator.locks;
+    if (range) Object.defineProperty(globalThis, 'IDBKeyRange', range);
+    else delete globalThis.IDBKeyRange;
+    await writer.close();
+  }
 });

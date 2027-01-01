@@ -1417,7 +1417,10 @@ export class Backend {
   }
 
   cancel(request) {
-    const requestId = typeof request === 'number' ? request : request?.requestId ?? this.lastRequestId;
+    // REG-REJECTED-CANCEL (backend-open-race-current-oracle.test.mjs):
+    // a search rejected during open B has no ID. It must not cancel B.
+    const requestId = request == null ? this.lastRequestId
+      : typeof request === 'number' ? request : request.requestId;
     if (requestId == null) return false;
     const pending = this.pending.get(requestId);
     if (!pending) return false;
@@ -1438,7 +1441,21 @@ export class Backend {
     return this.cancel(request);
   }
 
+  // ARTIFACT-FILE-SWITCH (tests/phase4/integration/public-artifact-route.test.mjs):
+  // while opening B, the public binary ID can still be A's. Check ownership
+  // before identity lookup and again when a deferred producer gets its turn.
+  // A rollback restores the transport epoch, but not the file session.
+  _analysisSession() {
+    const session = this._fileSession, file = this.file, gen = this.gen, transport = this.transportEpoch;
+    const isCurrent = () => !this._opening && session === this._fileSession && file === this.file
+      && gen === this.gen && transport === this.transportEpoch;
+    const assertCurrent = () => { if (!isCurrent()) throw new StaleRequestError(); };
+    assertCurrent();
+    return { isCurrent, assertCurrent };
+  }
+
   analyze(sliceIndex, options = {}) {
+    if (this._opening) return Promise.reject(new StaleRequestError());
     if (this.formatId === 'macho') {
       const capability = this.legacyInfo?.slices?.[sliceIndex]?.capability
         || this.platformInfo?.slices?.[sliceIndex]?.capability
@@ -1618,11 +1635,12 @@ export class Backend {
     const riscvIsa = architecture === 'riscv64'
       ? (options.riscvIsa || resolveRiscvIsaProfile(formatMetadata.riscvIsa, address, { allowAssumed:true }))
       : null;
+    const { isCurrent, assertCurrent } = this._analysisSession();
     const binaryId = options.binaryId ?? await this.ensureBinaryId({ signal:options.signal, onProgress:options.onIdentityProgress });
+    assertCurrent();
     const descriptor = this._semanticFunctionArtifactDescriptor({
       ...options, architecture, binaryId, address, length, abiId, dataEndianness, instructionEndianness, riscvIsa,
     });
-    const uiEpoch = this.gen, transportEpoch = this.transportEpoch, file = this.file;
     const result = await this._artifactRuntime().request({
       descriptor,
       signal:options.signal ?? null,
@@ -1636,7 +1654,9 @@ export class Backend {
         && payload?.abiId === abiId,
       creation:{ backend:'Backend', route:'phase5-shadow-v2', abiId, address:address.toString(), length },
       produce:async ({ signal }) => {
+        assertCurrent();
         const decoded = await this.disassembleAt(address, { architecture, length, signal, riscvIsa });
+        assertCurrent();
         if (!decoded?.supported || !decoded?.found || !decoded.instructions?.length) throw new Error(`semantic-function-${architecture}-decode-unavailable`);
         const decodedWithOrigins = decoded.instructions.map((instruction) => {
           const instructionAddress = BigInt(instruction.address);
@@ -1675,7 +1695,7 @@ export class Backend {
         }), signal);
       },
     });
-    if (uiEpoch !== this.gen || transportEpoch !== this.transportEpoch || file !== this.file) {
+    if (!isCurrent()) {
       await this._artifactRuntime().store.delete(descriptor.artifactId).catch(() => {});
       throw new StaleRequestError();
     }
@@ -1756,8 +1776,10 @@ export class Backend {
   }
 
   async _analyzeArtifactPublic(sliceIndex, options = {}) {
+    const { assertCurrent } = this._analysisSession();
     const binaryId = options.binaryId ?? await this.ensureBinaryId({ signal:options.signal, onProgress:options.onIdentityProgress });
     if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    assertCurrent();
     return this._analyzeArtifact(sliceIndex, {
       ...options,
       binaryId,
@@ -1768,10 +1790,9 @@ export class Backend {
   async _analyzeArtifact(sliceIndex, options = {}) {
     if (!Object.hasOwn(options, 'completeness')) throw new TypeError('analysis-artifact-completeness-required');
     options = { ...options, debugFiles:options.debugFiles ?? this._attachedDebugFiles() };
-    const uiEpoch = this.gen, transportEpoch = this.transportEpoch, file = this.file;
-    const isCurrent = () => uiEpoch === this.gen && transportEpoch === this.transportEpoch && file === this.file;
+    const { isCurrent, assertCurrent } = this._analysisSession();
     const descriptor = this._analysisArtifactDescriptor(sliceIndex, options);
-    if (!isCurrent()) throw new StaleRequestError();
+    assertCurrent();
     // REG-ARTIFACT-REOPEN-STALE (tests/phase4/integration/backend-open-race-current-oracle.test.mjs):
     // Rapidly reopening the same binary shares descriptor.artifactId in the
     // orchestrator. If the newer open joins the prior epoch's in-flight producer,
@@ -1789,7 +1810,10 @@ export class Backend {
           completeness:options.completeness,
           validate:options.validate ?? null,
           creation:{ backend:'Backend', formatId:this.formatId, sliceIndex:Number(sliceIndex) },
-          produce:({ signal }) => this._analyzeCurrent(sliceIndex, { ...options, route:ANALYSIS_ORCHESTRATION_ROUTE.CURRENT, signal }),
+          produce:({ signal }) => {
+            assertCurrent();
+            return this._analyzeCurrent(sliceIndex, { ...options, route:ANALYSIS_ORCHESTRATION_ROUTE.CURRENT, signal });
+          },
         });
         break;
       } catch (error) {
