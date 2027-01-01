@@ -570,10 +570,15 @@ export function normalizeNavigation(value = {}) {
   // the integer representation HERE (at parse time) prevents a malformed value
   // from failing mid-apply, after notes/patches were already persisted (#5953).
   const currentFunction = normalizeCurrentFunction(value.currentFunction);
+  const history = list(value.history, 'navigation.history');
+  const cursor = normalizeCursorIndex(value.cursorIndex);
+  const dropped = Math.max(0, history.length - 500);
+  // REG-PROJECT-LONG-HISTORY-CURSOR (tests/project-migration-contract.mjs):
+  // the cursor indexes the original list, not its retained suffix.
   return {
     currentFunction,
-    history: list(value.history, 'navigation.history').slice(-500),
-    cursorIndex: normalizeCursorIndex(value.cursorIndex),
+    history: history.slice(-500),
+    cursorIndex: cursor == null || !dropped ? cursor : Math.max(0, cursor - dropped),
     bookmarks: list(value.bookmarks, 'navigation.bookmarks').slice(-500),
     lastQuery: value.lastQuery ?? null,
   };

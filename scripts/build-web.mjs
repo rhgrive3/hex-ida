@@ -240,6 +240,30 @@ async function emitWebBundle(rootDir, outDir, options) {
   const distIndexPath = path.join(outDir, 'index.html');
   fs.writeFileSync(distIndexPath, distHtml, 'utf8');
 
+  // REG-WEB-CSS-PUBLISH (tests/ui/static-product-reliability.test.mjs): the
+  // alternate CLI keeps the source stylesheet link. Publish its CSS tree
+  // (including relative imports and local fonts) with the staged output, not
+  // just a correct-looking href. Reject a missing advertised entry before
+  // replacing an existing publication.
+  const links = [...distHtml.matchAll(/<!--[\s\S]*?-->|<link\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi)];
+  const needsCss = links.some(([tag]) => {
+    if (tag.startsWith('<!--')) return false;
+    const attrs = [...tag.matchAll(/\s+([^\s=/>]+)\s*=\s*(["'])(.*?)\2/gs)];
+    const attr = name => attrs.find(a => a[1].toLowerCase() === name)?.[3];
+    return attr('rel')?.toLowerCase() === 'stylesheet' && attr('href') === './css/ux.css';
+  });
+  if (needsCss) {
+    const sourceCss = path.join(buildRoot, 'css');
+    const sheet = path.join(sourceCss, 'ux.css');
+    if (!fs.existsSync(sheet) || !fs.lstatSync(sheet).isFile()) {
+      throw new Error('Missing local stylesheet css/ux.css referenced by index.html');
+    }
+    fs.cpSync(sourceCss, path.join(outDir, 'css'), { recursive: true, filter(file) {
+      if (fs.lstatSync(file).isSymbolicLink()) throw new Error(`Refusing symlink in stylesheet tree: ${file}`);
+      return true;
+    } });
+  }
+
   // Map esbuild metafile output entries by relative POSIX path.
   const entryMetaByRel = new Map();
   if (result.metafile && result.metafile.outputs) {

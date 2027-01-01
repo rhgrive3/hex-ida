@@ -32,6 +32,7 @@ export function createBookmarkFoldersBar(app, changed) {
     const file = currentFile(), gen = app.backend?.gen;
     return () => app.bookmarks === store && file === currentFile() && gen === app.backend?.gen;
   };
+  const restoring = () => pick('ブックマークの復元が完了するまでお待ちください。','Wait until bookmark restoration finishes.');
   const stale = () => pick('ファイルが変わりました。開き直してください。', 'The file changed. Reopen this dialog.');
   const badName = () => pick(`見える文字を含む ${MAX_FOLDER_UNITS} 文字以内の名前にしてください。`, `Use a visible name of up to ${MAX_FOLDER_UNITS} characters.`);
   const finish = (folder) => {
@@ -57,7 +58,7 @@ export function createBookmarkFoldersBar(app, changed) {
     const message = el('p', 'hint warn ui-folder-message');
     message.setAttribute('role', 'alert');
     const apply = button(action, 'btn-primary', () => {
-      const problem = isCurrent() ? run() : stale();
+      const problem = !isCurrent() ? stale() : app.canEditBookmarks?.()===false ? restoring() : run();
       message.textContent = problem || '';
       if (!problem) sheet.close();
     });
@@ -146,6 +147,7 @@ export function createBookmarkFoldersBar(app, changed) {
         confirmLabel: pick('フォルダを削除', 'Delete folder'),
         onConfirm: () => {
           if (!isCurrent()) { toast(stale()); return; }
+          if(app.canEditBookmarks?.()===false){toast(restoring());return;}
           if (store.renameFolder(folder, '') > 0) finish('');
         },
       });

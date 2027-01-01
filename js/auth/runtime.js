@@ -42,6 +42,10 @@ export async function startChildAuth({ port, apiOrigin, privilegedManifest, load
     get childExtension() { return extension; },
     login: showLogin || (port ? () => { void auth.login().catch(() => {}); } : () => globalThis.location.assign(new URL('/auth/discord/start?return_to=%2F', apiOrigin).href)),
     logout: () => auth.logout(),
+    // Cookie-backed logout can be retried after a failed request. Parent GM
+    // logout instead discards its local bearer, so don't offer a dead-end
+    // retry or retain that bearer for UI convenience.
+    canRetryLogoutAfterFailure: !port && !suppliedAuth,
     close() {
       if (closed) return;
       closed = true; epoch++; clearInterval(timer); unsubscribe(); extension?.close?.(); extension = null;

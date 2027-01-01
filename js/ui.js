@@ -790,6 +790,15 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
   };
   const key = (e) => {
     if (openDialogs[openDialogs.length - 1] !== d) return;
+    // REG-ORDINARY-CONFIRM-REPEAT (ordinary-quality-regressions.browser.mjs):
+    // holding Enter on an action (e.g. Delete layout) may move focus to the
+    // confirmation while the same key is still repeating. A repeat must
+    // never be an independent approval of a newly opened confirmation.
+    if (onConfirm && e.key === 'Enter' && e.repeat) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (e.key === 'Escape') {
       if (e.defaultPrevented || openMenu || e.isComposing || e.keyCode === 229) return;
       e.preventDefault();

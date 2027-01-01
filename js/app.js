@@ -1394,7 +1394,7 @@ export class App {
   _clearSaveError({ force = false } = {}) {
     // #10273 (browser-rtti-wiring): lightweight hosts also use this
     // badge reset without the optional delta-session binding.
-    const pending = !force && (this._pendingFallbackError?.() || this.notes?.lastSaveError);
+    const pending = !force && (this._pendingFallbackError?.() || this.notes?.lastSaveError || this.notes?.legacyMigrationRecoveryError);
     if (pending) {
       // Another mirror can report success, even after an unrelated error
       // replaced the status text. Restore the current file's unresolved
@@ -4249,12 +4249,17 @@ export class App {
       // REG-COMMENT-UNDO-RECEIPT (#10285, tests/fe-sweep-r3-track-04.test.mjs):
       // a replay already committed before an unrelated edit interrupted its
       // confirmation. Move history without submitting the same write twice.
-      if (before === value && canonical === value) return true;
+      // REG-ORDINARY-HISTORY-RETRY: fallback can hold the intended value
+      // in memory after a failed point write. Retry that dirty row, never
+      // advance Undo/Redo on a matching value alone.
+      const retryFallback = !notes.requiresAtomicMirrorSeed &&
+        (notes.hasUnconfirmedComment?.(addr) ?? notes._localDirty?.has?.('comments:'+String(addr))) === true;
+      if (before === value && canonical === value && !retryFallback) return true;
       // REG-COMMENT-UNDO-RECEIPT: an older local draft must not overwrite an
       // unrelated peer value. A failed replay can be retried only if its
       // primary predecessor is still the expected text. Undo can also cancel
       // an uncommitted draft whose canonical text already equals the target.
-      if ((before !== expected && !(before === value && canonical === expected)) ||
+      if ((before !== expected && !(before === value && (canonical === expected || retryFallback))) ||
           (canonical !== expected && canonical !== value)) {
         toast(pick('メモが別の編集で変更されたため、履歴を適用していません。', 'The comment was changed by another edit. History was not applied.'));
         return false;
@@ -4857,6 +4862,13 @@ export class App {
     } finally {
       this._applyingDelta = false;
     }
+  }
+
+  // REG-BOOKMARK-RESTORING: ordinary bookmark controls must wait until
+  // both project metadata and the automatic backup have settled.
+  canEditBookmarks() {
+    if(this.workspace?.canEditBookmarkMetadata?.()===false)return false;
+    return Boolean(this._isEphemeralMode?.() || this.sampleOpen || this._isDeltaReady());
   }
 
   _isDeltaReady() {

@@ -738,6 +738,8 @@ export class ProductWorkspace{
     this.project=null;this.identity=null;this.baseline=null;this.diffState=null;this.busy=null;
     this._busyAbortController=null;
     this.bindingRevision=0;this.bindSequence=0;this.baselineSequence=0;
+    this._bindingPending=false;this._projectRestoreIncomplete=false;this._importSequence=0;
+    this._pendingImportReceipt=null;this._lastImport=null;this._importReceipts=new WeakMap();
   }
   setIdb(idb){this.idb=idb||null;}
   _cancelAutosaveTimer(){
@@ -757,6 +759,7 @@ export class ProductWorkspace{
         }
       }
     }
+    this._projectRestoreIncomplete=false;this._lastImport=null;this._pendingImportReceipt=null;
     const previous=this.baseline;this.bindingRevision++;this.baselineSequence++;this.lastAutosaveError=null;this.project=null;if(this.app)this.app.project=null;this.baseline=null;this.diffState=null;
     try{this._busyAbortController?.abort('workspace-reset');}catch { recordFallback('workspace:catch_L676'); }
     this._busyAbortController=null;this.busy=null;this._busyKey=null;this._busyJoin=null;
@@ -765,6 +768,8 @@ export class ProductWorkspace{
   _assertBinding(revision){if(revision!==this.bindingRevision)throw staleWorkspaceError();}
   async bind(){
     const sequence=++this.bindSequence;
+    this._bindingPending=true;
+    try {
     const sourceInfo=this.app?.store?.get?.('fileInfo')||null;
     if(!sourceInfo){this._resetBoundState({flushPending:false});this.identity=null;return null;}
     const sourceSlice=this.app?.store?.get?.('sliceIndex')??-1;
@@ -804,7 +809,10 @@ export class ProductWorkspace{
       await Promise.allSettled([pendingReset,queuedBeforeBind]);
       if(isSuperseded())return null;
     }
-    const saved=await this._loadLocal(nextIdentity);
+    // REG-ORDINARY-BACKUP-READ (tests/workspace-resilience.test.mjs):
+    // a failed read is not proof that the project-only metadata is absent.
+    let incomplete=false;
+    const saved=await this._loadLocal(nextIdentity,()=>{incomplete=true;});
     // The AI assistant installs lazily; its session store must exist before
     // saved investigation sessions are registered below.
     // A failed assistant install must not fail the restore: the sessions are
@@ -812,15 +820,22 @@ export class ProductWorkspace{
     if(saved&&!this.app?.aiRuntime&&this.app?.aiRuntimeReady)await Promise.resolve(this.app.aiRuntimeReady).catch((error)=>{ recordFallback('workspace:ai-runtime-ready'); console.error(error); return null; });
     if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState({flushPending:false});this.identity=null;}return null;}
     this.identity=nextIdentity;
+    this._projectRestoreIncomplete=incomplete;
     this.project=null;
     if(saved){const ok=sameProjectIdentity(saved,this.identity);if(ok.ok){try{
       await applyWorkspaceProject(this.app,saved,{automaticNotes:true,automaticGuard:()=>!isSuperseded()});
       if(isSuperseded())return null;
       this.project=saved;this.app.project=saved;
-    }catch(error){ recordFallback('workspace:catch_L717'); this.onRestoreError?.(error); }}}
+    }catch(error){ recordFallback('workspace:catch_L717'); if(!this.app?.notes?.needsMirrorSeedRecovery)this._projectRestoreIncomplete=true; this.onRestoreError?.(error); }}}
     if(!this.project)this.project=snapshotWorkspace(this.app,this.identity,{automaticNotes:true});
     this.app.project=this.project;
     return this.project;
+    } finally {
+      if(sequence===this.bindSequence)this._bindingPending=false;
+    }
+  }
+  canEditBookmarkMetadata(){
+    return !this._bindingPending && !this._projectRestoreIncomplete && this.isBoundForReset();
   }
   // A sheet can outlive a binding, including a switch away and back to the
   // same file. Bind all asynchronous generation actions to its actual epoch.
@@ -905,6 +920,11 @@ export class ProductWorkspace{
   snapshot(options){if(!this.identity)return null;this.project=snapshotWorkspace(this.app,this.identity,options);this.app.project=this.project;return this.project;}
   _snapshotForAutosave(){
     const notes=this.app?.notes;
+    if(this._projectRestoreIncomplete){
+      const error=new Error('Project restoration is incomplete; the previous backup was kept.');
+      error.code='PROJECT_RESTORE_INCOMPLETE';
+      throw error;
+    }
     if(notes?.canCaptureNotesMirror===false||(notes?.canRestoreNotesFromMirror===false&&!notes.hasAuthoritativeNoteSnapshot)){
       const error=new Error('Notes are not ready; the previous automatic backup was kept.');
       error.code='NOTES_MIRROR_NOT_READY';
@@ -954,7 +974,7 @@ export class ProductWorkspace{
     return this._writeIdbPayload(key,serialized,bindingRevision);
   }
   autosave({immediate=false}={}){
-    if(this._isEphemeral())return false;
+    if(this._isEphemeral()||this._bindingPending)return false;
     if(!this.identity)return false;
     if(this.idb&&typeof this.idb.saveProject==='function'){
       this._cancelAutosaveTimer();
@@ -1002,6 +1022,13 @@ export class ProductWorkspace{
     }
   }
   async flushAutosave(){
+    const pending=this._pendingImportReceipt, base=this._lastImport?.baseAutosave;
+    // An unrelated newer save or explicit reset has its own queue receipt;
+    // a rejected import must not misreport that later operation.
+    if(pending && !await pending && base===this._autosavePromise)return false;
+    return this._flushAutosave();
+  }
+  async _flushAutosave(){
     if(this._isEphemeral()){
       this._cancelAutosaveTimer();
       return false;
@@ -1024,35 +1051,111 @@ export class ProductWorkspace{
     }
     return result;
   }
-  exportProject(){const project=this.snapshot();if(!project)throw new Error('project-unbound');return exportHexProject(project,cleanName(this.identity?.metadata?.name)+'.hexproj');}
+  assertCompleteBackup(){
+    const notes=this.app?.notes;
+    if(this._bindingPending || this._projectRestoreIncomplete || notes?.canCaptureNotesMirror===false ||
+        (notes?.canRestoreNotesFromMirror===false&&!notes.hasAuthoritativeNoteSnapshot)){
+      const error=new Error('Project restoration is incomplete; reopen it before creating a backup.');
+      error.code='HEX_PROJECT_BACKUP_INCOMPLETE';
+      throw error;
+    }
+  }
+  exportProject(){this.assertCompleteBackup();const project=this.snapshot();if(!project)throw new Error('project-unbound');return exportHexProject(project,cleanName(this.identity?.metadata?.name)+'.hexproj');}
+  // REG-ORDINARY-IMPORT-EPOCH: a file read or named-snapshot verification
+  // must not overwrite newer ordinary notes or bookmark edits.
+  captureImportEditGuard(){
+    const notes=this.app?.notes, noteRevision=notes?._revCounter;
+    // Local edit tickets do not advance for every accepted peer-storage notice.
+    // Capture ordinary memo content as well, so actual remote changes block
+    // replacement while duplicate notices with identical content do not.
+    const comments=notes?.comments instanceof Map ? new Map(notes.comments) : null;
+    const commentsUnchanged=()=>{
+      if(!comments)return true;
+      const current=notes.comments;
+      if(!(current instanceof Map)||comments.size!==current.size)return false;
+      for(const [key,value] of comments)
+        if(!current.has(key)||current.get(key)!==value)return false;
+      return true;
+    };
+    const bookmarks=this.app?.bookmarks, bookmarkRevision=bookmarks?.revision;
+    const historyRevision=this.app?._editHistorySeq;
+    return ()=>{
+      if(this.app?.notes!==notes || notes?._revCounter!==noteRevision || !commentsUnchanged() ||
+          this.app?.bookmarks!==bookmarks || bookmarks?.revision!==bookmarkRevision ||
+          this.app?._editHistorySeq!==historyRevision){
+        throw Object.assign(new Error('Project edits changed during import.'),{code:'HEX_PROJECT_EDIT_CHANGED'});
+      }
+    };
+  }
+  async confirmImportedProjectSave(project){
+    const last=this._importReceipts.get(project);
+    return Boolean(last && this._lastImport===last && await last.receipt && this._lastImport===last);
+  }
+  async _saveImportedProject(current){
+    const notes=this.app?.notes;
+    try{
+      const primary=typeof notes?.confirmPrimarySave==='function'?await notes.confirmPrimarySave():true;
+      current();
+      if(!primary || !this.autosave({immediate:true}))return false;
+      const saved=this.idb?.saveProject?await this._flushAutosave():true;
+      current();
+      return saved && !notes?.lastSaveError;
+    }catch(error){
+      if(error?.code!=='HEX_PROJECT_EDIT_CHANGED' && error?.code!=='HEX_WORKSPACE_STALE')
+        this.onAutosaveError?.(error);
+      return false;
+    }
+  }
   async importProject(input, {beforeApply = null} = {}){
+    const importSequence=++this._importSequence;
+    const assertImportSequence=()=>{
+      if(importSequence!==this._importSequence)
+        throw Object.assign(new Error('A newer import replaced this request.'),{code:'HEX_PROJECT_EDIT_CHANGED'});
+    };
     const liveHash=resolvePrimaryHash(this.app?.backend);
     const liveKey=liveHash?identityKey(binaryIdentity(this.app,liveHash)):'';
     if(!this.identity||!liveHash||identityKey(this.identity)!==liveKey)await this.bind();
+    assertImportSequence();
     if(!this.identity)throw staleWorkspaceError();
-    const revision=this.bindingRevision, boundKey=identityKey(this.identity);
+    const assertUnedited=this.captureImportEditGuard();
+    const revision=this.bindingRevision, bindSequence=this.bindSequence, boundKey=identityKey(this.identity);
     const sourceInfo=this.app?.store?.get?.('fileInfo')||null;
     const sourceSlice=this.app?.store?.get?.('sliceIndex')??-1;
     const sourceBackendGen=this.app?.backend?.gen;
     const assertCurrent=()=>{
       this._assertBinding(revision);
+      if(bindSequence!==this.bindSequence)throw staleWorkspaceError();
       const currentHash=resolvePrimaryHash(this.app?.backend);
       const currentLiveKey=currentHash?identityKey(binaryIdentity(this.app,currentHash)):'';
       if(identityKey(this.identity)!==boundKey || currentLiveKey!==boundKey || this.app?.store?.get?.('fileInfo')!==sourceInfo ||
         (this.app?.store?.get?.('sliceIndex')??-1)!==sourceSlice ||
         (sourceBackendGen!=null&&this.app?.backend?.gen!==sourceBackendGen) || !currentHash)throw staleWorkspaceError();
     };
-    const project=await importHexProject(input);assertCurrent();
+    const project=await importHexProject(input);assertCurrent();assertImportSequence();assertUnedited();
     const match=sameProjectIdentity(project,this.identity);
     if(!match.ok){const error=new Error(match.reason);error.code='HEX_PROJECT_BINARY_MISMATCH';error.detail=match;throw error;}
     // Named restore may become stale or encounter an unsupported edit while
     // reading the file. Recheck immediately before the first visible mutation.
-    beforeApply?.();
+    beforeApply?.();assertCurrent();assertImportSequence();assertUnedited();
     // Portable files restore analysis and presentation settings, not the reader's UI language.
-    applyWorkspaceProject(this.app,project,{restoreLanguage:false});this.project=project;this.app.project=project;this.autosave({immediate:true});return project;
+    applyWorkspaceProject(this.app,project,{restoreLanguage:false});
+    this.project=project;this.app.project=project;
+    // An explicit import replaces the previous project by user choice.
+    this._projectRestoreIncomplete=false;
+    // REG-IMPORT-SAVE-RECEIPT: wait for the new primary before capturing
+    // the mirror. An old autosave receipt cannot certify this replacement.
+    const afterApply=this.captureImportEditGuard(),baseAutosave=this._autosavePromise;
+    const receipt=this._saveImportedProject(()=>{assertCurrent();assertImportSequence();afterApply();});
+    // The receipt must not retain an entire superseded portable project.
+    this._lastImport={receipt,baseAutosave};
+    this._importReceipts.set(project,this._lastImport);
+    this._pendingImportReceipt=receipt;
+    const release=()=>{if(this._pendingImportReceipt===receipt)this._pendingImportReceipt=null;};
+    void receipt.then(release,release);
+    return project;
   }
   _localKey(identity){return LOCAL_PREFIX+identity.hash+':'+keyOf(identity.metadata?.sliceIndex)+':'+keyOf(identity.metadata?.uuid||identity.metadata?.architecture);}
-  async _loadLocal(identity){
+  async _loadLocal(identity,onIncomplete=()=>{}){
     if(this._isEphemeral())return null;
     const keys=[this._localKey(identity)];
     if(identity?.legacyHash && identity.legacyHash!==identity.hash){
@@ -1064,7 +1167,7 @@ export class ProductWorkspace{
           const rec=await this.idb.loadProject(key);
           const raw=typeof rec==='string'?rec:rec?.payload;
           if(raw)return parseHexProject(raw);
-        }catch(error){ recordFallback('workspace:catch_L865'); this.onRestoreError?.(error); }
+        }catch(error){ recordFallback('workspace:catch_L865'); onIncomplete(); this.onRestoreError?.(error); }
       }
     }
     if(!this.storage)return null;
@@ -1072,7 +1175,7 @@ export class ProductWorkspace{
       try{
         const raw=this.storage.getItem(key);
         if(raw)return parseHexProject(raw);
-      }catch(error){ recordFallback('workspace:catch_L873'); this.onRestoreError?.(error); }
+      }catch(error){ recordFallback('workspace:catch_L873'); onIncomplete(); this.onRestoreError?.(error); }
     }
     return null;
   }
@@ -1189,7 +1292,7 @@ export class ProductWorkspace{
     return attachWaiter(task,options.signal);
   }
   getBinaryDiff(){return this.diffState;}
-  invalidate(){this.bindSequence++;this._resetBoundState();this.identity=null;}
+  invalidate(){this.bindSequence++;this._bindingPending=false;this._resetBoundState();this.identity=null;}
   dispose(){this.invalidate();}
 }
 

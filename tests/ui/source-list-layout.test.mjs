@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PRIMARY_NAV } from '../../js/ui/registry.js';
 import {
-  PLACES, SECTIONS, SOURCE_LIST_KEY, WIDTH_MAX, WIDTH_MIN, defaultSourceList, moveItem, readSourceList, resetSourceList, saveSourceList,
+  PLACES, SECTIONS, SOURCE_LIST_KEY, WIDTH_MAX, WIDTH_MIN, defaultSourceList, moveItem, readSourceList, resetSourceList, retrySourceList, saveSourceList,
 } from '../../js/ui/source-list-layout.js';
 
 class Store {
@@ -116,4 +116,25 @@ test('REG-SOURCE-LIST-NO-STORAGE: a browser that blocks storage still gets the c
   } finally {
     if (own) Object.defineProperty(globalThis, 'localStorage', own); else delete globalThis.localStorage;
   }
+});
+
+// REG-JAN01-R08: retrying a failed collection does not overwrite a peer's
+// different committed edit to that collection.
+test('pending field retry preserves a peer collection and admits disjoint changes', () => {
+  const store = new Store();
+  const before = readSourceList(store);
+  const local = before.places.map(x=>x.id==='help'?{...x,on:true}:x);
+  const peer = before.places.map(x=>x.id==='settings'?{...x,on:true}:x);
+  saveSourceList(store,{places:peer,width:300});
+  const retry=retrySourceList(store,{places:local,map:false},{places:before.places});
+  assert.deepEqual(retry.blocked,['places']);
+  assert.deepEqual(readSourceList(store).places,peer);
+  assert.equal(readSourceList(store).map,false);
+  assert.equal(readSourceList(store).width,300);
+  const next=retrySourceList(store,{open:false},{open:true});
+  assert.deepEqual(next.blocked,[]);
+  assert.equal(readSourceList(store).open,false);
+  const writes=store.writes;
+  assert.deepEqual(retrySourceList(store,{open:false},{open:true}).blocked,[]);
+  assert.equal(store.writes,writes,'already confirmed value does not need another write');
 });

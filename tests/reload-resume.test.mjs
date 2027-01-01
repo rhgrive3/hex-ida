@@ -474,3 +474,70 @@ test('REG-BOOKMARK-NOTE-SAVE-FEEDBACK: rejected new note does not evict an exist
     assert.equal(overlay.querySelector('input'),null);
   } finally{closeAllSheets();}
 });
+
+test('REG-BOOKMARK-MULTILINE: unchanged ordinary bookmark edits preserve imported line separators', async()=>{
+  const {editBookmarkNote}=await import('../js/ui/product-base.js');
+  const {BookmarkStore}=await import('../js/cache/delta-session.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const overlay=document.getElementById('overlays');
+  try {
+    for(const note of ['alpha\nbeta','alpha\r\nbeta','alpha\rbeta']){
+      const bookmarks=new BookmarkStore();
+      bookmarks.setNote(17n,{note});
+      editBookmarkNote({bookmarks},17n,'Sample');
+      const field=overlay.querySelector('textarea');
+      assert.ok(field,'multiline memo must have an editable multiline surface');
+      overlay.querySelector('.chip').click();
+      assert.equal(bookmarks.get(17n).note,note);
+      await new Promise(r=>setTimeout(r,0));
+    }
+  } finally { closeAllSheets(); }
+});
+
+test('REG-BOOKMARK-RESTORING: pending project restore must not accept a new ordinary bookmark note', async()=>{
+  const {editBookmarkNote}=await import('../js/ui/product-base.js');
+  const {BookmarkStore}=await import('../js/cache/delta-session.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const overlay=document.getElementById('overlays'),bookmarks=new BookmarkStore();
+  let ready=false;
+  const app={bookmarks,canEditBookmarks:()=>ready};
+  try {
+    editBookmarkNote(app,17n,'Sample');
+    assert.equal(overlay.querySelector('input'),null);
+    assert.equal(bookmarks.count,0);
+    ready=true;editBookmarkNote(app,17n,'Sample');
+    assert.ok(overlay.querySelector('input'));
+    ready=false;overlay.querySelector('input').value='draft';
+    overlay.querySelector('.chip').click();
+    assert.equal(bookmarks.count,0);
+    assert.equal(overlay.querySelector('input').value,'draft');
+  } finally {closeAllSheets();}
+});
+
+test('REG-ORDINARY-HISTORY-RETRY: fallback Undo and Redo retry the same rejected ordinary memo write', async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  try {
+    for(const direction of ['undo','redo']){
+      const records=new Map();
+      let fail=false;
+      const storage={get length(){return records.size;},key:i=>[...records.keys()][i]??null,
+        getItem:k=>records.get(k)??null,setItem(k,v){if(fail&&k.includes('.delta.comments.')){fail=false;throw Object.assign(new Error('quota'),{name:'QuotaExceededError'});}records.set(k,String(v));},removeItem:k=>records.delete(k)};
+      const id='ordinary-history-retry-'+direction, notes=new NoteStore(id,[],{storage,enableSync:false});
+      const before=direction==='undo'?'After':'Before', target=direction==='undo'?'Before':'After';
+      notes.setComment(7n,before);
+      const entry={type:'comment',addr:7n,before:'Before',after:'After',_seq:1};
+      const info={name:'sample'},app=Object.assign(Object.create(App.prototype),{notes,_undoStack:direction==='undo'?[entry]:[],_redoStack:direction==='redo'?[entry]:[],_undoLimit:20,_editHistorySeq:1,_notifyUndoStateChanged(){},updateChrome(){},viewer:{invalidate(){}},backend:{gen:1},store:{get:k=>k==='fileInfo'?info:-1}});
+      const durable=()=>{const fresh=new NoteStore(id,[],{storage,enableSync:false});const value=fresh.comment(7n);fresh.dispose();return value;};
+      try {
+        fail=true;
+        const action=()=>direction==='undo'?app.undoEdit():app.redoEdit();
+        assert.equal(await action(),false);
+        assert.equal(durable(),before);
+        assert.equal(await action(),true);
+        assert.equal(durable(),target);
+        assert.equal(notes.dirty,false);
+      } finally {notes.dispose();}
+    }
+  } finally {closeAllSheets();}
+});

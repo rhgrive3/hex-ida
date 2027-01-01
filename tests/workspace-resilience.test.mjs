@@ -784,3 +784,135 @@ it('REG-VAR-ROLLBACK: a failed import restores legacy variable aliases verbatim 
   assert.equal(notes.varName(4096n,'a1'), 'delete');
   assert.equal(new NoteStore('rollback-vars', [], {storage, enableSync:false}).varName(4096n,'a1'), 'delete');
 });
+
+// REG-ORDINARY-IMPORT-EPOCH: delayed portable import must not replace a newer ordinary memo.
+it('REG-ORDINARY-IMPORT-EPOCH rejects superseded imports and preserves an intervening ordinary memo', async () => {
+  const app = createMockApp(), storage = createMemoryStorage();
+  app.notes = new NoteStore('ordinary-import-epoch', [], {storage, enableSync:false});
+  const ws = new ProductWorkspace(app, {storage});
+  await ws.bind();
+  app.notes.setComment(7n, 'prior');
+  const raw = value => serializeHexProject(createHexProject({binaryHash:SHA256_ID,
+    binaryMetadata:ws.identity.metadata,comments:[{address:'7',value}]}));
+  const delayed = value => {
+    const blob = new Blob([raw(value)]);
+    const orig=blob.arrayBuffer.bind(blob);
+    let release, entered;
+    const started = new Promise(r=>{entered=r;});
+    blob.arrayBuffer=()=>new Promise(r=>{release=async()=>r(await orig());entered();});
+    return {blob, started, release:()=>release()};
+  };
+  try {
+    const first=delayed('older import'), pending=ws.importProject(first.blob);
+    await first.started;
+    await ws.importProject(raw('newest import'));
+    await first.release();
+    await assert.rejects(pending, {code:'HEX_PROJECT_EDIT_CHANGED'});
+    assert.equal(app.notes.comment(7n),'newest import');
+    const second=delayed('outdated import'), pending2=ws.importProject(second.blob);
+    await second.started;
+    app.notes.setComment(7n,'intervening ordinary memo');
+    await second.release();
+    await assert.rejects(pending2, {code:'HEX_PROJECT_EDIT_CHANGED'});
+    assert.equal(app.notes.comment(7n),'intervening ordinary memo');
+  } finally { app.notes.dispose(); }
+});
+
+it('REG-ORDINARY-BACKUP-READ keeps an unread project mirror and rejects incomplete explicit backup until rebind', async () => {
+  const app = createMockApp(), idb = createMockIdb();
+  const ws = new ProductWorkspace(app,{idb,storage:createMemoryStorage()});
+  await ws.bind();
+  app.notes.comments.set('7','prior memo');
+  assert.equal(ws.autosave({immediate:true}), true);
+  assert.equal(await ws.flushAutosave(),true);
+  const [key,old] = [...idb.projects.entries()][0];
+  const load=idb.loadProject.bind(idb);
+  let fail=true;
+  idb.loadProject=async k=>{if(fail&&k===key){fail=false;throw new Error('one unread mirror');}return load(k);};
+  await ws.bind();
+  assert.throws(()=>ws.exportProject(),{code:'HEX_PROJECT_BACKUP_INCOMPLETE'});
+  app.notes.comments.set('8','unrelated memo');
+  assert.equal(ws.autosave({immediate:true}),false);
+  assert.equal(idb.projects.get(key).payload,old.payload);
+  await ws.bind();
+  assert.doesNotThrow(()=>ws.exportProject());
+  assert.equal(ws.autosave({immediate:true}),true);
+  assert.equal(await ws.flushAutosave(),true);
+});
+
+it('REG-ORDINARY-BACKUP-READ rejects explicit backup while primary can not be captured', async () => {
+  const app=createMockApp(), storage=createMemoryStorage();
+  app.notes.canCaptureNotesMirror=false;
+  const ws=new ProductWorkspace(app,{storage});
+  await ws.bind();
+  assert.throws(()=>ws.exportProject(),{code:'HEX_PROJECT_BACKUP_INCOMPLETE'});
+  app.notes.canCaptureNotesMirror=true;
+  assert.doesNotThrow(()=>ws.exportProject());
+});
+
+it('REG-IMPORT-SAVE-RECEIPT does not confuse an old autosave with a pending or rejected import', async()=>{
+  for(const primaryOK of [false,true]){
+    const app=createMockApp(), idb=createMockIdb(),ws=new ProductWorkspace(app,{idb,storage:createMemoryStorage()});
+    await ws.bind();
+    app.notes.comments.set('7','old memo');
+    assert.equal(ws.autosave({immediate:true}),true);
+    assert.equal(await ws.flushAutosave(),true);
+    const [key,prior]=[...idb.projects.entries()][0];
+    let release;
+    app.notes.confirmPrimarySave=()=>new Promise(r=>{release=r;});
+    const input=serializeHexProject(createHexProject({binaryHash:SHA256_ID,binaryMetadata:ws.identity.metadata,comments:[{address:'7',value:'replacement memo'}]}));
+    const project=await ws.importProject(input);
+    assert.equal(idb.projects.get(key).payload,prior.payload);
+    let settled=false;
+    const receipt=ws.flushAutosave().then(ok=>{settled=true;return ok;});
+    await Promise.resolve();
+    assert.equal(settled,false);
+    release(primaryOK);
+    assert.equal(await receipt,primaryOK);
+    assert.equal(await ws.confirmImportedProjectSave(project),primaryOK);
+    assert.match(idb.projects.get(key).payload,primaryOK?/replacement memo/:/old memo/);
+  }
+});
+
+it('REG-ORDINARY-IMPORT-EPOCH preserves peer memo edits received while portable input is delayed',async()=>{
+  for(const mode of ['none','duplicate','same','different','delete']){
+    const app=createMockApp(),storage=createMemoryStorage();
+    Object.defineProperty(storage,'length',{get:()=>storage.map.size});
+    storage.key=i=>[...storage.map.keys()][i]??null;
+    const owner='ordinary-import-peer-'+mode;
+    app.notes=new NoteStore(owner,[],{storage,enableSync:false});
+    const ws=new ProductWorkspace(app,{storage});
+    await ws.bind();
+    assert.equal(app.notes.setComment(7n,'prior memo'),true);
+    const peer=new NoteStore(owner,[],{storage,enableSync:false});
+    let fresh;
+    try{
+      const raw=serializeHexProject(createHexProject({binary:binaryIdentity(app),
+        comments:[{address:7n,value:'imported memo'}]}),{compact:true});
+      const blob=new Blob([raw]),read=blob.arrayBuffer.bind(blob);
+      let release,entered;
+      const gate=new Promise(r=>{release=r;}),started=new Promise(r=>{entered=r;});
+      blob.arrayBuffer=async()=>{entered();await gate;return read();};
+      const pending=ws.importProject(blob);
+      await started;
+      if(mode==='duplicate'){
+        // A repeat of the already-visible stored memo must not cancel an import.
+        for(const [key,newValue] of storage.map)app.notes._handleStorageEvent({key,newValue,oldValue:newValue});
+        assert.equal(app.notes.comment(7n),'prior memo');
+      }else if(mode!=='none'){
+        const previous=new Map(storage.map),addr=mode==='different'?8n:7n;
+        assert.equal(peer.setComment(addr,mode==='delete'?'':'new peer memo'),true);
+        for(const [key,newValue] of storage.map)if(previous.get(key)!==newValue)
+          app.notes._handleStorageEvent({key,newValue,oldValue:previous.get(key)??null});
+        assert.equal(app.notes.comment(addr),mode==='delete'?null:'new peer memo');
+      }
+      release();
+      const conflict=!['none','duplicate'].includes(mode);
+      if(conflict)await assert.rejects(pending,{code:'HEX_PROJECT_EDIT_CHANGED'});
+      else assert.equal(await ws.confirmImportedProjectSave(await pending),true);
+      fresh=new NoteStore(owner,[],{storage,enableSync:false});
+      assert.equal(fresh.comment(7n),mode==='same'?'new peer memo':mode==='different'?'prior memo':mode==='delete'?null:'imported memo');
+      assert.equal(fresh.comment(8n),mode==='different'?'new peer memo':null);
+    }finally{app.notes.dispose();peer.dispose();fresh?.dispose();}
+  }
+});

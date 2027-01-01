@@ -1,6 +1,9 @@
 /* Protected admin application. Every resource and API also has a Worker gate. */
 const $ = (id) => document.getElementById(id);
-let offset = 0, pendingOffset = 0, auditOffset = 0, pendingAuditOffset = 0, generation = 0, auditGeneration = 0, statusGeneration = 0;
+let usersView = { offset: 0, q: '', role: '' }, requestedUsers = usersView;
+let auditOffset = 0, requestedAuditOffset = 0, generation = 0, auditGeneration = 0, statusGeneration = 0;
+let usersReady = false, usersLoading = false, usersHasMore = false;
+let auditReady = false, auditLoading = false, auditHasMore = false;
 const limit = 25;
 async function request(path, method = 'GET', body) {
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 12000);
@@ -8,7 +11,9 @@ async function request(path, method = 'GET', body) {
     const headers = { 'content-type': 'application/json' };
     if (method !== 'GET') {
       const csrf = await fetch('/api/auth/csrf', { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal });
-      if (!csrf.ok) throw new Error('Session expired. Reload and log in.');
+      // REG-ORDINARY-ADMIN-CSRF-STATUS: a temporary 503 is not session expiry.
+      if (!csrf.ok) throw new Error(csrf.status === 401 || csrf.status === 403
+        ? 'Session expired. Reload and log in.' : `Request failed (${csrf.status}). Retry.`);
       headers['x-hex-csrf'] = (await csrf.json()).csrfToken;
     }
     const response = await fetch(path, { method, headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
@@ -37,7 +42,17 @@ async function action(task) {
   try { await task(); if (current === statusGeneration) status(''); }
   catch (error) { statusGeneration++; status(error.name === 'AbortError' ? 'Request timed out. Retry.' : error.message); }
 }
-function renderUsers(data, requestOffset = offset) {
+function syncUsersPagination() {
+  // REG-ORDINARY-ADMIN-PAGE: until a real page receipt arrives, neither an
+  // initial click nor a repeated in-flight click can invent another page.
+  $('previous').disabled = usersLoading || !usersReady || usersView.offset === 0;
+  $('next').disabled = usersLoading || !usersReady || !usersHasMore;
+}
+function syncAuditPagination() {
+  $('audit-previous').disabled = auditLoading || !auditReady || auditOffset === 0;
+  $('audit-next').disabled = auditLoading || !auditReady || !auditHasMore;
+}
+function renderUsers(data) {
   $('users').replaceChildren();
   for (const user of data.users) {
     const tr = document.createElement('tr'), label = document.createElement('td'), roleCell = document.createElement('td'), enabledCell = document.createElement('td');
@@ -65,40 +80,82 @@ function renderUsers(data, requestOffset = offset) {
     role.onchange = () => change({ role: role.value }); enabled.onchange = () => change({ enabled: enabled.checked });
     roleCell.append(role); enabledCell.append(enabled); tr.append(label, roleCell, enabledCell); $('users').append(tr);
   }
-  $('previous').disabled = requestOffset === 0; $('next').disabled = !data.hasMore;
 }
-async function loadUsers(requestOffset = offset) {
+async function loadUsers(target = requestedUsers) {
+  // REG-ORDINARY-ADMIN-PAGE-INTENT / REG-ORDINARY-ADMIN-APPLIED-FILTER:
+  // Refresh the most recent requested view, not an older committed page;
+  // pagination keeps the applied filters rather than submitting draft input.
   const current = ++generation;
+  requestedUsers = target;
+  usersLoading = true; syncUsersPagination();
   try {
-    const query = new URLSearchParams({ q: $('query').value, role: $('filter').value, limit, offset: requestOffset });
+    const query = new URLSearchParams({ q: target.q, role: target.role, limit, offset: target.offset });
     const data = await api(`/api/admin/users?${query}`);
-    if (current === generation) { offset = requestOffset; pendingOffset = requestOffset; renderUsers(data, requestOffset); }
+    if (current === generation) {
+      renderUsers(data); usersView = target; usersReady = true; usersHasMore = !!data.hasMore;
+    }
   } catch (error) {
     if (current !== generation) return;
-    pendingOffset = offset;
+    requestedUsers = usersView;
     throw error;
-  }
+  } finally { if (current === generation) { usersLoading = false; syncUsersPagination(); } }
 }
-async function loadAudit(requestOffset = auditOffset) {
+async function loadAudit(requestOffset = requestedAuditOffset) {
   const current = ++auditGeneration;
+  requestedAuditOffset = requestOffset;
+  auditLoading = true; syncAuditPagination();
   try {
     const data = await api(`/api/admin/audit?limit=${limit}&offset=${requestOffset}`);
     if (current !== auditGeneration) return;
-    auditOffset = requestOffset; pendingAuditOffset = requestOffset;
     $('audit').textContent = data.entries.map((entry) => `${new Date(entry.created_at).toISOString()} ${entry.actor_discord_id} → ${entry.target_discord_id} ${entry.action}\n${entry.old_value_json || 'new'} → ${entry.new_value_json}`).join('\n\n') || 'No entries';
-    $('audit-previous').disabled = requestOffset === 0; $('audit-next').disabled = !data.hasMore;
+    auditOffset = requestOffset; auditReady = true; auditHasMore = !!data.hasMore;
   } catch (error) {
     if (current !== auditGeneration) return;
-    pendingAuditOffset = auditOffset;
+    requestedAuditOffset = auditOffset;
     throw error;
-  }
+  } finally { if (current === auditGeneration) { auditLoading = false; syncAuditPagination(); } }
 }
-$('search').onsubmit = (event) => { event.preventDefault(); pendingOffset = 0; void action(() => loadUsers(0)); };
-$('register').onsubmit = (event) => { event.preventDefault(); void action(async () => { await api('/api/admin/users', 'POST', { discordId: $('discord-id').value.trim() }); $('discord-id').value = ''; await loadUsers(); await loadAudit(); }); };
-$('previous').onclick = () => { pendingOffset = Math.max(0, pendingOffset - limit); const target = pendingOffset; void action(() => loadUsers(target)); };
-$('next').onclick = () => { pendingOffset += limit; const target = pendingOffset; void action(() => loadUsers(target)); };
-$('audit-previous').onclick = () => { pendingAuditOffset = Math.max(0, pendingAuditOffset - limit); const target = pendingAuditOffset; void action(() => loadAudit(target)); };
-$('audit-next').onclick = () => { pendingAuditOffset += limit; const target = pendingAuditOffset; void action(() => loadAudit(target)); };
-$('audit-refresh').onclick = () => { pendingAuditOffset = 0; void action(() => loadAudit(0)); };
+let identityLoaded = false, identityRequest = null;
+function loadIdentity() {
+  if (identityLoaded) return Promise.resolve();
+  if (identityRequest) return identityRequest;
+  $('identity').textContent = 'Loading…';
+  identityRequest = api('/api/auth/me').then(me => {
+    $('identity').textContent = `${me.username || me.discordId} · ${me.role}`; identityLoaded = true;
+  }).catch(error => {
+    // REG-ORDINARY-ADMIN-IDENTITY-RETRY: avoid a permanent Loading label;
+    // the ordinary Search and Refresh actions retry this independent read.
+    $('identity').textContent = 'Could not load account information. Search or Refresh to retry.';
+    throw error;
+  }).finally(() => { identityRequest = null; });
+  return identityRequest;
+}
+function retryIdentity() { return loadIdentity().catch(() => {}); }
+$('search').onsubmit = (event) => {
+  event.preventDefault(); const target = { offset: 0, q: $('query').value, role: $('filter').value };
+  void action(async () => { await Promise.all([loadUsers(target), retryIdentity()]); });
+};
+let draftRevision = 0;
+$('discord-id').oninput = () => { draftRevision++; };
+$('register').onsubmit = (event) => {
+  event.preventDefault(); const submitted = $('discord-id').value, revision = draftRevision;
+  void action(async () => {
+    await api('/api/admin/users', 'POST', { discordId: submitted.trim() });
+    // REG-ORDINARY-ADMIN-DRAFT: only clear the draft actually submitted.
+    if (draftRevision === revision && $('discord-id').value === submitted) $('discord-id').value = '';
+    // REG-ORDINARY-ADMIN-REGISTER-RECEIPT: the registration has been committed;
+    // a later list/audit read failure is a refresh problem, not a failed write.
+    const results = await Promise.allSettled([loadUsers(), loadAudit()]);
+    const failed = results.flatMap((result, i) => result.status === 'rejected'
+      ? [`${i === 0 ? 'users' : 'audit log'} (${result.reason.message})`] : []);
+    if (failed.length) throw new Error(`Registration saved. Could not refresh ${failed.join(' and ')}. Use Search or Refresh to update the view.`);
+  });
+};
+$('previous').onclick = () => { if (!$('previous').disabled) void action(() => loadUsers({ ...usersView, offset: Math.max(0, usersView.offset - limit) })); };
+$('next').onclick = () => { if (!$('next').disabled) void action(() => loadUsers({ ...usersView, offset: usersView.offset + limit })); };
+$('audit-previous').onclick = () => { if (!$('audit-previous').disabled) void action(() => loadAudit(Math.max(0, auditOffset - limit))); };
+$('audit-next').onclick = () => { if (!$('audit-next').disabled) void action(() => loadAudit(auditOffset + limit)); };
+$('audit-refresh').onclick = () => { void action(async () => { await Promise.all([loadAudit(0), retryIdentity()]); }); };
 $('logout').onclick = () => action(async () => { await api('/auth/logout', 'POST', {}); location.assign('/'); });
-void action(async () => { const me = await api('/api/auth/me'); $('identity').textContent = `${me.username || me.discordId} · ${me.role}`; await loadUsers(); await loadAudit(); });
+syncUsersPagination(); syncAuditPagination();
+void action(async () => { await loadIdentity(); await loadUsers(); await loadAudit(); });

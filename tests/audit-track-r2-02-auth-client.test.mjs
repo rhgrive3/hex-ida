@@ -605,7 +605,8 @@ test('Bug 7: admin-app loadAudit() ignores stale out-of-order responses', async 
   }
 
   const auditPage1Gate = deferred();
-  const auditPage2Gate = deferred();
+  const auditRefreshGate = deferred();
+  let initialAudit = true;
 
   const fetchMock = async (path) => {
     if (path === '/api/auth/me') {
@@ -615,6 +616,11 @@ test('Bug 7: admin-app loadAudit() ignores stale out-of-order responses', async 
       return new Response(JSON.stringify({ users: [], hasMore: false }), { status: 200 });
     }
     if (path === '/api/admin/audit?limit=25&offset=0') {
+      if (!initialAudit) {
+        const payload = await auditRefreshGate.promise;
+        return new Response(JSON.stringify(payload), { status: 200 });
+      }
+      initialAudit = false;
       return new Response(JSON.stringify({
         entries: [{ created_at: 1700000000000, actor_discord_id: '1', target_discord_id: '2', action: 'init', old_value_json: null, new_value_json: 'init' }],
         hasMore: true,
@@ -622,10 +628,6 @@ test('Bug 7: admin-app loadAudit() ignores stale out-of-order responses', async 
     }
     if (path === '/api/admin/audit?limit=25&offset=25') {
       const payload = await auditPage1Gate.promise;
-      return new Response(JSON.stringify(payload), { status: 200 });
-    }
-    if (path === '/api/admin/audit?limit=25&offset=50') {
-      const payload = await auditPage2Gate.promise;
       return new Response(JSON.stringify(payload), { status: 200 });
     }
     return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 });
@@ -663,16 +665,18 @@ test('Bug 7: admin-app loadAudit() ignores stale out-of-order responses', async 
 
   // Click Next -> offset=25 (stale slow request)
   elements.get('audit-next').onclick();
-  // Click Next again -> offset=50 (newer fast request)
-  elements.get('audit-next').onclick();
+  // REG-ORDINARY-ADMIN-PAGE (R18): pending Next is now disabled so a second
+  // click cannot invent page 50. A genuine explicit Refresh is still allowed
+  // to supersede the pending page, preserving this stale-response regression.
+  elements.get('audit-refresh').onclick();
 
-  // Newer response (offset=50) resolves first
-  auditPage2Gate.resolve({
-    entries: [{ created_at: 1700000050000, actor_discord_id: '1', target_discord_id: '50', action: 'page-50', old_value_json: 'a', new_value_json: 'b' }],
+  // Newer explicit refresh (offset=0) resolves first.
+  auditRefreshGate.resolve({
+    entries: [{ created_at: 1700000050000, actor_discord_id: '1', target_discord_id: '50', action: 'fresh-page-0', old_value_json: 'a', new_value_json: 'b' }],
     hasMore: false,
   });
   await new Promise((r) => setTimeout(r, 20));
-  assert.match(elements.get('audit').textContent, /page-50/);
+  assert.match(elements.get('audit').textContent, /fresh-page-0/);
   assert.equal(elements.get('audit-next').disabled, true);
 
   // Older response (offset=25) resolves later and must be ignored
@@ -682,7 +686,7 @@ test('Bug 7: admin-app loadAudit() ignores stale out-of-order responses', async 
   });
   await new Promise((r) => setTimeout(r, 20));
 
-  assert.match(elements.get('audit').textContent, /page-50/, 'stale audit response must not overwrite newer audit entries');
+  assert.match(elements.get('audit').textContent, /fresh-page-0/, 'stale audit response must not overwrite newer audit entries');
   assert.doesNotMatch(elements.get('audit').textContent, /stale-page-25/);
   assert.equal(elements.get('audit-next').disabled, true, 'stale audit response must not overwrite pagination button state');
 });

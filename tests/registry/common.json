@@ -19890,6 +19890,14 @@
       "path": "tests/loader-debug-file-cache.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/general-settings-reliability.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     }
   ]
 }

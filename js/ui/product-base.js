@@ -611,19 +611,46 @@ function bookmarkListOf(app) {
   } catch { return []; }
 }
 
+function guardBookmarkRestore(app) {
+  if (app.canEditBookmarks?.() !== false) return false;
+  toast(text('ブックマークの復元中です。完了を待つか、ファイルを開き直してください。',
+    'Bookmarks are still being restored. Wait for completion or reopen the file.'));
+  return true;
+}
+
 export function editBookmarkNote(app, addr, name) {
+  // REG-BOOKMARK-RESTORING: an accepted edit before automatic restoration
+  // can be overwritten by the old saved bookmark list.
+  if (guardBookmarkRestore(app)) return;
   const sheet = new Sheet(text('ブックマークメモを編集', 'Edit bookmark note'));
+  const file=app.store?.get?.('fileInfo'), generation=app.backend?.gen, slice=app.store?.get?.('sliceIndex');
   const existing = app.bookmarks?.get?.(addr)
     ?? bookmarkListOf(app).find((b) => { try { return BigInt(b.addr) === BigInt(addr); } catch { return false; } });
   const field = el('div', 'field');
-  const input = el('input');
-  input.type = 'text';
-  input.value = String(existing?.note || '');
+  const original = String(existing?.note || '');
+  // REG-BOOKMARK-MULTILINE (tests/reload-resume.test.mjs): a text input
+  // drops imported interior CR/LF. Keep a multiline note editable and
+  // preserve the original line endings if its displayed value is unchanged.
+  const multiline = /[\r\n]/.test(original);
+  const input = el(multiline ? 'textarea' : 'input');
+  if (!multiline) input.type = 'text';
+  else { input.rows = 3; input.style.flex = '1'; input.style.minWidth = '0'; }
+  input.value = original;
+  const displayedOriginal = input.value;
   input.placeholder = text('メモを入力…', 'Enter note…');
   const warning = el('div', 'hint warn bookmark-note-warning');
   warning.setAttribute('role', 'alert');
   const save = () => {
-    const note = input.value.trim();
+    if (file!==app.store?.get?.('fileInfo') || generation!==app.backend?.gen || slice!==app.store?.get?.('sliceIndex')) {
+      warning.textContent = text('ファイルが変わりました。入力は保持しています。','The file changed. Your draft is still here.');
+      return;
+    }
+    if (app.canEditBookmarks?.() === false) {
+      warning.textContent = text('ブックマークの復元が完了するまでお待ちください。入力は保持しています。',
+        'Wait for bookmark restoration to finish. Your draft is still here.');
+      return;
+    }
+    const note = (input.value === displayedOriginal ? original : input.value).trim();
     // REG-BOOKMARK-NOTE-LIMIT: keep the original input editable on overflow.
     if (note.length > MAX_BOOKMARK_NOTE_UNITS) {
       warning.textContent = text(
@@ -657,7 +684,7 @@ export function editBookmarkNote(app, addr, name) {
   input.addEventListener('input', () => { warning.textContent = ''; input.removeAttribute('aria-invalid'); });
   field.append(input, button(text('保存', 'Save'), 'chip', save));
   sheet.body.append(field, warning);
-  input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') save(); });
+  input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter' && (!multiline || e.ctrlKey || e.metaKey)) { e.preventDefault?.(); save(); } });
   setTimeout(() => input.focus(), 50);
 }
 
@@ -935,6 +962,7 @@ export function functionActionMenuItems(app, addr, { assistant = null, anchor = 
 }
 
 function toggleBookmark(app, address) {
+  if (guardBookmarkRestore(app)) return;
   const name = bookmarkLabel(app, address);
   app.bookmarks?.toggle?.(address, { name });
   toast(app.bookmarks?.has?.(address)
@@ -953,6 +981,7 @@ export function makeStarButton(app, addr, name, { cls = 'ui-icon-action ui-star-
     pressed: isSaved(),
     onClick: (event) => {
       if (stopPropagation) event.stopPropagation();
+      if (guardBookmarkRestore(app)) return;
       app.bookmarks?.toggle?.(addr, { name });
       sync();
       onToggled?.(isSaved());
@@ -5589,6 +5618,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             if (targetAddr == null) return;
             const big = BigInt(targetAddr);
             const name = bookmarkLabel(app, big);
+            if (guardBookmarkRestore(app)) return;
             app.bookmarks?.toggle?.(big, { name });
             const saved = !!app.bookmarks?.has?.(big);
             toast(saved
@@ -6888,7 +6918,14 @@ async function exportReportFromProduct(app, format) {
 async function importProjectFromProduct(app) {
   if (guardFileLoading(app)) return;
   const file=await pickOneFile('.hexproj,application/json'); if(!file)return;
-  try { await app.importProjectFile(file); toast(app.notes?.memoryOnly ? temporaryImportMessage() : text('プロジェクトを復元しました。','Project restored.')); }
+  try {
+    const project=await app.importProjectFile(file);
+    const saved=app.notes?.memoryOnly || !app.workspace?.confirmImportedProjectSave
+      || await app.workspace.confirmImportedProjectSave(project);
+    toast(app.notes?.memoryOnly ? temporaryImportMessage() : saved
+      ? text('プロジェクトを復元しました。','Project restored.')
+      : text('タブ内に復元しましたが、自動保存を確認できません。','Restored in this tab; autosave was not confirmed.'));
+  }
   catch(error){toast(formatProjectError(error, i18nLang()));}
 }
 async function exportDeltaFromProduct(app) {
@@ -7622,7 +7659,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
     if (star.hidden) star.hidden = false;
   };
   const onStarClick = () => {
-    if (curAddr == null) return;
+    if (curAddr == null || guardBookmarkRestore(app)) return;
     app.bookmarks?.toggle?.(curAddr, { name: bookmarkLabel(app, curAddr) });
     syncAddrStar();
   };

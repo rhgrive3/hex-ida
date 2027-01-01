@@ -90,6 +90,34 @@ export function saveSourceList(storage, change) {
   return list;
 }
 
+/**
+ * REG-JAN01-R08 (general-settings-reliability.browser): only retry a
+ * previously failed field if its saved basis is still current. A peer may
+ * have confirmed a different place in the same ordered collection. Keep
+ * that peer value and leave the conflicting local edit pending; unrelated
+ * fields may still save, without inventing an item/order conflict policy.
+ * @param {Pick<Storage, 'getItem' | 'setItem'>} storage
+ * @param {Partial<SourceList>} change
+ * @param {Partial<SourceList>} retryBasis
+ */
+export function retrySourceList(storage, change, retryBasis) {
+  const latest = readSourceList(storage);
+  const same = (a, b) => Array.isArray(a) && Array.isArray(b)
+    ? a.length === b.length && a.every((item, i) => item.id === b[i].id && item.on === b[i].on)
+    : a === b;
+  const safe = { ...change };
+  const blocked = [];
+  for (const key of Object.keys(retryBasis)) {
+    if (!Object.hasOwn(safe, key)) continue;
+    if (same(latest[key], safe[key])) delete safe[key];
+    else if (!same(latest[key], retryBasis[key])) { delete safe[key]; blocked.push(key); }
+  }
+  const list = { ...latest, ...safe };
+  if (!validList(list)) throw new Error('invalid');
+  if (Object.keys(safe).length) storage.setItem(SOURCE_LIST_KEY, JSON.stringify({ version: 1, list }));
+  return { list, blocked };
+}
+
 /** 「既定に戻す」. The only way unreadable data is dropped, and only on request. */
 export function resetSourceList(storage) {
   storage.removeItem(SOURCE_LIST_KEY);

@@ -37,6 +37,7 @@ export function typeBeforeEdit(edit, type, revision) {
 }
 
 const PREFIX = 'hex.notes.';
+const LEGACY_RECOVERY_PREFIX = 'hex.notes-migration-recovery.v1:';
 export const MAX_NOTES_BYTES = MAX_PROJECT_BYTES;   // 16 MiB（MAX_PROJECT_BYTES と統一）
 export { MAX_NAME_LENGTH, MAX_COMMENT_LENGTH, MAX_TYPE_LENGTH };
 const SYNC_CHANNEL_NAME = 'hex.notes.sync.v1';
@@ -373,6 +374,7 @@ export class NoteStore {
     this.legacyCandidate = null;
     this.lastSaveError = null;
     this.lastMutationSaved = true;
+    this._legacyMigrationRecoveryError = null;
     this._snapshotBytes = 0;
     this._snapshotState = SNAPSHOT_MISSING;
     this._snapshotLoadError = null;
@@ -483,7 +485,7 @@ export class NoteStore {
     }
   }
 
-  _markLocalDirty(kind, recordKey, value, { deferFence = false } = {}) {
+  _markLocalDirty(kind, recordKey, value, { deferFence = false, pendingSeed = this._waitingForInitialMirror } = {}) {
     const rev = ++this._revCounter;
     const updatedAt = Date.now();
     const commentBasis = this._useIdb && kind === 'comments' ? {
@@ -495,7 +497,7 @@ export class NoteStore {
     const dirty = {
       // #10290 (notes-idb.test.mjs): transactions and save:false setters
       // bypass _persistDelta. Include their rows in the same initial seed.
-      ...(this._waitingForInitialMirror ? { pendingSeed:true } : {}),
+      ...(pendingSeed ? { pendingSeed:true } : {}),
       ...(commentBasis ? { commentBasis } : {}),
       kind,
       key: String(recordKey),
@@ -508,7 +510,11 @@ export class NoteStore {
     return { rev, updatedAt, ...(commentBasis?{commentBasis}:{}) };
   }
 
-  get hasAuthoritativeNoteSnapshot() { return this._useIdb && this._authoritativeNotes && !this._fullNoteReadFailed && !this._mirrorRefreshRequired; }
+  get hasAuthoritativeNoteSnapshot() {
+    if (!this._useIdb) return this._deltaScanComplete &&
+      (this._snapshotState === SNAPSHOT_VALID || this._snapshotState === SNAPSHOT_TOMBSTONE);
+    return this._authoritativeNotes && !this._fullNoteReadFailed && !this._mirrorRefreshRequired;
+  }
   get hasPendingProjectMirror() { return this._pendingProjectMirror != null; }
   get hasPendingPointWrites() {
     for (const edit of this._localDirty.values()) if (edit.pendingSeed) return true;
@@ -531,15 +537,145 @@ export class NoteStore {
   }
   get needsMirrorSeedRecovery() { return !!this._legacyReadError || this.hasPendingProjectMirror || this.hasPendingMirrorEdits || this._fullNoteReadFailed || this._mirrorSeedFailed || this._mirrorRefreshRequired; }
   get requiresAtomicMirrorSeed() { return this._useIdb; }
+
+  // REG-ORDINARY-LEGACY-RECOVERY: a completed primary migration can
+  // coexist with later confirmed legacy edits. Keep that warning separate
+  // from primary write receipts; neither source is overwritten or removed.
+  get legacyMigrationRecoveryError() { return this._legacyMigrationRecoveryError; }
+  _legacyRecoveryMarkerKey() { return LEGACY_RECOVERY_PREFIX + this.id; }
+  _markLegacyMigrationRecovery() {
+    let persisted = false;
+    try {
+      const storage = this._storage();
+      if (storage) {
+        storage.setItem(this._legacyRecoveryMarkerKey(),'pending');
+        persisted = storage.getItem(this._legacyRecoveryMarkerKey()) === 'pending';
+      }
+    } catch (error) { recordFallback('names:legacy-recovery-marker',error); }
+    const error = {
+      code: persisted ? 'LEGACY_MIGRATION_RECOVERY' : 'LEGACY_MIGRATION_RECOVERY_VOLATILE',
+      message:'The confirmed primary and preserved legacy copy require separate recovery.',
+      recoveryRequired:true,
+    };
+    this._legacyMigrationRecoveryError = error;
+    return error;
+  }
+
+  _restoreLegacyMigrationWarning() {
+    const previous = this._legacyMigrationRecoveryError;
+    if ((previous && previous.code !== 'LEGACY_MIGRATION_RECOVERY_READ') || !this.id || !this._useIdb) return;
+    try {
+      const storage = this._storage();
+      if (!storage) return;
+      if (storage.getItem(this._legacyRecoveryMarkerKey()) !== 'pending') {
+        if (previous) {
+          this._legacyMigrationRecoveryError = null;
+          this.onSaveSuccess?.();
+        }
+        return;
+      }
+      this._legacyMigrationRecoveryError = {
+        code:'LEGACY_MIGRATION_RECOVERY',
+        message:'Preserved legacy copy requires separate recovery.',
+        recoveryRequired:true,
+      };
+      this.onSaveError?.(this._legacyMigrationRecoveryError);
+    } catch (error) {
+      recordFallback('names:legacy-recovery-read',error);
+      this._legacyMigrationRecoveryError = {
+        code:'LEGACY_MIGRATION_RECOVERY_READ',
+        message:'The legacy recovery reminder could not be read.',
+        recoveryRequired:true,
+      };
+      this.onSaveError?.(this._legacyMigrationRecoveryError);
+    }
+  }
+
+  _sameLegacyMemoRecoverySource(observed) {
+    const storage = this._storage();
+    const base = PREFIX + this.id;
+    const prefix = this._deltaPrefix + 'comments.';
+    try {
+      if (!storage || storage.getItem(base) !== observed.get(base)) return false;
+      const seen = new Set();
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (!key?.startsWith(prefix)) continue;
+        if (seen.has(key) || !observed.has(key) || storage.getItem(key) !== observed.get(key)) return false;
+        seen.add(key);
+      }
+      return seen.size === observed.size - 1 && storage.getItem(base) === observed.get(base);
+    } catch (error) { recordFallback('names:legacy-recovery-source-read',error); return false; }
+  }
+
+  legacyMemoRecoveryBackup() {
+    this._legacyMemoRecoveryWitness = null;
+    if (this._legacyMigrationRecoveryError?.code === 'LEGACY_MIGRATION_RECOVERY_READ') this._restoreLegacyMigrationWarning();
+    if (!this._legacyMigrationRecoveryError || this._legacyMigrationRecoveryError.code === 'LEGACY_MIGRATION_RECOVERY_READ') return null;
+    const storage = this._storage();
+    if (!storage) return null;
+    // Witness the exact bytes used by the ordinary memo reader, not a
+    // different snapshot taken before it; require an unchanged readback.
+    const observed = new Map();
+    const base = PREFIX + this.id;
+    const prefix = this._deltaPrefix + 'comments.';
+    const reader = new NoteStore(this.id,[],{storage:{
+      getItem(key) {
+        const raw = storage.getItem(key);
+        if (key === base || key.startsWith(prefix)) observed.set(key,raw);
+        return raw;
+      },
+      get length() { return storage.length; },
+      key(i) { return storage.key(i); },
+    },enableSync:false});
+    try {
+      if (reader._snapshotState !== SNAPSHOT_TOMBSTONE &&
+          (reader._snapshotState !== SNAPSHOT_VALID || !reader._deltaScanComplete)) return null;
+      if (!this._sameLegacyMemoRecoverySource(observed)) return null;
+      // A separate complete ordinary memo snapshot for manual comparison.
+      // A missing key represents absence, not an instruction to merge/delete.
+      const result = JSON.stringify({format:'hex-legacy-memo-recovery-v1',id:this.id,
+        comments:Object.fromEntries(reader.comments)});
+      this._legacyMemoRecoveryWitness = observed;
+      return result;
+    } finally { reader.dispose(); }
+  }
+
+  acknowledgeLegacyMigrationRecovery() {
+    const error = this._legacyMigrationRecoveryError;
+    if (!error) return true;
+    if (error.code === 'LEGACY_MIGRATION_RECOVERY_READ' || !this._legacyMemoRecoveryWitness ||
+        !this._sameLegacyMemoRecoverySource(this._legacyMemoRecoveryWitness)) return false;
+    try {
+      const storage = this._storage();
+      if (storage) {
+        storage.removeItem(this._legacyRecoveryMarkerKey());
+        if (storage.getItem(this._legacyRecoveryMarkerKey()) !== null) return false;
+      }
+    } catch (err) { recordFallback('names:legacy-recovery-acknowledge',err); return false; }
+    // Acknowledge only the reminder. Never modify the legacy source.
+    this._legacyMemoRecoveryWitness = null;
+    this._legacyMigrationRecoveryError = null;
+    if (this.lastSaveError === error) this.lastSaveError = null;
+    if (this._mirrorSaveError === error) this._mirrorSaveError = null;
+    this.onSaveSuccess?.();
+    return true;
+  }
   get canCaptureNotesMirror() {
-    return !this._useIdb || (!this._restoringMirror && !this.needsMirrorSeedRecovery
+    // REG-ORDINARY-FALLBACK-PRIMARY: an unreadable local primary is not
+    // a complete automatic backup, nor a license to replace it with an older mirror.
+    if (!this._useIdb) return this.memoryOnly || (this._deltaScanComplete &&
+      !this.legacyCandidate && this._snapshotState !== SNAPSHOT_INVALID && this._snapshotState !== SNAPSHOT_UNAVAILABLE);
+    return (!this._restoringMirror && !this.needsMirrorSeedRecovery
       && !this._commentClearTicket && !this._noteReplacePending && (this._authoritativeNotes || this._confirmedMissingPrimary));
   }
 
   // A read failure (or an in-flight first load) is not a confirmed empty
   // primary. Only a successful "not found" may seed IDB from an old mirror.
   get canRestoreNotesFromMirror() {
-    return !this._useIdb || (!this._legacyReadError && this._confirmedMissingPrimary && !this._authoritativeNotes && !this._restoringMirror
+    if (!this._useIdb) return this.memoryOnly || (this._snapshotState === SNAPSHOT_MISSING &&
+      this._deltaScanComplete && !this.legacyCandidate && !this.dirty && !this._localDirty.size);
+    return (!this._legacyReadError && this._confirmedMissingPrimary && !this._authoritativeNotes && !this._restoringMirror
       && this._idbPendingWrites === 0 && [...this._localDirty.values()].every(edit => edit.pendingSeed));
   }
 
@@ -623,7 +759,14 @@ export class NoteStore {
   // A later mirror receipt does not acknowledge a failed or queued primary
   // edit. Await exactly the captured writer queue and reject newer edits.
   async confirmPrimarySave({commentAddr = null} = {}) {
-    if (!this._useIdb) return !this.lastSaveError && this.lastMutationSaved !== false;
+    if (!this._useIdb) {
+      // REG-ORDINARY-RECEIPT (ordinary-notes-persistence-regressions.test.mjs):
+      // B's successful point write does not confirm A's retained failed draft.
+      if (this._disposed || this.lastMutationSaved === false || this._cleanupPending) return false;
+      if (commentAddr != null) return !this._localDirty.has('comments:' + key(commentAddr))
+        && (!this.lastSaveError || this._localDirty.size > 0);
+      return !this.lastSaveError && !this.dirty && !this._localDirty.size;
+    }
     const edit = commentAddr == null ? null : this._localDirty.get('comments:' + key(commentAddr));
     const receipt = this._commentReceipts.get(edit) ?? this._idbQueue;
     const rev = this._revCounter, epoch = this._commentClearEpoch;
@@ -934,6 +1077,7 @@ export class NoteStore {
         if (this._disposed || seq !== this._hydrateSeq || !guard()) return { found:false, migrated:false };
       }
       this._durableOwnSeedNames.clear();
+      this._restoreLegacyMigrationWarning();
       this._notifyChange('remote-sync', { source: 'idb-hydrate' });
       return { found: true, migrated: false };
     }
@@ -966,7 +1110,8 @@ export class NoteStore {
         if (!this._sameMigrationSource(source) || (res.seeded && source && !this._clearDeltas(source).ok)) {
           this._deltaScanComplete = false;
           this._confirmedMissingPrimary = false;
-          const error = { code:'DELTA_SCAN_INCOMPLETE', message:'Legacy notes changed during migration', recoveryRequired:true };
+          const error = res.seeded ? this._markLegacyMigrationRecovery()
+            : { code:'DELTA_SCAN_INCOMPLETE', message:'Legacy notes changed during migration', recoveryRequired:true };
           this._mirrorSaveError = this.lastSaveError = error;
           this.onSaveError?.(error);
           return { found:false, migrated:!!res.seeded, error };
@@ -980,7 +1125,17 @@ export class NoteStore {
     }
     // #10290: a confirmed miss after an error can unblock a pending backup
     // restore too. Ordinary empty reads must not trigger another restore.
-    if (recoveringRead && loaded?.found === false) this._notifyChange('remote-sync', { source: 'idb-hydrate' });
+    if (recoveringRead && loaded?.found === false) {
+      // REG-ORDINARY-EMPTY-RETRY: a complete, confirmed empty primary with
+      // no pending work has recovered; keep all other unresolved failures.
+      if (!this.needsMirrorSeedRecovery && !hasLocalData && !this._localDirty.size &&
+          !this._deferredSnapshot && !this.dirty && this._mirrorSaveError === this.lastSaveError) {
+        this.lastSaveError = null;
+        this._mirrorSaveError = null;
+        this.onSaveSuccess?.();
+      }
+      this._notifyChange('remote-sync', { source: 'idb-hydrate' });
+    }
     return { found: false, migrated: false };
   }
 
@@ -1044,6 +1199,13 @@ export class NoteStore {
       return;
     }
     if (this._useIdb) return;
+    // REG-ORDINARY-NOTICE: only apply a notification still represented
+    // by durable storage; delayed duplicate deliveries can be older than
+    // a newer local commit or a subsequent clear/compaction.
+    if (changedKey === PREFIX + this.id || (this._deltaPrefix && changedKey?.startsWith?.(this._deltaPrefix))) {
+      try { if (this._storage()?.getItem(changedKey) !== event.newValue) return; }
+      catch (error) { recordFallback('names:ordinary-notice-read',error); return; }
+    }
     if (changedKey === PREFIX + this.id) {
       if (!event.newValue) return;
       try {
@@ -1091,6 +1253,21 @@ export class NoteStore {
   _handleBroadcastMessage(msg) {
     if (this._disposed || !msg || typeof msg !== 'object') return;
     if (msg.tabId === this._tabId || msg.storeId !== this.id) return;
+    if (!this._useIdb) {
+      try {
+        const storage = this._storage();
+        const primary = JSON.parse(storage?.getItem(PREFIX + this.id) || 'null');
+        if (!primary || (primary.generation ?? null) !== (msg.generation ?? null)) return;
+        if (msg.op === 'delta') {
+          const row = JSON.parse(storage?.getItem(this._deltaKey(msg.kind,msg.key)) || 'null');
+          if (primary.cleared || !row || row.kind !== msg.kind || row.key !== msg.key ||
+              (row.generation ?? null) !== (msg.generation ?? null) ||
+              Boolean(row.deleted) !== Boolean(msg.deleted || msg.value == null) ||
+              (!row.deleted && String(row.value ?? '') !== String(msg.value ?? ''))) return;
+        } else if (msg.op === 'clear' && !primary.cleared) return;
+        else if (msg.op === 'save' && primary.cleared) return;
+      } catch (error) { recordFallback('names:ordinary-notice-read',error); return; }
+    }
     if (this._useIdb && msg.op==='delta' && msg.kind==='comments') {
       if (typeof msg.key!=='string') return;
       // An unversioned localStorage notice is not a primary receipt.
@@ -1425,16 +1602,37 @@ export class NoteStore {
    * local deletion tombstones) wins for keys edited in this tab.
    */
   _mergeStorageBeforeSave(storage) {
-    if (!storage || !this.id) return;
-    let remoteRaw = null;
-    try { remoteRaw = storage.getItem(PREFIX + this.id); }
-    catch { return; }
+    if (!storage || !this.id) return false;
+    // REG-ORDINARY-COMPACTION: no publish or cleanup until the whole
+    // localStorage source is readable. An unread peer delta may be its only copy.
+    let remoteRaw = null, remote = null;
+    const rows = [];
+    try {
+      remoteRaw = storage.getItem(PREFIX + this.id);
+      if (remoteRaw !== null) {
+        remote = JSON.parse(remoteRaw);
+        this._validatePayload(remote);
+      }
+      if (this._deltaPrefix) {
+        for (let i = 0; i < storage.length; i++) {
+          const sk = storage.key(i);
+          if (!sk?.startsWith(this._deltaPrefix)) continue;
+          const raw = storage.getItem(sk);
+          if (raw === null) return false;
+          // An explicit committed clear superseded every older overlay,
+          // including malformed bytes left by a failed cleanup. They must not
+          // block the checked first ordinary save after that clear.
+          if (remote?.cleared === true) continue;
+          const delta = JSON.parse(raw);
+          if (!delta || typeof delta !== 'object' || !this._mapForDelta(delta.kind) || typeof delta.key !== 'string') return false;
+          rows.push({sk,raw,delta});
+        }
+      }
+    } catch (error) { recordFallback('names:ordinary-compaction-read',error); return false; }
     let remoteGen = this._snapshotGeneration;
     let remoteChanged = false;
-    if (remoteRaw !== null) {
+    if (remote !== null) {
       try {
-        const remote = JSON.parse(remoteRaw);
-        this._validatePayload(remote);
         const parsedGen = typeof remote.generation === 'string' ? remote.generation : null;
         if (parsedGen !== this._snapshotGeneration) {
           remoteChanged = true;
@@ -1465,22 +1663,11 @@ export class NoteStore {
             }
           }
         }
-      } catch { return; }
+      } catch (error) { recordFallback('names:ordinary-compaction-merge',error); return false; }
     }
-    // Also incorporate any live deltas written by another tab under remoteGen.
-    if (!this._deltaPrefix) return;
-    const keys = [];
-    try {
-      for (let i = 0; i < storage.length; i++) {
-        const sk = storage.key(i);
-        if (sk?.startsWith(this._deltaPrefix)) keys.push(sk);
-      }
-    } catch { return; }
-    keys.sort();
-    for (const sk of keys) {
-      let raw = null;
-      try { raw = storage.getItem(sk); } catch { continue; }
-      if (raw == null) continue;
+    // Incorporate only the fully read source in deterministic key order.
+    rows.sort((a,b) => a.sk < b.sk ? -1 : a.sk > b.sk ? 1 : 0);
+    for (const {sk,raw,delta} of rows) {
       if (!this._deltaBytes.has(sk)) {
         try {
           const bytes = new TextEncoder().encode(raw).byteLength;
@@ -1489,8 +1676,6 @@ export class NoteStore {
         } catch { recordFallback('names:catch_L1084'); /* ignore */ }
       }
       try {
-        const delta = JSON.parse(raw);
-        if (!delta || typeof delta !== 'object') continue;
         const deltaGen = Object.prototype.hasOwnProperty.call(delta, 'generation') ? delta.generation : null;
         if (deltaGen !== remoteGen) continue;
         const map = this._mapForDelta(delta.kind);
@@ -1502,8 +1687,9 @@ export class NoteStore {
         } else {
           map.set(delta.key, String(delta.value ?? ''));
         }
-      } catch { recordFallback('names:catch_L1100'); /* ignore */ }
+      } catch (error) { recordFallback('names:ordinary-compaction-delta',error); return false; }
     }
+    return true;
   }
 
   /**
@@ -1854,15 +2040,25 @@ export class NoteStore {
     if (projected > this._maxBytes) return this.save();
     const dirtyKey = `${kind}:${recordKey}`;
     try {
+      // REG-ORDINARY-CLEAR: a point under an unseen old generation is not
+      // replayable. Preserve the draft and require a full checked save retry.
+      const primary = JSON.parse(storage.getItem(PREFIX + this.id) || 'null');
+      if (!primary || primary.cleared || primary.generation !== this._snapshotGeneration)
+        return this._saveFailure('DELTA_SCAN_INCOMPLETE', null, {recoveryRequired:true});
       storage.setItem(storageKey, text);
+      const currentPrimary = JSON.parse(storage.getItem(PREFIX + this.id) || 'null');
+      if (!currentPrimary || currentPrimary.cleared || currentPrimary.generation !== this._snapshotGeneration)
+        return this._saveFailure('DELTA_SCAN_INCOMPLETE', null, {recoveryRequired:true});
       this._deltaBytes.set(storageKey, bytes);
       this._deltaTotalBytes += bytes - previousBytes;
       const cur = this._localDirty.get(dirtyKey);
       if (cur && cur.rev === rev) this._localDirty.delete(dirtyKey);
       this.dirty = this._localDirty.size > 0;
-      if (!this._cleanupPending) this.lastSaveError = null;
+      // REG-ORDINARY-RECEIPT: one acknowledged row must not dismiss a
+      // different row's pending error/draft.
+      if (!this._cleanupPending && !this.dirty) this.lastSaveError = null;
       this.lastMutationSaved = true;
-      this.onSaveSuccess?.();
+      if (!this.lastSaveError && !this.dirty) this.onSaveSuccess?.();
       this._broadcastSync({
         op: 'delta',
         kind,
@@ -2110,8 +2306,8 @@ export class NoteStore {
     if (!this._deltaScanComplete && this._snapshotState !== SNAPSHOT_TOMBSTONE) {
       return this._saveFailure('DELTA_SCAN_INCOMPLETE', null, { recoveryRequired: true });
     }
-    if (!replace) {
-      this._mergeStorageBeforeSave(storage);
+    if (!replace && !this._mergeStorageBeforeSave(storage)) {
+      return this._saveFailure('DELTA_SCAN_INCOMPLETE', null, {recoveryRequired:true});
     }
     const generation = nextNoteGeneration();
     const o = this._snapshotObject(generation);
@@ -2234,6 +2430,8 @@ export class NoteStore {
 
   // For an explicit retry of a conflicted draft, undo must start from the
   // actual prior confirmed text, not the locally preserved uncommitted text.
+  hasUnconfirmedComment(addr) { return this._localDirty.has('comments:' + key(addr)); }
+
   confirmedComment(addr) {
     const k=key(addr);
     return this._commentCanonical.has(k)?this._commentCanonical.get(k):this.comment(addr);
@@ -2543,6 +2741,10 @@ export class NoteStore {
       }
     }
     if (comments) {
+      // REG-ORDINARY-IMPORT: the synchronous ordinary memo batch cannot
+      // change whether it awaits initial recovery; avoid rescanning preceding
+      // dirty rows for each newly imported memo.
+      const pendingSeed = !!this._waitingForInitialMirror;
       for (const [k, v] of Object.entries(comments)) {
         if (typeof v !== 'string') continue;
         const nk = key(k);
@@ -2551,7 +2753,7 @@ export class NoteStore {
         if (!clean) continue;
         if(this._useIdb&&!this._localDirty.has('comments:'+nk))this._commentCanonical.set(nk,this.comments.get(nk)??null);
         this.comments.set(nk, clean);
-        this._markLocalDirty('comments', nk, clean);
+        this._markLocalDirty('comments', nk, clean, {pendingSeed});
         n++;
       }
     }

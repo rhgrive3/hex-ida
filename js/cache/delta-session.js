@@ -814,6 +814,7 @@ export class BookmarkStore {
     const cap = Number(maxEntries);
     this._maxEntries = Number.isSafeInteger(cap) && cap > 0 ? Math.min(cap, MAX_BOOKMARKS) : MAX_BOOKMARKS;
     this._listeners = new Set();
+    this.revision = 0;
   }
 
   get count() {
@@ -821,6 +822,7 @@ export class BookmarkStore {
   }
 
   _notify(event) {
+    this.revision++;
     if (typeof this.onChange === 'function') {
       try { this.onChange(event); } catch { recordFallback('delta-session:catch_L736'); /* observer isolation */ }
     }
@@ -969,7 +971,7 @@ export class BookmarkStore {
   clear({ silent = false } = {}) {
     const had = this.items.size > 0;
     this.items.clear();
-    if (!silent && had) this._notify({ type: 'clear' });
+    if (had) { if (silent) this.revision++; else this._notify({ type: 'clear' }); }
     return had;
   }
 
@@ -989,7 +991,7 @@ export class BookmarkStore {
       }
       this.items.set(k, hydrated);
     }
-    if (!silent) this._notify({ type: 'restore', count: this.items.size });
+    if (silent) this.revision++; else this._notify({ type: 'restore', count: this.items.size });
     return this.items.size;
   }
 }
@@ -1081,10 +1083,15 @@ export class DeltaSessionStore {
           return;
         }
         settled = true;
+        // REG-SESSION-CLOSE: native abnormal close also invalidates the
+        // handle, without a versionchange. An old event cannot retire a newer open.
+        const cached = this.dbPromise;
+        const forget = () => { if (this.dbPromise === cached) this.dbPromise = null; };
         db.onversionchange = () => {
           try { db.close?.(); } catch { recordFallback('delta-session:catch_L930'); /* ignore */ }
-          this.dbPromise = null;
+          forget();
         };
+        try { db.onclose = forget; } catch { this._noteStorageFailure('IDB_CLOSE_HANDLER_FAILED'); }
         resolve(db);
       };
       request.onerror = () => {
@@ -1282,6 +1289,16 @@ export class DeltaSessionStore {
   }
 
   async _saveIndexedDB(db, deltaKey, storageRecord, recentEntry) {
+    // REG-SESSION-CLEANUP-WITNESS: only remove the precise local copy
+    // observed before publishing or pruning an IDB snapshot. A different
+    // tab may have confirmed a new fallback while oncomplete was delayed.
+    const observedLocal = new Map();
+    const observeLocal = key => {
+      if (!this.localStorage) return;
+      try { observedLocal.set(key,this.localStorage.getItem(this._lsKey(key))); }
+      catch { this._noteStorageFailure('LOCAL_CLEANUP_READ_FAILED'); }
+    };
+    observeLocal(deltaKey);
     const tx = db.transaction([SESSIONS_STORE, RECENTS_STORE], 'readwrite');
     const sessions = tx.objectStore(SESSIONS_STORE);
     const recents = tx.objectStore(RECENTS_STORE);
@@ -1303,6 +1320,7 @@ export class DeltaSessionStore {
         );
         for (const row of others.slice(this.maxRecents - 1)) {
           if (!row?.deltaKey) continue;
+          observeLocal(row.deltaKey);
           if (!this.isSaveBlocked(row.deltaKey)) sessions.delete(row.deltaKey);
           recents.delete(row.deltaKey);
           prunedKeys.push(row.deltaKey);
@@ -1321,9 +1339,13 @@ export class DeltaSessionStore {
     const dropLocalStorageKeys = (keys) => {
       if (!this.localStorage || !keys.length) return;
       try {
-        const drop = new Set(keys.filter(k => !this.isSaveBlocked(k)));
-        for (const k of drop) {
-          this.localStorage.removeItem(this._lsKey(k));
+        const drop = new Set();
+        for (const k of keys) {
+          if (this.isSaveBlocked(k) || !observedLocal.has(k)) continue;
+          const storageKey = this._lsKey(k);
+          if (this.localStorage.getItem(storageKey) !== observedLocal.get(k)) continue;
+          this.localStorage.removeItem(storageKey);
+          drop.add(k);
         }
         const lsRecents = this._readLsRecents();
         const filtered = lsRecents.filter((r) => !drop.has(r?.deltaKey));
@@ -1426,26 +1448,40 @@ export class DeltaSessionStore {
         bytes,
       };
 
-      const db = await this._openDb();
-      if (db) {
-        try {
-          const ok = await this._saveIndexedDB(db, cleanKey, storageRecord, recentEntry);
-          if (ok) {
-            this._pendingUnsaved.delete(cleanKey);
-            this._pendingFallbackErrors.delete(cleanKey);
-          }
-          return ok;
-        } catch {
-          this._noteStorageFailure('IDB_WRITE_FAILED');
-          // Fall back to localStorage if IDB transaction fails.
-        }
-      }
       const fallbackFailed = (code, message) => {
         this.lastError = { code, message };
         this._pendingUnsaved.set(cleanKey, storageRecord);
         this._pendingFallbackErrors.set(cleanKey, this.lastError);
         return false;
       };
+      const db = await this._openDb();
+      if (db) {
+        let committed = false;
+        try { committed = await this._saveIndexedDB(db, cleanKey, storageRecord, recentEntry); }
+        catch {
+          this._noteStorageFailure('IDB_WRITE_FAILED');
+          // Fall back to localStorage if IDB transaction fails.
+        }
+        if (committed) {
+          // REG-SESSION-CLEANUP-RECEIPT: failed cleanup or a newly-confirmed
+          // concurrent fallback can still take priority over this commit.
+          // Do not rewrite a successful primary after an uncertain readback.
+          try {
+            const local = this._fallbackLocalCopy(cleanKey);
+            if (local && local.updatedAt > storageRecord.updatedAt) {
+              const primary = await this._fallbackCopy(db, cleanKey);
+              const preferred = !primary || local.updatedAt > primary.updatedAt ? local : primary;
+              if (!this._fallbackSameContent(preferred, storageRecord))
+                return fallbackFailed('DELTA_FALLBACK_CONFLICT', 'A different saved copy currently takes precedence.');
+            }
+          } catch {
+            return fallbackFailed('DELTA_FALLBACK_UNVERIFIED', 'The primary was written, but the preferred saved copy could not be confirmed.');
+          }
+          this._pendingUnsaved.delete(cleanKey);
+          this._pendingFallbackErrors.delete(cleanKey);
+          return true;
+        }
+      }
       // Only do the additional reads on the fallback of a failed IDB write;
       // successful IDB and IDB-unavailable local-only saves keep their path.
       if (db) {
@@ -1471,12 +1507,27 @@ export class DeltaSessionStore {
           return fallbackFailed('DELTA_FALLBACK_UNVERIFIED', 'Existing saved copies could not be checked safely.');
         }
       }
+      // REG-SESSION-OPEN-RECEIPT: an available IDB API whose open failed
+      // may still contain a primary. Preserve a fallback as recovery data,
+      // but do not attest it until ordinary read precedence can be checked.
+      const expectIdb = !!this.indexedDB && typeof this.indexedDB.open === 'function';
+      if (!db && expectIdb) {
+        try {
+          const local = this._fallbackLocalCopy(cleanKey);
+          if (local && local.updatedAt > storageRecord.updatedAt && !this._fallbackSameContent(local,storageRecord))
+            return fallbackFailed('DELTA_FALLBACK_CONFLICT', 'A newer local saved copy takes precedence.');
+        } catch {
+          return fallbackFailed('DELTA_FALLBACK_UNVERIFIED', 'The previous local copy could not be confirmed.');
+        }
+      }
       const ok = this._saveLocalStorage(cleanKey, storageRecord, json, bytes, recentEntry);
-      if (ok && db) {
+      if (ok && expectIdb) {
         // A different tab may have committed since the first read. Verify
         // the normal read precedence before claiming this fallback is saved.
         try {
-          const primary = await this._fallbackCopy(db, cleanKey);
+          const reader = db || await this._openDb();
+          if (!reader) return fallbackFailed('DELTA_FALLBACK_UNVERIFIED', 'The fallback was written, but the primary could not be reopened.');
+          const primary = await this._fallbackCopy(reader, cleanKey);
           const local = this._fallbackLocalCopy(cleanKey);
           const preferred = local && (!primary || local.updatedAt > primary.updatedAt) ? local : primary;
           if (!this._fallbackSameContent(preferred, storageRecord)) {
@@ -1599,14 +1650,23 @@ export class DeltaSessionStore {
         if (db && changedIndex && !this._writeLsRecents(remaining)) return false;
       }
       if (db) {
+        let tx, done;
         try {
-          const tx = db.transaction([SESSIONS_STORE, RECENTS_STORE], 'readwrite');
+          tx = db.transaction([SESSIONS_STORE, RECENTS_STORE], 'readwrite');
+          done = txDone(tx);
+          // REG-DELTA-REMOVE-ATOMIC: a synchronous recents.delete failure
+          // must abort the already queued session delete in the same transaction.
+          void done.catch(()=>{});
           tx.objectStore(SESSIONS_STORE).delete(cleanKey);
           tx.objectStore(RECENTS_STORE).delete(cleanKey);
-          await txDone(tx);
+          await done;
           this._rejectedIdb.delete(cleanKey);
           removed = true;
         } catch {
+          if (tx) {
+            try { tx.abort?.(); } catch { recordFallback('delta-session:remove-abort'); }
+            if (done) await Promise.allSettled([done]);
+          }
           recordFallback('delta-session:catch_L1265');
           restoreLocalRecent();
           return false;

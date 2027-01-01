@@ -24,7 +24,7 @@ import {
   Sheet, el, button, list, groupRow, kvRow, tapRow, para, heading, noteBox,
   codeBlock, block, disclosure, toast, alertDialog, copyText, menu, userError,
 } from './ui.js';
-import { cleanName, cleanComment, MAX_NAME_LENGTH } from './names.js';
+import { cleanName, cleanComment, MAX_NAME_LENGTH, MAX_COMMENT_LENGTH } from './names.js';
 import { addrHex } from './format.js';
 import { arm64DisplayOptions, decompile, decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
@@ -2007,12 +2007,34 @@ export function showComment(app, addr) {
   const memoGuard = memoEditorGuard(app.notes, addr);
   sheet.body.append(el('div', 'hint', addrHex(addr) + '\n' + noteScopeHint(app, pick('この行についてのメモを残します。', 'Attach a note to this address.'))));
   const memo = textArea(before, 5);
+  // REG-ORDINARY-COMMENT-AX (ordinary-quality-regressions.browser.mjs):
+  // the sheet's accessible title does not name its textarea.
+  memo.setAttribute('aria-label', pick('メモ', 'Comment'));
   const feedback = el('div', 'hint');
   feedback.setAttribute('role', 'status');
+  memo.addEventListener('input', () => {
+    if (!memo.hasAttribute('aria-invalid')) return;
+    memo.removeAttribute('aria-invalid');
+    feedback.textContent = '';
+  });
   let saving = false;
   let pendingMemoHistory = null;
   const saveValue = (value) => {
     if (saving || !guardEdit()) return;
+    // REG-ORDINARY-COMMENT-LIMIT (ordinary-quality-regressions.browser.mjs):
+    // cleanComment caps at MAX_COMMENT_LENGTH; approving a longer draft would
+    // silently discard its tail (potentially half a surrogate pair). Reject
+    // before changing the live note, primary save or undo history.
+    if (value.length > MAX_COMMENT_LENGTH) {
+      feedback.textContent = pick(
+        `メモが長すぎます（${value.length} / ${MAX_COMMENT_LENGTH} UTF-16単位）。短くしてから保存してください。`,
+        `Comment too long (${value.length} / ${MAX_COMMENT_LENGTH} UTF-16 units). Shorten it before saving.`,
+      );
+      memo.setAttribute('aria-invalid', 'true');
+      memo.focus();
+      return;
+    }
+    memo.removeAttribute('aria-invalid');
     const after = cleanComment(value);
     if (!memoGuard.accepts(after, feedback)) return;
     const history = planCommentHistory(app, addr, after, pendingMemoHistory);
@@ -2062,6 +2084,44 @@ export function showNotes(app) {
   });
   const render = () => {
     body.replaceChildren();
+    if (app.notes.legacyMigrationRecoveryError) {
+      // REG-ORDINARY-LEGACY-RECOVERY: ordinary project export contains only
+      // the chosen primary. Expose the preserved memo list separately.
+      const notes = app.notes;
+      const recovery = noteBox(notes.legacyMigrationRecoveryError.code === 'LEGACY_MIGRATION_RECOVERY_READ' ? pick(
+        '旧メモの回復状態を確認できません。読み取りを再試行してください。',
+        'The legacy memo recovery reminder could not be checked. Retry reading it.',
+      ) : pick(
+        '旧保存領域のメモは現在の書き出しに含まれません。別にコピーして確認してください。旧メモ一覧にない項目は旧側に存在しない項目です。自動で結合や削除はしません。',
+        'The preserved legacy memos are not included in the current export. Copy them separately for comparison. Missing entries are absent in the legacy copy; nothing is automatically merged or deleted.',
+      ), 'warn');
+      const actions = el('div','chips');
+      actions.append(button(notes.legacyMigrationRecoveryError.code === 'LEGACY_MIGRATION_RECOVERY_READ'
+        ? pick('再試行して旧メモをコピー','Retry and copy legacy memos')
+        : pick('旧メモ一覧をコピー','Copy preserved memo list'),'chip',() => {
+        if (!current() || !sheet.root.isConnected) return;
+        const backup = notes.legacyMemoRecoveryBackup?.();
+        if (backup === null || backup === undefined) {
+          render();
+          if (!notes.legacyMigrationRecoveryError) return;
+          toast(pick('旧メモの読み込みを確認できません。旧保存領域を残し、再試行してください。','The legacy memo copy could not be read completely. Leave it intact and retry.'));
+          return;
+        }
+        void copyText(backup,pick('旧メモ一覧','Legacy memo list'));
+      }));
+      actions.append(button(pick('確認済みにする','Mark recovery handled'),'chip',() => {
+        if (!current() || !sheet.root.isConnected) return;
+        alertDialog(pick('回復案内を閉じますか？','Dismiss recovery reminder?'),pick(
+          '両方のメモを確認して必要なバックアップを取りましたか？旧保存領域のデータは削除されません。',
+          'Have you inspected both copies and kept the backups you need? No data in the legacy copy will be deleted.',
+        ), {onConfirm:() => {
+          if (!current() || !sheet.root.isConnected) return;
+          if (notes.acknowledgeLegacyMigrationRecovery?.()) render();
+          else toast(pick('旧メモの最新のコピーまたは案内の解除を確認できません。旧メモを再度コピーして再試行してください。','Could not verify the latest legacy copy or dismiss its reminder. Copy the legacy memos again and retry.'));
+        }});
+      }));
+      recovery.append(actions);body.append(recovery);
+    }
     if (app.notes.dirty && !app.notes.memoryOnly) {
       const warning = noteBox(pick(
         '未保存の変更があります。ページを閉じる前に保存を再試行するか、「書き出す」でバックアップしてください。',

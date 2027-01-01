@@ -14,7 +14,9 @@ export function createUserscriptLogin({ auth, apiOrigin, windowRef = globalThis.
   async function show() {
     cancel();
     const root = documentRef.createElement('section'); root.setAttribute('role', 'dialog'); root.setAttribute('aria-label', 'HEX Discord login');
-    root.style.cssText = 'position:fixed;inset:10% 4% auto;max-width:600px;margin:auto;padding:20px;background:white;color:black;border:2px solid #444;z-index:2147483647;font:16px system-ui;box-shadow:0 8px 40px #0008;';
+    // REG-ORDINARY-LOGIN-SHORT-VIEWPORT: in a short window, keep the ordinary
+    // completion and cancel controls reachable by scrolling the dialog itself.
+    root.style.cssText = 'position:fixed;inset:10% 4% auto;max-width:600px;max-height:80vh;max-height:80dvh;box-sizing:border-box;overflow:auto;overscroll-behavior:contain;margin:auto;padding:20px;background:white;color:black;border:2px solid #444;z-index:2147483647;font:16px system-ui;box-shadow:0 8px 40px #0008;';
     const title = documentRef.createElement('h2'); title.textContent = 'HEX · Discord login';
     const status = documentRef.createElement('p'); status.textContent = 'Preparing login…'; status.setAttribute('role', 'status');
     const open = documentRef.createElement('button'); open.type = 'button'; open.textContent = 'Open Discord login'; open.disabled = true;

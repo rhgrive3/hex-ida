@@ -497,8 +497,18 @@ export class ProductRouter {
 
   back() { if (this._popRecovery || !this.canBack()) return false; this.capture(); this._pendingHistoryDelta = -1; history.back(); return true; }
   forward() { if (this._popRecovery || !this.canForward()) return false; this.capture(); this._pendingHistoryDelta = 1; history.forward(); return true; }
-  canBack() { return this.depth > 0; }
-  canForward() { return this.depth < this.maxDepth; }
+  // REG-BROWSER-HISTORY-EXHAUSTED (tests/ui/static-product-reliability.test.mjs):
+  // Browsers can discard old session-history entries (Chromium retains 50).
+  // The app's logical depth is still useful for ownership, but it cannot make
+  // a discarded entry traversable. Where supported, intersect it with the
+  // browser's actual traversal availability; never use browser availability
+  // alone to navigate outside our app. Older browsers keep the depth check.
+  _browserAllowsHistory(direction) {
+    try { return window.navigation?.[direction] !== false; }
+    catch { return true; }
+  }
+  canBack() { return this.depth > 0 && this._browserAllowsHistory('canGoBack'); }
+  canForward() { return this.depth < this.maxDepth && this._browserAllowsHistory('canGoForward'); }
 
   disposeView(view = this.view) { if (view && typeof view.dispose === 'function') { try { view.dispose(); } catch (error) { this._handleError(error, { phase: 'dispose' }); } } if (view === this.view) { this.view = null; this._pendingRestore = false; } }
   _handleError(error, meta = {}) { try { this.onError(error, meta); } catch { recordFallback('router:catch_L273'); } }
