@@ -766,3 +766,40 @@ test('panel snapshots invalidate on either generation or file reference changes'
   assert.equal(second.isCurrentBinary(), false);
   assert.equal(capturePanelBinary(app, original).isCurrentBinary(), false);
 });
+
+test('REG-PDB-VECTOR-UI: distinguish an ambiguous array from a confirmed layout in both languages', async () => {
+  const { layoutButton } = await import('../js/ui/panels/engine-layouts.js');
+  const { lang, setLang } = await import('../js/i18n.js');
+  const previous = lang();
+  const fields = [
+    { name: 'matrix', offset: 0, type: 'float[4][3]', size: 48, ambiguity: {
+      reason: 'padded-vector', candidates: [{ dims: [4, 3] }, { dims: [3], vectorLength: 3, vectorBytes: 16 }],
+    } },
+    { name: 'nested', offset: 48, type: 'const double[2][][3]', size: 128, ambiguity: {
+      reason: 'padded-vector', candidates: [{ dims: [2, 2], vectorLength: 3, vectorBytes: 32 }],
+    } },
+    { name: 'plain', offset: 176, type: 'float[3][4]', size: 48 },
+  ];
+  const original = structuredClone(fields);
+  const slice = {};
+  const app = { store: { get: () => null }, currentSlice: () => slice,
+    symbols: { engineDwarfTypes: new Map([['Probe', { source: 'PDB', name: 'Probe', byteSize: 224, fields }]]) } };
+  try {
+    for (const locale of ['en', 'ja']) {
+      const { body } = installFakeDom();
+      setLang(locale);
+      layoutButton(app, { nativeNames: ['Probe'] }).click();
+      body.querySelector('.tappable').click();
+      const text = body.querySelector('.doc-code').textContent;
+      const ja = locale === 'ja';
+      assert.match(text, ja ? /matrix  48 B  型未確定/ : /matrix  48 B  Ambiguous type/);
+      assert.match(text, ja ? /配列  float\[4\]\[3\]/ : /Array  float\[4\]\[3\]/);
+      assert.match(text, ja ? /パディング付きベクトル配列\[3\]/ : /Padded vector array\[3\]/);
+      assert.match(text, ja ? /float × 3  ·  16 B\/ベクトル/ : /float × 3  ·  16 B per vector/);
+      assert.match(text, ja ? /要素数不明  const double\[2\]\[\]\[3\]/ : /Unknown bound  const double\[2\]\[\]\[3\]/);
+      assert.match(text, /\[2\]\[2\]\n +const double × 3  ·  32 B/);
+      assert.equal(text.split('\n').at(-1), '+0xb0  float[3][4]  plain  48 B');
+      assert.deepEqual(fields, original);
+    }
+  } finally { setLang(previous); }
+});

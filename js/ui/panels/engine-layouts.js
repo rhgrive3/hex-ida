@@ -7,6 +7,26 @@ import { engineTypes, unityRegistration, unityLayout } from '../../metadata/engi
 
 const title = () => pick('フィールド・型レイアウト', 'Fields and type layouts');
 
+// REG-PDB-VECTOR-UI (tests/audit-track-r2-05-ui-panels.test.mjs): float[4][3]
+// and three padded float vectors share a PDB record. Keep both interpretations.
+function fieldLine(f) {
+  const offset = f.offset == null ? '?' : '+0x' + f.offset.toString(16);
+  const size = f.size && f.size + ' B';
+  const candidates = f.ambiguity?.reason === 'padded-vector' ? f.ambiguity.candidates : [];
+  const vector = candidates.find(c => c.vectorLength != null);
+  if (!vector) return [offset, f.storage, f.type, f.name, size, f.isBitfield && 'bitfield'].filter(Boolean).join('  ');
+
+  const array = candidates.some(c => c.vectorLength == null);
+  const element = f.type.split('[', 1)[0];
+  const dims = vector.dims.map(dim => `[${dim}]`).join('');
+  return [
+    [offset, f.storage, f.name, size, pick('型未確定', 'Ambiguous type')].filter(Boolean).join('  '),
+    '  ' + (array ? pick('配列', 'Array') : pick('要素数不明', 'Unknown bound')) + '  ' + f.type,
+    '  ' + pick('パディング付きベクトル配列', 'Padded vector array') + dims,
+    `    ${element} × ${vector.vectorLength}  ·  ${vector.vectorBytes} B` + pick('/ベクトル', ' per vector'),
+  ].join('\n');
+}
+
 export function layoutButton(app, source) {
   const slice = app.currentSlice();
   const { file, isCurrentFile: current } = capturePanelFile(app, slice);
@@ -84,10 +104,7 @@ export function layoutButton(app, source) {
               for (const layout of layouts) {
                 output.append(para([layout.source, layout.name, layout.byteSize + ' B',
                   layout.staticSize != null && 'static ' + layout.staticSize + ' B'].filter(Boolean).join(' · ')),
-                codeBlock(layout.fields.map(f => [
-                  f.offset == null ? '?' : '+0x' + f.offset.toString(16), f.storage, f.type, f.name,
-                  f.size && f.size + ' B', f.isBitfield && 'bitfield',
-                ].filter(Boolean).join('  '))));
+                codeBlock(layout.fields.map(fieldLine)));
               }
             };
             draw();
