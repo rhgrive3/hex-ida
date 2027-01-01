@@ -3824,6 +3824,189 @@ static void test_result_only_fp_def_competes_with_x0() {
   run_one_proto_case(ctl, 6u, g, &i64, HEX_OK, "int64_t");
 }
 
+static void run_return_bank_case(const uint32_t* words, uint32_t count, bool ambiguous,
+                                 const char* signature) {
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = count;
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+  CHECK(res.text != nullptr && res.text_len > 0u);
+  CHECK(((res.loss_flags & HEX_DECOMP_LOSS_AMBIGUOUS_RETURN) != 0u) == ambiguous);
+  if (signature) CHECK(str_contains(res.text, res.text_len, signature));
+}
+
+static void test_consumed_x0_does_not_hide_fp_result() {
+  // REG-FP-RELOAD-RETURN: GCC 13.3 output. Each function returns a double
+  // loaded from memory, and leaves an already stored or dereferenced value in
+  // X0. All three were published as complete functions returning X0.
+  // double f(const V* a, unsigned* w) { w[0] = w[0] * 3u + 1u; return a->y; }
+  const uint32_t scratch_after_load[] = {
+      0xfd400400u,  // ldr d0, [x0, #8]
+      0xb9400020u,  // ldr w0, [x1]
+      0x0b000400u,  // add w0, w0, w0, lsl #1
+      0x11000400u,  // add w0, w0, #0x1
+      0xb9000020u,  // str w0, [x1]
+      0xd65f03c0u,  // ret
+  };
+  run_return_bank_case(scratch_after_load, 6u, true, nullptr);
+  // The same leftover reaches RET through a join:
+  // if ((unsigned)x > w[0]) q[0] = (x ^ q[1]) | (255u - x); return d[1];
+  const uint32_t joined[] = {
+      0xb9400000u,  // ldr w0, [x0]
+      0x6b03001fu,  // cmp w0, w3
+      0x540000e2u,  // b.cs 83c
+      0xf9400420u,  // ldr x0, [x1, #8]
+      0xca000060u,  // eor x0, x3, x0
+      0xd2801fe4u,  // mov x4, #0xff
+      0xcb030083u,  // sub x3, x4, x3
+      0xaa030000u,  // orr x0, x0, x3
+      0xf9000020u,  // str x0, [x1]
+      0xfd400440u,  // ldr d0, [x2, #8]
+      0xd65f03c0u,  // ret
+  };
+  run_return_bank_case(joined, 11u, true, nullptr);
+  // -O0: X0 holds the address that the last load used.
+  // double f(const V* a, const V* b) { double d = a->x * b->x + ...; return d; }
+  const uint32_t unoptimized[] = {
+      0xd10083ffu,  // sub sp, sp, #0x20
+      0xf90007e0u,  // str x0, [sp, #8]
+      0xf90003e1u,  // str x1, [sp]
+      0xf94007e0u,  // ldr x0, [sp, #8]
+      0xfd400001u,  // ldr d1, [x0]
+      0xf94003e0u,  // ldr x0, [sp]
+      0xfd400000u,  // ldr d0, [x0]
+      0x1e600820u,  // fmul d0, d1, d0
+      0xfd000fe0u,  // str d0, [sp, #24]
+      0xf94007e0u,  // ldr x0, [sp, #8]
+      0xfd400401u,  // ldr d1, [x0, #8]
+      0xf94003e0u,  // ldr x0, [sp]
+      0xfd400400u,  // ldr d0, [x0, #8]
+      0x1e600820u,  // fmul d0, d1, d0
+      0xfd400fe1u,  // ldr d1, [sp, #24]
+      0x1e602820u,  // fadd d0, d1, d0
+      0xfd000fe0u,  // str d0, [sp, #24]
+      0xf94007e0u,  // ldr x0, [sp, #8]
+      0xfd400801u,  // ldr d1, [x0, #16]
+      0xf94003e0u,  // ldr x0, [sp]
+      0xfd400800u,  // ldr d0, [x0, #16]
+      0x1e600820u,  // fmul d0, d1, d0
+      0xfd400fe1u,  // ldr d1, [sp, #24]
+      0x1e602820u,  // fadd d0, d1, d0
+      0xfd000fe0u,  // str d0, [sp, #24]
+      0xfd400fe0u,  // ldr d0, [sp, #24]
+      0x910083ffu,  // add sp, sp, #0x20
+      0xd65f03c0u,  // ret
+  };
+  run_return_bank_case(unoptimized, 28u, true, nullptr);
+  // REG-FP-DUAL-USE: GCC 14 -O2/-O3 w2e. D0 is read by FSUB but also
+  // returns p->f. X0 holds the stored q[1], not the function's result.
+  uint32_t both_used[] = {
+      0xa9401023u, 0xfd40045fu, 0xfd400c00u, 0xf9400002u, // ldp; ldr d31; ldr d0; ldr x2
+      0x1e603bffu, 0xd1000c63u, 0x92400842u, 0xfd00101fu, // fsub; sub; and; str d31
+      0x9b040c40u, 0xf9000420u, 0xd65f03c0u,              // madd x0; str x0; ret
+  };
+  run_return_bank_case(both_used, 11u, true, "__possible_fp_return");
+  // PR #10300: FMAX, FMIN, FMAXNM and FMINNM d31, d31, d0 consume
+  // the same return candidate as FSUB. Keep the stored GP result too.
+  const uint32_t extrema[] = {0x1e604bffu, 0x1e605bffu, 0x1e606bffu, 0x1e607bffu};
+  for (uint32_t op : extrema) {
+    both_used[4] = op;
+    run_return_bank_case(both_used, 11u, true, "__possible_fp_return");
+  }
+  // A plain D0 memory copy is not arithmetic evidence for a floating result.
+  const uint32_t copy_and_count[] = {
+      0xfd400020u, 0xfd000420u, 0x91000400u, 0xf9000040u, 0xd65f03c0u,
+  };
+  run_return_bank_case(copy_and_count, 5u, false, "int64_t sub_");
+  // Controls. D0 is stored as well, and X0 is read only by RET: GP result.
+  const uint32_t gp_result[] = {
+      0xf9400402u,  // ldr x2, [x0, #8]
+      0xfd400020u,  // ldr d0, [x1]
+      0xfd000420u,  // str d0, [x1, #8]
+      0xaa0203e0u,  // mov x0, x2
+      0xd65f03c0u,  // ret
+  };
+  run_return_bank_case(gp_result, 5u, false, "int64_t sub_");
+  // X0 is the untouched argument: D0 stays the only result.
+  const uint32_t fp_result[] = {
+      0xfd400400u,  // ldr d0, [x0, #8]
+      0xd65f03c0u,  // ret
+  };
+  run_return_bank_case(fp_result, 2u, false, "double sub_");
+}
+
+static void test_moved_argument_is_not_hidden_by_fp_leftover() {
+  // PR #10300, corpus 1050 reduced: X1 survives a conditional call in X19.
+  // No instruction defines a scalar FP result on either path.
+  const uint32_t conditional_call[] = {
+      0xaa0103f3u, 0xb4000060u, 0xaa1303e1u, 0x94000100u, // mov; cbz; mov; bl
+      0xaa1303e0u, 0xd65f03c0u,                         // mov x0,x19; ret
+  };
+  run_return_bank_case(conditional_call, 6u, false, "int64_t sub_");
+  // REG-FP-LEFTOVER-MOVED-X0: GCC 13.3 -O1 output of
+  // unsigned long f(S* p, double* d, unsigned long x) {
+  //   d[0] = d[0] * p->f; p->c = p->b * p->c + (d[1] >= 3.0); return x; }
+  // It was published as `double`, returning the constant 3.0.
+  const uint32_t moved[] = {
+      0xaa0003e3u,  // mov x3, x0
+      0xaa0203e0u,  // mov x0, x2
+      0xfd400020u,  // ldr d0, [x1]
+      0xfd400c61u,  // ldr d1, [x3, #24]
+      0x1e610800u,  // fmul d0, d0, d1
+      0xfd000020u,  // str d0, [x1]
+      0xb9400864u,  // ldr w4, [x3, #8]
+      0xb9400c62u,  // ldr w2, [x3, #12]
+      0xfd400421u,  // ldr d1, [x1, #8]
+      0x1e611000u,  // fmov d0, #3.000000000000000000e+00
+      0x1e602030u,  // fcmpe d1, d0
+      0x1a9fb7e1u,  // cset w1, ge
+      0x1b020481u,  // madd w1, w4, w2, w1
+      0xb9000c61u,  // str w1, [x3, #12]
+      0xd65f03c0u,  // ret
+  };
+  run_return_bank_case(moved, 15u, false, "int64_t sub_");
+  // The argument moved into X0 and a D0 that only RET reads: neither is proven.
+  const uint32_t both[] = {
+      0xaa0203e0u,  // mov x0, x2
+      0xfd400020u,  // ldr d0, [x1]
+      0xd65f03c0u,  // ret
+  };
+  run_return_bank_case(both, 3u, true, nullptr);
+  // A leftover address, not a result (GCC 13.3 -O2):
+  // double f(V* p, V* q, double a, double lim) { double s = a * 2;
+  //   do { s += p->y; p = q; } while (s < lim); return s; }
+  // D0 is compared as well, so neither is proven. X1 was once published.
+  const uint32_t loop_compared[] = {
+      0x1e602800u,  // fadd d0, d0, d0
+      0xd503201fu,  // nop
+      0xfd400402u,  // ldr d2, [x0, #8]
+      0xaa0103e0u,  // mov x0, x1
+      0x1e622800u,  // fadd d0, d0, d2
+      0x1e612010u,  // fcmpe d0, d1
+      0x54ffff84u,  // b.mi 8
+      0xd65f03c0u,  // ret
+  };
+  run_return_bank_case(loop_compared, 8u, true, nullptr);
+  // The same loop on a counter: only RET reads D0, which stays the result.
+  const uint32_t loop_sum[] = {
+      0x2f00e400u,  // movi d0, #0x0
+      0xd503201fu,  // nop
+      0xfd400401u,  // ldr d1, [x0, #8]
+      0x71000442u,  // subs w2, w2, #0x1
+      0xaa0103e0u,  // mov x0, x1
+      0x1e612800u,  // fadd d0, d0, d1
+      0x54ffff81u,  // b.ne 28
+      0xd65f03c0u,  // ret
+  };
+  run_return_bank_case(loop_sum, 8u, false, "double sub_");
+}
+
 static void test_void_call_x0_join_is_unwritten() {
   // PR #10016 review round 3 F2: `double B1(double a,int c){ if (c) g();
   // return a*2.0; }` (clang-18 -O2) with g declared void. X0 at the RET joins
@@ -11173,6 +11356,8 @@ int main() {
   test_direct_gp_use_resolves_opaque_join();
   test_t1_resolves_gp_join_with_compare_only_d0();
   test_result_only_fp_def_competes_with_x0();
+  test_consumed_x0_does_not_hide_fp_result();
+  test_moved_argument_is_not_hidden_by_fp_leftover();
   test_void_call_x0_join_is_unwritten();
   test_gp_tailcall_exit_blocks_fp_return();
   test_joined_fp_forward_and_int_call_cvt();
