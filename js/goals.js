@@ -55,6 +55,10 @@ export const GOALS = [
     avoid: [
       /health[\s_-]*(check|monitor|status|state|report|percentile|kit|store|data|probe|endpoint)/i,
       /life[\s_-]*(cycle|time|span|line)/i,
+      // REG-QUERY-NOISE (tests/wasm-query-rank.test.mjs): short labels
+      // embedded in punctuation or phonetic byte noise (Hp!v, ykʬHp)
+      // do not say HP. Leave Japanese prefixes and numeric formats intact.
+      /hp(?:![a-z]|[`^|~])|[a-z][ɐ-˿]hp\b/i,
       /battery[\s_-]*(?:health|life)/i,
       /(?:half|shelf)[\s_-]*life/i,
       /(?:hp|health|hit[\s_-]*points?|life)[\s_\\/-]*(bar|label|gauge|view|icon|meter|slider|text|ui|effects?|animation)\b/i,
@@ -102,6 +106,10 @@ export const GOALS = [
       // applyDamageToHitPoints still matches its independent damage term.
       /hit[\s_-]*(?:test|slop|points?|area|region|rect|bounds)/i,
       /white|hitch|match[\s_-]*iterator/i,
+      // REG-QUERY-NOISE: cache telemetry, transport failures and codec
+      // diagnostics refer to hits, attacks or damaged streams.
+      /hit[\s_-]*or[\s_-]*miss[\s_-]*(?:log|stat)|redirects?\s+hit\s+(?:max|limit)/i,
+      /(?:rollback|replay|timing|downgrade)[\s_-]*attack|damaged\s+(?:(?:lz|input|compressed)\s+)?(?:stream|file|archive|buffer)\b/i,
       /cache[\s_-]*hit/i,
       /critical[\s_-]*(?:section|error|log|alert|failure|level)/i,
       STATISTICS_TEXT,
@@ -186,9 +194,13 @@ export const GOALS = [
   },
   {
     id: 'save', ja: 'セーブ・保存', en: 'Save data', icon: '💾',
-    strong: [/save[\s_-]*(?:data|file|game|progress)/i, /game[\s_-]*save/i, /autosave/i, /nskeyedarchiv/i,
+    // REG-SAVE-DATA: preserve GameState::Save and PlayerProfile::Save
+    // without giving every unrelated "save" or progress indicator a vote.
+    strong: [/(?:game(?:state)?|player(?:state|profile)?|profile|settings|progress)[\s_:./-]+save\b/i,
+      /save[\s_-]*(?:data|file|game|progress)/i, /game[\s_-]*save/i, /autosave/i, /nskeyedarchiv/i,
       /セーブ/, /保存/, /記録/],
-    weak: [/\bwrite\b/i, /persist/i, /progress/i, /進行/, /user[\s_-]*defaults?/i, ...PERSISTENCE_STORES],
+    weak: [/write[\s_-]*(?:to[\s_-]*)?(?:disk|file|data|preferences)/i, /persist/i,
+      /(?:game|player|load|save)[\s_-]*progress/i, /進行状況/, /user[\s_-]*defaults?/i, ...PERSISTENCE_STORES],
     avoid: [
       /restore|store[\s_-]*kit|store[\s_-]*front|store[\s_-]*view/i,
       /(?:app|play)[\s_-]*store/i,

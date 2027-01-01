@@ -129,6 +129,8 @@ test('REG-QUERY-HOMONYM: specific labels outrank display and preference helpers 
     ['HP', 'bombDamage', 'updateHitPoints'],
     ['ダメージ', 'DamageEffect::calculateDamage', 'Combat::calculateDamage'],
     ['セーブデータ', 'SDKUserDefaults', 'SaveEventInfo', 'Profile::saveGameProgress'],
+    ['save data', 'SDKUserDefaults', 'GameState::Save'],
+    ['セーブデータ', 'SDKUserDefaults', 'PlayerProfile::Save'],
   ]) {
     const functions = names.map((name, i) => ({ addr:at + BigInt(i * 64), name }));
     const input = { goal:compileGoal(text).goal, program:program(functions), strings:[],
@@ -160,12 +162,28 @@ test('REG-QUERY-HOMONYM: keep transport records and numbered effect assets as we
   assert.equal(createPeripheralOwnerCheck(compileGoal('damage request').goal)('DamageRequest'), false);
 });
 
+test('REG-QUERY-NOISE: diagnostics and malformed short labels are not health or damage', () => {
+  for (const [text, noise, wanted] of [
+    ['HP', ['Hp!v', 'GPR:HP`', 'ykʬHp'], ['HP', 'HP: %d', '残りHP', 'MaxHP']],
+    ['ダメージ', ['damaged LZ stream', 'sslv3 rollback attack', 'hitOrMissLogged',
+      'Number of redirects hit maximum amount'], ['criticalHit', 'EnemyDamaged', 'hitEnemy', 'base_damage']],
+  ]) {
+    const { goal } = compileGoal(text);
+    const lookup = automaticLookups(rankQueryDictionary(goal), [goal.id]).forGoal(autoQueryGoal(goal));
+    for (const label of [...noise, ...wanted]) {
+      assert.equal(!!lookup.text(label), wanted.includes(label), label);
+      assert.equal(!!matchText(goal, label), wanted.includes(label), label);
+    }
+  }
+});
+
 test('REG-SAVE-DATA: saving an image or downloading a script is not game progress', () => {
   for (const text of ['セーブデータ', 'セーブ', 'save data']) {
     const { goal } = compileGoal(text);
     const lookup = automaticLookups(rankQueryDictionary(goal), [goal.id]).forGoal(autoQueryGoal(goal));
     for (const label of ['save location for downloading the JS file', 'forcing save of an unhandled chunk',
-      'saveOperationIntoBuffer', 'saveRecentParametersWithNotificationRequest', 'saveNoticeInfos', 'ImageCache::saveData']) {
+      'saveOperationIntoBuffer', 'saveRecentParametersWithNotificationRequest', 'saveNoticeInfos', 'ImageCache::saveData',
+      '^control_progress_move', 'progress_%02d_%02d', 'bad write retry']) {
       assert.equal(matchText(goal, label), null, text + ' / ' + label);
       assert.equal(lookup.text(label), null, text + ' / ' + label);
     }
