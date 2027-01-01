@@ -56,6 +56,106 @@ async function peerWrite(p,key,change) {
 }
 try {
   {
+    // REG-SOURCE-LIST-RESIZE-ABORT: ordinary sidebar on a clean no-file
+    // mount, with an actual native pointer capture. The owner signal and
+    // explicit destroy are separate lifecycle boundaries.
+    const ctx=await browser.newContext({viewport:{width:1280,height:900},hasTouch:true,locale:'en-US',serviceWorkers:'block'});
+    await ctx.route('**/*',r=>new URL(r.request().url()).origin===origin?r.continue():r.abort());
+    const p=await ctx.newPage(),errors=[];
+    p.on('pageerror',e=>errors.push(String(e)));
+    try {
+      await p.goto(origin+'/fixture');
+      await p.evaluate(async key=>{
+        const {installSourceList}=await import('/js/ui/source-list.js');
+        const style=document.createElement('style');
+        style.textContent='.nt-source{position:relative;width:var(--nt-side-user,244px);height:160px}.nt-source-edge{position:absolute;right:0;top:0;width:12px;height:100%;touch-action:none}';
+        document.head.append(style);
+        const root=document.documentElement;
+        let source,controller,edge,pointerId,active;
+        window.mountResizeFixture=()=>{
+          if(source){source.destroy();controller.abort();}
+          localStorage.removeItem(key);
+          document.querySelector('#resize-fixture')?.remove();
+          const shell=document.createElement('div'),chrome=document.createElement('div'),nav=document.createElement('nav');
+          shell.id='resize-fixture';shell.append(chrome,nav);document.body.append(shell);
+          controller=new AbortController();
+          source=installSourceList({app:{store:{get:()=>null}},ui:{router:{current:{route:{id:'settings'}}},actions:{register(){}}},
+            shell,chrome,nav,wide:matchMedia('(min-width:700px)'),signal:controller.signal,root});
+          edge=source.side.querySelector('.nt-source-edge');
+          pointerId=null;active=new Map();
+          const tracked=new Set(['pointermove','pointerup','pointercancel','lostpointercapture']);
+          const add=edge.addEventListener.bind(edge),remove=edge.removeEventListener.bind(edge);
+          edge.addEventListener=(type,listener,options)=>{
+            if(tracked.has(type))active.set(type,listener);
+            return add(type,listener,options);
+          };
+          edge.removeEventListener=(type,listener,options)=>{
+            if(active.get(type)===listener)active.delete(type);
+            return remove(type,listener,options);
+          };
+          edge.addEventListener('pointerdown',event=>{pointerId=event.pointerId;},{capture:true});
+        };
+        window.resizeFixtureState=()=>({resizing:root.classList.contains('nt-side-resizing'),captured:pointerId!=null&&edge.hasPointerCapture(pointerId),
+          listeners:active.size,preview:root.style.getPropertyValue('--nt-side-user'),
+          stored:JSON.parse(localStorage.getItem(key)||'{}').list?.width??null,width:source.side.offsetWidth,
+          connected:edge.isConnected});
+        window.abortResizeFixture=()=>controller.abort();
+        window.destroyResizeFixture=()=>source.destroy();
+        window.mountResizeFixture();
+      },SOURCE);
+      await check('REG-SOURCE-LIST-RESIZE-ABORT','abort cancels native resize without saving preview; finish, cancel and destroy keep their own lifetime',async()=>{
+        const state=()=>p.evaluate(()=>window.resizeFixtureState());
+        const edge=p.locator('.nt-source-edge');
+        const mount=()=>p.evaluate(()=>window.mountResizeFixture());
+        const startMouse=async()=>{
+          const box=await edge.boundingBox();assert.ok(box);
+          const x=box.x+box.width/2,y=box.y+box.height/2;
+          await p.mouse.move(x,y);await p.mouse.down();await p.mouse.move(x+48,y);
+          await p.waitForFunction(()=>window.resizeFixtureState().preview==='292px');
+          const moving=await state();assert.equal(moving.resizing,true);assert.equal(moving.captured,true);
+          assert.equal(moving.listeners,4);assert.equal(moving.stored,null);
+          return moving;
+        };
+        const initial=await state();
+        assert.equal(initial.width,244);
+        const moving=await startMouse();
+        let aborted;
+        try{
+          await p.evaluate(()=>window.abortResizeFixture());
+          aborted=await state();
+          console.log(JSON.stringify({id:'REG-SOURCE-LIST-RESIZE-ABORT-observed',initial,moving,aborted}));
+          assert.deepEqual(aborted,{resizing:false,captured:false,listeners:0,preview:'',stored:null,width:244,connected:true});
+        }finally{await p.mouse.up();}
+        assert.deepEqual(await state(),aborted);
+        await mount();
+        await startMouse();await p.mouse.up();
+        const finished=await state();
+        assert.deepEqual(finished,{resizing:false,captured:false,listeners:0,preview:'292px',stored:292,width:292,connected:true});
+        await edge.focus();await p.keyboard.press('ArrowRight');
+        const keyboard=await state();assert.equal(keyboard.stored,308);assert.equal(keyboard.width,308);
+        await mount();
+        const cdp=await ctx.newCDPSession(p),box=await edge.boundingBox();assert.ok(box);
+        const x=box.x+box.width/2,y=box.y+box.height/2;
+        await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y,id:1}]});
+        await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:x+48,y,id:1}]});
+        await p.waitForFunction(()=>window.resizeFixtureState().preview==='292px');
+        assert.equal((await state()).captured,true);
+        await cdp.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
+        await cdp.detach();
+        const cancelled=await state();assert.deepEqual(cancelled,aborted);
+        await mount();
+        await startMouse();
+        await p.evaluate(()=>window.destroyResizeFixture());
+        const destroyed=await state();
+        assert.deepEqual(destroyed,{resizing:false,captured:false,listeners:0,preview:'',stored:null,width:0,connected:false});
+        await p.mouse.up();await p.evaluate(()=>window.abortResizeFixture());
+        assert.deepEqual(await state(),destroyed);
+        assert.deepEqual(errors,[]);
+        return {initial,moving,aborted,finished,keyboard,cancelled,destroyed};
+      });
+    }finally{await ctx.close()}
+  }
+  {
     const {ctx,p}=await open();
     try {
       await check('R07','preserve unsaved layout name across appearance redraw and language change',async()=>{

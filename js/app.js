@@ -509,6 +509,27 @@ const isStubRegion = (r) => r.stubs === true || [r.section, r.name].some((n) => 
 /** @type {WeakMap<object, any[]>} what the Objective-C names in these symbols were read from */
 const objcReads = new WeakMap();
 
+// REG-ORDINARY-MEMO-RECOVERY-BADGE: a separately retained recovery
+// warning does not by itself mean the current primary autosave failed.
+// Only classify the active note store's own recovery warning this way.
+function ordinaryMemoRecoveryWarning(app,error) {
+  const notes=app.notes;
+  // Recovery reads may replace the warning object with a fresh instance.
+  // The active note store must still own the same recovery category, and
+  // any actual primary save error takes precedence in the caller.
+  const matches=warning=>!!(warning&&(error===warning||(typeof error?.code==='string'&&error.code===warning.code)));
+  return !!(error&&notes&&(matches(notes.legacyMigrationRecoveryError)||matches(notes.ordinaryMemoRecoveryError)));
+}
+function currentPrimarySaveError(app) {
+  return app._pendingFallbackError?.() || app.notes?.lastSaveError || app.workspace?.lastAutosaveError;
+}
+function ordinaryMemoRecoveryOnly(app,error=app._lastSaveError) {
+  return ordinaryMemoRecoveryWarning(app,error)&&!currentPrimarySaveError(app);
+}
+function saveErrorBadgeLabel(app) {
+  return t(ordinaryMemoRecoveryOnly(app)?'status.memoRecovery':'status.saveFailed');
+}
+
 export class App {
   get analysisEpoch() { return this.backend ? this.backend.analysisEpoch : -1; }
 
@@ -581,6 +602,7 @@ export class App {
     this._lastSaveError = null;
     this._lastSaveErrorMessage = '';
     this._saveErrorBadgeText = '';
+    this._saveErrorRecoveryOnly = false;
     this._deltaSaveTimer = null;
     this._welcomeTimer = null;
     this._resizeTimer = null;
@@ -903,7 +925,7 @@ export class App {
         const top = this.viewer.topRow();
         const rowStatus = rowStatusText(this, top, total);
         if (this._saveErrorActive) {
-          const badge = t('status.saveFailed');
+          const badge = saveErrorBadgeLabel(this);
           this._saveErrorBadgeText = badge;
           this.dom.stRight.textContent = `${rowStatus} · ${badge}`;
         } else {
@@ -912,7 +934,7 @@ export class App {
       }
     }
     if (this._saveErrorActive && this.dom?.stRight) {
-      const nextBadge = t('status.saveFailed');
+      const nextBadge = saveErrorBadgeLabel(this);
       const prevBadge = this._saveErrorBadgeText;
       let currentText = String(this.dom.stRight.textContent || '');
       if (prevBadge && prevBadge !== nextBadge) {
@@ -930,7 +952,8 @@ export class App {
         const msg = formatProjectError(this._lastSaveError, lang());
         this._lastSaveErrorMessage = msg;
         this.dom.stRight.title = msg;
-        this.store?.set?.({ saveError: msg || null });
+        this._saveErrorRecoveryOnly = ordinaryMemoRecoveryOnly(this);
+        this.store?.set?.({ saveError: msg || null, saveErrorRecoveryOnly: this._saveErrorRecoveryOnly });
       }
     }
   }
@@ -1327,16 +1350,18 @@ export class App {
   }
 
   _reportSaveError(error) {
+    if(ordinaryMemoRecoveryWarning(this,error)) error=currentPrimarySaveError(this)||error;
     const msg = formatProjectError(error, lang());
     this._saveErrorActive = true;
     this._lastSaveError = error;
     this._lastSaveErrorMessage = msg;
-    this.store?.set?.({ saveError: msg || null });
+    this._saveErrorRecoveryOnly = ordinaryMemoRecoveryOnly(this,error);
+    this.store?.set?.({ saveError: msg || null, saveErrorRecoveryOnly: this._saveErrorRecoveryOnly });
     const stRight = this.dom?.stRight;
     if (stRight) {
       stRight.classList?.add('status-save-error');
       stRight.title = msg;
-      const badge = t('status.saveFailed');
+      const badge = saveErrorBadgeLabel(this);
       const prevBadge = this._saveErrorBadgeText;
       let currentText = String(stRight.textContent || '');
       if (prevBadge && prevBadge !== badge) {
@@ -1391,26 +1416,38 @@ export class App {
 
   _hasPendingFallbackError() { return Boolean(this._pendingFallbackError()); }
 
+  // REG-ORDINARY-MEMO-JOURNAL: a fallback recovery receipt can be
+  // discovered while constructing a fresh note store, before its App
+  // callbacks own the current attachment. Report only the active store.
+  _syncOrdinaryNoteRecoveryStatus(notes = this.notes) {
+    if (!notes || notes !== this.notes) return;
+    const recovery = notes.ordinaryMemoRecoveryError || notes.legacyMigrationRecoveryError;
+    if (recovery) this._reportSaveError(currentPrimarySaveError(this) || recovery);
+    else this._clearSaveError();
+  }
+
   _clearSaveError({ force = false } = {}) {
     // #10273 (browser-rtti-wiring): lightweight hosts also use this
     // badge reset without the optional delta-session binding.
-    const pending = !force && (this._pendingFallbackError?.() || this.notes?.lastSaveError || this.notes?.legacyMigrationRecoveryError);
+    const pending = !force && (currentPrimarySaveError(this) || this.notes?.legacyMigrationRecoveryError || this.notes?.ordinaryMemoRecoveryError);
     if (pending) {
       // Another mirror can report success, even after an unrelated error
       // replaced the status text. Restore the current file's unresolved
       // fallback warning instead of clearing it.
-      if (!this._saveErrorActive || this._lastSaveError !== pending) this._reportSaveError(pending);
+      if (!this._saveErrorActive || this._lastSaveError !== pending ||
+          this._saveErrorRecoveryOnly !== ordinaryMemoRecoveryOnly(this,pending)) this._reportSaveError(pending);
       return;
     }
     if (!this._saveErrorActive) return;
     this._saveErrorActive = false;
     this._lastSaveError = null;
     this._lastSaveErrorMessage = '';
-    this.store?.set?.({ saveError: null });
+    this._saveErrorRecoveryOnly = false;
+    this.store?.set?.({ saveError: null, saveErrorRecoveryOnly: false });
     const badges = [];
     if (this._saveErrorBadgeText) badges.push(this._saveErrorBadgeText);
-    const currentBadge = t('status.saveFailed');
-    if (currentBadge && !badges.includes(currentBadge)) badges.push(currentBadge);
+    for (const currentBadge of [t('status.saveFailed'),t('status.memoRecovery')])
+      if (currentBadge && !badges.includes(currentBadge)) badges.push(currentBadge);
     this._saveErrorBadgeText = '';
     const stRight = this.dom?.stRight;
     if (stRight) {
@@ -1668,7 +1705,7 @@ export class App {
       : this.viewer.totalRows;
     const rowStatus = rowStatusText(this, row, total);
     if (this._saveErrorActive) {
-      const badge = t('status.saveFailed');
+      const badge = saveErrorBadgeLabel(this);
       this._saveErrorBadgeText = badge;
       this.dom.stRight.textContent = rowStatus ? `${rowStatus} · ${badge}` : badge;
     } else {
@@ -5609,6 +5646,10 @@ export class App {
         return null;
       }
       notes.onChange = (event) => {
+        if (event?.kind === 'ordinary-memo-recovery' || event?.kind === 'legacy-memo-recovery') {
+          this._syncOrdinaryNoteRecoveryStatus(notes);
+          return;
+        }
         if (event?.remote || event?.kind === 'remote-sync') {
           if (this.symbols && this.symbols !== EMPTY_INDEX) {
             this._applySymbolRenames(notes.nameEntries(), { replace: true });
@@ -5626,6 +5667,7 @@ export class App {
       };
       if (this.notes && this.notes !== notes) this.notes.dispose?.();
       this.notes=notes;
+      if (notes.ordinaryMemoRecoveryError || notes.legacyMigrationRecoveryError) this._syncOrdinaryNoteRecoveryStatus(notes);
       if (this.symbols && this.symbols !== EMPTY_INDEX) {
         this._applySymbolRenames(notes.nameEntries(), { replace: true });
         this.viewer.setSymbols(this.symbols);

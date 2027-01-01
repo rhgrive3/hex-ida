@@ -254,6 +254,24 @@ test('V6Workbench interop-json marks only imported signatures as local type edit
   }
 });
 
+// REG-ORDINARY-FALLBACK-PRIMARY (#10298): these backup writers need a
+// genuinely confirmed primary before their edits. An id-less NoteStore is
+// an unconfirmed primary and must not publish automatic mirror bytes.
+function makeConfirmedWriterNotes(id) {
+  const records = new Map();
+  const storage = {
+    get length() { return records.size; },
+    key: i => [...records.keys()][i] ?? null,
+    getItem: key => records.get(key) ?? null,
+    setItem: (key, value) => { records.set(key, String(value)); },
+    removeItem: key => { records.delete(key); },
+  };
+  const notes = new NoteStore(id, [], { storage, enableSync: false });
+  assert.equal(notes.save({ replace: true }), true);
+  assert.equal(notes.hasAuthoritativeNoteSnapshot, true);
+  return notes;
+}
+
 test('Track A x Track B: multi-key undoTypeEdit deletedKeys persist as tombstones and do not resurrect on reopen', async () => {
   const prevDoc = globalThis.document;
   const fakeDoc = makeFakeDoc();
@@ -261,7 +279,7 @@ test('Track A x Track B: multi-key undoTypeEdit deletedKeys persist as tombstone
   const hexdb = createMemoryHexDb();
 
   try {
-    const notes1 = new NoteStore();
+    const notes1 = makeConfirmedWriterNotes('fixture-writer-one');
     const app1 = {
       notes: notes1,
       symbols: new SymbolIndex({}),
@@ -315,7 +333,7 @@ test('Track A x Track B: multi-key undoTypeEdit deletedKeys persist as tombstone
     assert.equal(notes2.types.get('0x6020'), 'void keep_me(void)', 'surviving 0x... type restores under valid snapshotState');
 
     // Now test multi-key undoTypeEdit -> redoTypeEdit -> flush -> reopen does NOT lose redone types!
-    const notes3 = new NoteStore();
+    const notes3 = makeConfirmedWriterNotes('fixture-writer-two');
     const wb3 = new V6Workbench({ notes: notes3, symbols: new SymbolIndex({}), viewer: { setSymbols() {} } }, { hexdb });
     wb3.onBinaryReady({ sha256: 'redo-deadbeef', sliceIndex: 0, uuid: 'redo-uuid' });
     await new Promise((r) => setTimeout(r, 20));

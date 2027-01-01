@@ -349,6 +349,16 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     return next;
   };
   let stopResize = null;
+  // REG-SOURCE-LIST-RESIZE-ABORT (general-settings-reliability.browser):
+  // an owner abort during native pointer capture must cancel the dynamic
+  // listeners/frame and restore the saved (or automatic) width, not wait
+  // for a later pointer event or imply that the drag preview was saved.
+  const abortResize = () => {
+    if (!stopResize) return;
+    stopResize();
+    apply();
+  };
+  signal.addEventListener('abort', abortResize, { once: true });
   edge.addEventListener('pointerdown', (event) => {
     if (event.button !== 0 || !wide.matches || stopResize || !side.offsetWidth) return;
     // REG-SOURCE-LIST-POINTER-LIFETIME (#10280): synthetic/lost pointers cannot own a resize.
@@ -604,6 +614,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     },
     destroy() {
       detachLongPress();
+      signal.removeEventListener('abort', abortResize);
       stopResize?.();
       finish?.();
       clearTimeout(drawerTimer);

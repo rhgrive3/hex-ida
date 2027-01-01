@@ -9679,7 +9679,8 @@ export function installProductUI(app, { beforeStart } = {}) {
       const msg = typeof err === 'string'
         ? err
         : (typeof err?.message === 'string' && err.message ? err.message : text('自動保存に失敗しました', 'Autosave failed'));
-      saveErrorBadge.textContent = text('保存失敗', 'Save failed');
+      saveErrorBadge.textContent = app.store?.get?.('saveErrorRecoveryOnly') === true
+        ? text('メモの復旧', 'Memo recovery') : text('保存失敗', 'Save failed');
       saveErrorBadge.title = msg;
       saveErrorBadge.hidden = false;
     } else {
@@ -9691,7 +9692,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   const unsubDeltaStore = app.store?.subscribe?.((_state, patch) => {
     if (!patch || 'deltaRestored' in patch || 'fileInfo' in patch) syncDeltaStrip();
     if (!patch || 'fileInfo' in patch || 'symbolsReady' in patch || 'symbolsGen' in patch) syncLandingCard();
-    if (!patch || 'saveError' in patch) syncSaveErrorBadge();
+    if (!patch || 'saveError' in patch || 'saveErrorRecoveryOnly' in patch) syncSaveErrorBadge();
   }) || null;
   syncDeltaStrip();
   syncSaveErrorBadge();

@@ -14,6 +14,44 @@ class Storage {
 const id = 'ordinary-memos', base = 'hex.notes.' + id, delta = k => base + '.delta.comments.' + k;
 function notes(storage, options={}) { return new NoteStore(id,[], {storage,enableSync:false,...options}); }
 
+// A failed callback is not an instruction to persist its partial ordinary
+// memo edits. Keep the drafts in memory, like transactionAsync, for retry.
+for(const mode of ['sync','nested','async'])test('REG-ORDINARY-TRANSACTION-THROW: '+mode+' callback failure retains unconfirmed drafts',async()=>{
+  const storage=new Storage(),a=notes(storage);assert(a.setComment(1,'confirmed memo'));
+  const prior=new Map(storage.data),failure=new Error('ordinary callback interrupted');
+  const edit=()=>{assert(a.setComment(1,'unfinished memo'));};
+  if(mode==='async')await assert.rejects(a.transactionAsync(async()=>{edit();throw failure;}),e=>e===failure);
+  else assert.throws(()=>a.transaction(()=>{
+    edit();
+    if(mode==='nested')a.transaction(()=>{assert(a.setComment(2,'inner unfinished memo'));throw failure;});
+    throw failure;
+  }),e=>e===failure);
+  assert.equal(a._transactionDepth,0);assert.equal(a.dirty,true);
+  assert.deepEqual(storage.data,prior);assert.equal(a.comment(1),'unfinished memo');
+  assert.equal(a.comment(2),mode==='nested'?'inner unfinished memo':null);
+  assert.equal(await a.confirmPrimarySave(),false);
+  const fresh=notes(storage);assert.equal(fresh.comment(1),'confirmed memo');assert.equal(fresh.comment(2),null);
+  assert(a.save());assert.equal(await a.confirmPrimarySave(),true);
+  const retried=notes(storage);assert.equal(retried.comment(1),'unfinished memo');
+  assert.equal(retried.comment(2),mode==='nested'?'inner unfinished memo':null);
+  [a,fresh,retried].forEach(n=>n.dispose());
+});
+for(const caught of [false,true])test('REG-ORDINARY-TRANSACTION-THROW: successful outer callback commits once'+(caught?' after catching inner exception':''),async()=>{
+  const storage=new Storage(),a=notes(storage);assert(a.setComment(1,'confirmed memo'));
+  const prior=new Map(storage.data),failure=new Error('handled inner exception'),save=a.save.bind(a);let saves=0;
+  a.save=(...args)=>{saves++;return save(...args);};
+  const result=a.transaction(()=>{
+    assert(a.setComment(1,'outer memo'));
+    try{a.transaction(()=>{assert(a.setComment(2,'inner memo'));if(caught)throw failure;});}
+    catch(e){assert.equal(e,failure);assert.equal(caught,true);}
+    assert.deepEqual(storage.data,prior);return 'explicit outer success';
+  });
+  assert.equal(result,'explicit outer success');assert.equal(saves,1);assert.equal(a._transactionDepth,0);
+  assert.equal(await a.confirmPrimarySave(),true);
+  const fresh=notes(storage);assert.equal(fresh.comment(1),'outer memo');assert.equal(fresh.comment(2),'inner memo');
+  [a,fresh].forEach(n=>n.dispose());
+});
+
 for (const fault of ['base','delta','enumeration']) test('REG-ORDINARY-COMPACTION: preserves confirmed peer on '+fault+' read failure', () => {
   const storage=new Storage(), a=notes(storage);
   assert(a.setComment(1,'confirmed'));
@@ -39,6 +77,11 @@ for(const route of ['storage','broadcast']) test('REG-ORDINARY-NOTICE: delayed '
   const storage=new Storage(), a=notes(storage); assert(a.setComment(1,'initial'));
   let message; const b=notes(storage,{enableSync:true,broadcastChannel:{addEventListener(){},removeEventListener(){},postMessage:m=>{message=m}}});
   assert(b.setComment(1,'older')); const old=storage.getItem(delta(1)), oldMessage=message;
+  // A intentionally replaces the observed older value. The later replay is
+  // the delayed duplicate, not an unobserved competing edit (tested below).
+  if(route==='storage')a._handleStorageEvent({key:delta(1),newValue:old});
+  else a._handleBroadcastMessage(oldMessage);
+  assert.equal(a.comment(1),'older');
   assert(a.setComment(1,'newer confirmed'));
   if(route==='storage')a._handleStorageEvent({key:delta(1),newValue:old});
   else a._handleBroadcastMessage(oldMessage);
@@ -312,7 +355,9 @@ test('REG-ORDINARY-LEGACY-RETAINED: durable migration flag exposes untracked sou
  // Native storage may deny both metadata records after the primary seed.
  storage.fault=(op,k)=>op==='put'&&(k.startsWith('hex.notes-migration-retained.v1:')||k.startsWith('hex.notes-migration-recovery.v1:'));
  const a=notes(storage,{idb});
- const migrated=await a.hydrateFromIdb();assert.equal(migrated.error?.code,'LEGACY_MIGRATION_RECOVERY_VOLATILE');
+ const migrated=await a.hydrateFromIdb();assert.equal(migrated.migrated,true);
+ assert.equal(migrated.error,undefined);assert.equal(a.legacyMigrationRecoveryError?.code,'LEGACY_MIGRATION_RECOVERY_VOLATILE');
+ assert.equal(await a.confirmPrimarySave(),true);assert.equal(a.lastSaveError,null);
  assert.equal(storage.getItem('hex.notes-migration-retained.v1:'+id),null);
  assert.equal(storage.getItem('hex.notes-migration-recovery.v1:'+id),null);
  assert.equal(saved.get('1'),'old memo');
@@ -325,4 +370,365 @@ test('REG-ORDINARY-LEGACY-RETAINED: durable migration flag exposes untracked sou
  assert(b.acknowledgeLegacyMigrationRecovery());
  const c=notes(storage,{idb});await c.hydrateFromIdb();assert.equal(c.legacyMigrationRecoveryError,null);
  [a,b,c,legacy].forEach(n=>n.dispose());
+});
+
+const journalPrefix='hex.ordinary-memo-receipt.v1:';
+const recoveryRecords=n=>n.ordinaryMemoRecoveryRecords().records;
+test('REG-ORDINARY-MEMO-JOURNAL: current peer confirmed between stale point preflight and write is recoverable',async()=>{
+ const storage=new Storage(),a=notes(storage);assert(a.setComment(1,'original'));
+ const b=notes(storage),put=storage.setItem.bind(storage);
+ let peerReceipt,peerRead;
+ storage.setItem=(k,v)=>{
+  if(k===delta(1)){
+   storage.setItem=put;
+   assert(b.save());assert(b.setComment(1,'peer confirmed'));
+   peerReceipt=b.confirmPrimarySave({commentAddr:1});
+   const peer=notes(storage);peerRead=peer.comment(1);peer.dispose();
+  }
+  return put(k,v);
+ };
+ assert.equal(a.setComment(1,'stale draft'),false);
+ assert.equal(await peerReceipt,true);assert.equal(peerRead,'peer confirmed');
+ const fresh=notes(storage);
+ assert.equal(fresh.comment(1),'original','no automatic winner');
+ assert.equal(fresh.ordinaryMemoRecoveryError?.code,'ORDINARY_MEMO_JOURNAL_CONFLICT');
+ assert.equal(await fresh.confirmPrimarySave(),false);
+ assert.equal(fresh.canCaptureNotesMirror,false);
+ const records=recoveryRecords(fresh);
+ assert(records.some(r=>r.kind==='point'&&r.phase==='confirmed'&&r.after==='peer confirmed'&&r.conflict));
+ assert(records.some(r=>r.kind==='point'&&r.phase==='pending'&&r.after==='stale draft'));
+ [a,b,fresh].forEach(n=>n.dispose());
+});
+
+test('REG-ORDINARY-MEMO-JOURNAL: peer confirmed during compaction remains recoverable without guessed replay',async()=>{
+ const storage=new Storage(),a=notes(storage);assert(a.setComment(1,'base memo'));
+ const b=notes(storage),put=storage.setItem.bind(storage);
+ a.setComment(2,'local draft',{save:false});
+ let peerReceipt;
+ storage.setItem=(k,v)=>{
+  if(k===base){
+   storage.setItem=put;
+   assert(b.setComment(3,'peer while compacting'));
+   peerReceipt=b.confirmPrimarySave({commentAddr:3});
+  }
+  return put(k,v);
+ };
+ assert.equal(a.save(),false);assert.equal(await peerReceipt,true);
+ const fresh=notes(storage);
+ assert.equal(fresh.ordinaryMemoRecoveryError?.code,'ORDINARY_MEMO_JOURNAL_CONFLICT');
+ assert(recoveryRecords(fresh).some(r=>r.kind==='point'&&r.phase==='confirmed'&&r.after==='peer while compacting'));
+ assert.equal(await fresh.confirmPrimarySave(),false);
+ [a,b,fresh].forEach(n=>n.dispose());
+});
+
+for(const first of [true,false])test('REG-ORDINARY-MEMO-JOURNAL: unseen same-row peer is not retired by '+(first?'initial snapshot':'point edit'),async()=>{
+ const storage=new Storage();
+ const a=notes(storage);if(!first)assert(a.setComment(1,'original'));
+ const b=notes(storage);assert(a.setComment(1,'peer confirmed'));
+ assert.equal(b.setComment(1,'unobserved draft'),false);
+ assert.equal(b.comment(1),'unobserved draft');assert(b.dirty);
+ const fresh=notes(storage);assert.equal(fresh.comment(1),'peer confirmed');
+ const records=recoveryRecords(fresh);
+ assert(records.some(r=>r.phase==='confirmed'&&(r.kind==='point'?r.after:r.after['1'])==='peer confirmed'));
+ assert(records.some(r=>r.phase==='pending'&&(r.kind==='point'?r.after:r.after['1'])==='unobserved draft'));
+ assert.equal(fresh.ordinaryMemoRecoveryError?.code,'ORDINARY_MEMO_JOURNAL_CONFLICT');
+ [a,b,fresh].forEach(n=>n.dispose());
+});
+
+for(const fault of ['admission','confirmation'])test('REG-ORDINARY-MEMO-JOURNAL: '+fault+' quota never provides a false primary receipt',async()=>{
+ const storage=new Storage(),a=notes(storage);assert(a.setComment(1,'old'));
+ storage.fault=(op,k)=>op==='put'&&k.startsWith(journalPrefix)&&(fault==='admission'||k.endsWith(':confirmed'));
+ assert.equal(a.setComment(1,'draft'),false);assert.equal(a.comment(1),'draft');
+ assert.equal(await a.confirmPrimarySave(),false);
+ const fresh=notes(storage);assert.equal(fresh.comment(1),fault==='admission'?'old':'draft');
+ if(fault==='confirmation')assert(recoveryRecords(fresh).some(r=>r.phase==='pending'&&r.after==='draft'));
+ storage.fault=null;fresh.dispose();a.dispose();
+});
+
+for(const fault of ['admission','canonical'])test('REG-ORDINARY-MEMO-JOURNAL: rejected clear preserves live ordinary memo draft under '+fault+' quota',async()=>{
+ const storage=new Storage(),a=notes(storage);assert(a.setComment(1,'confirmed'));
+ a.setComment(1,'local unsaved draft',{save:false});
+ storage.fault=(op,k)=>op==='put'&&(fault==='admission'?k.startsWith(journalPrefix):k===base);
+ assert.equal(a.clear({durable:true}),false);assert.equal(a.comment(1),'local unsaved draft');assert(a.dirty);
+ assert.equal(await a.confirmPrimarySave(),false);
+ storage.fault=null;const fresh=notes(storage);assert.equal(fresh.comment(1),'confirmed');
+ [a,fresh].forEach(n=>n.dispose());
+});
+
+test('REG-ORDINARY-MEMO-JOURNAL: legacy writer mismatch and explicit legacy clear do not auto replay old memo',async()=>{
+ const storage=new Storage(),a=notes(storage);assert(a.setComment(1,'base'));assert(a.setComment(1,'current confirmed'));
+ const previous=JSON.parse(storage.getItem(delta(1)));
+ storage.setItem(delta(1),JSON.stringify({...previous,value:'legacy confirmed'}));
+ const b=notes(storage);assert.equal(b.comment(1),'legacy confirmed');
+ assert.equal(b.ordinaryMemoRecoveryError?.code,'ORDINARY_MEMO_JOURNAL_CONFLICT');
+ assert(recoveryRecords(b).some(r=>r.after==='current confirmed'&&r.conflict));
+ storage.setItem(base,JSON.stringify({v:2,cleared:true,generation:'legacy-explicit-clear'}));storage.removeItem(delta(1));
+ const c=notes(storage);assert.equal(c.comment(1),null);assert.equal(c.ordinaryMemoRecoveryError?.code,'ORDINARY_MEMO_JOURNAL_CONFLICT');
+ assert(recoveryRecords(c).some(r=>r.after==='current confirmed'));
+ [a,b,c].forEach(n=>n.dispose());
+});
+
+test('REG-ORDINARY-MEMO-JOURNAL: observed supersession keeps healthy repeated edits bounded and large memo batch supported',async()=>{
+ const storage=new Storage(),n=notes(storage);assert(n.setComment(1,'initial'));
+ for(let i=0;i<128;i++)assert(n.setComment(1,'memo '+i));
+ assert(recoveryRecords(n).length<=2);assert.equal(n.ordinaryMemoRecoveryError,null);
+ const fresh=notes(storage);assert.equal(fresh.comment(1),'memo 127');assert.equal(await fresh.confirmPrimarySave(),true);
+ [n,fresh].forEach(n=>n.dispose());
+ for(const [count,width] of [[1000,400],[200,2000]]){
+  const batch=notes(new Storage());
+  for(let i=1;i<=count;i++)batch.setComment(i,'記'.repeat(width),{save:false});
+  assert(batch.save(),'supported initial memo batch');
+  assert(batch.save(),'unchanged ordinary compaction of same batch');
+  batch.setComment(1,'別のメモ',{save:false});
+  assert(batch.save(),'follow-up ordinary memo edit of same batch');
+  assert.equal(await batch.confirmPrimarySave(),true);assert(recoveryRecords(batch).length<=1);
+  batch.dispose();
+ }
+});
+
+test('REG-ORDINARY-MEMO-JOURNAL: a retained predecessor prevents stale acknowledgment and supersession resurrection',async()=>{
+ const storage=new Storage(),a=notes(storage);assert(a.setComment(1,'base'));assert(a.setComment(1,'older'));
+ const predecessor=recoveryRecords(a).find(r=>r.after==='older');
+ const remove=storage.removeItem.bind(storage);
+ storage.removeItem=k=>{if(k.includes(predecessor.id))throw Error('temporary receipt retirement denied');remove(k)};
+ assert(a.setComment(1,'newer'));
+ const successor=recoveryRecords(a).find(r=>r.after==='newer');
+ assert.equal(a.acknowledgeOrdinaryMemoRecovery(successor.id,successor.witness),false);
+ storage.removeItem=remove;
+ assert(a.acknowledgeOrdinaryMemoRecovery(predecessor.id,predecessor.witness));
+ assert(a.acknowledgeOrdinaryMemoRecovery(successor.id,successor.witness));
+ const fresh=notes(storage);assert.equal(fresh.comment(1),'newer');assert.equal(fresh.ordinaryMemoRecoveryError,null);
+ [a,fresh].forEach(n=>n.dispose());
+});
+
+test('REG-ORDINARY-MEMO-JOURNAL: unobserved peer same target does not invent a conflict',async()=>{
+ const storage=new Storage(),a=notes(storage);assert(a.setComment(1,'old'));
+ const b=notes(storage);assert(a.setComment(1,'same target'));
+ assert(b.setComment(1,'same target'));assert.equal(await b.confirmPrimarySave(),true);
+ const fresh=notes(storage);assert.equal(fresh.comment(1),'same target');assert.equal(fresh.ordinaryMemoRecoveryError,null);
+ [a,b,fresh].forEach(n=>n.dispose());
+});
+
+for(const pending of [false,true])test('REG-ORDINARY-MEMO-JOURNAL: exact record cap '+(pending?'preserves unresolved receipt':'permits verified healthy consolidation'),async()=>{
+ const storage=new Storage(),generation='ordinary-cap-fixture',count=2048;
+ const comments=Object.fromEntries(Array.from({length:count},(_,i)=>[i+1,'memo '+(i+1)]));
+ storage.setItem(base,JSON.stringify({v:2,generation,comments}));
+ for(let i=1;i<=count;i++){
+  const token='fixture-'+i,phase=pending&&i===1?'pending':'confirmed';
+  const receipt={v:1,id:token,writer:'fixture-writer',kind:'point',phase,generation,key:String(i),before:null,after:comments[i],supersedes:[]};
+  storage.setItem(journalPrefix+encodeURIComponent(id)+':'+token+(phase==='confirmed'?':confirmed':''),JSON.stringify(receipt));
+ }
+ const a=notes(storage);assert.equal(recoveryRecords(a).length,count);
+ assert.equal(a.setComment(count+1,'new distinct memo'),!pending);
+ const fresh=notes(storage);
+ if(pending){
+  assert.equal(fresh.comment(count+1),null);assert.equal(a.comment(count+1),'new distinct memo');
+  assert(recoveryRecords(fresh).some(r=>r.phase==='pending'&&r.id==='fixture-1'));
+  assert.equal(recoveryRecords(fresh).length,count);
+ }else{
+  assert.equal(fresh.comment(count+1),'new distinct memo');assert.equal(fresh.commentCount(),count+1);
+  assert.equal(await fresh.confirmPrimarySave(),true);assert.equal(recoveryRecords(fresh).length,1);
+ }
+ [a,fresh].forEach(n=>n.dispose());
+});
+
+test('REG-ORDINARY-MEMO-JOURNAL: current attachment status reports fresh recovery and retains a separate primary error',async()=>{
+ const {App}=await import('../js/app.js');
+ const recovery={code:'ORDINARY_MEMO_JOURNAL_CONFLICT',recoveryRequired:true};
+ const primary={code:'QUOTA_EXCEEDED'};
+ const notes={ordinaryMemoRecoveryError:recovery,lastSaveError:null};
+ const app=Object.create(App.prototype),reports=[];
+ app.notes=notes;app._reportSaveError=e=>{reports.push(e);app._lastSaveError=e;app._saveErrorActive=true};
+ app._syncOrdinaryNoteRecoveryStatus({ordinaryMemoRecoveryError:recovery});
+ assert.equal(reports.length,0,'detached note store cannot change current status');
+ app._syncOrdinaryNoteRecoveryStatus(notes);assert.equal(reports.at(-1),recovery);
+ app._clearSaveError();assert.equal(app._saveErrorActive,true);
+ notes.lastSaveError=primary;notes.ordinaryMemoRecoveryError=null;
+ app._syncOrdinaryNoteRecoveryStatus(notes);assert.equal(reports.at(-1),primary);assert.equal(app._saveErrorActive,true);
+ notes.lastSaveError=null;app._syncOrdinaryNoteRecoveryStatus(notes);assert.equal(app._saveErrorActive,false);
+});
+
+test('REG-ORDINARY-MEMO-JOURNAL: localized recovery status provides the separate memo recovery action',async()=>{
+ const {formatProjectError}=await import('../js/project/errors.js');
+ for(const code of ['CONFLICT','PENDING','READ','CAPACITY']){
+  const error={code:'ORDINARY_MEMO_JOURNAL_'+code};
+  assert.match(formatProjectError(error,'en'),/Saved names & notes/);
+  assert.match(formatProjectError(error,'ja'),/保存した名前とメモ/);
+ }
+});
+
+for(const divergent of [false,true])test('REG-ORDINARY-MEMO-JOURNAL: denied first receipt read cannot seed missing IDB primary'+(divergent?' with older fallback':''),async()=>{
+ const storage=new Storage(),legacy=notes(storage);assert(legacy.setComment(1,'confirmed ordinary memo'));
+ if(divergent){
+  const raw=JSON.parse(storage.getItem(base));raw.comments['1']='older fallback memo';
+  storage.setItem(base,JSON.stringify(raw));
+ }
+ storage.fault=(op,k)=>op==='get'&&k.startsWith(journalPrefix);
+ let saved=null,seeds=0;
+ const idb={
+  loadStore:async()=>saved?{found:true,meta:{revision:1,migratedFromLocalStorage:true},entries:{comments:new Map(saved)}}:{found:false,meta:null,entries:{comments:new Map()}},
+  seedIfMissing:async(_id,snapshot,{guard})=>{
+   assert(guard());seeds++;saved=new Map(Object.entries(snapshot.comments));
+   return {seeded:true,primaryPresent:true,revision:1};
+  },
+ };
+ const current=notes(storage,{idb});
+ assert.equal(current.ordinaryMemoRecoveryRecords().records.length,0);
+ assert.equal((await current.hydrateFromIdb()).error?.code,'ORDINARY_MEMO_JOURNAL_READ');
+ assert.equal(seeds,0);assert.equal(await current.confirmPrimarySave(),false);
+ storage.fault=null;
+ const retry=await current.hydrateFromIdb();
+ if(divergent){
+  assert.equal(retry.error?.code,'ORDINARY_MEMO_JOURNAL_CONFLICT');
+  assert.equal(seeds,0);assert(recoveryRecords(current).some(r=>r.after['1']==='confirmed ordinary memo'&&r.conflict));
+ }else{
+  assert.equal(retry.migrated,true);assert.equal(seeds,1);assert.equal(saved.get('1'),'confirmed ordinary memo');
+  assert.equal(await current.confirmPrimarySave(),true);assert.equal(current.lastSaveError,null);
+ }
+ // A previously existing primary is independently readable despite denial.
+ saved=new Map([['1','authoritative ordinary memo']]);storage.fault=(op,k)=>op==='get'&&k.startsWith(journalPrefix);
+ const authoritative=notes(storage,{idb});assert.equal((await authoritative.hydrateFromIdb()).found,true);
+ assert.equal(authoritative.comment(1),'authoritative ordinary memo');assert.equal(await authoritative.confirmPrimarySave(),true);
+ [legacy,current,authoritative].forEach(n=>n.dispose());
+});
+
+test('REG-ORDINARY-MEMO-JOURNAL: denied storage property cannot authorize older project seed, healthy retry loads actual legacy source',async()=>{
+ const storage=new Storage(),legacy=notes(storage);assert(legacy.setComment(1,'last confirmed ordinary memo'));
+ const original=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+ let saved=null,seeds=0,current,authoritative;
+ const idb={
+  loadStore:async()=>saved?{found:true,meta:{revision:1,migratedFromLocalStorage:true},entries:{comments:new Map(saved)}}:{found:false,meta:null,entries:{comments:new Map()}},
+  seedIfMissing:async(_id,snapshot,{guard})=>{
+   if(!guard())return{seeded:false,primaryPresent:false,revision:0};
+   seeds++;saved=new Map(Object.entries(snapshot.comments));return{seeded:true,primaryPresent:true,revision:1};
+  },
+ };
+ try{
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,get(){throw new DOMException('ordinary property denied','SecurityError')}});
+  current=new NoteStore(id,[],{idb,enableSync:false});
+  assert.equal((await current.hydrateFromIdb()).error?.code,'ORDINARY_MEMO_JOURNAL_READ');
+  assert.equal(current.canRestoreNotesFromMirror,false);assert.equal(current.canCaptureNotesMirror,false);
+  assert.equal((await current.restoreNotesFromMirror({comments:{'1':'older project copy'}},{project:true})).seeded,false);
+  assert.equal(seeds,0);
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:storage});
+  assert.equal((await current.hydrateFromIdb()).migrated,true);
+  assert.equal(seeds,1);assert.equal(saved.get('1'),'last confirmed ordinary memo');
+  assert.equal(await current.confirmPrimarySave(),true);
+
+  // Existing IDB remains independent of an inaccessible recovery source.
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,get(){throw new DOMException('ordinary property denied','SecurityError')}});
+  authoritative=new NoteStore(id,[],{idb,enableSync:false});
+  assert.equal((await authoritative.hydrateFromIdb()).found,true);
+  assert.equal(authoritative.ordinaryMemoRecoveryError?.code,'ORDINARY_MEMO_JOURNAL_READ');
+  assert.equal(await authoritative.confirmPrimarySave(),true);
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:storage});
+  await authoritative.hydrateFromIdb();assert.equal(authoritative.ordinaryMemoRecoveryError,null);
+ }finally{
+  if(original)Object.defineProperty(globalThis,'localStorage',original);else delete globalThis.localStorage;
+  [legacy,current,authoritative].forEach(n=>n?.dispose());
+ }
+});
+
+test('REG-ORDINARY-MEMO-JOURNAL: property denial after confirmed miss prevents actual mirror seed guard',async()=>{
+ const storage=new Storage(),original=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+ let seeds=0,current;
+ try{
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:storage});
+  const idb={
+   loadStore:async()=>({found:false,meta:null,entries:{comments:new Map()}}),
+   seedIfMissing:async(_id,_snapshot,{guard})=>{
+    // A permission change after entry validation, before the actual seed.
+    Object.defineProperty(globalThis,'localStorage',{configurable:true,get(){throw new DOMException('ordinary property denied','SecurityError')}});
+    if(!guard())return{seeded:false,primaryPresent:false,revision:0};
+    seeds++;return{seeded:true,primaryPresent:true,revision:1};
+   },
+  };
+  current=new NoteStore(id,[],{idb,enableSync:false});
+  assert.equal((await current.hydrateFromIdb()).found,false);assert(current.canRestoreNotesFromMirror);
+  const restored=await current.restoreNotesFromMirror({comments:{'1':'older project copy'}},{project:true});
+  assert.equal(restored.seeded,false);assert.equal(seeds,0);
+  assert.equal(restored.error?.code,'ORDINARY_MEMO_JOURNAL_READ');assert.equal(current.canRestoreNotesFromMirror,false);
+ }finally{
+  if(original)Object.defineProperty(globalThis,'localStorage',original);else delete globalThis.localStorage;
+  current?.dispose();
+ }
+});
+
+for (const memo of [true,false])test('REG-ORDINARY-LEGACY-RETAINED: unchanged read-only legacy '+(memo?'memo source':'empty memo projection')+' does not invalidate committed primary',async()=>{
+ const raw=JSON.stringify({v:2,comments:memo?{'1':'read-only confirmed memo'}:{}});
+ const storage={length:0,getItem:k=>k===base?raw:null};
+ let saved=null;const events=[];
+ const idb={
+  loadStore:async()=>saved?{found:true,meta:{revision:1,migratedFromLocalStorage:true},entries:{comments:new Map(saved)}}:{found:false,meta:null,entries:{comments:new Map()}},
+  seedIfMissing:async(_id,snapshot,{guard})=>{
+   assert(guard());saved=new Map(Object.entries(snapshot.comments));return{seeded:true,primaryPresent:true,revision:1};
+  },
+ };
+ const n=notes(storage,{idb,onSaveError:e=>events.push(e.code)});
+ const migrated=await n.hydrateFromIdb();assert.equal(migrated.migrated,true);
+ assert.equal(migrated.error,undefined);assert.equal(n.lastSaveError,null);
+ assert.equal(await n.confirmPrimarySave(),true);
+ assert.equal(n.legacyMigrationRecoveryError?.code??null,memo?'LEGACY_MIGRATION_RECOVERY_VOLATILE':null);
+ assert.equal(events.includes('LEGACY_MIGRATION_RECOVERY_VOLATILE'),memo);
+ assert.equal(saved.get('1')??null,memo?'read-only confirmed memo':null);
+ assert.equal(storage.getItem(base),raw);n.dispose();
+});
+
+test('REG-ORDINARY-MEMO-RECOVERY-BADGE: independent recovery is not a primary autosave failure',async()=>{
+ const [{App},{setLang,t,lang}]=await Promise.all([import('../js/app.js'),import('../js/i18n.js')]);
+ const originalLang=lang();
+ const recovery={code:'LEGACY_MIGRATION_RECOVERY_VOLATILE',recoveryRequired:true};
+ const primary={code:'QUOTA_EXCEEDED'};
+ const notes={legacyMigrationRecoveryError:recovery,lastSaveError:null};
+ const values={},classes=new Set(),app=Object.create(App.prototype);
+ app.notes=notes;app.store={set:v=>Object.assign(values,v),get:k=>values[k]};
+ app.dom={stRight:{textContent:'Ready',title:'',classList:{add:c=>classes.add(c),remove:c=>classes.delete(c)}}};
+ app._lastSaveErrorToastAt=Date.now();
+ try{
+  setLang('en');
+  app._syncOrdinaryNoteRecoveryStatus(notes);
+  assert.equal(app.dom.stRight.textContent,'Ready · Memo recovery');
+  assert.equal(values.saveErrorRecoveryOnly,true);
+  assert.match(app.dom.stRight.title,/legacy/i);
+  notes.lastSaveError=primary;app._syncOrdinaryNoteRecoveryStatus(notes);
+  assert.equal(app.dom.stRight.textContent,'Ready · Autosave failed');assert.equal(values.saveErrorRecoveryOnly,false);
+  notes.lastSaveError=null;app._clearSaveError();
+  assert.equal(app.dom.stRight.textContent,'Ready · Memo recovery');
+  app.workspace={lastAutosaveError:primary};app._reportSaveError(recovery);
+  assert.equal(app.dom.stRight.textContent,'Ready · Autosave failed');assert.equal(app._lastSaveError,primary);
+  app.workspace.lastAutosaveError=null;app._clearSaveError();
+  assert.equal(app.dom.stRight.textContent,'Ready · Memo recovery');
+  // Same object can cease being a primary error while the recovery remains.
+  notes.lastSaveError=recovery;app._syncOrdinaryNoteRecoveryStatus(notes);
+  assert.equal(app.dom.stRight.textContent,'Ready · Autosave failed');
+  notes.lastSaveError=null;app._clearSaveError();
+  assert.equal(app.dom.stRight.textContent,'Ready · Memo recovery');
+  setLang('ja');app._syncOrdinaryNoteRecoveryStatus(notes);
+  assert.equal(app.dom.stRight.textContent,'Ready · '+t('status.memoRecovery'));assert.equal(values.saveErrorRecoveryOnly,true);
+  notes.legacyMigrationRecoveryError=null;app._clearSaveError();
+  assert.equal(app.dom.stRight.textContent,'Ready');assert.equal(values.saveErrorRecoveryOnly,false);assert.equal(app.dom.stRight.title,'');
+  assert(!classes.has('status-save-error'));
+ }finally{setLang(originalLang);}
+});
+
+test('REG-ORDINARY-MEMO-RECOVERY-BADGE: recovery category survives refreshed warning identity and relabel',async()=>{
+ const [{App},{setLang,t,lang}]=await Promise.all([import('../js/app.js'),import('../js/i18n.js')]);
+ const oldLang=lang(),oldDoc=globalThis.document;
+ const warning={code:'ORDINARY_MEMO_JOURNAL_CONFLICT',recoveryRequired:true},values={};
+ const stRight={textContent:'',title:'',classList:{add(){},remove(){}}};
+ const app=Object.create(App.prototype);
+ app.notes={ordinaryMemoRecoveryError:{...warning},lastSaveError:null};
+ app._lastSaveError=warning;app._saveErrorActive=true;app._saveErrorBadgeText='Memo recovery';
+ app._lastSaveErrorMessage='';app._saveErrorRecoveryOnly=true;
+ app.store={get:k=>values[k],set:p=>Object.assign(values,p)};
+ app.prefs={explain:true};app.dom={stRight,explain:{setAttribute(){}}};
+ app.updateChrome=()=>{stRight.textContent='';};app._renderAutoAnalysisStatus=()=>{};
+ globalThis.document={querySelectorAll:()=>[],title:''};
+ try{
+   setLang('ja');app.applyLabels();
+   assert.equal(stRight.textContent,t('status.memoRecovery'));assert.equal(values.saveErrorRecoveryOnly,true);
+   assert.match(stRight.title,/保存した名前とメモ/);
+   app.viewer={totalRows:100};app.dom.addrCur={};app.onTopChange(0,null);
+   assert.match(stRight.textContent,/メモの復旧/);assert.doesNotMatch(stRight.textContent,/自動保存に失敗/);
+ }finally{globalThis.document=oldDoc;setLang(oldLang);}
 });

@@ -1183,6 +1183,14 @@
       "needs": [
         "playwright"
       ]
+    },
+    {
+      "path": "tests/ui/ordinary-memo-journal-recovery.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     }
   ]
 }

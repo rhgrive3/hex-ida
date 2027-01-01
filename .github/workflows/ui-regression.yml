@@ -132,6 +132,7 @@ jobs:
             ['ordinary-settings', 'node tests/ui/general-settings-reliability.browser.mjs'],
             ['ordinary-project-reliability', 'node tests/ui/ordinary-project-reliability.browser.mjs'],
             ['ordinary-legacy-memo-recovery', 'node tests/ui/ordinary-legacy-memo-recovery.browser.mjs'],
+            ['ordinary-memo-journal-recovery', 'node tests/ui/ordinary-memo-journal-recovery.browser.mjs'],
             ['pseudocode-layout', 'node tests/ui/pseudocode-layout.browser.mjs'],
             ['design-refresh', 'node tests/ui/design-refresh.browser.mjs'],
             ['workbench-columns', 'node tests/ui/workbench-columns.browser.mjs'],
