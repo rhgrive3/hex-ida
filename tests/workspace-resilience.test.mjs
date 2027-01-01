@@ -874,6 +874,77 @@ it('REG-IMPORT-SAVE-RECEIPT does not confuse an old autosave with a pending or r
   }
 });
 
+// REG-IMPORT-RECEIPT-REPEAT: once a rejected import settles, a subsequent
+// ordinary flush cannot reuse the previous successful mirror receipt.
+it('REG-IMPORT-RECEIPT-REPEAT retains rejection until a separate save/reset/rebind owns the receipt',async()=>{
+  for(const operation of ['immediate','debounced','reset','rebind','failed-rebind']){
+    const app=createMockApp(),idb=createMockIdb(),ws=new ProductWorkspace(app,{idb,storage:createMemoryStorage()});
+    await ws.bind();app.notes.comments.set('7','previous ordinary memo');
+    assert.equal(ws.autosave({immediate:true}),true);assert.equal(await ws.flushAutosave(),true);
+    const [key,prior]=[...idb.projects.entries()][0];let release;
+    app.notes.confirmPrimarySave=()=>new Promise(r=>{release=r;});
+    const input=serializeHexProject(createHexProject({binary:binaryIdentity(app),comments:[{address:'7',value:'rejected imported memo'}]}));
+    const project=await ws.importProject(input),pending=ws.flushAutosave();release(false);
+    assert.equal(await pending,false);assert.equal(await ws.confirmImportedProjectSave(project),false);
+    assert.equal(await ws.flushAutosave(),false,'settled rejection must not reuse previous success');
+    assert.equal(await ws.flushAutosave(),false);assert.equal(idb.projects.get(key).payload,prior.payload);
+    app.notes.confirmPrimarySave=async()=>true;
+    if(operation==='immediate'||operation==='debounced'){
+      app.notes.comments.set('7','separate ordinary memo');
+      assert.equal(ws.autosave({immediate:operation==='immediate'}),true);
+      assert.equal(await ws.flushAutosave(),true);
+      assert.match(idb.projects.get(key).payload,/separate ordinary memo/);
+    }else if(operation==='reset'){
+      app.notes.comments.clear();assert.equal(await ws.persistReset(true),true);
+      assert.equal(await ws.flushAutosave(),true);assert.doesNotMatch(idb.projects.get(key).payload,/ordinary memo/);
+    }else if(operation==='rebind'){
+      await ws.bind();assert.equal(app.notes.comments.get('7'),'previous ordinary memo');
+      assert.equal(await ws.flushAutosave(),true);
+    }else{
+      idb.loadProject=async()=>{throw Error('one unread ordinary mirror');};
+      await ws.bind();assert.equal(await ws.flushAutosave(),false);
+      assert.equal(idb.projects.get(key).payload,prior.payload);
+    }
+    assert.equal(await ws.confirmImportedProjectSave(project),false,'a separate operation cannot certify rejected import');
+  }
+});
+
+it('REG-IMPORT-RECEIPT-REPEAT cancels a pre-import debounce, but allows a newer in-flight independent save',async()=>{
+  for(const newer of ['none','immediate','debounced']){
+    const app=createMockApp(),idb=createMockIdb(),ws=new ProductWorkspace(app,{idb,storage:createMemoryStorage()});
+    await ws.bind();app.notes.comments.set('7','previous ordinary memo');
+    assert.equal(ws.autosave({immediate:true}),true);assert.equal(await ws.flushAutosave(),true);
+    const [key,prior]=[...idb.projects.entries()][0];
+    assert.equal(ws.autosave(),true);assert.notEqual(ws._autosaveTimer,null);
+    let release;app.notes.confirmPrimarySave=()=>new Promise(r=>{release=r;});
+    const input=serializeHexProject(createHexProject({binary:binaryIdentity(app),comments:[{address:'7',value:'rejected imported memo'}]}));
+    const project=await ws.importProject(input);assert.equal(ws._autosaveTimer,null);
+    if(newer!=='none'){
+      app.notes.comments.set('7','newer ordinary memo');assert.equal(ws.autosave({immediate:newer==='immediate'}),true);
+    }
+    const flush=ws.flushAutosave();release(false);
+    assert.equal(await flush,newer!=='none');assert.equal(await ws.confirmImportedProjectSave(project),false);
+    if(newer==='none'){assert.equal(await ws.flushAutosave(),false);assert.equal(idb.projects.get(key).payload,prior.payload);}
+    else assert.match(idb.projects.get(key).payload,/newer ordinary memo/);
+  }
+});
+
+it('REG-IMPORT-RECEIPT-REPEAT waits for a replacing import rather than an old successful queue',async()=>{
+  const app=createMockApp(),idb=createMockIdb(),ws=new ProductWorkspace(app,{idb,storage:createMemoryStorage()});
+  await ws.bind();app.notes.comments.set('7','previous ordinary memo');
+  assert.equal(ws.autosave({immediate:true}),true);assert.equal(await ws.flushAutosave(),true);
+  const [key,prior]=[...idb.projects.entries()][0],releases=[];
+  app.notes.confirmPrimarySave=()=>new Promise(r=>releases.push(r));
+  const input=value=>serializeHexProject(createHexProject({binary:binaryIdentity(app),comments:[{address:'7',value}]}));
+  const first=await ws.importProject(input('first replacement'));let settled=false;
+  const flush=ws.flushAutosave().then(ok=>{settled=true;return ok;});
+  const second=await ws.importProject(input('second replacement'));releases[0](false);
+  await new Promise(r=>setImmediate(r));assert.equal(settled,false);
+  releases[1](false);assert.equal(await flush,false);assert.equal(await ws.flushAutosave(),false);
+  assert.equal(await ws.confirmImportedProjectSave(first),false);assert.equal(await ws.confirmImportedProjectSave(second),false);
+  assert.equal(idb.projects.get(key).payload,prior.payload);
+});
+
 it('REG-ORDINARY-IMPORT-EPOCH preserves peer memo edits received while portable input is delayed',async()=>{
   for(const mode of ['none','duplicate','same','different','delete']){
     const app=createMockApp(),storage=createMemoryStorage();
@@ -915,4 +986,78 @@ it('REG-ORDINARY-IMPORT-EPOCH preserves peer memo edits received while portable 
       assert.equal(fresh.comment(8n),mode==='different'?'new peer memo':null);
     }finally{app.notes.dispose();peer.dispose();fresh?.dispose();}
   }
+});
+
+// REG-ORDINARY-REMOTE-EDIT-EPOCH: ordinary point notifications use the
+// common entry projection. A synthetic display label exercises that generic
+// path without loading any analysis-derived metadata or another store kind.
+it('REG-ORDINARY-REMOTE-EDIT-EPOCH delayed import observes generic actual changes, not equal duplicates',async()=>{
+  for(const changed of [false,true]){
+    const app=createMockApp(),storage=createMemoryStorage();
+    Object.defineProperty(storage,'length',{get:()=>storage.map.size});storage.key=i=>[...storage.map.keys()][i]??null;
+    const owner='ordinary-label-adapter-'+changed;
+    const notes=app.notes=new NoteStore(owner,[],{storage,enableSync:false});
+    const labels=new Map([['display','original label']]),mapFor=notes._mapForDelta.bind(notes);
+    notes._mapForDelta=kind=>kind==='ordinary-display-label'?labels:mapFor(kind);
+    const ws=new ProductWorkspace(app,{storage});
+    try{
+      await ws.bind();assert.equal(notes.setComment(7n,'prior ordinary memo'),true);
+      const raw=serializeHexProject(createHexProject({binary:binaryIdentity(app),comments:[{address:7n,value:'replacement ordinary memo'}]}));
+      const blob=new Blob([raw]),read=blob.arrayBuffer.bind(blob);let entered,release;
+      const started=new Promise(r=>{entered=r;}),gate=new Promise(r=>{release=r;});
+      blob.arrayBuffer=async()=>{entered();await gate;return read();};
+      const pending=ws.importProject(blob);await started;
+      const revision=notes.remoteVisibleRevision,localRevision=notes._revCounter;
+      const key=notes._deltaKey('ordinary-display-label','display'),value=changed?'new label':'original label';
+      const notice=JSON.stringify({kind:'ordinary-display-label',key:'display',generation:notes._snapshotGeneration,deleted:false,value});
+      storage.setItem(key,notice);notes._handleStorageEvent({key,newValue:notice,oldValue:null});
+      // Remove the synthetic adapter record before ordinary portable save;
+      // the real generic event already applied the in-memory display label.
+      storage.removeItem(key);assert.equal(labels.get('display'),value);assert.equal(notes._revCounter,localRevision);
+      release();
+      if(changed){
+        await assert.rejects(pending,{code:'HEX_PROJECT_EDIT_CHANGED'});assert.equal(notes.comment(7n),'prior ordinary memo');
+        assert.ok(notes.remoteVisibleRevision>revision);
+      }else{
+        await pending;assert.equal(notes.comment(7n),'replacement ordinary memo');assert.equal(notes.remoteVisibleRevision,revision);
+      }
+    }finally{notes.dispose();}
+  }
+});
+
+it('REG-ORDINARY-REMOTE-EDIT-EPOCH actual ordinary storage notices change token only with visible memo content',async()=>{
+  const storage=createMemoryStorage();Object.defineProperty(storage,'length',{get:()=>storage.map.size});storage.key=i=>[...storage.map.keys()][i]??null;
+  const owner='ordinary-remote-epoch',a=new NoteStore(owner,[],{storage,enableSync:false});
+  assert.equal(a.setComment(7n,'old ordinary memo'),true);
+  const b=new NoteStore(owner,[],{storage,enableSync:false});
+  try{
+    const oldRevision=a.remoteVisibleRevision,localRevision=a._revCounter;
+    assert.equal(b.setComment(7n,'new ordinary memo'),true);
+    const key=b._deltaKey('comments','7'),raw=storage.getItem(key);
+    a._handleStorageEvent({key,newValue:raw,oldValue:null});
+    const changed=a.remoteVisibleRevision;assert.ok(changed>oldRevision);assert.equal(a.comment(7n),'new ordinary memo');
+    a._handleStorageEvent({key,newValue:raw,oldValue:raw});assert.equal(a.remoteVisibleRevision,changed);
+    a._handleBroadcastMessage({tabId:'ordinary-peer',storeId:owner,op:'delta',kind:'comments',key:'7',value:'new ordinary memo',generation:a._snapshotGeneration});
+    assert.equal(a.remoteVisibleRevision,changed);assert.equal(a._revCounter,localRevision);
+    assert.equal(b.clear({durable:true}),true);
+    const base='hex.notes.'+owner,tombstone=storage.getItem(base);a._handleStorageEvent({key:base,newValue:tombstone});
+    const cleared=a.remoteVisibleRevision;assert.ok(cleared>changed);assert.equal(a.comment(7n),null);
+    a._handleStorageEvent({key:base,newValue:tombstone});assert.equal(a.remoteVisibleRevision,cleared);
+  }finally{a.dispose();b.dispose();}
+});
+
+it('REG-ORDINARY-REMOTE-EDIT-EPOCH repeated equal ordinary hydration is not a new visible update',async()=>{
+  let value='ordinary primary memo',revision=1;
+  const idb={loadStore:async()=>({found:true,meta:{revision,generation:'ordinary-primary'},entries:{comments:new Map(value==null?[]:[['7',value]])},tombstones:new Map()})};
+  const notes=new NoteStore('ordinary hydration epoch',[],{idb,storage:null,enableSync:false});
+  try{
+    await notes.hydrateFromIdb({migrate:false});const first=notes.remoteVisibleRevision;assert.ok(first>0);
+    await notes.hydrateFromIdb({migrate:false});assert.equal(notes.remoteVisibleRevision,first);
+    revision++;await notes.hydrateFromIdb({migrate:false});assert.equal(notes.remoteVisibleRevision,first);
+    value='peer changed ordinary memo';revision++;await notes.hydrateFromIdb({migrate:false});
+    const changed=notes.remoteVisibleRevision;assert.ok(changed>first);assert.equal(notes.comment(7n),value);
+    value=null;revision++;await notes.hydrateFromIdb({migrate:false});const deleted=notes.remoteVisibleRevision;
+    assert.ok(deleted>changed);assert.equal(notes.comment(7n),null);
+    await notes.hydrateFromIdb({migrate:false});assert.equal(notes.remoteVisibleRevision,deleted);
+  }finally{notes.dispose();}
 });

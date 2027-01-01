@@ -206,6 +206,42 @@ try {
       await check('R15','peer storage event synchronizes open editor controls',async()=>{
         await peerWrite(p,SOURCE,'source-map-on');const state=await mapState(p);assert.equal(state.checked,true);assert.equal(state.shellOff,0);assert.equal(state.stored,true);return state;
       });
+      await check('REG-SIDEBAR-PEER-MENU-FOCUS','peer refresh closes only the editor-owned reorder menu and focuses the replacement handle',async()=>{
+        const handle=editor(p).getByRole('button',{name:'Reorder Help',exact:true});
+        try {
+          const state=()=>p.evaluate(()=>({menu:!!document.querySelector('.menu'),focus:document.activeElement?.getAttribute('data-editor-control'),tag:document.activeElement?.tagName,menuFocus:!!document.activeElement?.closest('.menu')}));
+          await handle.focus();await p.keyboard.press('Enter');
+          await p.waitForFunction(()=>!!document.activeElement?.closest('.menu'));
+          const before=await state();
+          const oldHandle=await handle.elementHandle();
+          await peerWrite(p,SOURCE,'source-map-off');
+          await p.waitForFunction(el=>!el.isConnected,oldHandle);
+          const refreshed=await state();
+          // On the original implementation Escape dismisses the surviving stale
+          // menu but cannot restore its detached opener; capture that witness.
+          if(refreshed.menu)await p.keyboard.press('Escape');
+          const after=await state();
+          console.log(JSON.stringify({id:'REG-SIDEBAR-PEER-MENU-FOCUS-observed',before,refreshed,after}));
+          assert.equal(refreshed.menu,false);assert.equal(after.focus,'places:help:handle');assert.equal(await mapSwitch(p).isChecked(),false);
+          await handle.focus();await p.keyboard.press('Enter');await p.waitForFunction(()=>!!document.activeElement?.closest('.menu'));
+          await p.keyboard.press('Escape');assert.equal((await state()).focus,'places:help:handle');
+          // An old editor-menu handle must not close a newer unrelated menu.
+          await handle.focus();await p.keyboard.press('Enter');await p.waitForFunction(()=>!!document.activeElement?.closest('.menu'));
+          await p.evaluate(async()=>{const {menu}=await import('/js/ui.js');menu([{label:'Other ordinary menu',action(){}}],100,100,document.querySelector('.nt-side-editor .sheet-done'));});
+          await p.waitForFunction(()=>document.activeElement?.textContent==='Other ordinary menu');
+          await peerWrite(p,SOURCE,'source-map-on');
+          assert.equal(await p.locator('.menu').getByRole('menuitem',{name:'Other ordinary menu'}).isVisible(),true);
+          await p.keyboard.press('Escape');
+          assert.equal(await p.evaluate(()=>document.activeElement?.classList.contains('sheet-done')),true);
+          assert.equal(await mapSwitch(p).isChecked(),true);
+          return {before,refreshed,after};
+        } finally {
+          if(await p.locator('.menu').count())await p.keyboard.press('Escape');
+          // Restore the independent next regression's starting preference
+          // even when this assertion fails on the original implementation.
+          if(!await mapSwitch(p).isChecked())await peerWrite(p,SOURCE,'source-map-on');
+        }
+      });
       await check('R08-peer-conflict','retry pending collection cannot erase a peer-confirmed item',async()=>{
         const help=editor(p).locator('.nt-edit-label').filter({hasText:/^Help$/}).locator('input');
         assert.equal(await help.isChecked(),true);

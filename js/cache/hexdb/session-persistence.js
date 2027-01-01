@@ -799,12 +799,22 @@ export class HexDbSessionPersistence {
     };
   }
 
+  // REG-SESSION-CONFIRMED-SUPPLEMENT: the ordinary missing-primary restore
+  // gate is stricter than the existing non-destructive valid-primary
+  // supplement. Keep the latter only for an authoritative capturable
+  // non-atomic snapshot; its existing branch never restores ordinary memos.
+  _confirmedNotesSupplement(notes) {
+    return notes?._snapshotState === 'valid' && notes.requiresAtomicMirrorSeed !== true
+      && notes.hasAuthoritativeNoteSnapshot === true && notes.canCaptureNotesMirror === true;
+  }
+
   _savePayload(binaryKey, bytes) {
     return {
       binaryKey, shard: SESSION_SHARD, key: sessionStorageKey(binaryKey), bytes,
       deferred: this._pendingSnapshot?.binaryKey === binaryKey,
       snapshotState: this._subscribedNotesRef?._snapshotState,
       canRestoreNotesFromMirror: this._subscribedNotesRef?.canRestoreNotesFromMirror !== false,
+      confirmedNotesSupplement: this._confirmedNotesSupplement(this._subscribedNotesRef),
       notesCleared: this._notesCleared,
       bookmarksCleared: this._bookmarksCleared,
       localDelta: this._localDirtyV2Delta,
@@ -828,6 +838,11 @@ export class HexDbSessionPersistence {
     scratch.applySessionSnapshot(local, context);
     notes._snapshotState = payload.snapshotState;
     notes.canRestoreNotesFromMirror = payload.canRestoreNotesFromMirror !== false;
+    // Carry the captured receipt, not a later live store's authority.
+    Object.assign(notes, {
+      hasAuthoritativeNoteSnapshot: payload.confirmedNotesSupplement === true,
+      canCaptureNotesMirror: payload.confirmedNotesSupplement === true,
+    });
     scratch._notesCleared = payload.notesCleared;
     scratch._bookmarksCleared = payload.bookmarksCleared;
     scratch._localDirtyV2Delta = payload.localDelta;
@@ -1068,7 +1083,8 @@ export class HexDbSessionPersistence {
           }
         }
       }
-      if (notes && !this._notesCleared && notes.requiresAtomicMirrorSeed !== true && notes.canRestoreNotesFromMirror !== false) {
+      if (notes && !this._notesCleared && notes.requiresAtomicMirrorSeed !== true
+          && (notes.canRestoreNotesFromMirror !== false || this._confirmedNotesSupplement(notes))) {
         const snapNotes = isPlainObject(snapshot.notes) ? snapshot.notes : {};
         const canApplyEntry = (section, k) => {
           if (UNSAFE_KEYS.has(k)) return false;

@@ -1470,7 +1470,11 @@ export class DeltaSessionStore {
             const local = this._fallbackLocalCopy(cleanKey);
             if (local && local.updatedAt > storageRecord.updatedAt) {
               const primary = await this._fallbackCopy(db, cleanKey);
-              const preferred = !primary || local.updatedAt > primary.updatedAt ? local : primary;
+              // REG-SESSION-CLEANUP-RECEIPT: a peer can replace or remove
+              // the observed local copy while the primary read is pending.
+              // Check the same current preference used by normal load().
+              const currentLocal = this._fallbackLocalCopy(cleanKey);
+              const preferred = currentLocal && (!primary || currentLocal.updatedAt > primary.updatedAt) ? currentLocal : primary;
               if (!this._fallbackSameContent(preferred, storageRecord))
                 return fallbackFailed('DELTA_FALLBACK_CONFLICT', 'A different saved copy currently takes precedence.');
             }

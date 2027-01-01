@@ -15,6 +15,7 @@ import { observeNavigationAnalysis } from './ui/function-analysis-presentation.j
 import { recordFallback } from './core/wasm-telemetry.js';
 import { lruGet, lruSet } from './cache/lru.js';
 import { MAX_BOOKMARK_NOTE_UNITS } from './cache/delta-session.js';
+import { guardBookmarkMutation } from './ui/bookmark-admission.js';
 import { attachTouchLongPress } from './ui/primitives.js';
 import { regionContainingAddress, isUnmappedFileRegion, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import {
@@ -1199,6 +1200,7 @@ function renderDetail(app, sheet, root, d, row, region) {
       {
         shortcut: 'B',
         onTap: () => {
+          if (guardBookmarkMutation(app, d.address, hasBm)) return;
           const bmName = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
           const added = app.bookmarks.toggle?.(d.address, { name: bmName });
           app.updateChrome?.();
@@ -1348,21 +1350,44 @@ function instructionJumpTarget(d) {
   try { return BigInt(m[1]); } catch { return null; }
 }
 
-function editInstructionBookmarkNote(app, addr) {
+export function editInstructionBookmarkNote(app, addr) {
   if (addr == null || !app.bookmarks) return;
+  if (app.canEditBookmarks?.() === false) {
+    toast(pick('ブックマークの復元中です。完了を待つか、ファイルを開き直してください。',
+      'Bookmarks are still being restored. Wait for completion or reopen the file.'));
+    return;
+  }
+  const file=app.store?.get?.('fileInfo'), generation=app.backend?.gen, slice=app.store?.get?.('sliceIndex');
   const existing = app.bookmarks.get?.(addr)
     ?? (app.bookmarks.list?.() || []).find((b) => { try { return BigInt(b.addr) === BigInt(addr); } catch { return false; } });
   const sheet = new Sheet(pick('ブックマークメモを編集', 'Edit bookmark note'));
   const field = el('div', 'field');
-  const input = el('input');
-  input.type = 'text';
-  input.value = String(existing?.note || '');
+  // REG-BOOKMARK-ALTERNATE-EDITOR (ordinary-project-reliability.browser):
+  // preserve imported interior LF/CRLF/CR, just as the ordinary bookmark
+  // editor does. A textarea normalizes CR on read; preserve the exact
+  // original if the user saves the unchanged displayed text.
+  const original=String(existing?.note || '');
+  const multiline=/[\r\n]/.test(original);
+  const input=el(multiline?'textarea':'input');
+  if (!multiline) input.type='text';
+  else { input.rows=3; input.style.flex='1'; input.style.minWidth='0'; }
+  input.value=original;
+  const displayedOriginal=input.value;
   input.placeholder = pick('メモを入力…', 'Enter note…');
   const name = existing?.name || app.symbols?.nameAt?.(addr) || addrHex(addr);
   const warning = el('div', 'hint warn bookmark-note-warning');
   warning.setAttribute('role', 'alert');
   const save = () => {
-    const note = input.value.trim();
+    if (file!==app.store?.get?.('fileInfo') || generation!==app.backend?.gen || slice!==app.store?.get?.('sliceIndex')) {
+      warning.textContent=pick('ファイルが変わりました。入力は保持しています。','The file changed. Your draft is still here.');
+      return;
+    }
+    if (app.canEditBookmarks?.() === false) {
+      warning.textContent=pick('ブックマークの復元が完了するまでお待ちください。入力は保持しています。',
+        'Wait for bookmark restoration to finish. Your draft is still here.');
+      return;
+    }
+    const note=(input.value===displayedOriginal?original:input.value).trim();
     if (note.length > MAX_BOOKMARK_NOTE_UNITS) {
       warning.textContent = pick(
         `メモが長すぎます（${note.length} / ${MAX_BOOKMARK_NOTE_UNITS} UTF-16単位）。短くしてから保存してください。`,
@@ -1371,17 +1396,30 @@ function editInstructionBookmarkNote(app, addr) {
       input.focus();
       return;
     }
-    if (!app.bookmarks.has?.(addr)) app.bookmarks.toggle?.(addr, { name });
-    app.bookmarks.setNote?.(addr, { note, name });
+    // setNote creates a missing bookmark atomically in the live store. Do
+    // not publish an empty placeholder or claim durable autosave on edit.
+    let updated=false;
+    if (typeof app.bookmarks?.setNote === 'function') {
+      const result=app.bookmarks.setNote(addr, { note, name });
+      updated=result!==null && app.bookmarks.get?.(addr)?.note===note;
+    }
+    if (!updated) {
+      warning.textContent=pick('ブックマークメモを更新できませんでした。入力したメモを残しています。もう一度お試しください。',
+        'Could not update the bookmark note. Your draft is still here. Try again.');
+      input.focus();
+      return;
+    }
     sheet.close();
-    toast(pick('ブックマークメモを保存しました', 'Bookmark note saved'));
+    toast(app._isEphemeralMode?.()
+      ? pick('ブックマークメモをこのタブ内だけで更新しました。端末には保存されません。', 'Bookmark note updated in this tab only. It will not be saved to this device.')
+      : pick('ブックマークメモを更新しました。自動保存はまだ確認できていません。', 'Bookmark note updated. Automatic save has not yet been confirmed.'));
   };
   input.addEventListener('input', () => { warning.textContent = ''; input.removeAttribute('aria-invalid'); });
   field.append(input, button(pick('保存', 'Save'), 'chip', save));
   sheet.body.append(field, warning);
   input.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Enter') save();
+    if (e.key === 'Enter' && (!multiline || e.ctrlKey || e.metaKey)) { e.preventDefault?.(); save(); }
   });
   setTimeout(() => { input.focus(); input.select?.(); }, 50);
 }
@@ -1531,6 +1569,7 @@ export function instructionMenu(app, row, x, y) {
         ? pick('ブックマークを解除（B）', 'Remove bookmark (B)')
         : pick('このアドレスをブックマーク（B）', 'Bookmark this address (B)'),
       action: () => {
+        if (guardBookmarkMutation(app, d.address, hasBookmark)) return;
         const name = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
         const added = app.bookmarks.toggle?.(d.address, { name });
         app.updateChrome?.();

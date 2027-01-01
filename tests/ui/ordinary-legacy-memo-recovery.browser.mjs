@@ -16,6 +16,11 @@ const boot=async({idb,sync,denyProperty=false})=>{
  const put=async(k,v)=>{const accepted=n.setComment(k,v),receipt=await n.confirmPrimarySave({commentAddr:k});await n.flush();return{accepted,receipt,view:view()}};
  window.q={app,n,db,view,put,primary,restoreStorage:()=>Object.defineProperty(window,'localStorage',descriptor),hydrate:()=>n.hydrateFromIdb(),close:async()=>{await n.flush();n.dispose();if(db)await db.close()}};
 };
+const activeSheet=p=>p.locator('.sheet:not(.parked)').last();
+const legacyButton=(p,label)=>activeSheet(p).getByRole('button',{name:label,exact:true});
+const ack=p=>legacyButton(p,'Mark recovery handled');
+const copy=p=>legacyButton(p,'Copy preserved memo list');
+const waitButtonEnabled=(p,label)=>p.waitForFunction(text=>[...document.querySelectorAll('.sheet:not(.parked) button')].some(b=>b.textContent===text&&!b.disabled),label);
 
 try{
  const ctx=await browser.newContext({serviceWorkers:'block',permissions:['clipboard-read','clipboard-write']});
@@ -41,6 +46,7 @@ try{
  await denied.getByText('Retry and copy legacy memos',{exact:true}).waitFor();
  await denied.evaluate(()=>q.restoreStorage());
  await denied.getByText('Retry and copy legacy memos',{exact:true}).click();
+ await waitButtonEnabled(denied,'Mark recovery handled');
  assert.deepEqual(JSON.parse(await denied.evaluate(()=>navigator.clipboard.readText())).comments,{'1':'Peer confirmed later','2':'Second peer memo'});
  await denied.evaluate(()=>q.close());await denied.close();
  const c=await ctx.newPage();c.on('pageerror',e=>errors.push(String(e)));await c.goto(url);
@@ -51,15 +57,63 @@ try{
  assert((await c.evaluate(()=>q.put(4,'Unrelated saved memo'))).receipt);
  assert((await c.evaluate(()=>q.view())).badge);
  await c.evaluate(async()=>{const {showNotes}=await import('/js/tools-base.js');showNotes(q.app)});
- await c.getByText('Copy preserved memo list',{exact:true}).click();
+ // Merely reading the source is not a successful copy. Clipboard denial
+ // plus a false fallback must preserve the reminder and all source bytes.
+ assert(await ack(c).isDisabled(),'cannot dismiss a reminder before a verified copy');
+ await c.evaluate(()=>{
+  q.denyCopy=()=>{
+   const original=navigator.clipboard,exec=document.execCommand;
+   Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{throw Error('synthetic clipboard denial')}}});
+   document.execCommand=()=>false;
+   q.restoreCopy=()=>{Object.defineProperty(navigator,'clipboard',{configurable:true,value:original});document.execCommand=exec;};
+  };
+  q.denyCopy();
+ });
+ await copy(c).click();await waitButtonEnabled(c,'Copy preserved memo list');
+ assert(await ack(c).isDisabled());assert.equal((await c.evaluate(()=>q.view())).recovery,'LEGACY_MIGRATION_RECOVERY');
+ assert(await c.getByText('The legacy memo copy was not confirmed.',{exact:false}).isVisible());
+ await c.evaluate(()=>q.restoreCopy());
+ // Pending asynchronous clipboard writes lock both actions. Failure does
+ // not inherit an earlier witness or permit acknowledgment.
+ await c.evaluate(()=>{
+  const original=navigator.clipboard,exec=document.execCommand;let reject;
+  q.pendingCopyReady=false;
+  Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:()=>new Promise((_ok,fail)=>{reject=fail;q.pendingCopyReady=true;})}});
+  document.execCommand=()=>false;
+  q.rejectCopy=()=>{reject?.(Error('synthetic pending copy rejection'));};
+  q.restoreCopy=()=>{Object.defineProperty(navigator,'clipboard',{configurable:true,value:original});document.execCommand=exec;};
+ });
+ await copy(c).click();
+ await c.waitForFunction(()=>q.pendingCopyReady);
+ assert(await legacyButton(c,'Copying…').isDisabled());assert(await ack(c).isDisabled());
+ assert.equal(await c.getByRole('alertdialog').count(),0);
+ await c.evaluate(()=>q.rejectCopy());await waitButtonEnabled(c,'Copy preserved memo list');
+ assert(await ack(c).isDisabled());
+ await c.evaluate(()=>q.restoreCopy());
+ // A successful copy can authorize only that sheet's exact read witness.
+ await copy(c).click();await waitButtonEnabled(c,'Mark recovery handled');
  const copied=JSON.parse(await c.evaluate(()=>navigator.clipboard.readText()));
  assert.deepEqual(copied.comments,{'1':'Peer confirmed later','2':'Second peer memo'});
- await c.getByText('Mark recovery handled',{exact:true}).click();
+ await c.evaluate(()=>q.denyCopy());await copy(c).click();await waitButtonEnabled(c,'Copy preserved memo list');
+ assert(await ack(c).isDisabled(),'a failed re-copy invalidates the earlier successful witness');
+ await c.evaluate(()=>q.restoreCopy());await copy(c).click();await waitButtonEnabled(c,'Mark recovery handled');
+ await c.evaluate(async()=>{const {showNotes}=await import('/js/tools-base.js');showNotes(q.app)});
+ assert(await ack(c).isDisabled(),'a second sheet cannot inherit another sheet’s clipboard receipt');
+ await copy(c).click();await waitButtonEnabled(c,'Mark recovery handled');
+ await c.evaluate(async()=>{const {closeTopSheet}=await import('/js/ui.js');closeTopSheet()});
+ await waitButtonEnabled(c,'Mark recovery handled');
+ await ack(c).click();await c.getByText('OK',{exact:true}).last().click();
+ assert(await ack(c).isDisabled(),'another sheet read invalidates the old opaque source witness');
+ assert.equal((await c.evaluate(()=>q.view())).recovery,'LEGACY_MIGRATION_RECOVERY');
+ assert.deepEqual(await c.evaluate(()=>Object.fromEntries(Object.entries(localStorage).filter(([k])=>k.startsWith('hex.notes.Sample')))),raw);
+ // Re-copy after the stale witness, then cancel and acknowledge normally.
+ await copy(c).click();await waitButtonEnabled(c,'Mark recovery handled');
+ await ack(c).click();
  await c.getByText('Cancel',{exact:true}).last().click();
- assert(await c.getByText('Mark recovery handled',{exact:true}).isVisible());
- await c.getByText('Mark recovery handled',{exact:true}).click();
+ assert(await ack(c).isEnabled());
+ await ack(c).click();
  await c.getByText('OK',{exact:true}).last().click();
- assert.equal(await c.getByText('Mark recovery handled',{exact:true}).count(),0);
+ assert.equal(await ack(c).count(),0);
  const after=await c.evaluate(()=>({view:q.view(),raw:Object.fromEntries(Object.entries(localStorage).filter(([k])=>k.startsWith('hex.notes.Sample')))}));
  assert.equal(after.view.recovery,null);assert.equal(after.view.badge,false);assert.deepEqual(after.raw,raw);
  const d=await ctx.newPage();d.on('pageerror',e=>errors.push(String(e)));await d.goto(url);
@@ -91,10 +145,22 @@ try{
   assert.equal(await primaryPage.evaluate(()=>q.n.confirmPrimarySave()),true);
   assert.equal((await primaryPage.evaluate(()=>q.view())).rows[1],'Confirmed overlay');
   await primaryPage.evaluate(async()=>{const {showNotes}=await import('/js/tools-base.js');showNotes(q.app)});
-  await primaryPage.getByText('Copy preserved memo list',{exact:true}).click();
+  await copy(primaryPage).click();await waitButtonEnabled(primaryPage,'Mark recovery handled');
   assert.deepEqual(JSON.parse(await primaryPage.evaluate(()=>navigator.clipboard.readText())).comments,{'1':'Later confirmed legacy memo'});
+  // The source can change between copy and confirmation even with a valid
+  // clipboard receipt. Do not retire the warning for the stale copy.
+  assert((await oldPage.evaluate(()=>q.put(3,'Peer changed after copy'))).receipt);
+  await ack(primaryPage).click();await primaryPage.getByText('OK',{exact:true}).last().click();
+  assert(await ack(primaryPage).isDisabled());
+  assert.equal((await primaryPage.evaluate(()=>q.view())).recovery,'LEGACY_MIGRATION_RECOVERY');
+  await copy(primaryPage).click();await waitButtonEnabled(primaryPage,'Mark recovery handled');
+  assert.deepEqual(JSON.parse(await primaryPage.evaluate(()=>navigator.clipboard.readText())).comments,{'1':'Later confirmed legacy memo','3':'Peer changed after copy'});
   const legacyBytes=await oldPage.evaluate(k=>localStorage.getItem(k),key);
   await primaryPage.getByText('Mark recovery handled',{exact:true}).click();await primaryPage.getByText('OK',{exact:true}).last().click();
+  // The later peer edit must raise a *new* warning, not merely leave the
+  // original one visible. Confirm the recovery-only reminder was retired.
+  await primaryPage.waitForFunction(()=>q.n.legacyMigrationRecoveryError===null);
+  assert.equal(await ack(primaryPage).count(),0);
   assert.equal(await oldPage.evaluate(k=>localStorage.getItem(k),key),legacyBytes);
   assert((await oldPage.evaluate(()=>q.put(2,'Another later legacy memo'))).receipt);
   await primaryPage.waitForFunction(()=>q.n.legacyMigrationRecoveryError?.code==='LEGACY_MIGRATION_RECOVERY');

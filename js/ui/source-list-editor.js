@@ -25,7 +25,15 @@ const SLOP = 5;
 export function openSourceListEditor({ read, change, reset, onClose }) {
   const pendingDrags = new Set();
   const cancelDrags = () => { for (const cancel of pendingDrags) cancel(); };
-  const sheet = new Sheet(pick('サイドバーを編集', 'Edit sidebar'), { size: 'inspector', dim: 'light', onClose: () => { cancelDrags(); onClose?.(); }, onPark: cancelDrags });
+  /** @type {{control: string, close: () => boolean} | null} */
+  let reorderMenu = null;
+  const closeReorderMenu = () => {
+    const owned = reorderMenu;
+    reorderMenu = null;
+    return owned?.close() ? owned.control : null;
+  };
+  const releaseEditor = () => { closeReorderMenu(); cancelDrags(); };
+  const sheet = new Sheet(pick('サイドバーを編集', 'Edit sidebar'), { size: 'inspector', dim: 'light', onClose: () => { releaseEditor(); onClose?.(); }, onPark: releaseEditor });
   sheet.root.classList.add('nt-side-editor');
   sheet.body.dataset.focus = 'start'; // nothing to type here: the dialog itself is focused
   const said = h('p', 'nt-edit-said');
@@ -102,11 +110,12 @@ export function openSourceListEditor({ read, change, reset, onClose }) {
         const at = read()[key].findIndex((item) => item.id === id);
         const last = read()[key].length - 1;
         const box = handle.getBoundingClientRect();
-        menu([
+        const close = menu([
           { label: pick('上へ', 'Move up'), disabled: at === 0, action: () => move(id, -1) },
           { label: pick('下へ', 'Move down'), disabled: at === last, action: () => move(id, 1) },
           { label: pick('いちばん上へ', 'Move to top'), disabled: at === 0, action: () => move(id, -at) },
-        ], box.left, box.bottom);
+        ], box.left, box.bottom, handle);
+        reorderMenu = { control: key + ':' + id + ':handle', close };
       });
       handle.addEventListener('pointerdown', (event) => {
         if (event.button !== 0 || activeDrag) return;
@@ -194,8 +203,13 @@ export function openSourceListEditor({ read, change, reset, onClose }) {
   // Cancel a stale reorder gesture and restore the same control's focus,
   // rather than leaving a removed control (and focus on BODY).
   const refresh = () => {
+    // REG-SIDEBAR-PEER-MENU-FOCUS (general-settings-reliability):
+    // dismiss our reorder menu while its opener is still connected.
+    // A peer storage refresh replaces that opener, so carry its identity
+    // to the rebuilt handle. Never close a newer unrelated menu.
+    const menuControl = closeReorderMenu();
     const active = document.activeElement;
-    const focused = sheet.body.contains(active) ? active?.getAttribute('data-editor-control') : null;
+    const focused = menuControl || (sheet.body.contains(active) ? active?.getAttribute('data-editor-control') : null);
     const scroll = sheet.body.scrollTop;
     cancelDrags();
     const list = read();

@@ -178,6 +178,14 @@ try {
       for(let i=0;i<count;i++) {
         if(i%2===0)await page.locator('.ui-action-row').filter({hasText:/^\s*Help\s*$/}).click();
         else {await page.locator('.ui-more-button').click();await page.locator('.menu').getByRole('menuitem',{name:'Settings',exact:true}).click();}
+        // REG-ROUTER-COMMITTED-AFFORDANCE: the first owned push must update
+        // the actual chrome immediately, not just ProductRouter.canBack().
+        if(i===0){
+          const first=await nav();
+          console.log(JSON.stringify({test:'REG-ROUTER-COMMITTED-AFFORDANCE',first}));
+          assert.equal(first.depth,1);assert.equal(first.available,true);
+          assert.equal(first.canBack,true);assert.equal(first.hidden,false);assert.equal(first.disabled,false);
+        }
       }
       const pushed=await nav();
       assert.equal(pushed.depth,count);

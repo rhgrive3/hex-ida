@@ -456,7 +456,7 @@ export class ProductRouter {
     this.depth = nextDepth;
     this.maxDepth = nextMaxDepth;
     try {
-      const rendered = this._render(path, { replace, forcePush, restoredState: null });
+      const rendered = this._render(path, { replace, forcePush, restoredState: null, deferState: true });
       if (!rendered || this._commitGeneration === commitGenerationBefore) {
         if (this._commitGeneration === commitGenerationBefore) {
           this.depth = previousDepth;
@@ -490,6 +490,11 @@ export class ProductRouter {
           const state = { ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: pending.depth, maxDepth: this.maxDepth, viewState: null };
           try { history[pending.replace ? 'replaceState' : 'pushState'](state, '', routeHistoryUrl(pending.path, window.location)); }
           catch { window.location.hash = pending.path; }
+          // REG-ROUTER-COMMITTED-AFFORDANCE (static-product-reliability):
+          // the first Settings → Help push changes native canGoBack only
+          // after history commits. Announce once, after that commit, so the
+          // chrome and owned entry agree without duplicate route-shown work.
+          this._notifyState();
         }
       }
     }
@@ -594,6 +599,11 @@ export class ProductRouter {
         try { nextView.restoreState(state); } catch (error) { this._handleError(error, { phase: 'restore', current: nextCurrent }); }
       });
     }
+    if (!meta.deferState) this._notifyState();
+    return true;
+  }
+
+  _notifyState() {
     try {
       this.onState({
         current: this.current,
@@ -603,6 +613,5 @@ export class ProductRouter {
         forwardLabel: this.forwardLabel(),
       });
     } catch (error) { this._handleError(error, { phase: 'state', current: this.current }); }
-    return true;
   }
 }

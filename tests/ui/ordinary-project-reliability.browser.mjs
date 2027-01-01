@@ -70,6 +70,78 @@ try{
    await page.evaluate(async()=>{q.release();await q.binding;q.base.editBookmarkNote(q.app,9n,'Ordinary bookmark');});await sheet().locator('textarea').fill('new note');await button('Save').click();
    const result=await page.evaluate(async()=>{await q.sync();return q.fresh();});assert.equal(result.bookmark,'new note');
  });
+ await visit('REG-BOOKMARK-ALTERNATE-EDITOR',async({page,sheet,button})=>{
+   await page.evaluate(async()=>{
+     const {editInstructionBookmarkNote}=await import('/js/panels-base.js');
+     q.editBookmark=()=>editInstructionBookmarkNote(q.app,9n);
+     await q.seed('ordinary memo');
+   });
+   for(const note of ['alpha\nbeta','alpha\r\nbeta','alpha\rbeta']){
+     await page.evaluate(async note=>{
+       q.app.bookmarks.setNote(9n,{note});await q.sync();q.editBookmark();
+     },note);
+     const field=sheet().locator('.field :is(input,textarea)');
+     const displayed=await field.inputValue(),tag=await field.evaluate(node=>node.tagName);
+     await button('Save').click();
+     const actual=await page.evaluate(async()=>{await q.sync();return q.fresh();});
+     console.log(JSON.stringify({test:'REG-BOOKMARK-ALTERNATE-EDITOR',note,tag,displayed,stored:actual.bookmark}));
+     assert.equal(actual.bookmark,note,'unchanged ordinary bookmark text keeps native line endings');
+     assert.equal(tag,'TEXTAREA');
+     assert.equal(displayed,note.replace(/\r\n?/g,'\n'));
+   }
+   // Multiline Enter edits the text instead of silently saving; Ctrl+Enter
+   // is the explicit keyboard submit. Single-line Enter remains submit.
+   await page.evaluate(()=>q.editBookmark());
+   const multi=sheet().locator('textarea');await multi.fill('first');
+   await multi.press('End');await multi.press('Enter');await multi.press('End');await page.keyboard.insertText('second');
+   assert.equal(await multi.inputValue(),'first\nsecond');
+   assert.equal(await sheet().count(),1);
+   await multi.press('Control+Enter');await sheet().waitFor({state:'detached'});
+   assert.equal(await page.evaluate(()=>q.app.bookmarks.get(9n).note),'first\nsecond');
+   await page.evaluate(()=>{q.app.bookmarks.setNote(9n,{note:'single line'});q.editBookmark();});
+   const single=sheet().locator('input');await single.fill('IME draft');
+   await single.dispatchEvent('keydown',{key:'Enter',isComposing:true,keyCode:229,bubbles:true});
+   assert.equal(await sheet().count(),1);assert.equal(await page.evaluate(()=>q.app.bookmarks.get(9n).note),'single line');
+   await single.press('Enter');await sheet().waitFor({state:'detached'});
+   assert.equal(await page.evaluate(()=>q.app.bookmarks.get(9n).note),'IME draft');
+
+   // The file's mirror begins restoration after the ordinary editor opens.
+   // Preserve the typed draft and block both another open and a stale save.
+   await page.evaluate(async()=>{
+     await q.sync();q.editBookmark();
+     const read=q.db.loadProject.bind(q.db);q.readStarted=false;
+     const gate=new Promise(r=>q.release=r);
+     q.db.loadProject=async(...args)=>{const row=await read(...args);q.readStarted=true;await gate;q.db.loadProject=read;return row;};
+     q.binding=q.ws.bind();
+   });
+   await page.waitForFunction(()=>q.readStarted);
+   await sheet().locator('input').fill('retained draft');await button('Save').click();
+   assert.match(await sheet().locator('[role=alert]').textContent(),/restoration to finish/i);
+   assert.equal(await sheet().locator('input').inputValue(),'retained draft');
+   assert.equal(await page.evaluate(()=>q.app.bookmarks.get(9n).note),'IME draft');
+   await page.evaluate(()=>q.editBookmark());assert.equal(await page.locator('.sheet:not(.parked)').count(),1);
+   assert.match(await page.locator('.toast').textContent(),/still being restored/);
+   await page.evaluate(async()=>{q.release();await q.binding;});
+   await button('Save').click();await sheet().waitFor({state:'detached'});
+   assert.equal(await page.evaluate(()=>q.app.bookmarks.get(9n).note),'retained draft');
+   await page.evaluate(()=>{q.editBookmark();q.previousFile=q.app.store.get('fileInfo');q.app.store.set({fileInfo:{...q.previousFile}});});
+   await sheet().locator('input').fill('stale file draft');await button('Save').click();
+   assert.match(await sheet().locator('[role=alert]').textContent(),/file changed/i);
+   assert.equal(await sheet().locator('input').inputValue(),'stale file draft');
+   await page.evaluate(()=>{q.app.store.set({fileInfo:q.previousFile});q.dom.closeAllSheets();});
+   assert.equal(await page.evaluate(()=>q.app.bookmarks.get(9n).note),'retained draft');
+
+   await page.evaluate(()=>{q.editBookmark();q.setNote=q.app.bookmarks.setNote.bind(q.app.bookmarks);q.app.bookmarks.setNote=()=>null;});
+   await sheet().locator('input').fill('rejected note');await button('Save').click();
+   assert.match(await sheet().locator('[role=alert]').textContent(),/Could not update the bookmark note/i);
+   assert.equal(await sheet().locator('input').inputValue(),'rejected note');
+   assert.equal(await page.evaluate(()=>q.app.bookmarks.get(9n).note),'retained draft');
+   await page.evaluate(()=>{q.app.bookmarks.setNote=q.setNote;});
+   await button('Save').click();await sheet().waitFor({state:'detached'});
+   const result=await page.evaluate(async()=>{await q.sync();return q.fresh();});
+   assert.equal(result.bookmark,'rejected note');
+   assert.match(await page.locator('.toast').textContent(),/Automatic save has not yet been confirmed/i);
+ });
  await visit('REG-IMPORT-SAVE-RECEIPT',async({page,button,idle,show,confirm})=>{
    await page.evaluate(async()=>{await q.seed('archived');await q.named('Archived');await q.seed('current');q.origConfirm=q.app.notes.confirmPrimarySave.bind(q.app.notes);q.app.notes.confirmPrimarySave=async()=>false;});
    await show();await button('Restore').click();await confirm();await idle();

@@ -829,6 +829,14 @@ export class ProductWorkspace{
     }catch(error){ recordFallback('workspace:catch_L717'); if(!this.app?.notes?.needsMirrorSeedRecovery)this._projectRestoreIncomplete=true; this.onRestoreError?.(error); }}}
     if(!this.project)this.project=snapshotWorkspace(this.app,this.identity,{automaticNotes:true});
     this.app.project=this.project;
+    // A completed healthy rebind retires a receipt for an older binding,
+    // but an unread mirror or retained dirty draft cannot do so.
+    const last=this._lastImport, notes=this.app?.notes;
+    if(last && last.bindSequence!==sequence && !this._projectRestoreIncomplete &&
+        !notes?.needsMirrorSeedRecovery && !notes?.dirty && !notes?.lastSaveError && notes?.canCaptureNotesMirror!==false){
+      this._lastImport=null;
+      if(this._pendingImportReceipt===last.receipt)this._pendingImportReceipt=null;
+    }
     return this.project;
     } finally {
       if(sequence===this.bindSequence)this._bindingPending=false;
@@ -886,7 +894,7 @@ export class ProductWorkspace{
     const identity=this.identity, key=this._localKey(identity);
     const binding=this.bindingRevision, sequence=this.bindSequence, notes=this.app.notes;
     const storage=this.storage, idb=this.idb, queued=typeof idb?.saveProject==='function';
-    const assertUnedited=this.captureImportEditGuard();
+    const assertUnedited=this.captureImportEditGuard(), importAtReset=this._lastImport;
     let receipt, project, serialized;
     const current=()=>this.identity===identity && binding===this.bindingRevision &&
       sequence===this.bindSequence && notes===this.app.notes && this.isBoundForReset() &&
@@ -903,6 +911,10 @@ export class ProductWorkspace{
       if(current()){
         const wasIncomplete=this._projectRestoreIncomplete;
         this._projectRestoreIncomplete=false;
+        if(this._lastImport===importAtReset){
+          this._lastImport=null;
+          if(this._pendingImportReceipt===importAtReset?.receipt)this._pendingImportReceipt=null;
+        }
         let unchanged=true;
         try{assertUnedited();}catch{unchanged=false;}
         if(unchanged){
@@ -1044,10 +1056,19 @@ export class ProductWorkspace{
     }
   }
   async flushAutosave(){
-    const pending=this._pendingImportReceipt, base=this._lastImport?.baseAutosave;
-    // An unrelated newer save or explicit reset has its own queue receipt;
-    // a rejected import must not misreport that later operation.
-    if(pending && !await pending && base===this._autosavePromise)return false;
+    // REG-IMPORT-RECEIPT-REPEAT: a settled rejected import still cannot
+    // borrow an older successful queue receipt. A later independent save
+    // (including a new debounced capture) owns its own flush result.
+    for(;;){
+      const last=this._lastImport;
+      if(!last || (this._pendingImportReceipt!==last.receipt && last.baseAutosave!==this._autosavePromise))break;
+      const saved=await last.receipt;
+      // A different import may have become current while the old receipt
+      // settled. Judge the current receipt, not that earlier operation.
+      if(this._lastImport!==last)continue;
+      if(!saved && last.baseAutosave===this._autosavePromise && this._autosaveTimer==null)return false;
+      break;
+    }
     return this._flushAutosave();
   }
   async _flushAutosave(){
@@ -1086,7 +1107,7 @@ export class ProductWorkspace{
   // REG-ORDINARY-IMPORT-EPOCH: a file read or named-snapshot verification
   // must not overwrite newer ordinary notes or bookmark edits.
   captureImportEditGuard(){
-    const notes=this.app?.notes, noteRevision=notes?._revCounter;
+    const notes=this.app?.notes, noteRevision=notes?._revCounter, remoteRevision=notes?.remoteVisibleRevision;
     // Local edit tickets do not advance for every accepted peer-storage notice.
     // Capture ordinary memo content as well, so actual remote changes block
     // replacement while duplicate notices with identical content do not.
@@ -1102,7 +1123,7 @@ export class ProductWorkspace{
     const bookmarks=this.app?.bookmarks, bookmarkRevision=bookmarks?.revision;
     const historyRevision=this.app?._editHistorySeq;
     return ()=>{
-      if(this.app?.notes!==notes || notes?._revCounter!==noteRevision || !commentsUnchanged() ||
+      if(this.app?.notes!==notes || notes?._revCounter!==noteRevision || notes?.remoteVisibleRevision!==remoteRevision || !commentsUnchanged() ||
           this.app?.bookmarks!==bookmarks || bookmarks?.revision!==bookmarkRevision ||
           this.app?._editHistorySeq!==historyRevision){
         throw Object.assign(new Error('Project edits changed during import.'),{code:'HEX_PROJECT_EDIT_CHANGED'});
@@ -1166,10 +1187,13 @@ export class ProductWorkspace{
     this._projectRestoreIncomplete=false;
     // REG-IMPORT-SAVE-RECEIPT: wait for the new primary before capturing
     // the mirror. An old autosave receipt cannot certify this replacement.
+    // An earlier debounce must not capture the replacement before its own
+    // primary receipt. Only a genuinely newer edit can start another timer.
+    this._cancelAutosaveTimer();
     const afterApply=this.captureImportEditGuard(),baseAutosave=this._autosavePromise;
     const receipt=this._saveImportedProject(()=>{assertCurrent();assertImportSequence();afterApply();});
     // The receipt must not retain an entire superseded portable project.
-    this._lastImport={receipt,baseAutosave};
+    this._lastImport={receipt,baseAutosave,bindSequence};
     this._importReceipts.set(project,this._lastImport);
     this._pendingImportReceipt=receipt;
     const release=()=>{if(this._pendingImportReceipt===receipt)this._pendingImportReceipt=null;};

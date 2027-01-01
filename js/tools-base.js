@@ -2089,8 +2089,8 @@ export function showComment(app, addr) {
 function appendOrdinaryMemoRecovery(notes, body, current, refresh, state) {
   if (typeof notes.ordinaryMemoRecoveryRecords !== 'function') return;
   let snapshot;
-  const read = () => {
-    try { return notes.ordinaryMemoRecoveryRecords(); }
+  const read = (notify=false) => {
+    try { return notes.ordinaryMemoRecoveryRecords({notify,readOnly:!notify}); }
     catch { return { records:[], error:{code:'ORDINARY_MEMO_JOURNAL_READ'} }; }
   };
   snapshot = read();
@@ -2206,7 +2206,11 @@ function appendOrdinaryMemoRecovery(notes, body, current, refresh, state) {
       'Recovery storage is full or unavailable, so the new save is not confirmed. Save needed copies somewhere safe, acknowledge them, then retry saving.',
     )));
     if (code === 'ORDINARY_MEMO_JOURNAL_PENDING') warning.append(el('p','hint',pick('保存が確認できていない下書きもあります。下書きのコピーは通常の保存済みデータではありません。','Some drafts are unconfirmed. A draft recovery copy is not a confirmed ordinary save.')));
-    warning.append(button(pick('回復用コピーを再読み込み','Refresh recovery copies'),'chip',() => { if (current()) refresh(true); }));
+    warning.append(button(pick('回復用コピーを再読み込み','Refresh recovery copies'),'chip',() => {
+      if (!current()) return;
+      read(true);
+      refresh(true);
+    }));
     addPage(warning,active,'activePage');
     body.append(warning);
   }
@@ -2229,12 +2233,17 @@ export function showNotes(app) {
   let retrying = false;
   let unsubNotes = null;
   const journalState = {copied:new Map(),open:false,activePage:0,otherPage:0};
+  const legacyCopy = {pending:false,token:null,epoch:0};
   const sheet = new Sheet(pick('保存した名前とメモ', 'Saved names & notes'), {
-    onClose: () => { unsubNotes?.(); unsubNotes = null; journalState.copied.clear(); },
+    onClose: () => { unsubNotes?.(); unsubNotes = null; journalState.copied.clear(); legacyCopy.token=null; legacyCopy.epoch++; },
   });
   const render = () => {
     body.replaceChildren();
-    if (app.notes.legacyMigrationRecoveryError) {
+    if (!current() || !app.notes.legacyMigrationRecoveryError) {
+      if (legacyCopy.token || legacyCopy.pending) legacyCopy.epoch++;
+      legacyCopy.token=null;
+    }
+    if (current() && app.notes.legacyMigrationRecoveryError) {
       // REG-ORDINARY-LEGACY-RECOVERY: ordinary project export contains only
       // the chosen primary. Expose the preserved memo list separately.
       const notes = app.notes;
@@ -2246,32 +2255,61 @@ export function showNotes(app) {
         'The preserved legacy memos are not included in the current export. Copy them separately for comparison. Missing entries are absent in the legacy copy; nothing is automatically merged or deleted.',
       ), 'warn');
       const actions = el('div','chips');
-      actions.append(button(notes.legacyMigrationRecoveryError.code === 'LEGACY_MIGRATION_RECOVERY_READ'
+      // REG-ORDINARY-LEGACY-COPY-RECEIPT: reading is only a witness,
+      // not evidence the user obtained a copy. A false/rejected clipboard
+      // result or another snapshot read must never dismiss the reminder.
+      const copyLabel=()=>legacyCopy.pending ? pick('コピー中…','Copying…') : notes.legacyMigrationRecoveryError?.code === 'LEGACY_MIGRATION_RECOVERY_READ'
         ? pick('再試行して旧メモをコピー','Retry and copy legacy memos')
-        : pick('旧メモ一覧をコピー','Copy preserved memo list'),'chip',() => {
-        if (!current() || !sheet.root.isConnected) return;
+        : pick('旧メモ一覧をコピー','Copy preserved memo list');
+      const copy = button(copyLabel(),'chip',async() => {
+        if (legacyCopy.pending || !current() || !sheet.root.isConnected) return;
+        legacyCopy.pending=true;legacyCopy.token=null;
+        const epoch=++legacyCopy.epoch;
+        copy.disabled=ack.disabled=true;
+        copy.textContent=pick('コピー中…','Copying…');
         const previous = notes.legacyMigrationRecoveryError?.code;
-        const backup = notes.legacyMemoRecoveryBackup?.();
-        if (backup === null || backup === undefined) {
+        let backup=null;
+        try { backup=notes.legacyMemoRecoveryBackup?.({withWitness:true}); }
+        catch { recordFallback('tools-base:legacy-memo-recovery-read'); }
+        if (!backup || typeof backup.text!=='string' || !backup.token) {
+          legacyCopy.pending=false;
           render();
           if (!notes.legacyMigrationRecoveryError) return;
           toast(pick('旧メモの読み込みを確認できません。旧保存領域を残し、再試行してください。','The legacy memo copy could not be read completely. Leave it intact and retry.'));
           return;
         }
         if (previous !== notes.legacyMigrationRecoveryError?.code) render();
-        void copyText(backup,pick('旧メモ一覧','Legacy memo list'));
-      }));
-      actions.append(button(pick('確認済みにする','Mark recovery handled'),'chip',() => {
+        let copied=false;
+        try { copied=await copyText(backup.text,pick('旧メモ一覧','Legacy memo list'))===true; }
+        catch { recordFallback('tools-base:legacy-memo-recovery-copy'); }
+        finally { legacyCopy.pending=false; }
         if (!current() || !sheet.root.isConnected) return;
+        if (copied && epoch===legacyCopy.epoch && notes.legacyMigrationRecoveryError) legacyCopy.token=backup.token;
+        if (copy.isConnected && ack.isConnected && previous===notes.legacyMigrationRecoveryError?.code) {
+          copy.disabled=false;copy.textContent=copyLabel();ack.disabled=!legacyCopy.token;
+        } else render();
+        if (!copied) toast(pick('旧メモのコピーを確認できませんでした。もう一度コピーしてください。','The legacy memo copy was not confirmed. Copy it again before dismissing the reminder.'));
+        else if (!legacyCopy.token && notes.legacyMigrationRecoveryError) toast(pick('旧メモの回復状態が変わりました。最新のコピーを取り直してください。','The legacy recovery state changed. Copy the latest memos again.'));
+      });
+      copy.disabled=legacyCopy.pending;
+      const ack = button(pick('確認済みにする','Mark recovery handled'),'chip',() => {
+        if (legacyCopy.pending || !legacyCopy.token || !current() || !sheet.root.isConnected) return;
+        const token=legacyCopy.token;
         alertDialog(pick('回復案内を閉じますか？','Dismiss recovery reminder?'),pick(
           '両方のメモを確認して必要なバックアップを取りましたか？旧保存領域のデータは削除されません。',
           'Have you inspected both copies and kept the backups you need? No data in the legacy copy will be deleted.',
-        ), {onConfirm:() => {
-          if (!current() || !sheet.root.isConnected) return;
-          if (notes.acknowledgeLegacyMigrationRecovery?.()) render();
-          else toast(pick('旧メモの最新のコピーまたは案内の解除を確認できません。旧メモを再度コピーして再試行してください。','Could not verify the latest legacy copy or dismiss its reminder. Copy the legacy memos again and retry.'));
+        ), {focusCancel:true,onConfirm:() => {
+          if (legacyCopy.pending || !current() || !sheet.root.isConnected) return;
+          let acknowledged=false;
+          try { acknowledged=legacyCopy.token===token && notes.acknowledgeLegacyMigrationRecovery?.(token)===true; }
+          catch { recordFallback('tools-base:legacy-memo-recovery-ack'); }
+          legacyCopy.token=null;
+          render();
+          if (!acknowledged) toast(pick('旧メモの最新のコピーまたは案内の解除を確認できません。旧メモを再度コピーして再試行してください。','Could not verify the latest legacy copy or dismiss its reminder. Copy the legacy memos again and retry.'));
         }});
-      }));
+      });
+      ack.disabled=legacyCopy.pending||!legacyCopy.token;
+      actions.append(copy,ack);
       recovery.append(actions);body.append(recovery);
     }
     if (current()) appendOrdinaryMemoRecovery(app.notes,body,() => current() && sheet.root.isConnected,

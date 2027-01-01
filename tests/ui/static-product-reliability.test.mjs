@@ -227,3 +227,50 @@ test('REG-OPAQUE-ROUTER-HISTORY: disabled Navigation API preserves owned same-do
     if(oldHistory===undefined)delete globalThis.history;else globalThis.history=oldHistory;
   }
 });
+
+test('REG-ROUTER-COMMITTED-AFFORDANCE: notify once after the successful native history commit', () => {
+  const oldWindow=globalThis.window,oldHistory=globalThis.history;
+  const entries=[],notifications=[],errors=[];
+  const location={hash:'#/settings',href:'http://localhost/#/settings'};
+  const navigation={currentEntry:{},canGoBack:false,canGoForward:false};
+  const update=(state,url,push)=>{
+    if(push||!entries.length)entries.push(state);else entries[entries.length-1]=state;
+    location.href=url;location.hash=url.slice(url.indexOf('#'));
+    navigation.canGoBack=entries.length>1;
+  };
+  globalThis.window={location,navigation,addEventListener(){},removeEventListener(){}};
+  globalThis.history={get state(){return entries.at(-1)},replaceState(s,_,u){update(s,u,false)},pushState(s,_,u){update(s,u,true)}};
+  let router;
+  try{
+    router=new ProductRouter(['/settings','/help','/redirect','/fail'].map(pattern=>({pattern})),{
+      defaultPath:'/settings',
+      onRoute(current){
+        if(current.fullPath==='/redirect')router.navigate('/help');
+        if(current.fullPath==='/fail')throw Error('ordinary render failure');
+        return null;
+      },
+      onState(state){notifications.push({path:state.current.fullPath,url:location.hash,
+        canBack:state.canBack,canForward:state.canForward,depth:history.state.depth});},
+      onError(error){errors.push(error.message);}
+    });
+    router.start();
+    assert.deepEqual(notifications,[{path:'/settings',url:'#/settings',canBack:false,canForward:false,depth:0}]);
+    assert.equal(router.navigate('/help'),true);
+    assert.deepEqual(notifications.at(-1),{path:'/help',url:'#/help',canBack:true,canForward:false,depth:1});
+    assert.equal(notifications.length,2);
+    assert.equal(router.navigate('/settings',{replace:true}),true);
+    assert.deepEqual(notifications.at(-1),{path:'/settings',url:'#/settings',canBack:true,canForward:false,depth:1});
+    assert.equal(notifications.length,3);
+    assert.equal(router.navigate('/fail'),false);
+    assert.equal(notifications.length,3);
+    assert.deepEqual(errors,['ordinary render failure']);
+    assert.equal(router.navigate('/redirect'),true);
+    assert.deepEqual(notifications.at(-1),{path:'/help',url:'#/help',canBack:true,canForward:false,depth:2});
+    assert.equal(notifications.length,4,'only the final synchronous redirect destination is announced');
+    assert.equal(entries.length,3);
+  }finally{
+    router?.stop();
+    if(oldWindow===undefined)delete globalThis.window;else globalThis.window=oldWindow;
+    if(oldHistory===undefined)delete globalThis.history;else globalThis.history=oldHistory;
+  }
+});

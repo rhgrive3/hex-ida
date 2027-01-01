@@ -703,6 +703,9 @@ export function menu(items, x, y, anchor = null, { wrapLabels = false } = {}) {
     const first = m.querySelector('button:not([disabled])');
     if (first) first.focus({ preventScroll: true });
   });
+  // The owner can dismiss only this menu, even if another opener later
+  // replaces it. Existing callers can ignore the returned close handle.
+  return () => openMenu === entry && closeMenu();
 }
 
 export function closeMenu() {

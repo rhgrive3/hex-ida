@@ -624,8 +624,11 @@ export function editBookmarkNote(app, addr, name) {
   if (guardBookmarkRestore(app)) return;
   const sheet = new Sheet(text('ブックマークメモを編集', 'Edit bookmark note'));
   const file=app.store?.get?.('fileInfo'), generation=app.backend?.gen, slice=app.store?.get?.('sliceIndex');
-  const existing = app.bookmarks?.get?.(addr)
+  const bookmarkStore = app.bookmarks;
+  const readBookmark = () => app.bookmarks?.get?.(addr)
     ?? bookmarkListOf(app).find((b) => { try { return BigInt(b.addr) === BigInt(addr); } catch { return false; } });
+  const existing = readBookmark();
+  const bookmarkWitness = existing ? { ...existing } : null;
   const field = el('div', 'field');
   const original = String(existing?.note || '');
   // REG-BOOKMARK-MULTILINE (tests/reload-resume.test.mjs): a text input
@@ -648,6 +651,21 @@ export function editBookmarkNote(app, addr, name) {
     if (app.canEditBookmarks?.() === false) {
       warning.textContent = text('ブックマークの復元が完了するまでお待ちください。入力は保持しています。',
         'Wait for bookmark restoration to finish. Your draft is still here.');
+      return;
+    }
+    // REG-BOOKMARK-EDIT-WITNESS (reload-resume.test.mjs): after a delayed
+    // portable import finishes, readiness and file identity can be unchanged
+    // even though this particular bookmark was replaced. Don't overwrite a
+    // value the user never saw, or resurrect a removed bookmark. Unrelated
+    // bookmark edits are not a reason to reject this draft.
+    const currentBookmark = readBookmark();
+    const sameBookmark = bookmarkWitness && currentBookmark
+      ? ['addr', 'name', 'note', 'tag', 'folder', 'createdAt'].every(key => bookmarkWitness[key] === currentBookmark[key])
+      : !bookmarkWitness && !currentBookmark;
+    if (app.bookmarks !== bookmarkStore || !sameBookmark) {
+      warning.textContent = text('ブックマークが変更されました。入力は保持しています。必要ならコピーして、編集を開き直して確認してください。',
+        'The bookmark changed. Your draft is still here. Copy it if needed, then reopen the editor to review the current bookmark.');
+      input.focus();
       return;
     }
     const note = (input.value === displayedOriginal ? original : input.value).trim();

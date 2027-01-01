@@ -101,8 +101,11 @@ async function openActual(mode) {
     const {NoteStore}=await import('/js/names.js');
     const {App}=await import('/js/app.js');
     const id='ordinary-native-recovery-'+mode, baseKey='hex.notes.'+id;
-    let denyJournal=false,denyPrimary=false;
-    const storage={get length(){return localStorage.length;},key:k=>localStorage.key(k),getItem:k=>localStorage.getItem(k),
+    let denyJournal=false,denyPrimary=false,denyRead=false;
+    const storage={get length(){return localStorage.length;},key:k=>localStorage.key(k),getItem:k=>{
+      if(denyRead&&k.startsWith('hex.ordinary-memo-receipt.v1:'))throw new DOMException('fixture receipt read denied','SecurityError');
+      return localStorage.getItem(k);
+    },
       setItem(k,v){if((denyJournal&&k.startsWith('hex.ordinary-memo-receipt.v1:'))||(denyPrimary&&k===baseKey+'.delta.comments.2'))throw Object.assign(Error('fixture quota'),{name:'QuotaExceededError'});localStorage.setItem(k,v);},
       removeItem:k=>localStorage.removeItem(k)};
     const make=()=>new NoteStore(id,[],{storage,enableSync:false});
@@ -113,6 +116,9 @@ async function openActual(mode) {
       raw.comments['1']='Current legacy alternative';
       localStorage.setItem(baseKey,JSON.stringify(raw));
       notes.dispose(); notes=make();
+    } else if (mode==='read-refresh') {
+      denyRead=true;
+      notes.dispose();notes=make();
     } else if (mode==='unrelated-primary') {
       denyPrimary=true;
       if (notes.setComment(2n,'Separate failed primary draft')) throw Error('primary quota fault unexpectedly accepted');
@@ -152,6 +158,7 @@ async function openActual(mode) {
         finally {fresh.dispose();}
       },
       restoreQuota:()=>{denyJournal=false;},
+      restoreRead:()=>{denyRead=false;},
       relabel:locale=>{setLang(locale);app._syncOrdinaryNoteRecoveryStatus(notes);},
     };
     showNotes(app);
@@ -398,6 +405,27 @@ try {
       assert.equal(after.status.saveError,before.status.saveError);
       assert.equal(after.receipt,false);assert.equal(after.dirty,true);
       console.log('actual App status keeps independent failed primary draft after recovery acknowledgment: PASS');
+    } finally {await c.close();}
+  }
+  {
+    const {page:p,context:c}=await openActual('read-refresh');
+    try {
+      const before=await p.evaluate(()=>actual.view());
+      assert.equal(before.primary,'Confirmed ordinary memo');
+      assert.equal(before.warning,'ORDINARY_MEMO_JOURNAL_READ');
+      assert.equal(before.status.active,true);assert.equal(before.status.label,'Memo recovery');
+      await p.getByText('Could not read all recovery copies.',{exact:false}).waitFor();
+      await p.evaluate(()=>actual.restoreRead());
+      // Do not use a status helper or reread externally; the actual button
+      // must clear the separately reported recovery warning.
+      await p.getByRole('button',{name:'Refresh recovery copies',exact:true}).click();
+      const after=await p.evaluate(()=>actual.view());
+      assert.equal(after.base,before.base);assert.equal(after.primary,'Confirmed ordinary memo');
+      assert.equal(after.warning,null);assert.equal(after.receipt,true);
+      assert.equal(after.status.active,false);assert.equal(after.status.badge,false);
+      assert.equal(after.status.label,'');assert.equal(after.status.saveError,null);
+      assert.equal(await p.getByText('Could not read all recovery copies.',{exact:false}).count(),0);
+      console.log('actual recovery retry synchronizes App badge without changing primary memo: PASS');
     } finally {await c.close();}
   }
   assert.deepEqual(errors,[]);

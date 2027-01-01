@@ -13,6 +13,7 @@ import { addrHex } from '../format.js';
 import { CHUNK_ROWS } from '../scan-planner.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { splitEvidence } from './result-evidence.js';
+import { guardBookmarkMutation } from './bookmark-admission.js';
 
 const BEFORE = 3;
 const AFTER = 2;
@@ -226,11 +227,17 @@ export function toolButton(label, glyph, onClick, ariaLabel = '') {
 /** Keep the function of a result: the same bookmark as everywhere else. */
 export function saveButton(app, address, name) {
   const saved = () => !!app.bookmarks?.has?.(address);
-  const button = toolButton('', 'bookmark', () => { app.bookmarks?.toggle?.(address, { name }); sync(); });
+  let displayedSaved = saved();
+  const button = toolButton('', 'bookmark', () => {
+    const blocked = guardBookmarkMutation(app, address, displayedSaved);
+    if (blocked) { if (blocked === 'changed') sync(); return; }
+    app.bookmarks?.toggle?.(address, { name }); sync();
+  });
   const label = button.querySelector('span') ?? button;
   const sync = () => {
-    label.textContent = saved() ? pick('保存済み', 'Saved') : pick('保存', 'Save');
-    button.setAttribute('aria-pressed', String(saved()));
+    displayedSaved = saved();
+    label.textContent = displayedSaved ? pick('保存済み', 'Saved') : pick('保存', 'Save');
+    button.setAttribute('aria-pressed', String(displayedSaved));
   };
   sync();
   return button;

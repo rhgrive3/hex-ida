@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DeltaSessionStore} from '../js/cache/delta-session.js';
+import {NoteStore} from '../js/names.js';
+import {HexDbSessionPersistence,encodeSessionSnapshot,decodeSessionSnapshot,SESSION_SCHEMA_VERSION} from '../js/cache/hexdb/session-persistence.js';
 
 class LocalStorage {
   rows = new Map();
@@ -81,8 +83,50 @@ for(const pruned of [false,true]) test('REG-SESSION-CLEANUP-WITNESS: delayed IDB
  const raw=ls.getItem(b._lsKey(key));assert(raw);release();await saving;
  assert.equal(ls.getItem(b._lsKey(key)),raw);assert.equal(await memo(new DeltaSessionStore(opts),key),'newer fallback');
 });
+// REG-SESSION-CLEANUP-RECEIPT: a local copy observed before primary
+// verification can be superseded while that asynchronous read is in flight.
+for(const replacement of ['different memo','same memo']) test('REG-SESSION-CLEANUP-RECEIPT: verifies current local copy after primary read / '+replacement,async()=>{
+ const {api}=mockIndexedDB(),ls=new LocalStorage(),local=new DeltaSessionStore({indexedDB:null,localStorage:ls});
+ const memoPack=(text,time)=>({...pack(text,time),delta:{comments:{'1':text}}});
+ assert(await local.save('sample',memoPack('same memo',1001)));
+ const remove=ls.removeItem.bind(ls);ls.removeItem=k=>{if(k===local._lsKey('sample'))throw Error('cleanup denied');remove(k)};
+ const next=new DeltaSessionStore({indexedDB:api,localStorage:ls});
+ let entered,release;const reached=new Promise(r=>entered=r),gate=new Promise(r=>release=r);
+ const read=next._fallbackCopy.bind(next);next._fallbackCopy=async(...args)=>{const result=await read(...args);entered();await gate;return result};
+ const receipt=next.save('sample',memoPack('same memo',1000));await reached;
+ assert(await local.save('sample',memoPack(replacement,1002)));release();
+ const saved=await receipt;assert.equal(await memo(new DeltaSessionStore({indexedDB:api,localStorage:ls})),replacement);
+ assert.equal(saved,replacement==='same memo');
+ if(replacement==='different memo'){
+   assert.equal(next.lastError.code,'DELTA_FALLBACK_CONFLICT');assert(next.getPendingUnsaved('sample'));
+ }else assert.equal(next.getPendingUnsaved('sample'),null);
+});
 test('REG-SESSION-CLOSE: abnormal close retires only its cached handle',async()=>{
  const {api,state}=mockIndexedDB(),ls=new LocalStorage(),s=new DeltaSessionStore({indexedDB:api,localStorage:ls});
  assert(await s.save('sample',pack('old',1000)));const old=await s._openDb();old.close();old.onclose?.();
  assert(await s.save('sample',pack('new',1001)));assert(state.opens>=2);assert.equal(await memo(s),'new');
+});
+
+// REG-SESSION-CONFIRMED-SUPPLEMENT: an entire restore and an existing
+// confirmed-primary supplement are distinct. The latter must not bring
+// back missing or older ordinary memos, including deferred scratch merges.
+for(const mode of ['valid','missing','dirty','invalid','unavailable']) test('REG-SESSION-CONFIRMED-SUPPLEMENT: ordinary guard / '+mode,()=>{
+ const storage=new LocalStorage();const id='ordinary-supplement';
+ if(mode==='invalid')storage.setItem('hex.notes.'+id,'{');
+ if(mode==='unavailable')storage.getItem=()=>{throw Error('storage read denied')};
+ const notes=new NoteStore(id,[],{storage,enableSync:false});
+ if(mode==='valid'){assert(notes.setComment(1,'current memo',{save:false}));assert(notes.save({replace:true}));}
+ if(mode==='dirty')assert(notes.setComment(1,'draft memo',{save:false}));
+ const sp=new HexDbSessionPersistence({app:{notes},eventTarget:null}),key='sample|0|';sp.attachBinary(key);
+ const snapshot={version:SESSION_SCHEMA_VERSION,binaryKey:key,notes:{comments:{'1':'older memo','2':'missing memo'}}};
+ const bytes=encodeSessionSnapshot(sp.captureSnapshot({binaryKey:key})).bytes;
+ const payload=sp._savePayload(key,bytes);
+ assert.equal(payload.confirmedNotesSupplement,mode==='valid');
+ assert.equal(payload.canRestoreNotesFromMirror,mode==='missing');
+ sp.applySessionSnapshot(snapshot,{binaryKey:key});
+ const expected=mode==='valid'?'current memo':mode==='dirty'?'draft memo':mode==='missing'?'older memo':null;
+ assert.equal(notes.comment(1),expected);assert.equal(notes.comment(2),mode==='missing'?'missing memo':null);
+ const merged=decodeSessionSnapshot(sp.mergePendingSave(payload,snapshot));
+ assert.equal(merged.notes.comments['1'],expected??undefined);assert.equal(merged.notes.comments['2'],mode==='missing'?'missing memo':undefined);
+ sp.dispose();notes.dispose();
 });
