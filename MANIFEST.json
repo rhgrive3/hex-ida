@@ -1,20 +1,20 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2027-01-01T17:21:22.000Z",
-  "baseCommit": "59b13ebc66e1",
+  "generatedAt": "2027-01-01T18:16:36.000Z",
+  "baseCommit": "28be933368dc",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "ad590768b7aa5450763df1110f3b84b95f781c1c90e3b3212779ff0929d34885",
+    "sourceFingerprint": "02b9cf6c1122e707d040ff0e2a3928d4e095bee3e31a9d1a4ec49272e3771d96",
     "artifactBlobs": {
       "wasm/hex_engine.wasm": "b06f8bdba960b683199f9990eb4e9aeffeccb44a",
       "js/core/hex-engine-wasm.js": "c459c89cd60afec12fb88e1fd6fff3370db658c1",
-      "userscript/hex.user.template.js": "6d56183f35b7e252324c3536fac17113029a4b87",
-      "userscript/release-version.json": "f49cab5e3cf82879c2b2972913802115a41d790d"
+      "userscript/hex.user.template.js": "b18af8d20d4a4bbca8a7c3cf8f6737fe7a5e525b",
+      "userscript/release-version.json": "655284a048304bf28924797e5274af8002d18f8b"
     }
   },
   "summary": {
     "totalFiles": 1412,
-    "totalLines": 664481,
+    "totalLines": 664499,
     "totalFunctions": 17356,
     "totalClasses": 328,
     "totalConstants": 8442,
@@ -36,7 +36,7 @@
       },
       "root": {
         "files": 117,
-        "lines": 110862,
+        "lines": 110880,
         "functions": 2420,
         "classes": 25
       },
@@ -18301,7 +18301,7 @@
       "path": "js/app.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 6782,
+      "lines": 6800,
       "dependencies": [
         "js/analysis/auto-structure-wasm.js",
         "js/analysis/common/v6-auto-contracts.js",
