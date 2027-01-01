@@ -83,6 +83,26 @@ test('REG-ORDINARY-LOGOUT-RETRY: failed logout retries rather than starting logi
   await ui.button.onclick(); assert.equal(ui.logins, 0); assert.equal(revokes, 1); assert.equal(active, false); assert.match(ui.button.textContent, /Log in/);
 });
 
+// Kilo review #10298: HTTP 401/403 on a logout attempt is not an
+// authoritative logout receipt. Preserve retry and provide a session-check
+// recovery action even when the transient error looks like expiry.
+for (const status of [401, 403]) test('REG-ORDINARY-LOGOUT-UNCERTAIN: '+status+' retains retry and reload guidance', async t => {
+  withAccountDom(t); let active = true, csrf = 0, revokes = 0;
+  const client = webClient(async name => {
+    if (name.endsWith('/me')) return json(active ? sample : anonymous);
+    if (name.endsWith('/csrf')) { if (++csrf <= 2) return json({}, status); return json({ csrfToken: 'sample' }); }
+    if (name.endsWith('/logout')) { revokes++; active = false; return json({ ok: true }); }
+    throw Error('unexpected fixture request');
+  }, t);
+  await client.initialize(); const ui = mount(client, t);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await ui.button.onclick(); assert.equal(active, true); assert.equal(revokes, 0);
+    assert.match(ui.button.textContent, /Retry logout/); assert.match(ui.status.textContent, /reload to check your session/i);
+    assert.equal(ui.logins, 0);
+  }
+  await ui.button.onclick(); assert.equal(active, false); assert.equal(revokes, 1); assert.match(ui.button.textContent, /Log in/);
+});
+
 test('ordinary logout failure with discarded local bearer has no dead-end retry', async t => {
   withAccountDom(t); let active = true, attempts = 0;
   const listeners = new Set();
@@ -302,6 +322,17 @@ test('REG-ORDINARY-ADMIN-IDENTITY-RETRY: initial failure recovers with normal li
   const f = await adminFixture(async ({ path }) => { if (path.endsWith('/me') && ++count === 1) return json({}, 503); return null; });
   assert.notEqual(f.$('identity').textContent, 'Loading…');
   f.submit('search'); f.$('audit-refresh').onclick(); await flush(); assert.equal(f.$('identity').textContent, 'Sample User · free'); assert.equal(count, 2);
+});
+// Kilo review #10298: identity and the two already authorized, read-only
+// table requests are independent displays, not a client-side permission gate.
+for (const failed of ['/me', '/users', '/audit']) test('REG-ORDINARY-ADMIN-INITIAL-READS: '+failed+' failure does not suppress other displays', async () => {
+  const f = await adminFixture(async ({ path }) => path.endsWith(failed) ? json({}, 503) : null);
+  assert.equal(listCalls(f).length, 1); assert.equal(auditCalls(f).length, 1);
+  assert.equal(f.$('users').children.length, failed === '/users' ? 0 : 25);
+  assert.equal((f.$('audit').textContent.match(/user\.register/g) || []).length, failed === '/audit' ? 0 : 25);
+  assert.match(f.status(), /503/);
+  assert.equal(f.$('next').disabled, failed === '/users'); assert.equal(f.$('audit-next').disabled, failed === '/audit');
+  assert.equal(f.$('identity').textContent, failed === '/me' ? 'Could not load account information. Search or Refresh to retry.' : 'Sample User · free');
 });
 test('REG-ORDINARY-ADMIN-LANGUAGE: English UI has English page language (R50)', () => {
   assert.match(ADMIN_HTML, /<html lang="en">/);

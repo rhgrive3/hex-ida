@@ -61,8 +61,14 @@ export function installAccountControl(panel, context = getAuthContext()) {
       : retryLogout() ? pick('ログアウトを再試行', 'Retry logout')
         : identity.authenticated ? pick('ログアウト', 'Log out') : pick('Discord でログイン', 'Log in with Discord');
     button.disabled = logoutUi.pending;
+    // REG-ORDINARY-LOGOUT-UNCERTAIN: an error is not an authoritative
+    // logout receipt. Keep retry available and explain another way to check
+    // the session without interpreting a 401/403 as successful logout.
     status.textContent = logoutUi.failed && !logoutUi.pending
-      ? pick('ログアウトできませんでした。接続を確認してください。', 'Could not log out. Check your connection.') : '';
+      ? retryLogout()
+        ? pick('ログアウトできませんでした。再試行するか、再読み込みしてセッションを確認してください。', 'Could not log out. Retry, or reload to check your session.')
+        : pick('ログアウトできませんでした。接続を確認してください。', 'Could not log out. Check your connection.')
+      : '';
   };
   button.onclick = async () => {
     if (logoutUi.pending || destroyed) return;

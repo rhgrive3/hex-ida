@@ -163,4 +163,14 @@ $('audit-next').onclick = () => { if (!adminButton('audit-next').disabled) void 
 $('audit-refresh').onclick = () => { void action(async () => { await Promise.all([loadAudit(0), retryIdentity()]); }); };
 $('logout').onclick = () => action(async () => { await api('/auth/logout', 'POST', {}); location.assign('/'); });
 syncUsersPagination(); syncAuditPagination();
-void action(async () => { await loadIdentity(); await loadUsers(); await loadAudit(); });
+// REG-ORDINARY-ADMIN-INITIAL-READS: each initial display uses its existing
+// server-authorized read. A temporary identity or table failure must not
+// suppress the other independent tables, and still surfaces its error.
+void action(async () => {
+  // Preserve the initial identity-attempt boundary for pagination controls;
+  // an unsuccessful attempt must not skip either table read.
+  const identity = await Promise.allSettled([loadIdentity()]);
+  const results = [...identity, ...await Promise.allSettled([loadUsers(), loadAudit()])];
+  const failed = results.find(result => result.status === 'rejected');
+  if (failed?.status === 'rejected') throw failed.reason;
+});
