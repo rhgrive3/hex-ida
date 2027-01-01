@@ -174,7 +174,7 @@ test('#8733 a repeated invalid alias stays fail-closed instead of becoming cache
 });
 
 test('#8733 the reproducer finishes inside a small child heap', () => {
-  const child = spawnSync(process.execPath, ['--max-old-space-size=64', CHILD], {
+  const child = spawnSync(process.execPath, ['--expose-gc', '--max-old-space-size=64', CHILD], {
     encoding: 'utf8',
     env: { ...process.env, HEX_ALIASES: '1000', HEX_STRING_LENGTH: '65535' },
     maxBuffer: 32 * 1024 * 1024,

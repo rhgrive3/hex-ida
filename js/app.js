@@ -6457,6 +6457,24 @@ export class App {
       }
       this.activeProject=project;
     }
+    // REG-EXPORT-FIRST-EDIT (tests/workspace-resilience.test.mjs): the
+    // first pending note write temporarily prevents both mirror restore
+    // and export. Wait for its receipt, then recheck the actual snapshot.
+    const notes=this.notes;
+    if(notes?.canCaptureNotesMirror && !notes.hasAuthoritativeNoteSnapshot &&
+       notes.canRestoreNotesFromMirror===false && notes.confirmPrimarySave){
+      const {guard}=ws.historyBinding();
+      const confirmed=await notes.confirmPrimarySave();
+      guard();
+      if(this.workspace!==ws || this.notes!==notes || this.store.get('sliceIndex')!==slice){
+        throw Object.assign(new Error('workspace-binding-changed'),{code:'HEX_WORKSPACE_STALE'});
+      }
+      // A newer edit may have superseded this receipt even though the
+      // first write already made the primary authoritative.
+      if(!confirmed){
+        throw Object.assign(new Error('Project backup could not confirm the first edit.'),{code:'HEX_PROJECT_BACKUP_INCOMPLETE'});
+      }
+    }
     return ws.exportProject();
   }
 
