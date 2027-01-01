@@ -1,6 +1,8 @@
 /* Self-test for bainary-ux-probe harness (Lane L0). */
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
+import { AnalysisQueryAPI } from '../../js/analysis/query/api.js';
+import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
 import { runFunctionsSearch } from './bainary-ux-probe/scenarios-io.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -85,6 +87,16 @@ const FIXTURE = path.join(ROOT, 'tests/fixtures/cxx-dwarf-holdout/holdout.stripp
   const browser = await chromium.launch({ executablePath:resolveChromiumExecutable(), args:['--no-sandbox'] });
   try {
     const page = await browser.newPage();
+    // REG-PROBE-PAGED-HITS (#10296): use the actual adapter, which withholds
+    // total until the last page, rather than an impossible first-page total.
+    const symbols = { funcs:Array.from({ length:1500 }, (_, i) => BigInt(i + 1)),
+      functionStartsComplete:true, nameAt:() => '-[Sample late]' };
+    const api = new AnalysisQueryAPI(createAppAnalysisQueryAdapter({ symbols, backend:{ binaryId:'fixture' } }));
+    const pinned = await api.snapshot();
+    await page.exposeFunction('functionPage', async (query, page) => {
+      const res = await api.functions(pinned, query, page);
+      return { page:res.page, value:res.value.map(() => ({})), status:res.status };
+    });
     await page.route('**/*', route => route.fulfill({ contentType:'text/html; charset=utf-8', body:`
       <input id="file-input" type="file"><div hidden id="loading"></div>
       <div class="ui-explorer-controls"><input class="ui-search-field"></div>
@@ -100,13 +112,18 @@ const FIXTURE = path.join(ROOT, 'tests/fixtures/cxx-dwarf-holdout/holdout.stripp
         let generation = 0;
         window.__app.analysisQueries = {
           snapshot:async () => ++generation,
-          functions:async (snapshot, query) => {
+          functions:async (snapshot, query, page) => {
             if (mode === 'lookup-error') throw new Error('lookup failed');
-            if (mode === 'retry' && snapshot === 1) {
-              throw Object.assign(new Error('stale'), { code:'ANALYSIS_SNAPSHOT_STALE' });
-            }
             if (query.text !== 'late') throw new Error('wrong query');
-            return mode === 'retry' ? { value:[{}, {}], page:{ total:null } } : { page:{ total:1500 } };
+            if (mode === 'bad-next') return { value:[{}], page:{ next:0, total:null } };
+            if (mode === 'retry') {
+              if (snapshot === 1 && !page.offset) return { value:[{}], page:{ next:1, total:null } };
+              if (snapshot === 1) throw Object.assign(new Error('stale'), { code:'ANALYSIS_SNAPSHOT_STALE' });
+              if (page.offset) throw new Error('stale offset reused');
+              return { value:[{}, {}], page:{ total:null, next:null }, status:{ reason:'function-scan-budget' } };
+            }
+            if (snapshot !== 1) throw new Error('snapshot changed between pages');
+            return window.functionPage(query, page);
           },
         };
         document.querySelector('.ui-search-field').oninput = event => {
@@ -135,12 +152,24 @@ const FIXTURE = path.join(ROOT, 'tests/fixtures/cxx-dwarf-holdout/holdout.stripp
     await assert.rejects(search('stale'), /waitForFunction.*Timeout 1000ms/);
     await assert.rejects(search('error'), /fixture failed/);
     await assert.rejects(search('lookup-error'), /lookup failed/);
-    assert.equal((await search('retry')).lateSearch.hits, 2);
+
     const { earlySearch, lateSearch } = await search('indexing');
     assert.deepEqual([earlySearch.uiState, earlySearch.hits, earlySearch.total, earlySearch.complete],
       ['analyzing', 0, null, false]);
     assert.deepEqual([lateSearch.uiState, lateSearch.hits, lateSearch.domHits, lateSearch.total, lateSearch.complete],
       ['results', 1500, 1, 1234, true]);
+    assert.equal(lateSearch.hitsComplete, true);
+    await assert.rejects(search('bad-next'), /Invalid function query continuation/);
+    const retry = await search('retry');
+    assert.equal(retry.lateSearch.hits, 2);
+    assert.equal(retry.lateSearch.hitsComplete, false);
+    assert.equal(retry.lateSearch.hitsReason, 'function-scan-budget');
+    const summary = renderProbeSummaryMarkdown({ scenarios:{ 'functions-search':retry } });
+    assert.match(summary, /late=\(at least 2 hits/);
+    symbols.functionStartsComplete = false;
+    const incomplete = await search('indexing');
+    assert.equal(incomplete.lateSearch.hits, 1500);
+    assert.equal(incomplete.lateSearch.hitsComplete, false);
     assert.equal((await search('ja')).earlySearch.uiState, 'analyzing');
     const { earlySearch:partial } = await search('partial');
     assert.deepEqual([partial.uiState, partial.total, partial.complete], ['partial', null, false]);
@@ -184,6 +213,7 @@ try {
   assert.ok('earlySearch' in fnSearch && 'lateSearch' in fnSearch);
   for (const k of ['query', 'hits', 'ms', 'uiState']) assert.ok(k in fnSearch.earlySearch);
   for (const k of ['query', 'hits', 'ms']) assert.ok(k in fnSearch.lateSearch);
+  assert.equal(typeof fnSearch.lateSearch.hitsComplete, 'boolean');
   assert.equal(fnSearch.earlySearch.hits, fnSearch.earlySearch.domHits);
   for (const result of [fnSearch.earlySearch, fnSearch.lateSearch]) {
     assert.equal(result.hitQueryError, undefined);

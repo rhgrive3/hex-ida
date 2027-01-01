@@ -234,26 +234,43 @@ export async function runFunctionsSearch({ page, baseUrl, binaryPath, seed, dura
   const lateSearch = await measureFunctionSearch(page, lateQuery, timeoutMs);
   // Preserve the historical late hit count, which may include libraries
   // hidden in the UI. Keep this separate lookup outside the UI timing.
-  if (lateSearch.uiState !== 'zero-hits') {
-    lateSearch.hits = await page.evaluate(async ({ query, domHits }) => {
-      // REG-PROBE-FUNCTION-STATE: product-surface exposes strings, not
-      // functions. A failed count must fail the scenario, not look like
-      // a successful count of the virtualized DOM rows.
+  if (lateSearch.uiState === 'zero-hits') {
+    lateSearch.hitsComplete = true;
+  } else {
+    const count = await page.evaluate(async query => {
+      // REG-PROBE-PAGED-HITS (#10296, bainary-ux-probe.selftest.mjs): 1,500
+      // matches returned 200 on the first page. Keep API and UI counts separate.
       const queries = window.__app.analysisQueries;
-      const lookup = async () => queries.functions(await queries.snapshot(), { text:query }, { offset:0, limit:200 });
-      let res;
+      const lookup = async () => {
+        const snapshot = await queries.snapshot();
+        let offset = 0;
+        for (;;) {
+          // The adapter scans from the start for each page. Request its
+          // largest page on continuation to bound repeated work.
+          const result = await queries.functions(snapshot, { text:query }, { offset, limit:offset ? 5000 : 200 });
+          const { total, next } = result?.page ?? {};
+          if (Number.isSafeInteger(total) && total >= 0) return { hits:total, hitsComplete:true };
+          if (!Array.isArray(result?.value)) throw new Error('Missing function query result');
+          const hits = offset + result.value.length;
+          if (next == null) {
+            return { hits, hitsComplete:false, hitsReason:result.status?.reason ?? 'function-count-incomplete' };
+          }
+          if (!Number.isSafeInteger(next) || next <= offset || next !== hits) {
+            throw new Error('Invalid function query continuation');
+          }
+          offset = next;
+        }
+      };
       try {
-        res = await lookup();
+        return await lookup();
       } catch (error) {
-        // Discovery can advance the snapshot once during the first lookup.
+        // Discard every page of the stale snapshot and retry once from zero.
         if (error?.code !== 'ANALYSIS_SNAPSHOT_STALE' && error?.code !== 'analysis-snapshot-stale'
             && error?.name !== 'AnalysisSnapshotStaleError') throw error;
-        res = await lookup();
+        return lookup();
       }
-      if (Number.isSafeInteger(res?.page?.total) && res.page.total >= 0) return res.page.total;
-      if (Array.isArray(res?.value)) return Math.max(domHits, res.value.length);
-      throw new Error('Missing function query result');
-    }, lateSearch);
+    }, lateQuery);
+    Object.assign(lateSearch, count);
   }
   return { earlySearch, lateSearch };
 }
