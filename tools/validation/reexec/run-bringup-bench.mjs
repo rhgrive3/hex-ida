@@ -8,8 +8,10 @@
  * global text function in the project's object files (excluding main/_start),
  * decompiles each function from the linked ELF through the shipped WASM product
  * path (tools/validation/reexec/subject.mjs), recompiles the decompiled C into
- * a replacement object, redefines the original symbol via objcopy, relinks the
+ * a replacement object, weakens the original symbol via objcopy, relinks the
  * full application, and verifies exit code 0 + exact stdout SHA-256 match.
+ * A function that only traps is linked first: if the program still passes, the
+ * function never ran and its PASS says nothing about the decompiled C.
  */
 import crypto from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -79,6 +81,16 @@ export function summarizeBringupReceipts(receipts, meta = {}) {
   let originalPass = 0;
   let rawWasmPass = 0;
   let cleanWasmPass = 0;
+  // A PASS of a function that never ran is not evidence. Report the functions
+  // that did run on their own; the totals above keep their denominator.
+  const executed = { yes: 0, no: 0, unknown: 0 };
+  const executedRawStates = {};
+  const executedCleanStates = {};
+  // PR #10300: a JS receipt must not dilute a WASM-only success rate.
+  // Preserve all-engine counts and the original full-suite denominator.
+  let executedWasm = 0;
+  let executedRawWasmPass = 0;
+  let executedCleanWasmPass = 0;
 
   for (const r of receipts) {
     if (!r || typeof r !== 'object') continue;
@@ -93,6 +105,14 @@ export function summarizeBringupReceipts(receipts, meta = {}) {
       cleanStates[cs] = (cleanStates[cs] || 0) + 1;
       if (eng === 'wasm' && rs === 'PASS') rawWasmPass++;
       if (eng === 'wasm' && cs === 'PASS') cleanWasmPass++;
+      executed[r.executed === true ? 'yes' : r.executed === false ? 'no' : 'unknown']++;
+      if (r.executed === true) {
+        if (eng === 'wasm') executedWasm++;
+        executedRawStates[rs] = (executedRawStates[rs] || 0) + 1;
+        executedCleanStates[cs] = (executedCleanStates[cs] || 0) + 1;
+        if (eng === 'wasm' && rs === 'PASS') executedRawWasmPass++;
+        if (eng === 'wasm' && cs === 'PASS') executedCleanWasmPass++;
+      }
     }
   }
 
@@ -112,8 +132,51 @@ export function summarizeBringupReceipts(receipts, meta = {}) {
     engines,
     rawStates,
     cleanStates,
+    executed,
+    executedWasm,
+    executedRawWasmPass,
+    executedCleanWasmPass,
+    executedRawWasmRate: executedWasm > 0 ? Number(((executedRawWasmPass / executedWasm) * 100).toFixed(2)) : 0,
+    executedCleanWasmRate: executedWasm > 0 ? Number(((executedCleanWasmPass / executedWasm) * 100).toFixed(2)) : 0,
+    executedRawStates,
+    executedCleanStates,
     provenance: meta.provenance || null,
   };
+}
+
+// REG-BRINGUP-NOT-EXECUTED (tests/public-benchmark/bringup-bench.test.mjs): at
+// main f0efd2469, 306 of 317 functions passed after every body was replaced by
+// __builtin_trap(). `--redefine-sym f=g` also renamed the calls inside the
+// object that defines f, so `main` kept calling the original. A weak original
+// keeps the name, and the linker binds every call to the replacement.
+export function overrideSymbolArgs(sym, input, output) {
+  return ['--weaken-symbol', sym, input, output];
+}
+
+// REG-BRINGUP-ADDRESS (tests/public-benchmark/bringup-bench.test.mjs):
+// printing &f changes stdout after relinking even without calling f. Require
+// both a dedicated fd 3 marker and the probe exit code. An ordinary crash,
+// output mismatch or timeout proves nothing about the replacement's entry.
+// PR #10300: bind the observed entry to this replacement. Another program
+// writing a previous probe's marker on fd 3 and exiting 86 is inconclusive.
+export const newTrapMarker = () => 'hex-ida:bringup:' + crypto.randomUUID();
+const TRAP_EXIT = 86;
+export const TRAP_BODY = (sym, marker) => `
+#include <unistd.h>
+void ${sym}(void) {
+  static const char marker[] = "${marker}";
+  if (write(3, marker, sizeof(marker) - 1) != sizeof(marker) - 1) _exit(87);
+  _exit(${TRAP_EXIT});
+}`;
+
+export function confirmedTrapHit(result, marker) {
+  return !!marker && !result.error && !result.signal && result.status === TRAP_EXIT &&
+    result.output?.[3]?.toString() === marker;
+}
+
+export function executedFromTrap(state) {
+  if (state === 'TRAP_HIT') return true;
+  return state === 'PASS' ? false : null;
 }
 
 function sha256(buf) {
@@ -133,11 +196,13 @@ function gitProvenance() {
   };
 }
 
-function runQemu(elfPath, timeoutMs = 20000) {
+function runQemu(elfPath, timeoutMs = 20000, marker = null) {
   const res = spawnSync('qemu-aarch64', ['-L', '/usr/aarch64-linux-gnu', elfPath], {
     timeout: timeoutMs,
     maxBuffer: 32 * 1024 * 1024,
+    ...(marker && { stdio: ['ignore', 'pipe', 'pipe', 'pipe'] }),
   });
+  if (confirmedTrapHit(res, marker)) return { status: 'TRAP_HIT' };
   if (res.error && res.error.code === 'ETIMEDOUT') {
     return { status: 'TIMEOUT', exitCode: null, stdoutHash: null, stderr: 'timeout' };
   }
@@ -167,6 +232,7 @@ function evaluatePresentation({
   bringupDir,
   workDir,
   origStdoutHash,
+  marker,
   label,
 }) {
   const src = buildBringupDecompiledSource(code);
@@ -188,7 +254,7 @@ function evaluatePresentation({
 
   const oc = spawnSync(
     'aarch64-linux-gnu-objcopy',
-    ['--redefine-sym', `${sym}=__hex_orig_${sym}`, path.join(projDir, ownerObj), redefObj],
+    overrideSymbolArgs(sym, path.join(projDir, ownerObj), redefObj),
     { encoding: 'utf8', timeout: 10000 }
   );
   if (oc.status !== 0) {
@@ -213,7 +279,8 @@ function evaluatePresentation({
     return { state: 'LINK_FAIL', log: String(ld.stderr || '').slice(0, 400) };
   }
 
-  const run = runQemu(relinkElf, 20000);
+  const run = runQemu(relinkElf, 20000, marker);
+  if (run.status === 'TRAP_HIT') return { state: 'TRAP_HIT', log: '' };
   if (run.status === 'TIMEOUT') return { state: 'RUN_TIMEOUT', log: 'qemu timeout' };
   if (run.status !== 'OK') {
     return {
@@ -318,7 +385,9 @@ function main() {
         'TARGET=host',
         'TARGET_CC=aarch64-linux-gnu-gcc',
         'TARGET_AR=aarch64-linux-gnu-ar',
-        `OPT_CFLAGS=-${args.opt}`,
+        // With -fipa-ra a caller keeps values in registers that it saw the
+        // original callee leave alone. A replacement only follows the ABI.
+        `OPT_CFLAGS=-${args.opt} -fno-ipa-ra`,
         ...makeTarget,
       ],
       { cwd: projDir, encoding: 'utf8', timeout: 60000 }
@@ -407,33 +476,22 @@ function main() {
         subjErr = String(subj.stderr || subj.stdout || '').slice(0, 300);
       }
 
-      const rawEval = rawCode
-        ? evaluatePresentation({
-            code: rawCode,
-            sym,
-            ownerObj,
-            allLocalObjs: localObjs,
-            projDir,
-            bringupDir: args.bringupDir,
-            workDir: projWork,
-            origStdoutHash: origRun.stdoutHash,
-            label: 'raw',
-          })
-        : { state: 'NO_OUTPUT', log: subjErr || 'empty raw' };
-
-      const cleanEval = cleanCode
-        ? evaluatePresentation({
-            code: cleanCode,
-            sym,
-            ownerObj,
-            allLocalObjs: localObjs,
-            projDir,
-            bringupDir: args.bringupDir,
-            workDir: projWork,
-            origStdoutHash: origRun.stdoutHash,
-            label: 'clean',
-          })
-        : { state: 'NO_OUTPUT', log: subjErr || 'empty clean' };
+      const evaluate = (code, label, marker = null) => evaluatePresentation({
+        marker,
+        code,
+        sym,
+        ownerObj,
+        allLocalObjs: localObjs,
+        projDir,
+        bringupDir: args.bringupDir,
+        workDir: projWork,
+        origStdoutHash: origRun.stdoutHash,
+        label,
+      });
+      const marker = newTrapMarker();
+      const trapEval = evaluate(TRAP_BODY(sym, marker), 'trap', marker);
+      const rawEval = rawCode ? evaluate(rawCode, 'raw') : { state: 'NO_OUTPUT', log: subjErr || 'empty raw' };
+      const cleanEval = cleanCode ? evaluate(cleanCode, 'clean') : { state: 'NO_OUTPUT', log: subjErr || 'empty clean' };
 
       const caseId = `${proj}__${sym}-${args.opt}`;
       const receipt = {
@@ -444,6 +502,9 @@ function main() {
         opt: args.opt,
         original: 'PASS',
         engine,
+        executed: executedFromTrap(trapEval.state),
+        trap: trapEval.state,
+        trapLog: trapEval.log,
         raw: rawEval.state,
         clean: cleanEval.state,
         rawLog: rawEval.log,

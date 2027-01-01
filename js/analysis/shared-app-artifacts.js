@@ -1,3 +1,5 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
+import { nextTurn } from '../core/steps.js';
 import { createProgramScanBudget } from '../core/budgets/region-scan.js';
 import { engineRequired, requestUsesEngine } from '../core/hex-engine-bridge.js';
 import { isStringCandidate } from '../binary/region-lookup.js';
@@ -29,6 +31,7 @@ function normalizeOptions(app, value) {
   return {
     autoWasm:requestUsesEngine(app, options),
     signal:options.signal ?? null,
+    onProgramBound:typeof options.onProgramBound === 'function' ? options.onProgramBound : null,
     onProgress:typeof options.onProgress === 'function' ? options.onProgress : null,
     priority:options.priority ?? 'user-visible',
     budget:options.budget ?? null,
@@ -96,9 +99,20 @@ function publishProgress(entry, value) {
     try { subscriber.onProgress?.(value); } catch { /* observer only */ }
   }
 }
+// REG-QUESTION-OWNERS (tests/investigation-metadata-readiness.test.mjs):
+// a question can join after discovery. Notify it once while the binding
+// still holds, and isolate observer errors from the other graph consumers.
+async function notifyProgramBound(entry, subscriber) {
+  if (!subscriber.onProgramBound || subscriber.signal?.aborted || entry.settled
+      || entry.controller.signal.aborted || !entry.progressIsCurrent()) return;
+  const notify = subscriber.onProgramBound;
+  subscriber.onProgramBound = null;
+  try { await notify(); }
+  catch (error) { recordFallback('shared-program:binding-observer', error); }
+}
 function attach(entry, options) {
   if (options.signal?.aborted) return Promise.reject(abortError(options.signal));
-  const subscriber = { onProgress:options.onProgress, priority:options.priority, budget:options.budget, signal:options.signal };
+  const subscriber = { onProgress:options.onProgress, onProgramBound:options.onProgramBound, priority:options.priority, budget:options.budget, signal:options.signal };
   entry.subscribers.add(subscriber);
   entry.waiters++;
   return new Promise((resolve, reject) => {
@@ -120,6 +134,7 @@ function attach(entry, options) {
     options.signal?.addEventListener?.('abort', onAbort, { once:true });
     if (options.signal?.aborted) { onAbort(); return; }
     entry.promise.then((value) => finish(resolve, value), (error) => finish(reject, error));
+    if (entry.programBound) void notifyProgramBound(entry, subscriber);
   });
 }
 function finishOnce(signal, onAbort) {
@@ -155,6 +170,13 @@ function requestWithSignal(request, signal) {
 }
 function yieldMainRealm(signal) {
   throwIfAborted(signal);
+  // REG-INDEX-TURNS (tests/wasm-worker-strings.test.mjs): a cold index of
+  // 142,505 strings yields 138 times before publishing. Clamped timers
+  // add a delay to each batch. Use the same task queue as ranking and
+  // keep immediate cancellation, including during listener registration.
+  if (typeof MessageChannel === 'function') {
+    return requestWithSignal(nextTurn(), signal);
+  }
   return new Promise((resolve, reject) => {
     const onAbort = () => finish(reject, abortError(signal));
     const finish = finishOnce(signal, onAbort);
@@ -675,6 +697,11 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
       entry.result = cached;
       return cached;
     }
+    // REG-QUESTION-OWNERS (tests/investigation-metadata-readiness.test.mjs):
+    // owners need the recovered names, not the finished graph. Only notify
+    // consumers after binding this attempt to the discovered generation.
+    entry.programBound = true;
+    for (const subscriber of entry.subscribers) void notifyProgramBound(entry, subscriber);
     const scans = [], failures = [];
     let backendIncomplete = false;
     const counts = new Map();

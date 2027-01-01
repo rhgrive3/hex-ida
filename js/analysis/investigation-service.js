@@ -1396,7 +1396,21 @@ export class InvestigationService {
       });
     });
     const shapesP = shapeNeeded ? this.collectShapes(options) : Promise.resolve(null);
-    const metadataP = shapeNeeded ? this.ensureMetadata(options) : Promise.resolve({ fields:this.app.fields });
+    const metadataP = shapeNeeded ? this.ensureMetadata(options) : Promise.resolve(null);
+    // REG-QUESTION-OWNERS (tests/investigation-metadata-readiness.test.mjs):
+    // reading 10,924 owners waited for every call edge on bainary-test.
+    // A shared producer announces its symbol binding before it scans. Cached
+    // graphs and other producers can go straight through the completion path.
+    let earlyOwners = null;
+    options.onProgramBound = () => {
+      if (earlyOwners || options.signal?.aborted || epoch !== epochOf(this.app)) return;
+      const inputs = classOwnerInputs(this.app);
+      if (inputs.sliceIndex !== sliceIndex) return;
+      const result = this.#ensureClassOwnerEvidence(options);
+      // The graph may fail first. Observe this failure immediately and still
+      // propagate it to the consumer of the same symbol generation below.
+      earlyOwners = { inputs, result:Promise.allSettled([result]) };
+    };
     const programP = metadataP.then(() => this.buildProgram(options));
     const cryptoScanP = typeof this.app.ensureCryptoScan === 'function'
       ? this.app.ensureCryptoScan(options.autoWasm).catch(error => {
@@ -1404,15 +1418,36 @@ export class InvestigationService {
         return null;
       })
       : Promise.resolve(null);
-    const cxxEvidenceP = programP.then(() => this.#ensureClassOwnerEvidence(options));
-    const [strings, program, shapes, cryptoScan, metadata, cxxEvidence] =
-      await Promise.all([stringsP, programP, shapesP, cryptoScanP, metadataP, cxxEvidenceP]);
+    const cxxEvidenceP = programP.then(async () => {
+      // ensureCurrentProgram may have retried after symbols changed.
+      if (!earlyOwners || !classOwnerInputsMatch(earlyOwners.inputs, classOwnerInputs(this.app))) {
+        return this.#ensureClassOwnerEvidence(options);
+      }
+      const [owners] = await earlyOwners.result;
+      if (owners.status === 'rejected') throw owners.reason;
+      return owners.value;
+    });
+    // REG-QUESTION-START (tests/investigation-metadata-readiness.test.mjs):
+    // the first phrase on bainary-test waited for the class table before
+    // reading referenced texts. Only the graph and strings are needed here.
+    const evidenceP = Promise.all([stringsP, programP]).then(([rows, program]) => {
+      abortIfNeeded(options.signal);
+      return sharedEvidenceStrings({ rows, program, automatic:options.autoWasm === true,
+        arm64:/^arm64(?:e)?$/i.test(analysisArchitecture(this.app) ?? ''),
+        read:typeof backend?.readAt === 'function'
+          ? (address, length) => requestWithSignal(backend.readAt(address, length, false), options.signal) : null,
+        check:() => abortIfNeeded(options.signal) });
+    });
+    // #2502–2522: keep the independent producers together. The derived
+    // text view runs alongside them and consumes the same rows and program.
+    const producersP = Promise.all([stringsP, programP, shapesP, cryptoScanP, metadataP, cxxEvidenceP]);
+    const [[strings, program, shapes, cryptoScan, collected, cxxEvidence], usedStrings] =
+      await Promise.all([producersP, evidenceP]);
     abortIfNeeded(options.signal);
-    const usedStrings = await sharedEvidenceStrings({ rows:strings, program, automatic:options.autoWasm === true,
-      arm64:/^arm64(?:e)?$/i.test(analysisArchitecture(this.app) ?? ''),
-      read:typeof backend?.readAt === 'function'
-        ? (address, length) => requestWithSignal(backend.readAt(address, length, false), options.signal) : null,
-      check:() => abortIfNeeded(options.signal) });
+    // "Widget" needs no metadata scan. Sample its fields with the other
+    // bindings, after discovery can publish a new index. Changes while
+    // taking the snapshot still invalidate the question.
+    const metadata = shapeNeeded ? collected : { fields:this.app.fields };
     if (epoch !== this.#syncEpoch() || sliceIndex !== strictInteger(storeValue(this.app, 'sliceIndex'), -1)) {
       throw Object.assign(new Error('investigation-analysis-binding-changed'), { code:'ANALYSIS_SNAPSHOT_STALE', stale:true });
     }
@@ -1738,6 +1773,14 @@ export class InvestigationService {
     const { assertAutoEngine } = await import('./auto-control-wasm.js');
     assertAutoEngine();
     const goal = { id:'overview', expects:{ numeric:true, store:true, call:true, compare:true } };
+    // REG-QUESTION-START (tests/question-first.test.mjs): the background
+    // overview published shapes mid-question on the first "Widget" search,
+    // invalidating the snapshot and forcing the UI to run the search again.
+    // Wait before starting any producers that the question might later join.
+    if (priorityOf(options) === 'background') {
+      await this.questionsIdle(options.signal);
+      abortIfNeeded(options.signal);
+    }
     const context = await this.prepareGoal(goal, { ...options, includeCxxRtti:false, autoWasm:true });
     const { queryIndices } = await import('./auto-query.js');
     const { program, symbols } = queryIndices(context);

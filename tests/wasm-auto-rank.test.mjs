@@ -27,6 +27,8 @@ const words = [
   'HP', 'HealthCheck', 'Attack', 'Defence', 'Defense', 'Armor', 'Armour', 'Damage', 'Coin',
   'Gem', 'Gems', 'Reward', 'Gacha', 'InApp', 'In-App', 'In__App', 'In\tApp', 'Subscribe',
   'SignIn', 'Sign_In', 'UserId', 'Remove__Ads', 'no\t -ad', 'Ad-Free', 'Banner_Ad', 'SaveData',
+  'GameState.Save', 'GameState:Save', 'PlayerProfile/Save', 'GameStateXSave', 'write to disk', 'write_to_disk', 'write-to-disk',
+  'PlayerProfile::Save', 'GameState::Save', 'writeToDisk', 'writePreferences', 'overwriteData',
   'Save_Data', 'http://', 'https://', '/api/', '/v9/', 'Score', 'Medal', 'Medals', 'Medal_Balance',
   'Exp', 'LevelUp', 'Level_up', 'Stamina', 'Item_Id', 'Integrity', 'RootCheck', 'friday', 'frida',
   'MoveSpeed', 'Velocity', 'CoolDown', 'CD', 'License', 'Licence', 'Key', 'Serial', 'Record',
@@ -61,6 +63,8 @@ test('REG-RANK-MASK: all preset masks agree with raw and normalized JS, includin
   }
   assert.equal(getWasmCallCount('auto_match_goals'), calls + 2);
   assert.equal(compilePresetRules([{ source:'^abc.{2}$', mask:1 }]), null);
+  assert.equal(compilePresetRules([{ source:'game.save', mask:1 }]), null);
+  assert.equal(compilePresetRules([{ source:/\./.source, mask:1 }]), null);
 });
 
 function rankAll(input) {

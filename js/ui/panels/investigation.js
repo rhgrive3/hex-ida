@@ -1,4 +1,5 @@
 import { capturePanelBinary } from './binary-snapshot.js';
+import { cxxVirtualCount } from '../../class-methods.js';
 import { prettyName } from '../../rtti.js';
 import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, serverDecisionNote, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
@@ -976,6 +977,29 @@ function scanActions(app, host, sheet, signal, isCurrentBinary, reopen, overview
   return {resume, failed};
 }
 
+// REG-DROP-CLASS-LABELS: a class name does not establish a function ranking.
+async function appendProbabilityClasses(host, app, classes, current) {
+  const { probabilityClassLabels } = await import('../../analysis/auto-query.js');
+  const related = await probabilityClassLabels(classes, () => !current());
+  if (!current() || !related.length) return false;
+  const links = list();
+  for (const cls of related) {
+    const name = cls.className || cls.name;
+    const count = cxxVirtualCount(cls);
+    links.append(tapRow(name, {
+      sub:pick(`仮想関数 ${count} 件`, `${count} virtual functions`), right:'›',
+      onTap:async () => {
+        const { showClass } = await import('../../panels.js');
+        if (current()) showClass(app, name, 'cxx', cls);
+      },
+    }));
+  }
+  host.append(el('div', 'sec-title', pick('関連するクラス名（用途は未確認）', 'Related class names (unverified)')),
+    para(pick('調べた範囲でドロップ率に直接一致する関数はありません。次の名前は確率に関係しますが、何の確率かは未確認です。',
+      'No direct function match in the scanned data. These names suggest probabilities, but their purpose is unknown.')), links);
+  return true;
+}
+
 export function showCandidates(app, goal, previousCount = null) {
   if (!goal) return null;
   app.lastGoal = goal;
@@ -1001,7 +1025,7 @@ export function showCandidates(app, goal, previousCount = null) {
   const run = () => investigationServiceFor(app).investigate(goal, {
     signal:controller.signal,
     onProgress:(value) => { if (isCurrentBinary()) progress.update(value); },
-  }).then((result) => {
+  }).then(async (result) => {
     progress.done();
     if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
     const candidates = result.ranked?.candidates || [];
@@ -1180,18 +1204,23 @@ export function showCandidates(app, goal, previousCount = null) {
     });
 
     if (!functionCandidates.length) {
+      const current = () => !controller.signal.aborted && sheet.root.isConnected && isCurrentBinary();
+      const classes = result.context?.cxxRtti?.classes;
+      const hasRelated = goal.dropProbability && !answerField && jumpAddress == null && classes?.length
+        && await appendProbabilityClasses(host, app, classes, current);
+      if (!current()) return;
       // REG-FREE-TERM (tests/ui/investigation-candidate-presentation.test.mjs):
       // An unrecognized phrase can be just one text term, not a behavior.
       // Report a miss only for the current scan, not the entire file.
-      if (!answerField && jumpAddress == null && result.context?.strings?.complete === false) {
+      if (!hasRelated && !answerField && jumpAddress == null && result.context?.strings?.complete === false) {
         host.append(para(pick('走査済みの範囲に開ける関数候補はありません。', 'No navigable function candidates in the scanned data.')));
-      } else if (!answerField && jumpAddress == null && goal.free && goal.query?.userPhrase &&
+      } else if (!hasRelated && !answerField && jumpAddress == null && goal.free && goal.query?.userPhrase &&
           !goal.query.action && !goal.query.event && goal.extraTerms?.length === 1 &&
           result.ranked?.matchedStrings?.length === 0) {
         const term = clipDetail(goal.extraTerms[0].word);
         host.append(para(pick(`調べた範囲に「${term}」と一致する文字列はありません。対象名を指定してください。`,
           `No text matched “${term}” in the scanned data. Try the name of the object.`)));
-      } else if (answerField || jumpAddress == null) {
+      } else if (!hasRelated && (answerField || jumpAddress == null)) {
         const none = para(answerField
           ? pick('関数候補一覧は 0 件です。フィールドへのアクセス箇所は上の項目から確認できます。', 'There are no ranked function candidates. Use the field action above to inspect its accesses.')
           : pick('開ける関数候補はまだありません。別の言い方や英単語で試してください。', 'No navigable function candidates yet. Try different keywords.'));

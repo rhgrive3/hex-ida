@@ -771,3 +771,129 @@ test('REG-OVERVIEW-STRING-WINDOW: explicit whole-file requests drain the shared 
   assert.equal(requests[3].completeScan, true);
   assert.ok(requests.every(r => r.signal === signal));
 });
+
+test('REG-QUESTION-START: a phrase binds the fields published during discovery, never a replacement during snapshot', async () => {
+  const { app, service } = fixture();
+  app.fields = { generation:1 };
+  const current = { generation:2 };
+  service.buildProgram = async () => {
+    app.fields = current;
+    return app.program;
+  };
+  const prepared = await service.prepareGoal(goal);
+  assert.equal(prepared.fields, current);
+  assert.equal(prepared.metadata.fields, current);
+  app.analysisQueries.snapshot = async () => {
+    app.fields = { generation:3 };
+    return { snapshotId:'late-fields' };
+  };
+  await assert.rejects(service.prepareGoal(goal), { code:'ANALYSIS_SNAPSHOT_STALE' });
+});
+
+test('REG-QUESTION-START: evidence reads can run while the class table is still loading', async () => {
+  const { app, service } = fixture();
+  const rows = Object.assign([{ addr:nameVa, text:'6Widget', byteLength:7,
+    region:{ section:'__const', vmAddr:nameVa } }], { complete:true });
+  service.collectStrings = async () => rows;
+  Object.assign(app.program, { refFrom:BigUint64Array.of(textVa), refTo:BigUint64Array.of(nameVa + 1n), refKind:Uint8Array.of(0) });
+  let release, started;
+  const hold = new Promise(resolve => { release = resolve; });
+  const reading = new Promise(resolve => { started = resolve; });
+  const slice = app.backend.file.slice;
+  app.backend.file.slice = (start, end) => ({ arrayBuffer:async () => {
+    started();
+    await hold;
+    return slice(start, end).arrayBuffer();
+  } });
+  let reads = 0;
+  app.backend.readAt = async () => {
+    reads++;
+    return { bytes:new TextEncoder().encode('6Widget') };
+  };
+  const result = service.prepareGoal(goal);
+  await reading;
+  const overlapped = reads;
+  release();
+  const prepared = await result;
+  assert.equal(prepared.cxxRtti.byFunction.get(textVa)?.primaryOwner, 'Widget');
+  assert.ok(overlapped > 0);
+});
+
+test('REG-QUESTION-OWNERS: after discovery the class table and graph can load together', async () => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const { investigationServiceFor } = await import('../js/analysis/investigation-service.js');
+  const { app, reads } = fixture();
+  installSharedAppArtifacts(app);
+  const service = investigationServiceFor(app);
+  service.collectStrings = async () => Object.assign([], { complete:true });
+  let bound = false;
+  app.ensureFunctions = async () => {
+    app.symbols.gen++;
+    app.symbols.functionStartsComplete = true;
+  };
+  app.recoverRangeAppleMetadata = async () => {
+    await Promise.resolve();
+    assert.equal(reads.length, 0);
+    bound = true;
+  };
+  let overlap = false;
+  app.backend.scanProgram = async regionId => {
+    assert.ok(bound);
+    await new Promise(resolve => setImmediate(resolve));
+    overlap = reads.length > 0;
+    return { regionId, callCount:0, refCount:0 };
+  };
+  const prepared = await service.prepareGoal(goal, { autoWasm:false });
+  assert.equal(prepared.cxxRtti.byFunction.get(textVa)?.primaryOwner, 'Widget');
+  assert.equal(prepared.binding.symbolsGen, app.symbols.gen);
+  assert.equal(overlap, true);
+});
+
+test('REG-QUESTION-OWNERS: a failed binding observer cannot break a late graph consumer', async () => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const { app } = fixture();
+  installSharedAppArtifacts(app);
+  let bindings = 0, scans = 0;
+  app.symbols.functionStartsComplete = true;
+  const graph = onProgramBound => app.ensureProgram({ autoWasm:false, onProgramBound });
+  let late;
+  app.backend.scanProgram = async regionId => {
+    scans++;
+    late = graph(() => { bindings++; });
+    return { regionId, callCount:0, refCount:0 };
+  };
+  const [first, second, third] = await Promise.all([
+    graph(() => { throw new Error('broken observer'); }),
+    graph(async () => { throw new Error('rejected observer'); }),
+    graph(() => { bindings++; }),
+  ]);
+  assert.equal(first, third);
+  assert.equal(second, third);
+  assert.ok(third);
+  assert.equal(await late, third);
+  assert.equal(scans, 1);
+  assert.equal(bindings, 2);
+});
+
+test('REG-QUESTION-OWNERS: a graph retry cannot adopt the first generation of owners', async () => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const { investigationServiceFor } = await import('../js/analysis/investigation-service.js');
+  const { app, reads } = fixture();
+  installSharedAppArtifacts(app);
+  const service = investigationServiceFor(app);
+  service.collectStrings = async () => Object.assign([], { complete:true });
+  app.symbols.functionStartsComplete = true;
+  let attempts = 0;
+  app.backend.scanProgram = async regionId => {
+    await new Promise(resolve => setImmediate(resolve));
+    if (++attempts === 1) {
+      assert.ok(reads.length);
+      app.symbols.gen++;
+    }
+    return { regionId, callCount:0, refCount:0 };
+  };
+  const prepared = await service.prepareGoal(goal, { autoWasm:false });
+  assert.equal(attempts, 2);
+  assert.equal(prepared.cxxEvidence.inputs.symbolsGen, app.symbols.gen);
+  assert.equal(prepared.cxxRtti.byFunction.get(textVa)?.primaryOwner, 'Widget');
+});

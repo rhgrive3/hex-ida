@@ -452,6 +452,90 @@ bool pointerUses(Arena& a,Row& row,Ptr p,Str name,bool shadow,bool varargs,bool 
   }
   return !a.failed;
 }
+// REG-COMPOUND-PRECEDENCE (tests/decompiler/compound-assign-precedence.test.mjs):
+// `*a1 = *a1 * 3 + 1;` at *a1 == 4 is 13, while `*a1 *= 3 + 1;` is 16.
+// C reads `L OP= T` as `L = L OP (T)`, so the fold keeps the value only when
+// `L OP T` already parses as `L OP (T)`: every operator of T outside
+// parentheses must bind tighter than OP. Equal precedence is refused too:
+// `*p + a + b` may add a and b in a narrower type first. A call in T is refused
+// because C sequences it differently around `=` and `OP=`. Same rule as
+// foldableCompoundTail() in js/decompiler/ida-reexecutable.js.
+U binaryRank(char k,char next,U& width) {
+  width=1;
+  if (k=='*' || k=='/' || k=='%') return 3;
+  if (k=='+' || k=='-') return 4;
+  if (k=='<' || k=='>') {
+    if (next==k) {width=2; return 5;}
+    if (next=='=') width=2;
+    return 6;
+  }
+  if ((k=='=' || k=='!') && next=='=') {width=2; return 7;}
+  if (k=='&') {if (next=='&') {width=2; return 11;} return 8;}
+  if (k=='^') return 9;
+  if (k=='|') {if (next=='|') {width=2; return 12;} return 10;}
+  return 0;
+}
+// The text between the parentheses of `(x)(y)`: a cast if it spells a type.
+bool castType(Str t) {
+  Cursor c{t}; c.space();
+  Str id=c.id();
+  while (any(id,"const volatile")) {c.space(); id=c.id();}
+  if (any(id,"unsigned signed")) {c.space(); id=c.id();}
+  if (!any(id,"char short int long float double void size_t intptr_t uintptr_t")) {
+    U i=0;
+    if (i<id.n && id.p[i]=='u') ++i;
+    if (id.n<i+4 || !eq(sub(id,i,i+3),"int")) return false;
+    i+=3; const U digits=i;
+    while (i<id.n && is_digit(id.p[i])) ++i;
+    if (i==digits || (i!=id.n && !eq(sub(id,i,id.n),"_t"))) return false;
+  }
+  while (c.at()==' ' || c.at()=='\t' || c.at()=='*') ++c.i;
+  return !c.at();
+}
+bool compoundTail(Str op,Str t) {
+  U width=0;
+  const U rank=binaryRank(op.p[0],op.n>1?op.p[1]:0,width);
+  if (!rank || !t.n) return false;
+  U open[64],depth=0; bool operand=false,name=false;
+  for (U i=0;i<t.n;) {
+    const char k=t.p[i],next=i+1<t.n?t.p[i+1]:0;
+    if (k==' ' || k=='\t') {++i; continue;}
+    if (k==',') {
+      if (!depth) return false;
+      ++i; operand=name=false; continue;
+    }
+    if (k=='/' && (next=='*' || next=='/')) return false; // a comment
+    if (is_word(k)) {
+      const bool digit=k>='0' && k<='9',hex=digit && k=='0' && (next=='x' || next=='X');
+      for (++i;i<t.n;++i) {
+        const char c=t.p[i],before=t.p[i-1];
+        const bool exponent=digit && (hex?(before=='p' || before=='P'):(before=='e' || before=='E'));
+        if (!is_word(c) && !(digit && c=='.') && !(exponent && (c=='+' || c=='-'))) break;
+      }
+      operand=true; name=!digit; continue;
+    }
+    if (k=='(' || k=='[') {
+      if ((k=='(' && name) || depth==64) return false;
+      open[depth++]=++i; operand=name=false; continue;
+    }
+    if (k==')' || k==']') {
+      if (!depth) return false;
+      // `(x)(y)` is a call unless the first pair spells a type.
+      U j=i+1; while (j<t.n && (t.p[j]==' ' || t.p[j]=='\t')) ++j;
+      if (k==')' && j<t.n && t.p[j]=='(' && !castType(sub(t,open[depth-1],i))) return false;
+      --depth; ++i; operand=true; name=k==']'; continue;
+    }
+    if (k=='-' && next=='>') {i+=2; operand=name=false; continue;}
+    if (k=='.') {++i; operand=name=false; continue;}
+    if ((k=='+' || k=='-') && next==k) return false;
+    if (!operand && (k=='-' || k=='+' || k=='*' || k=='&' || k=='~' || k=='!')) {++i; name=false; continue;}
+    const U other=binaryRank(k,next,width);
+    if (!other || (i+width<t.n && t.p[i+width]=='=' )) return false;
+    if (!depth && other>=rank) return false;
+    i+=width; operand=name=false;
+  }
+  return !depth && operand;
+}
 void compound(Arena& a,Row& row) {
   Str t=row.text;
   Cursor c{t}; c.space(); U indent=c.i;
@@ -461,15 +545,24 @@ void compound(Arena& a,Row& row) {
   c.space(); if (!c.take('*') || !eq(lhs,c.id())) return;
   c.space(); U op=c.i;
   if (!(c.take('+')||c.take('-')||c.take('*')||c.take("<<")||c.take(">>")||c.take('&')||c.take('|')||c.take('^'))) return;
-  U end=c.i; c.space(); U rhs=c.i;
-  while (c.at() && c.at()!=';') { if (c.at()=='?' || c.at()==':') return; ++c.i; }
-  if (rhs==c.i || !c.take(';') || c.at()) return;
+  U end=c.i;
+  if (end==op+1 && c.at()==t.p[op] && (c.at()=='&' || c.at()=='|')) return; // && and ||
+  c.space(); U rhs=c.i;
+  while (c.at() && c.at()!=';') ++c.i;
+  if (!compoundTail(sub(t,op,end),sub(t,rhs,c.i)) || !c.take(';') || c.at()) return;
   U start=a.pos;
   a.put(sub(t,0,indent+lhs.n+1)); a.put(" "); a.put(sub(t,op,end)); a.put("= "); a.put(sub(t,rhs,t.n));
   row.text=a.since(start);
 }
 
 bool types(Arena& a,Row* rows,U n) {
+  // PR #10300 (compound-assign-precedence.test.mjs): *p = *p + x
+  // reads a volatile pointer twice. Without qualifier resolution, leave
+  // this batch alone if a volatile or atomic lvalue might be involved.
+  bool observable=false;
+  for (U i=0;i<n && !observable;++i) {
+    observable=contains(rows[i].text,lit("volatile")) || contains(rows[i].text,lit("_Atomic"));
+  }
   if (!foldAliases(a,rows,n)) return false;
   U begin=n,limit=n;
   Ptr params[128]; U count=0;
@@ -530,7 +623,7 @@ bool types(Arena& a,Row* rows,U n) {
       Str t=str_trim(rows[i].text);
       continuation=varargs && t.n && t.p[t.n-1]!=';';
     }
-    compound(a,rows[i]);
+    if (!observable) compound(a,rows[i]);
     if (a.failed) return false;
   }
   return true;

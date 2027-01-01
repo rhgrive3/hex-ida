@@ -734,3 +734,54 @@ for (const kind of [0xa,0x9]) test('REG-T3-LIFECYCLE-RESERVE: the fifth read mus
   assert.equal(image.metadata.sourceReads.requests,5);
   assert.ok(!reads.includes(0x4100));
 });
+
+test('REG-POINTER-REPLAY: pointer lookup never replays dense chains for a distant indirect symbol table', async () => {
+  const { file, last } = denseChains(8, true);
+  const table = file.length, bytes = new Uint8Array(table + 0x4000);
+  bytes.set(file);
+  const view = new DataView(bytes.buffer);
+  const word = (at, value) => view.setUint32(at, value, true);
+  // One indirect pointer in the existing first section and a separate LC_DYSYMTAB.
+  const section = 32 + 72, commands = view.getUint32(20, true), at = 32 + commands;
+  word(section + 40, 8);
+  word(section + 64, 6);
+  word(16, 8);
+  word(20, commands + 80);
+  word(at, 0xb);
+  word(at + 4, 80);
+  word(at + 56, table);
+  word(at + 60, 1);
+  const reads = [];
+  const source = { size:bytes.length, read:async (offset, length) => {
+    reads.push(Number(offset) + length);
+    return bytes.slice(Number(offset), Number(offset) + length);
+  } };
+  const ranges = { pageSize:0x4000, maxPageSize:0x4000 };
+  const pointers = await openBinarySource(source, { pointersOnly:true, ranges });
+  assert.ok(reads.every(end => end <= table), 'the unrelated table was fetched after the chain walk');
+  assert.equal(pointers.metadata.chainedFixups.bindingSitesComplete, true);
+  assert.ok(pointers.metadata.sourceReads.replayedOperations < 8 * 2048);
+  const { machOPointerImport } = await import('../js/binary/macho-dyld.js');
+  const raw = view.getBigUint64(Number(last), true);
+  assert.equal(machOPointerImport(pointers, raw, { address:BASE + last }), '_OBJC_CLASS_$_Late');
+  assert.equal(machOPointerImport(pointers, raw + 1n, { address:BASE + last }), null);
+  const full = await openBinarySource(source, { ranges });
+  assert.ok(reads.some(end => end > table));
+  assert.equal(full.metadata.indirectSymbols.records, 1);
+  assert.equal(full.metadata.indirectSymbols.complete, true);
+});
+
+test('REG-POINTER-REPLAY: only the full open reads thread-local initializer slots', () => {
+  const { file, last } = denseChains(1, true);
+  const view = new DataView(file.buffer);
+  const section = 32 + 72;
+  view.setUint32(section + 40, 8, true);
+  view.setUint32(section + 64, 0x15, true);
+  view.setBigUint64(0x4100, BASE + 0x800n, true);
+  const pointers = parseMachO(file, { pointersOnly:true });
+  assert.equal(pointers.metadata.tlvInitializers, undefined);
+  assert.equal(pointers.imports[1].sites[0].offset, last);
+  const full = parseMachO(file);
+  assert.equal(full.metadata.tlvInitializers.length, 1);
+  assert.equal(full.metadata.tlvInitializers[0].raw, BASE + 0x800n);
+});

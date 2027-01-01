@@ -769,6 +769,44 @@ return 0;
   assert.match(wasmOut.code, /uint8_t \*a1_p2 = \(uint8_t \*\)a1;\n\nuint/);
 });
 
+test('REG-PHASE15-ALIAS-DECL retains the local type after a pointer alias is prepended', () => {
+  for (const type of ['uint64_t', 'int32_t', 'uint32_t', 'uint32']) {
+    const source = `uint64 f(uint64 a1)
+{
+${type} value;
+value = *(uint32_t *)((uintptr_t)(a1) + 8);
+*(uint32_t *)((uintptr_t)(a1) + 8)--;
+if ((uint32_t)value == 1) {
+return 0;
+}
+return a1;
+}`;
+    const { wasmOut } = assertReexecParity(`ALIAS-DECL ${type}`, source);
+    assert.match(wasmOut.code, /uint32_t \*s_a1 = \(uint32_t \*\)a1;\n +\w+ value;/);
+    const operand = type === 'uint32_t' || type === 'uint32' ? 'value' : '(uint32_t)value';
+    assert.ok(wasmOut.code.includes(`if ( ${operand} == 1 )`), wasmOut.code);
+  }
+});
+
+test('REG-PHASE15-ALIAS-EXPR does not infer a pointer type from a multiplication', () => {
+  const source = `extern uint64 value;
+extern uint64 foo;
+extern void sink(uint32);
+void *f(uint64 a1)
+{
+foo * value;
+sink(*(uint32_t *)((uintptr_t)(a1) + 8));
+*(uint32_t *)((uintptr_t)(a1) + 8)--;
+return (void *)value;
+}`;
+  const shadowed = source.replace('extern uint64 foo;\n', '')
+    .replace('f(uint64 a1)', 'f(uint64 a1, uint64 size_t)').replace('foo * value;', 'size_t * value;');
+  for (const input of [source, shadowed]) {
+    const { wasmOut } = assertReexecParity('ALIAS-EXPR', input);
+    assert.match(wasmOut.code, /return \(void \*\)value;/);
+  }
+});
+
 test('REG-PHASE15-STRUCT', () => {
   const source = `uint64 f(uint64 a1)
 {
