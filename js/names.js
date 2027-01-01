@@ -1133,6 +1133,20 @@ export class NoteStore {
       && !this._commentClearTicket && !this._noteReplacePending && (this._authoritativeNotes || this._confirmedMissingPrimary));
   }
 
+  // A complete, genuinely absent fallback primary may have an ordinary
+  // unsaved draft worth backing up. This is never a primary receipt or a
+  // license to restore an older mirror into the live, dirty store.
+  get canCapturePendingNotesMirror() {
+    if(this._useIdb||this.memoryOnly||this._snapshotState!==SNAPSHOT_MISSING||
+        !this.canCaptureNotesMirror||!this._localDirty.size||!this.dirty||
+        [...this._localDirty.values()].some(edit=>edit.kind!=='comments'))return false;
+    const storage=this._storage();
+    if(!storage)return false;
+    const source=this._readLegacyMemoRecoverySnapshot({allowMissing:true});
+    return !!source&&source.observed.get(PREFIX+this.id)===null&&
+      !readOrdinaryMemoJournal(storage,this.id).error;
+  }
+
   // A read failure (or an in-flight first load) is not a confirmed empty
   // primary. Only a successful "not found" may seed IDB from an old mirror.
   get canRestoreNotesFromMirror() {
@@ -1245,6 +1259,9 @@ export class NoteStore {
       // REG-ORDINARY-RECEIPT (ordinary-notes-persistence-regressions.test.mjs):
       // B's successful point write does not confirm A's retained failed draft.
       if (this._disposed || this.lastMutationSaved === false || this._cleanupPending) return false;
+      // A restored secondary memo is not a receipt from an absent primary.
+      if (!this.memoryOnly && this._snapshotState === SNAPSHOT_MISSING &&
+          (commentAddr==null ? this.comments.size>0 : this.comments.has(key(commentAddr)))) return false;
       if (!this.memoryOnly && !this._skipOrdinaryMemoJournal) {
         const scan=this._refreshOrdinaryMemoJournal();
         if (scan.error?.code==='ORDINARY_MEMO_JOURNAL_READ' ||

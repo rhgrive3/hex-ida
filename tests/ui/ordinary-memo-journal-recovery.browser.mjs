@@ -15,6 +15,10 @@ const server = http.createServer(async (req,res) => {
   }
   try {
     if (!/^\/(?:js\/.*\.js|css\/.*\.css)$/.test(pathname) || pathname.includes('..')) throw Error('not fixture resource');
+    // Opaque srcdoc has origin null. Only this isolated local fixture
+    // serves module source cross-origin; no application access policy is
+    // changed and no protected runtime or file is loaded.
+    res.setHeader('Access-Control-Allow-Origin','*');
     res.setHeader('Content-Type',pathname.endsWith('.css')?'text/css':'text/javascript');
     let source=await fs.readFile(path.join(root,pathname),'utf8');
     if (pathname==='/js/app.js') {
@@ -426,6 +430,92 @@ try {
       assert.equal(after.status.label,'');assert.equal(after.status.saveError,null);
       assert.equal(await p.getByText('Could not read all recovery copies.',{exact:false}).count(),0);
       console.log('actual recovery retry synchronizes App badge without changing primary memo: PASS');
+    } finally {await c.close();}
+  }
+  {
+    // EP-021 / ordinary recovery refresh: exercise the same opaque
+    // about:srcdoc sandbox flags and actual storage facade used for
+    // userscript isolation. This is a local memo-only fixture, not the
+    // protected userscript entry point. Frame storage is volatile.
+    const c=await browser.newContext({viewport:{width:375,height:680},serviceWorkers:'block'});
+    const p=await c.newPage();p.setDefaultTimeout(5000);
+    p.on('pageerror',e=>errors.push(String(e)));
+    const id='ordinary-opaque-recovery',baseKey='hex.notes.'+id;
+    try {
+      await p.goto(url);
+      await p.evaluate(key=>localStorage.setItem(key,'parent fixture sentinel'),baseKey);
+      const mount=async()=>{
+        await p.evaluate(origin=>{
+          document.querySelector('#opaque-recovery')?.remove();
+          const frame=document.createElement('iframe');frame.id='opaque-recovery';
+          frame.setAttribute('sandbox','allow-scripts allow-downloads');
+          frame.srcdoc='<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="'+origin+'css/app.css"><link rel="stylesheet" href="'+origin+'css/ux.css"></head><body><main></main><div id="overlays"></div></body></html>';
+          frame.style.width='100%';frame.style.height='640px';document.body.append(frame);
+        },url);
+        const frame=await (await p.locator('#opaque-recovery').elementHandle()).contentFrame();
+        await frame.waitForURL('about:srcdoc');return frame;
+      };
+      let f=await mount();
+      const setup=await f.evaluate(async({origin,id,baseKey})=>{
+        let nativeDenied=false;
+        try{void window.localStorage.length;}catch(error){nativeDenied=error.name==='SecurityError';}
+        const {installOpaqueSandboxStorage}=await import(origin+'js/userscript/sandbox-storage.js');
+        const installed=installOpaqueSandboxStorage(),stored=installed.localStorage;
+        const {NoteStore}=await import(origin+'js/names.js');
+        const {showNotes}=await import(origin+'js/tools-base.js');
+        const {setLang}=await import(origin+'js/i18n.js');setLang('en');
+        const {App}=await import(origin+'js/app.js');
+        const beforeFrame=stored.getItem(baseKey);
+        const notes=new NoteStore(id,[],{enableSync:false});
+        const accepted=notes.setComment(1n,'Confirmed opaque-frame memo'),receipt=await notes.confirmPrimarySave({commentAddr:1n});
+        const status=document.createElement('span');document.body.append(status);
+        const uiState={sliceIndex:-1};
+        const app=Object.assign(Object.create(App.prototype),{notes,backend:{gen:1},dom:{stRight:status},
+          _lastSaveErrorToastAt:Date.now(),store:{get:k=>uiState[k]??null,set:patch=>Object.assign(uiState,patch)}});
+        notes.onSaveError=error=>app._reportSaveError(error);
+        notes.onSaveSuccess=()=>app._clearSaveError();
+        notes.onChange=event=>{if(event?.kind==='ordinary-memo-recovery'||event?.kind==='legacy-memo-recovery')app._syncOrdinaryNoteRecoveryStatus(notes);};
+        const baseBefore=stored.getItem(baseKey),descriptor=Object.getOwnPropertyDescriptor(window,'localStorage');
+        Object.defineProperty(window,'localStorage',{configurable:true,get(){throw new DOMException('ordinary frame storage denied','SecurityError');}});
+        notes.ordinaryMemoRecoveryRecords({notify:true});
+        app._syncOrdinaryNoteRecoveryStatus(notes);
+        window.opaqueRecovery={
+          // Deliberately no recovery reread/status repair in view().
+          view:()=>({warning:notes.ordinaryMemoRecoveryError?.code??null,local:notes.comment(1n),dirty:notes.dirty,
+            base:stored.getItem(baseKey),status:{active:!!app._saveErrorActive,label:status.textContent,recoveryOnly:uiState.saveErrorRecoveryOnly===true,saveError:uiState.saveError??null}}),
+          restore:()=>Object.defineProperty(window,'localStorage',descriptor),
+          fresh:async()=>{const reader=new NoteStore(id,[],{enableSync:false});try{return {value:reader.comment(1n),receipt:await reader.confirmPrimarySave()};}finally{reader.dispose();}},
+        };
+        showNotes(app);
+        return {opaque:self.origin==='null',srcdoc:location.href.startsWith('about:srcdoc'),nativeDenied,
+          facadeInstalled:!!descriptor&&descriptor.value===stored,beforeFrame,accepted,receipt,baseBefore};
+      },{origin:url,id,baseKey});
+      assert.deepEqual([setup.opaque,setup.srcdoc,setup.nativeDenied,setup.facadeInstalled],[true,true,true,true]);
+      assert.equal(setup.beforeFrame,null);assert.equal(setup.accepted,true);assert.equal(setup.receipt,true);
+      const before=await f.evaluate(()=>opaqueRecovery.view());
+      assert.equal(before.warning,'ORDINARY_MEMO_JOURNAL_READ');assert.equal(before.local,'Confirmed opaque-frame memo');
+      assert.equal(before.base,setup.baseBefore);assert.equal(before.dirty,false);
+      assert.deepEqual([before.status.active,before.status.label,before.status.recoveryOnly],[true,'Memo recovery',true]);
+      await f.getByText('Could not read all recovery copies.',{exact:false}).waitFor();
+      await f.evaluate(()=>opaqueRecovery.restore());
+      // Actual ordinary UI refresh, rather than direct API reread, must
+      // clear only the recovery warning and keep the frame memo untouched.
+      await f.getByRole('button',{name:'Refresh recovery copies',exact:true}).click();
+      const after=await f.evaluate(()=>opaqueRecovery.view());
+      assert.equal(after.warning,null);assert.equal(after.base,before.base);assert.equal(after.local,before.local);assert.equal(after.dirty,false);
+      assert.deepEqual([after.status.active,after.status.label,after.status.recoveryOnly,after.status.saveError],[false,'',false,null]);
+      assert.equal(await f.getByText('Could not read all recovery copies.',{exact:false}).count(),0);
+      assert.deepEqual(await f.evaluate(()=>opaqueRecovery.fresh()),{value:'Confirmed opaque-frame memo',receipt:true});
+      assert.equal(await p.evaluate(key=>localStorage.getItem(key),baseKey),'parent fixture sentinel');
+      f=await mount();
+      const remounted=await f.evaluate(async({origin,baseKey})=>{
+        const {installOpaqueSandboxStorage}=await import(origin+'js/userscript/sandbox-storage.js');
+        const stored=installOpaqueSandboxStorage().localStorage;
+        return {opaque:self.origin==='null',srcdoc:location.href.startsWith('about:srcdoc'),base:stored.getItem(baseKey)};
+      },{origin:url,baseKey});
+      assert.deepEqual(remounted,{opaque:true,srcdoc:true,base:null});
+      assert.equal(await p.evaluate(key=>localStorage.getItem(key),baseKey),'parent fixture sentinel');
+      console.log('actual opaque srcdoc storage facade recovery retry, isolated frame memo and App badge: PASS');
     } finally {await c.close();}
   }
   assert.deepEqual(errors,[]);

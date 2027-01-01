@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {DeltaSessionStore} from '../js/cache/delta-session.js';
+import {DeltaSessionStore,BookmarkStore} from '../js/cache/delta-session.js';
 import {NoteStore} from '../js/names.js';
 import {HexDbSessionPersistence,encodeSessionSnapshot,decodeSessionSnapshot,SESSION_SCHEMA_VERSION} from '../js/cache/hexdb/session-persistence.js';
 
@@ -128,5 +128,79 @@ for(const mode of ['valid','missing','dirty','invalid','unavailable']) test('REG
  assert.equal(notes.comment(1),expected);assert.equal(notes.comment(2),mode==='missing'?'missing memo':null);
  const merged=decodeSessionSnapshot(sp.mergePendingSave(payload,snapshot));
  assert.equal(merged.notes.comments['1'],expected??undefined);assert.equal(merged.notes.comments['2'],mode==='missing'?'missing memo':undefined);
+ sp.dispose();notes.dispose();
+});
+
+// A checked missing primary plus a local draft can still have a separate
+// backup, but only when the previous backup is readable and no ordinary
+// memo conflict is silently resolved. Never change live/primary receipts.
+for(const mode of ['no-prior','disjoint','overlap','denied-read','corrupt','missing-reader','unverified-primary']) test('REG-SESSION-PENDING-MEMO-BACKUP: '+mode,async()=>{
+ const storage=new LocalStorage(),id='ordinary-pending-primary',key='ordinary-pending-session';
+ if(mode==='unverified-primary')storage.getItem=()=>{throw Error('primary denied')};
+ const notes=new NoteStore(id,[],{storage,enableSync:false});
+ const prior=mode==='disjoint'?{'2':'previous unrelated memo'}:mode==='overlap'?{'1':'previous different memo'}:null;
+ let durable=prior?encodeSessionSnapshot({version:SESSION_SCHEMA_VERSION,binaryKey:key,notes:{comments:prior}}).bytes:mode==='corrupt'?new Uint8Array([0,1,2]):null;
+ const previous=durable;
+ let puts=0;
+ const client={get:async()=>{if(mode==='denied-read')throw Error('backup read denied');return durable;},put:async(shard,key,bytes)=>{puts++;durable=bytes;}};
+ if(mode==='missing-reader')delete client.get;
+ const sp=new HexDbSessionPersistence({app:{notes},eventTarget:null,getHexdb:()=>client});
+ sp.attachBinary(key);
+ notes.setComment(1,'unconfirmed draft',{save:false});
+ assert.equal(notes.canRestoreNotesFromMirror,false);
+ const result=await sp.flush({hexdb:client});
+ const allowed=mode==='no-prior'||mode==='disjoint';
+ assert.equal(result.ok,allowed);
+ assert.equal(puts,allowed?1:0);
+ assert.equal(await notes.confirmPrimarySave(),false);
+ assert.equal(notes.comment(1),'unconfirmed draft');assert.equal(notes.comment(2),null);
+ assert.equal(sp.hasPendingSave(),!allowed);
+ if(allowed){
+   const saved=decodeSessionSnapshot(durable);
+   assert.deepEqual(saved.notes.comments,{'1':'unconfirmed draft',...(prior||{})});
+   assert.equal(storage.getItem('hex.notes.'+id),null);
+   const fresh=new NoteStore(id,[],{storage,enableSync:false});
+   const reopen=new HexDbSessionPersistence({app:{notes:fresh},eventTarget:null,getHexdb:()=>client});
+   reopen.attachBinary(key);await reopen.restoreForBinary(key);
+   assert.equal(fresh.comment(1),'unconfirmed draft');assert.equal(fresh.comment(2),prior?.['2']??null);
+   assert.equal(await fresh.confirmPrimarySave(),false,'secondary restore is not a primary receipt');
+   assert.equal(await fresh.confirmPrimarySave({commentAddr:1}),false);
+   reopen.dispose();fresh.dispose();
+ }else assert.equal(durable,previous,'existing backup is not replaced');
+ sp.dispose();notes.dispose();
+});
+
+for(const mode of ['stale-local','dirty-local','no-prior']) test('REG-SESSION-PENDING-MEMO-BACKUP: preserves non-memo envelope / '+mode,async()=>{
+ const storage=new LocalStorage(),id='ordinary-memo-only-envelope',key='ordinary-memo-only-session';
+ const notes=new NoteStore(id,[],{storage,enableSync:false}),bookmarks=new BookmarkStore();
+ bookmarks.toggle(5n,{name:'Stale local bookmark',note:'stale'});
+ const prior={version:SESSION_SCHEMA_VERSION,binaryKey:key,updatedAt:100,
+   notes:{comments:{'2':'previous memo'}},bookmarks:[{addr:'0x5',name:'Confirmed peer bookmark',note:'confirmed'}],
+   tombstones:{comments:[],bookmarks:['10']},bookmarksCleared:false,otherOrdinaryField:{label:'preserved opaque field'}};
+ let durable=mode==='no-prior'?null:encodeSessionSnapshot(prior).bytes;
+ const original=durable;
+ let writes=0;const client={get:async()=>durable,put:async(shard,key,bytes)=>{writes++;durable=bytes}};
+ const sp=new HexDbSessionPersistence({app:{notes,bookmarks},eventTarget:null,getHexdb:()=>client});
+ sp.attachBinary(key);
+ if(mode==='dirty-local')bookmarks.toggle(6n,{name:'New local bookmark',note:'pending'});
+ assert(notes.setComment(1,'ordinary draft',{save:false}));
+ const result=await sp.flush({hexdb:client});
+ if(mode==='dirty-local'){
+  assert.equal(result.ok,false);assert.equal(writes,0);assert.equal(durable,original);assert(sp.hasPendingSave());
+ }else{
+  assert(result.ok);assert.equal(writes,1);
+  const saved=decodeSessionSnapshot(durable);
+  if(mode==='stale-local'){
+   assert.deepEqual(saved.notes.comments,{'1':'ordinary draft','2':'previous memo'});
+   assert.deepEqual(saved.bookmarks,prior.bookmarks);
+   assert.deepEqual(saved.tombstones.bookmarks,prior.tombstones.bookmarks);
+   assert.equal(saved.bookmarksCleared,prior.bookmarksCleared);
+   assert.deepEqual(saved.otherOrdinaryField,prior.otherOrdinaryField);
+  }else{
+   assert.deepEqual(saved.notes.comments,{'1':'ordinary draft'});assert.equal(saved.bookmarks,undefined);
+  }
+ }
+ assert.equal(await notes.confirmPrimarySave(),false);assert.equal(notes.comment(1),'ordinary draft');
+ assert.equal(bookmarks.items.get('5')?.name??bookmarks.items.get(5n)?.name,'Stale local bookmark');
  sp.dispose();notes.dispose();
 });
