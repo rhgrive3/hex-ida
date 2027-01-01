@@ -20,7 +20,7 @@ import { canonicalRecoveryCollection } from '../cache/hexdb/session-persistence.
  */
 
 import { pick } from '../i18n.js';
-import { deltaSliceMismatch } from '../cache/delta-session.js';
+import { deltaSliceMismatch, deltaTargetUnverified } from '../cache/delta-session.js';
 import { prettyName } from '../rtti.js';
 import { createControllerEvents, createDialogView } from './controller-view.js';
 import {
@@ -1537,8 +1537,7 @@ export function createExportInteropController(options = {}) {
         if ((live && !current?.sha256) || deltaSliceMismatch(current, incoming)
             || (current?.sha256 && incoming.sha256 && current.sha256.toLowerCase() !== incoming.sha256)) {
           res = { ok:false, errors:[pick('対象のファイルとスライスを確認してください。', 'Check the active file and slice before importing.')] };
-        } else if (live && (!incoming.sha256
-            || (current.sliceIndex >= 0 && incoming.sliceIndex < 0 && !(current.uuid && incoming.uuid)))) {
+        } else if (live && deltaTargetUnverified(current, incoming)) {
           // #10297 (DELTA-SLICE, tests/v6-track10-ui-gate-e.test.mjs):
           // legacy exports from A can silently clear B's manual settings.
           const warning = pick(

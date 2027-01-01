@@ -68,6 +68,7 @@ import {
   VALID_FUNCTION_TABS,
   makeDeltaKey,
   deltaSliceMismatch,
+  deltaTargetUnverified,
   countDeltaItems,
   serializeDeltaJson,
   parseDeltaJson,
@@ -5156,7 +5157,8 @@ export class App {
     }
     // DELTA-SLICE (wave5-app-panels-provenance.test.mjs): a hash match
     // must not silently replace edits on a different slice of this file.
-    if (!parsed.hashMismatch && deltaSliceMismatch(this._currentDeltaFingerprint(), parsed.record.fingerprint)) {
+    const target = { ...this._currentDeltaFingerprint(), sha256:expectedSha256 };
+    if (!parsed.hashMismatch && deltaSliceMismatch(target, parsed.record.fingerprint)) {
       return { ok:false, hashMismatch:false, error:'HEX_PROJECT_BINARY_MISMATCH', savedCount:0 };
     }
     if (parsed.hashMismatch && !allowMismatch) {
@@ -5207,12 +5209,16 @@ export class App {
     }
     const current = this._captureDeltaRecord().delta;
     const summary = deltaReplacementSummary(current, parsed.record.delta);
-    if (summary.deleted || summary.overwritten) {
+    // REG-DELTA-UNVERIFIED (#10297, tests/wave5-app-panels-provenance.test.mjs):
+    // adding a legacy display hint to an empty file still changes that file.
+    const unverifiedTarget = deltaTargetUnverified(target, parsed.record.fingerprint);
+    if (unverifiedTarget || summary.deleted || summary.overwritten) {
+      const preview = { ...summary, unverifiedTarget };
       if (typeof confirmReplace !== 'function') {
-        return { ok: false, error: 'delta-confirmation-required', summary };
+        return { ok: false, error: 'delta-confirmation-required', summary:preview };
       }
       const before = stableStringify(current);
-      if (await confirmReplace(summary) !== true) return { ok: false, cancelled: true };
+      if (await confirmReplace(preview) !== true) return { ok: false, cancelled: true };
       if (!sameTarget() || before !== stableStringify(this._captureDeltaRecord().delta)) {
         return { ok: false, error: 'delta-preview-changed' };
       }

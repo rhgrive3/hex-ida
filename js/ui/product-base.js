@@ -6928,7 +6928,11 @@ function temporaryImportMessage() {
   return text('このタブ内に復元しました。作業内容は端末には保存されません。', 'Restored in this tab only. Your work will not be saved to this device.');
 }
 
-function confirmDeltaReplacement({ added, overwritten, deleted, fields }) {
+function confirmDeltaReplacement({ added, overwritten, deleted, fields, unverifiedTarget }) {
+  const warning = unverifiedTarget ? text(
+    'この差分が現在のファイルとスライスのものか確認できません。\n\n',
+    'Cannot verify that these changes belong to the current file and slice.\n\n',
+  ) : '';
   const labels = {
     names: text('名前', 'Names'), comments: text('メモ', 'Notes'),
     bookmarks: text('ブックマーク', 'Bookmarks'), patches: text('書き換え', 'Patches'),
@@ -6938,7 +6942,7 @@ function confirmDeltaReplacement({ added, overwritten, deleted, fields }) {
   const affected = [...new Set(fields.map(field => labels[field] || text('表示・手動解析の設定', 'Display and analysis settings')))];
   return confirmActionDialog(
     text('現在の作業を置き換えますか？', 'Replace current work?'),
-    text(`追加 ${added} 件、上書き ${overwritten} 件、削除 ${deleted} 件\n${affected.join('、')}\n\n読み込むと元に戻せません。`,
+    warning + text(`追加 ${added} 件、上書き ${overwritten} 件、削除 ${deleted} 件\n${affected.join('、')}\n\n読み込むと元に戻せません。`,
       `Add ${added}, overwrite ${overwritten}, delete ${deleted}\n${affected.join(', ')}\n\nThis cannot be undone.`),
     text('置き換える', 'Replace'), text('キャンセル', 'Cancel'),
   );

@@ -926,3 +926,27 @@ test('REG-DELTA-LATE-SAVE: finishing import A must not autosave or refresh B', a
   assert.deepEqual(calls, []);
   assert.equal(result.error, 'delta-preview-changed');
 });
+
+test('REG-DELTA-UNVERIFIED (#10297): addition-only workbench exports need consent in the ordinary importer', async () => {
+  const { exportHexDbDeltaBundle } = await import('../js/ui/export-interop.js');
+  const app = rawSession();
+  const published = [], writes = [];
+  app.v6 = { importV2DeltaFields: delta => published.push(delta.displayHints.saved) };
+  app.deltaSession.save = async key => { writes.push(key); return true; };
+  const { json } = exportHexDbDeltaBundle({ displayHints:{ saved:'hex' } });
+  const refused = await app.importDeltaJson(json, { allowMismatch:true });
+  assert.equal(refused.error, 'delta-confirmation-required');
+  assert.equal(refused.summary.unverifiedTarget, true);
+  assert.equal(refused.summary.added, 1);
+  assert.equal(refused.summary.deleted + refused.summary.overwritten, 0);
+  const cancelled = await app.importDeltaJson(json, { confirmReplace: () => false });
+  assert.equal(cancelled.cancelled, true);
+  const stale = await app.importDeltaJson(json, { confirmReplace: () => { app.backend.gen++; return true; } });
+  assert.equal(stale.error, 'delta-preview-changed');
+  assert.deepEqual(published, []);
+  assert.deepEqual(writes, []);
+  assert.equal(app._isDeltaReady(), false);
+  assert.equal((await app.importDeltaJson(json, { confirmReplace: () => true })).ok, true);
+  assert.deepEqual(published, ['hex']);
+  assert.deepEqual(writes, [app._currentDeltaKey()]);
+});
