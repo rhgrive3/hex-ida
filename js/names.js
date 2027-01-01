@@ -1657,7 +1657,12 @@ export class NoteStore {
         count++;
       }
       return count === source.deltas.size;
-    } catch { return false; }
+    } catch (error) {
+      // REG-MIGRATION-READ (#10297, tests/names-multitab-sync.test.mjs):
+      // a denied read must preserve the legacy copy and remain diagnosable.
+      recordFallback('names:migration-source-read', error);
+      return false;
+    }
   }
 
   _clearDeltas(source = null) {

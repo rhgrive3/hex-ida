@@ -9,6 +9,7 @@ import {
   cleanName,
   findLegacyV3NoteKey,
 } from '../js/names.js';
+import { getFallbackCount } from '../js/core/wasm-telemetry.js';
 import { MAX_PROJECT_BYTES } from '../js/project/limits.js';
 import { NotesIdbBackend } from '../js/platform/notes-idb.js';
 
@@ -996,3 +997,25 @@ for (const timing of ['before migration', 'after commit']) {
     await idb.close();
   });
 }
+
+test('REG-MIGRATION-READ (#10297) distinguishes unreadable legacy notes from a concurrent edit', async () => {
+  const storage = new MockStorage();
+  const idb = new NotesIdbBackend({ indexedDB:createInMemoryIdbFactory().factory });
+  const id = 'migration-read';
+  const legacy = new NoteStore(id, [], { storage, enableSync:false });
+  legacy.setName(4n, 'base');
+  const current = new NoteStore(id, [], { storage, idb, enableSync:false });
+  const reason = 'names:migration-source-read';
+  const before = getFallbackCount(reason);
+  legacy.setComment(8n, 'new');
+  assert.equal(current._sameMigrationSource(current._migrationSource), false);
+  assert.equal(getFallbackCount(reason), before);
+  const saved = new Map(storage.map);
+  storage.getItem = () => { throw new Error('storage unavailable'); };
+  const result = await current.hydrateFromIdb();
+  assert.equal(result.error?.recoveryRequired, true);
+  assert.equal((await idb.loadStore(id)).found, false);
+  assert.deepEqual(storage.map, saved);
+  assert.ok(getFallbackCount(reason) > before);
+  await idb.close();
+});
