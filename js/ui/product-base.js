@@ -6256,13 +6256,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           showFailure();
         }
       }
+      // REG-CALLS-ADDRESS (#10302, tests/ui/function-overview.browser.mjs):
+      // keep an address readable on touch even when the symbol is very long.
+      const callRow = (target, options) => {
+        const subtitle = callSubtitle(app, target);
+        const row = listRow({ ...options, subtitle });
+        if (subtitle === addressText(target)) row.classList.add('has-call-address');
+        row.title = options.title + '\n' + subtitle;
+        return row;
+      };
       const appendCalls = (body, list) => {
-        // REG-CALLS-NAMES (tests/ui/function-overview.browser.mjs): keep
-        // the complete symbol and remark available when either is clipped.
-        for (const row of list.children) {
-          const parts = row.querySelectorAll('.ui-list-row-title, .ui-list-row-subtitle');
-          row.title = Array.from(parts, part => part.textContent).join('\n');
-        }
         body.append(list);
         const remaining = list.children.length - 4;
         if (remaining <= 0) return;
@@ -6293,9 +6296,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         for (const item of callers) {
           const target = safeBigInt(item.addr) ?? safeBigInt(item.site);
           if (target == null) continue;
-          list.append(listRow({
+          list.append(callRow(target, {
             title: item.addr != null ? functionName(app, target) : bookmarkLabel(app, target),
-            subtitle: callSubtitle(app, target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => (item.addr != null ? openAddressTarget(app, router, target) : openAddressInPseudocode(app, router, target)),
           }));
@@ -6322,9 +6324,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         for (const item of callees) {
           const target = safeBigInt(item.addr);
           if (target == null) continue;
-          list.append(listRow({
+          list.append(callRow(target, {
             title: functionName(app, target),
-            subtitle: callSubtitle(app, target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => openAddressTarget(app, router, target),
           }));

@@ -129,11 +129,25 @@ for (const [name, width, height, colorScheme] of [['iPad', 1180, 820, 'light'], 
       return { host:host.bottom, shell:box('.ui-graph-shell').bottom, map:document.querySelector('.ui-file-map')?.getClientRects().length ? box('.ui-file-map').top : innerHeight, legend:box('.graph-legend').bottom, tools:box('.graph-tools').bottom, graph:box('.graphwrap'), overflow:document.documentElement.scrollHeight - innerHeight };
     });
     if (tab === 'calls') {
+      // REG-CALLS-ADDRESS (#10302): on touch the title tooltip cannot
+      // substitute for a readable address next to a long symbol.
+      const addressFits = await page.locator('.ui-call-summary .ui-list .ui-list-row-main').first().evaluate(main => {
+        const label = main.querySelector('.ui-list-row-title');
+        const sub = main.querySelector('.ui-list-row-subtitle');
+        const saved = label.textContent;
+        try {
+          label.textContent = 'LongSymbolName'.repeat(10);
+          return /^0x[0-9a-f]+$/i.test(sub.textContent) && label.clientWidth > 0 &&
+            sub.clientWidth > 0 && sub.clientWidth >= sub.scrollWidth - 1 && main.scrollWidth <= main.clientWidth + 1;
+        } finally { label.textContent = saved; }
+      });
+      assert.ok(addressFits);
       // REG-CALLS-NAMES: an inferred remark must not crowd out the address.
       const fits = await page.locator('.ui-call-summary .ui-list-row-main').first().evaluate(main => {
         const label = main.querySelector('.ui-list-row-title');
         const sub = main.querySelector('.ui-list-row-subtitle') || main.appendChild(document.createElement('span'));
         sub.className = 'ui-list-row-subtitle';
+        main.closest('.ui-list-row').classList.remove('has-call-address');
         label.textContent = 'sub_1000BA330';
         sub.textContent = '推定 relatedToLongFunctionNameThatNeedsEllipsis';
         return label.clientWidth >= label.scrollWidth - 1 && main.scrollWidth <= main.clientWidth + 1;
