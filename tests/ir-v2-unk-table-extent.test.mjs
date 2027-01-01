@@ -64,6 +64,7 @@ for (const [name, engine] of engines) {
       ['return ((_OWORD *)unk_2000)[32];', 528],
       ['return *((_OWORD *)unk_2000 + 32);', 528],
       ['return ((unsigned __int128 *)unk_2000)[32];', 528],
+      ['return ((signed __int128 *)unk_2000)[32];', 528],
       ['return *((uint16_t *)unk_2000 + 300);', 602],
       ['return *(uint8_t *)unk_2000;', 1],
       ['v1 = *(unsigned __int128 *)((uint64_t)unk_2000 + 200);', 216],

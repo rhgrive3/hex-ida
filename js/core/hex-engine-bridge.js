@@ -5664,14 +5664,23 @@ function parseElf64LoadSegments(fileBytes, staticOnly = false) {
   return segs;
 }
 
-function cElemByteSizeForUnkCast(typeText) {
+// REG-OWORD-STRIDE (tests/ir-v2-unk-table-extent.test.mjs): both
+// ((_OWORD *)unk_2000)[32] and ((signed __int128 *)unk_2000)[32] need
+// 528 bytes. An eight-byte fallback for the stride truncates the table.
+// Zero means unknown, so an exact read never relies on a guessed size.
+function unkReadWidth(typeText) {
   const norm = String(typeText || '').replace(/\b(?:const|volatile)\b/g, ' ').replace(/\s+/g, ' ').trim();
-  if (/^(?:u?int8_t|uint8|int8|char|signed char|unsigned char)$/.test(norm)) return 1;
-  if (/^(?:u?int16_t|uint16|int16|short|unsigned short|signed short)$/.test(norm)) return 2;
-  if (/^(?:u?int32_t|uint32|int32|int|unsigned int|signed int|float)$/.test(norm)) return 4;
-  if (/^(?:u?int64_t|uint64|int64|long|unsigned long|signed long|double|void|uintptr_t|size_t)$/.test(norm)) return 8;
-  if (/^(?:u?int128_t|uint128|int128|__int128|unsigned __int128)$/.test(norm)) return 16;
-  return 8;
+  if (norm.includes('*')) return 8;
+  if (/^(?:u?int8(?:_t)?|(?:un)?signed char|char|_BYTE|bool|_Bool)$/.test(norm)) return 1;
+  if (/^(?:u?int16(?:_t)?|(?:un)?signed short|short|_WORD)$/.test(norm)) return 2;
+  if (/^(?:u?int32(?:_t)?|(?:un)?signed int|int|float|_DWORD)$/.test(norm)) return 4;
+  if (/^(?:u?int64(?:_t)?|(?:un)?signed long|long|double|uintptr_t|size_t|_QWORD)$/.test(norm)) return 8;
+  if (/^(?:u?int128(?:_t)?|(?:(?:un)?signed )?__int128|_OWORD)$/.test(norm)) return 16;
+  return 0;
+}
+
+function cElemByteSizeForUnkCast(typeText) {
+  return unkReadWidth(typeText) || 8;
 }
 
 function escapeCStringLiteral(bytes) {
@@ -6061,16 +6070,6 @@ function unkConstantReads(text, ident) {
     if (at > end) end = at;
   }
   return { escapes: false, end };
-}
-
-// Zero for a type whose size this file cannot name, such as a struct.
-function unkReadWidth(type) {
-  if (type.includes('*')) return 8;
-  const name = type.replace(/\b(?:const|volatile)\b/g, ' ').replace(/\s+/g, ' ').trim();
-  const ida = { _BYTE: 1, bool: 1, _Bool: 1, _WORD: 2, _DWORD: 4, _QWORD: 8, _OWORD: 16 }[name];
-  if (ida) return ida;
-  return /^(?:u?int(?:8|16|32|64|128)(?:_t)?|(?:(?:un)?signed )?(?:char|short|int|long|__int128)|float|double|uintptr_t|size_t)$/.test(name)
-    ? cElemByteSizeForUnkCast(name) : 0;
 }
 
 // Explicit JS and compatibility with older manual engines only.
