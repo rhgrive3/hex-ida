@@ -45,6 +45,7 @@ export const MODULE_WORKER_ENTRIES = [
   'js/il2cpp-worker.js',
   'js/metadata/engine-pdb-worker.js',
   'js/ui/dyld-runtime-worker.js',
+  'js/ui/function-search-worker.js',
 ];
 
 async function bundleCss() {

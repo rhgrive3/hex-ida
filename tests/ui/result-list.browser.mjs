@@ -8,6 +8,7 @@
  * closed heading, and the count says how many are there.
  */
 import assert from 'node:assert/strict';
+import { checkPreviewMount } from './support/check-preview-mount.mjs';
 import { chromium } from 'playwright';
 import { startStaticServer } from '../perf/bainary-ux-probe.mjs';
 
@@ -22,6 +23,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) {
   page.on('pageerror', e => errors.push(e.message));
   await page.goto('http://127.0.0.1:' + server.address().port + '/');
   await page.waitForFunction(() => !!window.__hexUi);
+  await checkPreviewMount(page);
   await page.evaluate(() => window.__app.openSample());
   await page.waitForFunction(() => !!window.__app.store.get('fileInfo'));
   await page.evaluate(async () => {

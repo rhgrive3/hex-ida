@@ -1788,6 +1788,25 @@ function notifyCommentReceipt(app, after, receipt, savedMessage = undefined) {
   else toast(pick('メモを削除しました', 'Comment deleted'));
 }
 
+// The store can receive another edit while a sheet still shows the old value.
+// Keep the draft and require a second, explicit save against the new value.
+function memoEditorGuard(notes, addr) {
+  let observed = notes.comment(addr) || '';
+  return {
+    accepts(after, feedback) {
+      const current = notes.comment(addr) || '';
+      if (current === observed || current === after) return true;
+      observed = current;
+      feedback.textContent = pick('他の編集でメモが変わりました。下書きは残っています。上書きするにはもう一度保存してください。',
+        'The memo changed in another editor. Your draft is still here. Save again to replace the newer memo.');
+      return false;
+    },
+    // #10290: even a rejected local write changes the live draft. Observe
+    // it immediately, never adopt another editor's text on receipt settlement.
+    wrote() { observed = notes.comment(addr) || ''; },
+  };
+}
+
 /** `suggested` fills an empty name field, for example with an inferred name; nothing is saved before 決定. */
 export function showRename(app, addr, { suggested = '' } = {}) {
   const sourceCurrent = captureNoteEditorScope(app);
@@ -1797,6 +1816,7 @@ export function showRename(app, addr, { suggested = '' } = {}) {
   const cur = app.symbols.nameAt(addr);
   let initialName = app.notes.nameOf(addr) || '';
   let initialComment = app.notes.comment(addr) || '';
+  const memoGuard = memoEditorGuard(app.notes, addr);
   sheet.body.append(el('div', 'hint',
     addrHex(addr) + '\n' +
     noteScopeHint(app, pick(
@@ -1841,8 +1861,11 @@ export function showRename(app, addr, { suggested = '' } = {}) {
   sheet.body.append(field(null, pick('メモを保存', 'Save comment'), () => {
     if (savingRename || !currentEditor()) return;
     const nextComment = cleanComment(memo.value);
+    if (!memoGuard.accepts(nextComment, feedback)) return;
     const history = planCommentHistory(app, addr, nextComment, pendingMemoHistory);
-    if (!app.notes.setComment(addr, memo.value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
+    const saved = app.notes.setComment(addr, memo.value);
+    memoGuard.wrote();
+    if (!saved) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
     pendingMemoHistory = history.deferred;
     if (!history.deferred && nextComment !== history.prior) {
       app.recordUndo?.({ type: 'comment', addr, before: history.prior, after: nextComment });
@@ -1914,18 +1937,21 @@ export function showRename(app, addr, { suggested = '' } = {}) {
         return;
       }
     }
+    const nextComment = cleanComment(memo.value);
+    const commentChanged = nextComment !== initialComment;
+    if (commentChanged && !memoGuard.accepts(nextComment, feedback)) return;
+    const priorComment = app.notes.comment(addr) || '';
     const savedName = app.notes.setName(addr, v);
     app.symbols.rename(addr, v);
     if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
       try { document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { addr } })); } catch { recordFallback('tools-base:catch_L1384'); /* ignore */ }
     }
     app.viewer.setSymbols(app.symbols);
-    const nextComment = cleanComment(memo.value);
-    const commentChanged = nextComment !== initialComment;
     let savedComment = true;
     if (commentChanged) {
       savedComment = app.notes.setComment(addr, memo.value);
-      app.recordUndo?.({ type: 'comment', addr, before: initialComment, after: nextComment });
+      memoGuard.wrote();
+      if (priorComment !== nextComment) app.recordUndo?.({ type: 'comment', addr, before: priorComment, after: nextComment });
       initialComment = nextComment;
     }
     app.updateChrome?.();
@@ -1978,6 +2004,7 @@ export function showComment(app, addr) {
   const sheet = new Sheet(pick('メモ', 'Comment'));
   sheet.root.classList.add('sheet-form');
   const before = app.notes.comment(addr) || '';
+  const memoGuard = memoEditorGuard(app.notes, addr);
   sheet.body.append(el('div', 'hint', addrHex(addr) + '\n' + noteScopeHint(app, pick('この行についてのメモを残します。', 'Attach a note to this address.'))));
   const memo = textArea(before, 5);
   const feedback = el('div', 'hint');
@@ -1987,8 +2014,11 @@ export function showComment(app, addr) {
   const saveValue = (value) => {
     if (saving || !guardEdit()) return;
     const after = cleanComment(value);
+    if (!memoGuard.accepts(after, feedback)) return;
     const history = planCommentHistory(app, addr, after, pendingMemoHistory);
-    if (!app.notes.setComment(addr, value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
+    const saved = app.notes.setComment(addr, value);
+    memoGuard.wrote();
+    if (!saved) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
     memo.value = value;
     pendingMemoHistory = history.deferred;
     if (!history.deferred && after !== history.prior) {
@@ -2024,6 +2054,8 @@ export function showComment(app, addr) {
 }
 
 export function showNotes(app) {
+  const current = captureNoteEditorScope(app);
+  let retrying = false;
   let unsubNotes = null;
   const sheet = new Sheet(pick('保存した名前とメモ', 'Saved names & notes'), {
     onClose: () => { unsubNotes?.(); unsubNotes = null; },
@@ -2036,10 +2068,30 @@ export function showNotes(app) {
         'Some changes have not been saved locally yet. Retry saving or export a backup before closing the page.',
       ), 'warn');
       const retry = el('div', 'chips');
-      retry.append(button(pick('保存を再試行', 'Retry save'), 'chip', () => {
-        if (app.notes.save()) { toast(pick('保存しました', 'Saved')); render(); }
+      // #10290 (fe-sweep-r3-track-04): a retry must finish the interrupted
+      // restore before attempting a full save or announcing a receipt.
+      const retryButton = button(pick('保存を再試行', 'Retry save'), 'chip', async () => {
+        if (retrying || !current() || !sheet.root.isConnected) return;
+        retrying = retryButton.disabled = true;
+        const notes = app.notes;
+        let saved = false;
+        try {
+          if (notes.needsMirrorSeedRecovery) await app._resumePendingDelta?.(notes);
+          if (!current() || !sheet.root.isConnected) return;
+          if (!notes.needsMirrorSeedRecovery) {
+            saved = notes.dirty
+              ? await (notes.saveAsync?.() ?? notes.save())
+              : await notes.confirmPrimarySave?.();
+          }
+        } catch { recordFallback('tools-base:notes-retry'); }
+        finally { retrying = false; }
+        if (!current() || !sheet.root.isConnected) return;
+        render();
+        if (saved) toast(pick('保存しました', 'Saved'));
         else notePersistenceFailure(app, pick('変更', 'Changes'));
-      }));
+      });
+      retryButton.disabled = retrying;
+      retry.append(retryButton);
       warning.append(retry);
       body.append(warning);
     }

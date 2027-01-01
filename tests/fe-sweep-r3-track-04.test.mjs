@@ -584,6 +584,46 @@ it('ordinary label history records the accepted name and rejects overlong labels
   } finally { notes.dispose(); }
 });
 
+it('manual retry waits for the pending notes recovery and its receipt', async () => {
+  env = installMiniDom();
+  const recovered = Promise.withResolvers(), confirmed = Promise.withResolvers();
+  let reads = 0, saves = 0, receipts = 0;
+  const notes = {
+    dirty:true,needsMirrorSeedRecovery:true,comments:new Map(),nameEntries:()=>[],commentCount:()=>0,
+    save() { saves++; return true; },
+    confirmPrimarySave() { receipts++; return confirmed.promise; },
+  };
+  const app = {notes,async _resumePendingDelta(owner) {
+    assert.equal(owner,notes);
+    reads++;
+    await recovered.promise;
+    notes.needsMirrorSeedRecovery = false;
+    notes.dirty = false;
+  }};
+  showNotes(app);
+  const retry = env.overlays.querySelectorAll('button').find(b=>b.textContent==='保存を再試行');
+  retry.click();
+  assert.equal(saves,0);
+  assert.equal(reads,1);
+  assert.equal(receipts,0);
+  recovered.resolve();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(receipts,1);
+  assert.doesNotMatch(env.overlays.textContent,/保存しました/);
+  confirmed.resolve(true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(saves,0);
+  assert.match(env.overlays.textContent,/保存しました/);
+});
+
+// #10290: under load the test's 20ms timer can expire before the receipt
+// microtasks even register Sheet.close()'s zero-delay cleanup. Wait for the
+// receipt first, then queue behind the cleanup on the same timer queue.
+async function finishCommentReceipt() {
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setTimeout(resolve, 0));
+}
+
 // Direct comment actions use the same confirmed workspace receipt as the
 // ordinary rename action. A queued edit is visible, not durable yet.
 for (const mode of ['standalone', 'rename-note', 'delete']) {
@@ -622,7 +662,7 @@ for (const mode of ['standalone', 'rename-note', 'delete']) {
         if (scenario === 'remote-saved') notes.setComment(addr, 'other edit');
         receipts[0](scenario === 'failed-retry' ? 'failed' : scenario === 'receipt-stale' ? 'stale' : 'saved');
         // Sheet.close() completes its existing transition on a timer.
-        await new Promise(resolve => setTimeout(resolve, 20));
+        await finishCommentReceipt();
         if (scenario === 'parked-saved') {
           assert.equal(parent.root.isConnected, true);
           assert.equal(parent.root.classList.contains('parked'), false);
@@ -636,13 +676,19 @@ for (const mode of ['standalone', 'rename-note', 'delete']) {
           assert.equal(child.isConnected, true);
           assert.match(child.textContent, /この画面では保存結果を確認できません/);
           if (scenario === 'remote-saved') {
-            action.click(); // the reader explicitly retries after the warning
+            // An unconfirmed receipt alone does not authorize replacing a newer edit.
+            action.click();
+            assert.match(child.textContent, /他の編集/);
+            assert.equal(notes.comment(addr), 'other edit');
+            assert.equal(receipts.length, 1);
+            assert.equal(undo.length, 1);
+            action.click(); // explicitly retry after the conflict warning
             assert.equal(receipts.length, 2);
             assert.equal(notes.comment(addr), expected);
             assert.equal(undo.length, 2);
             assert.deepEqual(undo[1], { type: 'comment', addr, before: 'other edit', after: expected || '' });
             receipts[1]('saved');
-            await new Promise(resolve => setTimeout(resolve, 20));
+            await finishCommentReceipt();
             assert.equal(child.isConnected, mode === 'rename-note');
           }
         } else if (scenario === 'failed-retry') {
@@ -653,7 +699,7 @@ for (const mode of ['standalone', 'rename-note', 'delete']) {
           assert.equal(receipts.length, 2);
           assert.equal(undo.length, 1, 'retry does not create a duplicate history entry');
           receipts[1]('saved');
-          await new Promise(resolve => setTimeout(resolve, 20));
+          await finishCommentReceipt();
           assert.equal(child.isConnected, mode === 'rename-note');
         } else {
           assert.equal(child.isConnected, mode === 'rename-note');
@@ -702,7 +748,7 @@ for (const mode of ['standalone','rename-note','delete']) {
         assert.equal(primaryReceipts.length,1,'capture exactly this retry primary receipt');
         primaryReceipts[0](primaryCommitted);
         receipts[1]('failed');
-        await new Promise(resolve=>setTimeout(resolve,20));
+        await finishCommentReceipt();
         assert.equal(undo.length,primaryCommitted?2:1,'primary commit earns history even when mirror fails');
         assert.match(child.textContent,/保存できていません/,'mirror failure must not claim whole-workspace success');
         let currentChild=child;
@@ -724,7 +770,7 @@ for (const mode of ['standalone','rename-note','delete']) {
         canonical=finalText;
         if(failure==='primary') primaryReceipts[1](true);
         receipts[2]('saved');
-        await new Promise(resolve=>setTimeout(resolve,20));
+        await finishCommentReceipt();
         assert.deepEqual(undo,[{type:'comment',addr,before:'original',after},{type:'comment',addr,before:'peer committed',after},
           ...(changed?[{type:'comment',addr,before:after,after:finalText}]:[])]);
         assert.equal(currentChild.isConnected,mode==='rename-note');
@@ -866,3 +912,50 @@ it('confirmed peer overwrite earns history despite another queued comment',async
     assert.match(child.textContent,/保存できていません/);
   }finally{notes.dispose();}
 });
+
+for (const mode of ['standalone','delete','rename-note','rename-both']) {
+  it('does not overwrite another edit that arrived while the memo sheet was open: '+mode, () => {
+    env=installMiniDom();
+    const addr=7n,notes=new NoteStore('draft-race',[],{memoryOnly:true});
+    const history=[],app={notes,backend:{gen:1},symbols:{nameAt:()=>null,rename(){}},viewer:{setSymbols(){}},recordUndo:r=>history.push(r)};
+    try {
+      notes.setComment(addr,'first');
+      if(mode.startsWith('rename-'))showRename(app,addr);else showComment(app,addr);
+      const sheet=env.overlays.querySelector('.sheet'),memo=sheet.querySelector('textarea');
+      memo.value='my pending edit';
+      if(mode==='rename-both')sheet.querySelector('input').value='my_name';
+      notes.setComment(addr,'other saved edit');
+      const label=({'standalone':'保存','delete':'削除','rename-note':'メモを保存','rename-both':'決定'})[mode];
+      const button=sheet.querySelectorAll('button').find(b=>b.textContent===label);
+      button.click();
+      assert.equal(notes.comment(addr),'other saved edit');
+      assert.equal(memo.value,'my pending edit');
+      assert.equal(notes.nameOf(addr)||'','');
+      assert.equal(history.length,0);
+      assert.match(sheet.textContent,/他の編集/);
+      button.click();
+      assert.equal(notes.comment(addr)||'',mode==='delete'?'':'my pending edit');
+      assert.equal(history.find(e=>e.type==='comment')?.before,'other saved edit');
+    } finally { notes.dispose(); }
+  });
+}
+
+for (const mode of ['standalone', 'rename-note']) {
+  it('retrying a rejected local save does not mistake the live draft for a peer edit: ' + mode, () => {
+    env = installMiniDom();
+    const addr = 7n, notes = new NoteStore('failed-local', [], {storage:null,enableSync:false});
+    const app = {notes, backend:{gen:1}, symbols:{nameAt:()=>null, rename(){}}, viewer:{setSymbols(){}}};
+    try {
+      if (mode === 'rename-note') showRename(app, addr); else showComment(app, addr);
+      const sheet = env.overlays.querySelector('.sheet'), memo = sheet.querySelector('textarea');
+      const button = sheet.querySelectorAll('button').find(b=>b.textContent === (mode==='rename-note'?'メモを保存':'保存'));
+      for (const draft of ['draft one','draft two']) {
+        memo.value = draft;
+        button.click();
+        assert.equal(notes.comment(addr),draft);
+        assert.ok(notes.lastSaveError);
+        assert.doesNotMatch(sheet.textContent,/他の編集/);
+      }
+    } finally { notes.dispose(); }
+  });
+}

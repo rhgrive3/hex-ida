@@ -266,6 +266,46 @@ function workerFailureError(workerName, event, fallback = 'The analysis worker f
   return error;
 }
 
+// REG-READAHEAD-SHORT-BLOCK (tests/bytesource/worker-and-wasm-builder-wo5.test.mjs):
+// four pages can pin one 256 KiB buffer. Evict by backing allocation
+// and bound the number of records even for tiny region tails.
+function rememberReadAhead(cache, key, result, limit, pageSize) {
+  if (!result?.found || !result.bytes?.length) return;
+  const size = result.bytes.buffer.byteLength;
+  if (size > limit * pageSize) return;
+  const previous = cache.entries.get(key);
+  if (previous) {
+    cache.bytes -= previous.size;
+    cache.entries.delete(key);
+  }
+  cache.entries.set(key, { result, size });
+  cache.bytes += size;
+  while (cache.entries.size > limit || cache.bytes > limit * pageSize) {
+    const oldest = cache.entries.keys().next().value;
+    cache.bytes -= cache.entries.get(oldest).size;
+    cache.entries.delete(oldest);
+  }
+}
+
+// Exact fallback replies previously belonged to one caller, which
+// may transfer the buffer. Never hand out that shared allocation.
+function copyExactPage(page) { return { ...page, bytes: new Uint8Array(page.bytes) }; }
+
+// REG-T3-READ-PAGE / REG-T3-EMPTY-PAGE (tests/macho-large-image-metadata.test.mjs):
+// project even a short or empty block onto the requested page.
+function projectReadAheadPage(res, offset, len) {
+  const bytes = res.bytes.subarray(offset, offset + len);
+  const truncated = bytes.length < len;
+  const fileOffset = res.fileOffset;
+  return {
+    found: true, region: res.region,
+    fileOffset: typeof fileOffset === 'bigint' ? fileOffset + BigInt(offset)
+      : fileOffset != null ? fileOffset + offset : undefined,
+    bytes, requestedBytes: len, complete: !truncated, truncated,
+    truncationReason: truncated ? res.truncationReason ?? 'range-end' : null,
+  };
+}
+
 function carryCancellation(mapped, source) {
   mapped.requestId = source?.requestId ?? null;
   mapped.cancel = () => source?.cancel?.();
@@ -1377,7 +1417,10 @@ export class Backend {
   }
 
   cancel(request) {
-    const requestId = typeof request === 'number' ? request : request?.requestId ?? this.lastRequestId;
+    // REG-REJECTED-CANCEL (backend-open-race-current-oracle.test.mjs):
+    // a search rejected during open B has no ID. It must not cancel B.
+    const requestId = request == null ? this.lastRequestId
+      : typeof request === 'number' ? request : request.requestId;
     if (requestId == null) return false;
     const pending = this.pending.get(requestId);
     if (!pending) return false;
@@ -1398,7 +1441,21 @@ export class Backend {
     return this.cancel(request);
   }
 
+  // ARTIFACT-FILE-SWITCH (tests/phase4/integration/public-artifact-route.test.mjs):
+  // while opening B, the public binary ID can still be A's. Check ownership
+  // before identity lookup and again when a deferred producer gets its turn.
+  // A rollback restores the transport epoch, but not the file session.
+  _analysisSession() {
+    const session = this._fileSession, file = this.file, gen = this.gen, transport = this.transportEpoch;
+    const isCurrent = () => !this._opening && session === this._fileSession && file === this.file
+      && gen === this.gen && transport === this.transportEpoch;
+    const assertCurrent = () => { if (!isCurrent()) throw new StaleRequestError(); };
+    assertCurrent();
+    return { isCurrent, assertCurrent };
+  }
+
   analyze(sliceIndex, options = {}) {
+    if (this._opening) return Promise.reject(new StaleRequestError());
     if (this.formatId === 'macho') {
       const capability = this.legacyInfo?.slices?.[sliceIndex]?.capability
         || this.platformInfo?.slices?.[sliceIndex]?.capability
@@ -1578,11 +1635,12 @@ export class Backend {
     const riscvIsa = architecture === 'riscv64'
       ? (options.riscvIsa || resolveRiscvIsaProfile(formatMetadata.riscvIsa, address, { allowAssumed:true }))
       : null;
+    const { isCurrent, assertCurrent } = this._analysisSession();
     const binaryId = options.binaryId ?? await this.ensureBinaryId({ signal:options.signal, onProgress:options.onIdentityProgress });
+    assertCurrent();
     const descriptor = this._semanticFunctionArtifactDescriptor({
       ...options, architecture, binaryId, address, length, abiId, dataEndianness, instructionEndianness, riscvIsa,
     });
-    const uiEpoch = this.gen, transportEpoch = this.transportEpoch, file = this.file;
     const result = await this._artifactRuntime().request({
       descriptor,
       signal:options.signal ?? null,
@@ -1596,7 +1654,9 @@ export class Backend {
         && payload?.abiId === abiId,
       creation:{ backend:'Backend', route:'phase5-shadow-v2', abiId, address:address.toString(), length },
       produce:async ({ signal }) => {
+        assertCurrent();
         const decoded = await this.disassembleAt(address, { architecture, length, signal, riscvIsa });
+        assertCurrent();
         if (!decoded?.supported || !decoded?.found || !decoded.instructions?.length) throw new Error(`semantic-function-${architecture}-decode-unavailable`);
         const decodedWithOrigins = decoded.instructions.map((instruction) => {
           const instructionAddress = BigInt(instruction.address);
@@ -1635,7 +1695,7 @@ export class Backend {
         }), signal);
       },
     });
-    if (uiEpoch !== this.gen || transportEpoch !== this.transportEpoch || file !== this.file) {
+    if (!isCurrent()) {
       await this._artifactRuntime().store.delete(descriptor.artifactId).catch(() => {});
       throw new StaleRequestError();
     }
@@ -1716,8 +1776,10 @@ export class Backend {
   }
 
   async _analyzeArtifactPublic(sliceIndex, options = {}) {
+    const { assertCurrent } = this._analysisSession();
     const binaryId = options.binaryId ?? await this.ensureBinaryId({ signal:options.signal, onProgress:options.onIdentityProgress });
     if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    assertCurrent();
     return this._analyzeArtifact(sliceIndex, {
       ...options,
       binaryId,
@@ -1728,10 +1790,9 @@ export class Backend {
   async _analyzeArtifact(sliceIndex, options = {}) {
     if (!Object.hasOwn(options, 'completeness')) throw new TypeError('analysis-artifact-completeness-required');
     options = { ...options, debugFiles:options.debugFiles ?? this._attachedDebugFiles() };
-    const uiEpoch = this.gen, transportEpoch = this.transportEpoch, file = this.file;
-    const isCurrent = () => uiEpoch === this.gen && transportEpoch === this.transportEpoch && file === this.file;
+    const { isCurrent, assertCurrent } = this._analysisSession();
     const descriptor = this._analysisArtifactDescriptor(sliceIndex, options);
-    if (!isCurrent()) throw new StaleRequestError();
+    assertCurrent();
     // REG-ARTIFACT-REOPEN-STALE (tests/phase4/integration/backend-open-race-current-oracle.test.mjs):
     // Rapidly reopening the same binary shares descriptor.artifactId in the
     // orchestrator. If the newer open joins the prior epoch's in-flight producer,
@@ -1749,7 +1810,10 @@ export class Backend {
           completeness:options.completeness,
           validate:options.validate ?? null,
           creation:{ backend:'Backend', formatId:this.formatId, sliceIndex:Number(sliceIndex) },
-          produce:({ signal }) => this._analyzeCurrent(sliceIndex, { ...options, route:ANALYSIS_ORCHESTRATION_ROUTE.CURRENT, signal }),
+          produce:({ signal }) => {
+            assertCurrent();
+            return this._analyzeCurrent(sliceIndex, { ...options, route:ANALYSIS_ORCHESTRATION_ROUTE.CURRENT, signal });
+          },
         });
         break;
       } catch (error) {
@@ -2537,42 +2601,56 @@ export class Backend {
       if (at != null && at >= 0n) {
         if (!this._readAtAhead || this._readAtAhead.gen !== gen
             || this._readAtAhead.owner !== owner || this._readAtAhead.route !== route) {
-          this._readAtAhead = { gen, owner, route, entries: new Map(), inflight: new Map() };
+          this._readAtAhead = { gen, owner, route, entries: new Map(), inflight: new Map(), bytes: 0 };
         }
         const cache = this._readAtAhead;
         const pageKey = at.toString();
-        const cached = cache.entries.get(pageKey);
-        if (cached) {
-          cache.entries.delete(pageKey);
-          cache.entries.set(pageKey, cached);
+        // REG-IPAD-BUDGET: request just one page on constrained devices.
+        const blockSize = this.memoryProfile ? len : 262144;
+        const blockBase = this.memoryProfile ? at : (at / BigInt(blockSize)) * BigInt(blockSize);
+        const blockKey = blockBase.toString();
+        const offset = Number(at - blockBase);
+        const remember = (key, result) => {
+          if (this._readAtAhead === cache && !this.uiSuspended) {
+            rememberReadAhead(cache, key, result, this.memoryProfile?.readAheadPages ?? 64, len);
+          }
+        };
+        const exactHit = offset > 0 && cache.entries.has(pageKey);
+        const key = exactHit ? pageKey : blockKey;
+        const cached = cache.entries.get(key);
+        // A transferred block can no longer supply even a prefix.
+        const live = cached?.result.bytes.length > 0;
+        if (live && (exactHit || offset < cached.result.bytes.length)) {
+          cache.entries.delete(key);
+          cache.entries.set(key, cached);
           const p = /** @type {any} */ (Promise.resolve().then(() => {
             if (isStale()) throw new StaleRequestError();
-            return cached;
+            return exactHit ? copyExactPage(cached.result) : projectReadAheadPage(cached.result, offset, len);
           }));
           p.cancel = () => {};
           return p;
         }
-        // REG-IPAD-BUDGET: a single surviving 64 KiB subarray otherwise
-        // keeps the whole 256 KiB read alive. Ask for exactly one page.
-        const blockSize = this.memoryProfile ? len : 262144;
-        const blockBase = this.memoryProfile ? at : (at / BigInt(blockSize)) * BigInt(blockSize);
-        const blockKey = blockBase.toString();
-        let shared = cache.inflight.get(blockKey);
-        if (!shared) {
-          const req = this.call('readAt', { addr: blockBase, len: blockSize, text: false, priority });
-          shared = { req, refCount: 0, settled: false };
-          cache.inflight.set(blockKey, shared);
-          const clearInflight = () => {
-            shared.settled = true;
-            if (cache.inflight.get(blockKey) === shared) cache.inflight.delete(blockKey);
-          };
-          req.then(clearInflight, clearInflight);
-        }
-        shared.refCount++;
-        const offset = Number(at - blockBase);
+        const acquire = (addr, size) => {
+          const key = addr.toString();
+          let entry = cache.inflight.get(key);
+          if (!entry) {
+            const req = this.call('readAt', { addr, len: size, text: false, priority });
+            entry = { key, req, refCount: 0, settled: false };
+            cache.inflight.set(key, entry);
+            const clearInflight = () => {
+              entry.settled = true;
+              if (cache.inflight.get(key) === entry) cache.inflight.delete(key);
+            };
+            req.then(clearInflight, clearInflight);
+          }
+          entry.refCount++;
+          return entry;
+        };
+        // Exact retries are strictly inside the block, never at its base.
+        const joiningExact = offset > 0 && (live || cache.inflight.has(pageKey));
+        let shared = joiningExact ? acquire(at, len) : acquire(blockBase, blockSize);
         let done = false;
         let rejectCaller = null;
-        let fallback = null;
         const release = () => {
           if (done) return false;
           done = true;
@@ -2581,40 +2659,26 @@ export class Backend {
         };
         const callerPromise = new Promise((resolve, reject) => {
           rejectCaller = reject;
-          shared.req.then((res) => {
+          const exactPage = res => {
             if (done) return;
             if (isStale()) throw new StaleRequestError();
-            // REG-T3-EMPTY-PAGE (tests/macho-large-image-metadata.test.mjs):
-            // at EOF project even a zero-byte first page onto the requested
-            // 65,536 bytes. No page enters the cache for an empty block.
-            if (!res || !res.found || !res.bytes || (offset > 0 && offset >= res.bytes.length)) {
-              if (offset === 0) return res || { found: false };
-              fallback = this.call('readAt', { addr: at, len, text: false, priority });
-              return fallback;
-            }
-            const fileOffset = res.fileOffset;
-            const offsetAt = (delta) => typeof fileOffset === 'bigint'
-              ? fileOffset + BigInt(delta) : fileOffset != null ? fileOffset + delta : undefined;
-            // REG-T3-READ-PAGE (tests/macho-large-image-metadata.test.mjs):
-            // a block ending two bytes short has a complete first page
-            // and a 65,534-byte final page, both fresh and from cache.
-            const projectPage = off => {
-              const bytes = res.bytes.subarray(off, off + len);
-              const truncated = bytes.length < len;
-              return {
-                found: true, region: res.region, fileOffset: offsetAt(off), bytes,
-                requestedBytes: len, complete: !truncated, truncated,
-                truncationReason: truncated ? res.truncationReason ?? 'range-end' : null,
-              };
-            };
-            const out = projectPage(offset);
-            if (this._readAtAhead !== cache || this.uiSuspended) return out;
-            for (let off = 0; off < res.bytes.length; off += len) {
-              const k = (blockBase + BigInt(off)).toString();
-              cache.entries.set(k, projectPage(off));
-            }
-            while (cache.entries.size > (this.memoryProfile?.readAheadPages ?? 64)) cache.entries.delete(cache.entries.keys().next().value);
-            return out;
+            if (!res?.found || !res.bytes?.length) return res;
+            remember(pageKey, res);
+            return copyExactPage(res);
+          };
+          shared.req.then((res) => {
+            if (joiningExact) return exactPage(res);
+            if (done) return;
+            if (isStale()) throw new StaleRequestError();
+            remember(blockKey, res);
+            if (res?.found && res.bytes && (offset === 0 || offset < res.bytes.length)) return projectReadAheadPage(res, offset, len);
+            if (offset === 0) return res || { found: false };
+            // REG-READAHEAD-SHORT-BLOCK: 0x101bc0000 stops before
+            // 0x101bf0000. Share and retain the latter page independently.
+            const exact = acquire(at, len);
+            shared.refCount--;
+            shared = exact;
+            return shared.req.then(exactPage);
           }).then(
             value => {
               if (!release()) return;
@@ -2628,12 +2692,9 @@ export class Backend {
           if (!release()) return;
           rejectCaller?.(cancelledRequestError('Read request cancelled.'));
           // A retry in the same turn must never join an abandoned producer.
-          let producer = fallback;
-          if (!shared.settled && shared.refCount === 0) {
-            if (cache.inflight.get(blockKey) === shared) cache.inflight.delete(blockKey);
-            producer = shared.req;
-          }
-          try { producer?.cancel?.(); }
+          if (shared.settled || shared.refCount > 0) return;
+          if (cache.inflight.get(shared.key) === shared) cache.inflight.delete(shared.key);
+          try { shared.req.cancel?.(); }
           catch (error) { console.warn('[backend] read cancel failed:', error?.message || String(error)); }
         };
         return callerPromise;
@@ -2667,6 +2728,54 @@ export class Backend {
       }
       return answer;
     }), request);
+  }
+
+  // REG-OBJC-IMPORT-PASS (tests/macho-large-image-metadata.test.mjs):
+  // reuse is scoped to active model builds for the same image and slice.
+  beginPointerImportPass(sliceIndex, signal) {
+    return this._beginPointerPass(sliceIndex, signal, 'importPass');
+  }
+
+  beginSwiftPointerPass(sliceIndex, signal) {
+    return this._beginPointerPass(sliceIndex, signal, 'swiftPass');
+  }
+
+  _beginPointerPass(sliceIndex, signal, key) {
+    const gen = this.gen, epoch = this.transportEpoch;
+    let id = null, closed = false;
+    const request = async (operation, payload) => {
+      if (signal?.aborted || closed) throw cancelledRequestError('Pointer scan cancelled.');
+      if (gen !== this.gen || epoch !== this.transportEpoch) throw new StaleRequestError();
+      id ??= this.seq++;
+      const pending = this._callTo('platform', operation, { ...payload, sliceIndex, [key]:id });
+      const result = await awaitCancellableProducer(pending, signal);
+      if (closed || gen !== this.gen || epoch !== this.transportEpoch) throw new StaleRequestError();
+      return result;
+    };
+    const lookup = (raw, address) => request('resolvePointer', { raw, address, importName:true });
+    const release = () => {
+      if (closed) return;
+      closed = true;
+      if (id == null || this.disposed || epoch !== this.transportEpoch || this._opening) return;
+      this._callTo('platform', 'releaseImportPass', { importPass:id }, null, null, { trackLastRequest:false })
+        .catch(error => { if (!error?.stale) console.warn('[backend] pointer pass release failed:', error?.message); });
+    };
+    if (key === 'importPass') return { lookup, release };
+    // REG-SWIFT-POINTER-PASS: a stale transport must cancel the model.
+    // Otherwise the window fallback treats a file switch as a missing word.
+    const swiftRequest = async (operation, payload) => {
+      try { return await request(operation, payload); }
+      catch (error) {
+        if (error?.stale) throw Object.assign(cancelledRequestError(error.message), { stale:true });
+        throw error;
+      }
+    };
+    return {
+      resolveMany:({ addresses, raws }) => swiftRequest('resolvePointers', { addresses, raws }),
+      resolveOne:(raw, context) => swiftRequest('resolvePointer', { raw, address:context?.address ?? null }),
+      importOne:(raw, context) => swiftRequest('resolvePointer', { raw, address:context?.address ?? null, importName:true }),
+      release,
+    };
   }
 
   /** Name of the imported symbol a pointer is bound to, or null. */

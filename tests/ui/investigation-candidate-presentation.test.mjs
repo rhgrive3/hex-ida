@@ -53,8 +53,8 @@ test('candidate sheet separates field evidence from navigable function candidate
   assert.deepEqual(resumeCases, {rtti:{notice:1,action:false},
     both:{notice:1,action:true},failed:{notice:1,action:false},invoked:1});
 
-  const show = async (pin, candidates = [], lang = 'en', query = null, ranking = {}) => {
-    await page.evaluate(async ({ pin, candidates, lang, query, ranking }) => {
+  const show = async (pin, candidates = [], lang = 'en', query = null, ranking = {}, classes = []) => {
+    await page.evaluate(async ({ pin, candidates, lang, query, ranking, classes }) => {
       const { closeAllSheets } = await import('/js/ui.js');
       const { setLang } = await import('/js/i18n.js');
       const { showCandidates } = await import('/js/ui/panels/investigation.js');
@@ -71,12 +71,13 @@ test('candidate sheet separates field evidence from navigable function candidate
       investigationServiceFor(app).investigate = async () => ({
         completeness: { complete: true, reasons: [] },
         ranked: { ...ranking, candidates, matchedStrings:[] },
+        context: { cxxRtti:{ classes } },
         pin,
       });
       const {compileGoal} = await import('/js/goalc.js');
       const compiled = query && compileGoal(query);
       showCandidates(app, compiled ? {...compiled.goal,query:compiled} : { en: 'Brightness', ja: '明るさ', text: 'brightness' });
-    }, { pin, candidates, lang, query, ranking });
+    }, { pin, candidates, lang, query, ranking, classes });
     return page.locator('#overlays .sheet:not(.parked) .sheet-body');
   };
   const field = { kind: 'field', className: 'Display', field: { name: '_brightness', offset: 0, size: 4 } };
@@ -89,6 +90,30 @@ test('candidate sheet separates field evidence from navigable function candidate
   await sheet.getByText('このフィールドを使う場所', { exact: true }).click();
   await page.locator('#overlays .sheet:not(.parked) .bigval').getByText('brightness', { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.__openedCandidate), null);
+
+  // REG-DROP-CLASS-LABELS: class names are browsing suggestions, never
+  // ranked functions. The request's RTTI may precede the workbench index.
+  const classLabels = ['Rewards::CoinProbInfo', 'Rewards::CoinProbInfo', 'BossChanceTable',
+    'PacketDropProbabilityTable', 'Analytics::RewardProbInfo', 'Array(<RewardProbInfo>)', 'ErrorProbInfo'];
+  const classes = classLabels.map(className => ({className, methods:[{slotIndex:0, fnVa:0x20n}]}));
+  sheet = await show(null, [], 'ja', 'ドロップ率', {}, classes);
+  await sheet.getByText('関連するクラス名（用途は未確認）', {exact:true}).waitFor({timeout:5000});
+  assert.equal(await sheet.getByText(classLabels[0], {exact:true}).count(), 1);
+  assert.match(await sheet.innerText(), /BossChanceTable/);
+  assert.doesNotMatch(await sheet.innerText(), /PacketDrop|ErrorProb|Analytics|Array|#1|関数候補一覧|別の言い方/);
+  await sheet.getByText(classLabels[0], {exact:true}).click();
+  await page.locator('.sheet:not(.parked) .fn-name').filter({hasText:classLabels[0]}).waitFor({timeout:5000});
+  assert.equal(await page.evaluate(() => window.__openedCandidate), null);
+  await page.evaluate(() => { window.HEX_ENGINE = 'js'; });
+  sheet = await show(null, [], 'en', 'drop rate', {}, classes);
+  await sheet.getByText(/No navigable function candidates/).waitFor({timeout:5000});
+  assert.doesNotMatch(await sheet.innerText(), /WASM|CoinProbInfo/);
+  await page.evaluate(() => { delete window.HEX_ENGINE; });
+  for (const [text, hits] of [['「ドロップ率」', []], ['ドロップ率', [{addr:0x20n}]], ['データ保存', []]]) {
+    sheet = await show(null, hits, 'ja', text, {}, classes);
+    await sheet.locator('.sec-title, p').first().waitFor();
+    assert.doesNotMatch(await sheet.innerText(), /CoinProbInfo|BossChanceTable/);
+  }
 
   sheet = await show({ kind: 'field', verdict: 'confirmed', top: field }, [{ addr: '0x20' }]);
   await sheet.getByText('Ranked function candidates', { exact: true }).waitFor();

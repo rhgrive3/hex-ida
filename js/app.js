@@ -21,7 +21,7 @@ if (typeof window !== 'undefined' && typeof setTimeout === 'function') {
 import { Backend } from './backend.js';
 import { CodeViewer } from './viewer.js';
 import { addrHex, addrText, sizeText } from './format.js';
-import { alertDialog, toast, measuredBar, measuredFraction, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
+import { alertDialog, toast, reportAppearanceSave, measuredBar, measuredFraction, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
 import { t, setLang, detectLang, lang, isJa, pick, groupedWarningTexts, plainWarningText, warningEffectText } from './i18n.js';
 import { SymbolIndex, EMPTY_INDEX, deferLargeDiscovery } from './symbols.js';
@@ -41,6 +41,7 @@ import { artifactSourceGeneration, sourceObjectId, ProgramIndex, mergeProgramSca
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
 import { annotateSchemaResult, dependencyCompleteness, schemaDependencyGeneration, schemaResultSatisfies } from './analysis/schema-recovery-contract.js';
 import { NoteStore, typeBeforeEdit, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
+import { validatePatchEntries } from './project/index.js';
 import { PatchSet, patchedInstructionDisplay, patchedBackendFor } from './patch.js';
 import { uiRoot } from './ui-root.js';
 import { PluginHost } from './plugins.js';
@@ -60,11 +61,14 @@ import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, bi
 import {
   DELTA_SESSION_VERSION,
   BookmarkStore,
+  MAX_BOOKMARKS,
   DeltaSessionStore,
   VALID_EXPLORER_FILTERS,
   VALID_EXPLORER_SORTS,
   VALID_FUNCTION_TABS,
   makeDeltaKey,
+  deltaSliceMismatch,
+  deltaTargetUnverified,
   countDeltaItems,
   serializeDeltaJson,
   parseDeltaJson,
@@ -959,7 +963,7 @@ export class App {
       if (b) this.setMode(b.dataset.mode);
     }, listenerOpts);
 
-    this.dom.explain.addEventListener('click', () => this.setExplain(!this.prefs.explain), listenerOpts);
+    this.dom.explain.addEventListener('click', () => reportAppearanceSave(this.setExplain(!this.prefs.explain)), listenerOpts);
     this.dom.sections.addEventListener('click', () => showSections(this), listenerOpts);
     this.dom.investigate.addEventListener('click', () => showInvestigate(this), listenerOpts);
     this.dom.tools.addEventListener('click', () => showTools(this), listenerOpts);
@@ -1152,7 +1156,7 @@ export class App {
       case '/':
         if (uiRoot()?.classList.contains('product-ui-ready')) return;
         e.preventDefault(); showSearch(this); break;
-      case 'e': case 'E': e.preventDefault(); this.setExplain(!this.prefs.explain); break;
+      case 'e': case 'E': e.preventDefault(); reportAppearanceSave(this.setExplain(!this.prefs.explain)); break;
       case 'Enter': {
         // 選んである行の「この 1 行の意味」を開く。
         const sel = v.selectedRow;
@@ -1795,21 +1799,21 @@ export class App {
     this.store.set({ hexJoined: on });
     this.viewer.setHexJoined(on);
     this.prefs.hexJoined = on;
-    this.saveSettings('hexJoined');
+    return this.saveSettings('hexJoined');
   }
 
   setExplain(on) {
     this.prefs.explain = !!on;
     this.viewer.setNotes(!!on, this.prefs.noteStyle || 'ja');
     this.dom.explain.setAttribute('aria-pressed', String(!!on));
-    this.saveSettings('explain');
+    return this.saveSettings('explain');
   }
 
   setNoteStyle(style) {
     if (!APP_NOTE_STYLES.includes(style)) return;
     this.prefs.noteStyle = style;
     this.viewer.setNotes(this.prefs.explain, style);
-    this.saveSettings('noteStyle');
+    return this.saveSettings('noteStyle');
   }
 
   setLanguage(l) {
@@ -4860,6 +4864,7 @@ export class App {
   }
 
   _resetDeltaReadiness() {
+    this._pendingDeltaRecovery = null;
     this._deltaReadyEpoch = -1;
     this._deltaReadySlice = -1;
     if (this._deltaSaveTimer != null) {
@@ -4879,15 +4884,22 @@ export class App {
   }
 
   scheduleDeltaSave() {
-    if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
+    if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo')) return false;
+    const ready = this._isDeltaReady();
+    const pending = ready ? null : this._pendingDeltaRecovery;
+    if (!ready && (!pending?.current() || this._deltaSaveTimer != null)) return false;
     const deltaKey = this._currentDeltaKey();
-    if (this._resetBlocksDeltaSave(deltaKey) || this.deltaSession?.isSaveBlocked?.(deltaKey)) return false;
+    // A write fence must not prevent the read that revalidates a fallback.
+    if (ready && (this._resetBlocksDeltaSave(deltaKey) || this.deltaSession?.isSaveBlocked?.(deltaKey))) return false;
     if (this._deltaSaveTimer != null) clearTimeout(this._deltaSaveTimer);
+    // A later edit may be the first sign of recovery on a single tab.
+    // Reuse the save debounce, but only retry a read for a pending restore.
     this._deltaSaveTimer = setTimeout(() => {
       this._deltaSaveTimer = null;
-      void this.flushDeltaSave();
+      if (!pending) void this.flushDeltaSave();
+      else if (this._pendingDeltaRecovery === pending) this._resumePendingDelta(pending.notes);
     }, 400);
-    return true;
+    return ready;
   }
 
   async flushDeltaSave({ onCaptured } = {}) {
@@ -4931,15 +4943,34 @@ export class App {
     }
   }
 
+  // REG-DELTA-NOTE-RECOVERY (#10290, ui-resilience-errors-and-locks):
+  // retry only the interrupted binding. Consume the pending state before
+  // hydration so its own remote-sync cannot recursively start another read.
+  _resumePendingDelta(notes) {
+    const pending = this._pendingDeltaRecovery;
+    if (!pending || pending.notes !== notes || !pending.current() || this._isDeltaReady()) return;
+    return this.restoreDeltaSession(pending.epoch, pending.sliceIndex).catch(error => this._reportRestoreError(error));
+  }
+
   async restoreDeltaSession(epoch = this.backend.gen, sliceIndex = this.store.get('sliceIndex')) {
     if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo')) return null;
     if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return null;
     if (this._isDeltaReady()) return this.lastDeltaRestore;
     const deltaKey = this._currentDeltaKey();
     if (!deltaKey) return null;
+    const pending = this._pendingDeltaRecovery;
+    const recovery = pending?.current() ? pending : null;
+    this._pendingDeltaRecovery = null;
     let saveRawChoice = false;
+    let retryNotes = !!recovery;
+    const owner = this.notes;
+    const fileInfo = this.store.get('fileInfo');
+    const current = () => owner === this.notes && epoch === this.backend.gen
+      && sliceIndex === this.store.get('sliceIndex') && fileInfo === this.store.get('fileInfo')
+      && !this._lifecycleController?.signal.aborted && deltaKey === this._currentDeltaKey();
     try {
       const saved = await this.deltaSession.load(deltaKey);
+      if (recovery && !current()) return null;
       if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex || this._isDeltaReady()) return null;
       // Before applying the saved view, only a manual choice can have set
       // this capability. Its initial save was deferred until the load ended.
@@ -4949,20 +4980,75 @@ export class App {
       // legacy patch set can coexist with a usable fallback. Finish loading
       // once, but warn before editing and keep pagehide from overwriting it.
       if (this.deltaSession.isSaveBlocked?.(deltaKey)) this._reportRestoreError({ code: 'DELTA_RESTORE_BLOCKED' });
+      if (!saved && !this.notes?.needsMirrorSeedRecovery) {
+        if (recovery && !this.notes?.canCaptureNotesMirror) return null;
+        retryNotes = false;
+        return null;
+      }
+      const notes = this.notes;
+      if (notes?.requiresAtomicMirrorSeed && (notes.canRestoreNotesFromMirror || notes.needsMirrorSeedRecovery || !notes.hasAuthoritativeNoteSnapshot)) {
+        const guard = () => current() && !this._isDeltaReady();
+        // A previous write may have failed or another tab may have populated
+        // the primary. Read it before trying the atomic insert again.
+        retryNotes = true;
+        if (notes.needsMirrorSeedRecovery || (!notes.canRestoreNotesFromMirror && !notes.hasAuthoritativeNoteSnapshot)) {
+          // #10290 (tests/notes-idb.test.mjs): retry localStorage migration
+          // before considering a delta missing the user's legacy structures.
+          if (notes.hasPendingPointWrites) {
+            await notes.flush();
+            if (!guard()) return null;
+          }
+          const loaded = await notes.hydrateFromIdb({ guard });
+          if (!guard()) return null;
+          if (loaded.error) throw loaded.error;
+        }
+        if (notes.canRestoreNotesFromMirror) {
+          if (!saved && !notes.hasPendingProjectMirror && !notes.hasPendingMirrorEdits) {
+            retryNotes = false;
+            return null;
+          }
+          const result = await notes.restoreNotesFromMirror(saved?.delta ?? {}, { guard });
+          if (!guard()) return null;
+          if (!result.refreshed) throw result.error || new Error('Memo backup could not be restored.');
+        } else if (!notes.hasAuthoritativeNoteSnapshot) {
+          throw new Error('Memo backup restoration is pending.');
+        }
+      }
+      retryNotes = !!recovery && !!saved;
       if (!saved) return null;
       const opened = this._analysisRestore?.epoch === epoch && this._analysisRestore.sliceIndex === sliceIndex;
       const stagedAutoAnalysis = stagedCacheForProgram(
         opened ? provenStagedCache(saved.resume?.stagedAutoAnalysis, this) : saved.resume?.stagedAutoAnalysis, this.program);
       let record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
         ? saved : { ...saved, resume: { ...saved.resume, stagedAutoAnalysis } };
-      const notes = this.notes;
-      if (notes?.requiresAtomicMirrorSeed && notes.canRestoreNotesFromMirror) {
-        const guard = () => notes === this.notes && epoch === this.backend.gen
-          && sliceIndex === this.store.get('sliceIndex') && info === this.store.get('fileInfo');
-        await notes.restoreNotesFromMirror(record.delta, { guard });
-        if (!guard()) return null;
+      let restoreNavigation = true;
+      if (recovery) {
+        const { mergePendingEdits } = await import('./cache/delta-replacement.js');
+        if (!current() || this._isDeltaReady()) return null;
+        // Restore untouched fields from the backup, while preserving changes
+        // made in this tab since the failure. IDB owns the note maps.
+        const live = this._captureDeltaRecord({ automaticNotes:true });
+        record = { ...record, delta:{...record.delta}, resume:{...record.resume} };
+        for (const group of ['delta', 'resume']) {
+          for (const [field, value] of Object.entries(live[group] || {})) {
+            if (group === 'delta' && ['names','comments','vars','types','structs'].includes(field)) continue;
+            const before = recovery.before[group][field];
+            if (stableStringify(value) === before) continue;
+            record[group][field] = group === 'delta'
+              ? mergePendingEdits(field, before == null ? undefined : JSON.parse(before), value, record.delta[field])
+              : value;
+            if (group === 'resume' && ['lastAddress','lastRegionId','history','historyIndex'].includes(field))
+              restoreNavigation = false;
+          }
+        }
+        // The regular restore skips overlapping patches and trims bookmarks.
+        // Reject a lossy merge before mutating the live view or reopening saves.
+        validatePatchEntries(record.delta.patches);
+        if (record.delta.bookmarks?.length > MAX_BOOKMARKS) throw new Error('Too many bookmarks to restore.');
+        record.savedCount = countDeltaItems(record.delta);
       }
-      this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true, automaticNotes: true });
+      this._applyDeltaRecord(record, { restoreNavigation, mergeExisting: true, automaticNotes: true });
+      retryNotes = false;
       if (opened && this._analysisRestore.restored) {
         const checked = stagedCacheForProgram(stagedAutoAnalysis, this.program, this);
         if (checked !== stagedAutoAnalysis) record = { ...record, resume:{ ...record.resume, stagedAutoAnalysis:checked } };
@@ -4985,10 +5071,20 @@ export class App {
       this._reportRestoreError(error);
       return null;
     } finally {
-      if (epoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
+      if (retryNotes && current() && !this._isDeltaReady()) {
+        if (recovery) this._pendingDeltaRecovery = recovery;
+        else {
+          const live = this._captureDeltaRecord({ automaticNotes:true });
+          const snapshot = fields => Object.fromEntries(Object.entries(fields || {})
+            .filter(([k]) => !['names','comments','vars','types','structs'].includes(k))
+            .map(([k,v]) => [k,stableStringify(v)]));
+          this._pendingDeltaRecovery = { notes:owner, epoch, sliceIndex, current,
+            before:{ delta:snapshot(live.delta), resume:snapshot(live.resume) } };
+        }
+      } else if (!retryNotes && (!recovery || current()) && epoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
         this._deltaReadyEpoch = epoch;
         this._deltaReadySlice = sliceIndex;
-        if (saveRawChoice) this.scheduleDeltaSave();
+        if (saveRawChoice || recovery) this.scheduleDeltaSave();
       }
     }
   }
@@ -5059,6 +5155,12 @@ export class App {
     if (!parsed.ok) {
       return { ok: false, hashMismatch: false, error: parsed.error, savedCount: 0 };
     }
+    // DELTA-SLICE (wave5-app-panels-provenance.test.mjs): a hash match
+    // must not silently replace edits on a different slice of this file.
+    const target = { ...this._currentDeltaFingerprint(), sha256:expectedSha256 };
+    if (!parsed.hashMismatch && deltaSliceMismatch(target, parsed.record.fingerprint)) {
+      return { ok:false, hashMismatch:false, error:'HEX_PROJECT_BINARY_MISMATCH', savedCount:0 };
+    }
     if (parsed.hashMismatch && !allowMismatch) {
       return {
         ok: false,
@@ -5074,6 +5176,10 @@ export class App {
     const epoch = this.backend.gen;
     const slice = this.store.get('sliceIndex');
     const notes = this.notes;
+    // REG-DELTA-LATE-SAVE (wave5-app-panels-provenance.test.mjs): if A's
+    // write completes after switching to B, never autosave or refresh B.
+    const sameTarget = () => epoch === this.backend.gen && slice === this.store.get('sliceIndex')
+      && info === this.store.get('fileInfo') && notes === this.notes && !this.store.get('fileLoading');
     // REG-DEVICE-RAW-IMPORT (workbench-columns.browser): only an explicit
     // import for these bytes may override a choice made while loading.
     const replaceRawChoice = Boolean(expectedSha256 && parsed.record.fingerprint?.sha256 === expectedSha256);
@@ -5098,19 +5204,22 @@ export class App {
     // #2622 (tests/issue-2622-startup-module-graph.mjs): load the preview
     // only on import. A file switch while loading must invalidate the request.
     const { deltaReplacementSummary } = await import('./cache/delta-replacement.js');
-    if (epoch !== this.backend.gen || slice !== this.store.get('sliceIndex') || notes !== this.notes || this.store.get('fileLoading')) {
+    if (!sameTarget()) {
       return { ok: false, error: 'delta-preview-changed' };
     }
     const current = this._captureDeltaRecord().delta;
     const summary = deltaReplacementSummary(current, parsed.record.delta);
-    if (summary.deleted || summary.overwritten) {
+    // REG-DELTA-UNVERIFIED (#10297, tests/wave5-app-panels-provenance.test.mjs):
+    // adding a legacy display hint to an empty file still changes that file.
+    const unverifiedTarget = deltaTargetUnverified(target, parsed.record.fingerprint);
+    if (unverifiedTarget || summary.deleted || summary.overwritten) {
+      const preview = { ...summary, unverifiedTarget };
       if (typeof confirmReplace !== 'function') {
-        return { ok: false, error: 'delta-confirmation-required', summary };
+        return { ok: false, error: 'delta-confirmation-required', summary:preview };
       }
       const before = stableStringify(current);
-      if (await confirmReplace(summary) !== true) return { ok: false, cancelled: true };
-      if (epoch !== this.backend.gen || slice !== this.store.get('sliceIndex') || notes !== this.notes
-          || this.store.get('fileLoading') || before !== stableStringify(this._captureDeltaRecord().delta)) {
+      if (await confirmReplace(preview) !== true) return { ok: false, cancelled: true };
+      if (!sameTarget() || before !== stableStringify(this._captureDeltaRecord().delta)) {
         return { ok: false, error: 'delta-preview-changed' };
       }
     }
@@ -5130,15 +5239,16 @@ export class App {
     if (notes._useIdb) {
       const reviewed = stableStringify(current);
       const architecture = this.store.get('architecture');
-      const isCurrent = () => epoch === this.backend.gen && slice === this.store.get('sliceIndex')
-        && notes === this.notes && !this.store.get('fileLoading')
+      const isCurrent = () => sameTarget()
         && architecture === this.store.get('architecture') && reviewed === stableStringify(this._captureDeltaRecord().delta);
       const saved = await notes.saveAsync({ replace:true, pendingImport:{ delta:parsed.record.delta, isCurrent, publish } });
       if (!saved) return { ok:false, error:isCurrent() ? notes.lastSaveError?.code || 'STORAGE_ERROR' : 'delta-preview-changed' };
     } else if (!publish(false)) {
       return { ok: false, error: notes.lastSaveError?.code || 'STORAGE_ERROR' };
     }
+    if (!sameTarget()) return { ok:false, error:'delta-preview-changed' };
     await this.flushDeltaSave();
+    if (!sameTarget()) return { ok:false, error:'delta-preview-changed' };
     this.workspace?.autosave?.();
     this.viewer?.setSymbols?.(this.symbols);
     this.syncSymbolsStore();
@@ -5475,6 +5585,9 @@ export class App {
       notes=new NoteStore(id, ephemeralMode ? [] : [legacyV3,legacyV2,legacyNoteKeyForSlice(file,info,sliceIndex)],{
         memoryOnly: ephemeralMode,
         idb: this.notesIdb,
+        // #10290 (notes-idb.test.mjs): a rename immediately after attachment
+        // cannot turn an empty primary into a one-row substitute for a backup.
+        awaitingDelta: () => !this.sampleOpen && !this._isDeltaReady() && !!this._currentDeltaKey(),
         onSaveError: (err) => this._reportSaveError(err),
         onSaveSuccess: () => this._clearSaveError(),
       });
@@ -5491,6 +5604,7 @@ export class App {
             this.syncSymbolsStore?.();
           }
           this.viewer?.invalidate?.();
+          if (event.detail?.source === 'idb-hydrate') this._resumePendingDelta(notes);
           return;
         }
         this.viewer?.invalidate?.();
@@ -5802,11 +5916,19 @@ export class App {
         // bainary-test 0x1018c0eac is -[NSString(NJPurchaseAddition) JSONData].
         // Its class pointer is a bind, so only the loader can name the class.
         // The worker answers for the exact stored word, or not at all.
+        // REG-OBJC-IMPORT-PASS: release even on cancellation or a failed build.
+        const imports = backend.beginPointerImportPass?.(slice, producerController.signal);
         const bindingAt = async (address, raw) => {
-          const name = await backend.resolvePointerImport?.(raw, { address, sliceIndex:slice });
+          const name = imports ? await imports.lookup(raw, address)
+            : await backend.resolvePointerImport?.(raw, { address, sliceIndex:slice });
           return name ? { name, complete:true } : null;
         };
-        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { bindingAt, ...producerOptions, executableRanges });
+        let model;
+        try {
+          model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { bindingAt, ...producerOptions, executableRanges });
+        } finally {
+          imports?.release();
+        }
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { recordFallback('app:catch_L4099'); /* best effort */ } }
         // REG-AUTO-FOREGROUND: publishing new names changes recognitionInputs
         // even if the file epoch did not change. Recheck ownership after waiting.
@@ -5877,7 +5999,9 @@ export class App {
     const producerState = { controller, waiters:0, settled:false, promise:null, sourceMatches };
     this.swiftBusyAbort = controller;
     this.swiftBusyEpoch = epoch;
-    const isCurrent = () => !controller.signal.aborted && sourceMatches();
+    const transport = capturedBackend.transportEpoch;
+    const isCurrent = () => !controller.signal.aborted && capturedBackend.transportEpoch === transport && sourceMatches();
+    producerState.sourceMatches = isCurrent;
     producerState.promise = (async () => {
       let localReader = null;
       let ownsLocalReader = false;
@@ -5956,11 +6080,16 @@ export class App {
           }
         };
         const { createPointerWindowResolver } = await import('./apple/pointer-window.js');
+        // REG-SWIFT-POINTER-PASS: one scope for this producer, including
+        // single-word retries. A new model always gets a fresh scope.
+        const pass = capturedBackend.beginSwiftPointerPass?.(slice, controller.signal);
         const pointers = createPointerWindowResolver({
           read,
-          resolveMany:request => this.backend.resolvePointers(request, slice),
-          resolveOne:(raw, context) => this.backend.resolvePointer(raw, { ...context, sliceIndex:slice }),
-          importOne:async (raw, context) => this.backend.resolvePointerImport?.(raw, { ...context, sliceIndex:slice }) ?? null,
+          ...(pass ?? {
+            resolveMany:request => this.backend.resolvePointers(request, slice),
+            resolveOne:(raw, context) => this.backend.resolvePointer(raw, { ...context, sliceIndex:slice }),
+            importOne:async (raw, context) => this.backend.resolvePointerImport?.(raw, { ...context, sliceIndex:slice }) ?? null,
+          }),
           boundsOf:(address) => {
             const region = localRegions.find((r) => address >= r.vmAddr && address < r.vmEnd);
             return region ? { start:region.vmAddr, end:region.vmEnd } : null;
@@ -5977,7 +6106,7 @@ export class App {
           // architecture is the canonical ABI authority for Swift pointer reads (#8309).
           architecture:this.store.get('architecture'),
           execRanges:this.executableRegions(),
-        });
+        }).finally(() => pass?.release());
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { recordFallback('app:catch_L4257'); /* best effort */ } }
         if (!isCurrent()) throw appProducerAbortError(controller.signal, 'stale Swift metadata');
         const exec = this.executableRegions();

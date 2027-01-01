@@ -817,3 +817,31 @@ test('#9993 batches 4, 5, 7: VirtualList covers partial rows with bounded oversc
     }
   });
 });
+
+test('REG-INDEX-PAINT-WINDOW: the first resize fills missing rows but keeps a window covering the viewport', async () => {
+  await withMiniDom(async ({ MiniElement }) => {
+    const { VirtualList } = await import('../js/ui/primitives.js');
+    let made = 0;
+    const vl = new VirtualList({
+      items: Array.from({ length: 142 }, (_, i) => i), rowHeight: 24, dense: true,
+      renderRow: () => { made++; return new MiniElement('div'); },
+    });
+    try {
+      assert.equal(made, 32);
+      vl.root.clientHeight = 670;
+      vl.render();
+      assert.equal(made, 32, '28 visible rows and four spare are already mounted');
+      vl.root.clientHeight = 773;
+      vl.render();
+      assert.ok(vl.last >= 33, 'a partially visible row must be added');
+      vl.root.scrollTop = 1800;
+      vl.render();
+      assert.ok(vl.first <= 75 && vl.last >= 108);
+      vl.root.scrollTop = 0;
+      vl.root.clientHeight = 120;
+      vl.render();
+      assert.equal(vl.first, 0);
+      assert.ok(vl.last >= 5 && vl.last <= 17, 'shrink removes distant rows');
+    } finally { vl.dispose(); }
+  });
+});

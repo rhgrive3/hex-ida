@@ -277,6 +277,7 @@ export function compileGoal(text, { presetId } = {}) {
   // A fixed button supplies its entity by ID, not by matching translated copy.
   const expanded = preset || literal || parsedGoal?.scopedTerms ? [] : expandTerms(searchPhrase);
   if (literal) pushTerm(literal);
+  for (const term of parsedGoal?.searchTerms || []) pushTerm(term);
   for (const t of expanded) {
     if (t.weight >= 1) pushTerm(t.word);
   }

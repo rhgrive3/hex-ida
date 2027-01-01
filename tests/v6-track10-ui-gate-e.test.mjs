@@ -880,6 +880,29 @@ test('Export Interop: C header & Frida injection defense, 64-bit BigInt VAs, dee
 /* ── 5. delta-session.js v1->v2, 512 KiB, Proto Pollution & Mutual Round-Trip */
 
 test('delta-session.js: v1->v2 migration, 512 KiB cap, prototype pollution, pinnedMasks & export-interop round-trip', () => {
+  // DELTA-SLICE: the alternate export dialog must retain the same slice
+  // identity and reject an import after a live switch without publishing it.
+  const fingerprint = { sha256:'abcdef0123456789', sliceIndex:0, uuid:'AA', architecture:'arm64' };
+  const portable = exportHexDbDeltaBundle({ fingerprint });
+  const restored = importHexDbDeltaBundle(portable.json);
+  assert.equal(restored.state.fingerprint.sliceIndex, 0);
+  assert.equal(restored.state.fingerprint.uuid, 'AA');
+  let current = fingerprint;
+  let applied = 0;
+  const modal = createExportInteropController({
+    currentFingerprint: () => current,
+    onImportApplied: () => { applied++; },
+  });
+  modal.open({ format:'hexdb-delta-v2', deltaState:{ fingerprint } });
+  for (current of [null, { ...fingerprint, sha256:null }, { ...fingerprint, sha256:'1234' },
+    { ...fingerprint, sliceIndex:1 }, { ...fingerprint, uuid:'BB' }]) {
+    assert.equal(modal.applyImport(portable.json).ok, false);
+    assert.equal(applied, 0);
+  }
+  current = { ...fingerprint, uuid:'aa' };
+  assert.equal(modal.applyImport(portable.json).ok, true);
+  assert.equal(applied, 1);
+
   // 1. Mutual round-trip: exportHexDbDeltaBundle -> parseDeltaJson -> serializeDeltaJson -> importHexDbDeltaBundle
   const exported = exportHexDbDeltaBundle({
     binarySha256: 'abcdef0123456789',
@@ -1201,4 +1224,62 @@ test('#10172: same-name type targets at the same function address stay distinct'
     return badge.textContent;
   });
   assert.equal(new Set(labels).size, labels.length);
+});
+
+test('DELTA-SLICE: workbench exports the active slice and rechecks the live target on import', (t) => {
+  const doc = createStrictMockDocument();
+  const original = { sha256: 'a'.repeat(64), sliceIndex: 0, uuid: 'aa' };
+  let fingerprint = original;
+  let loading = false;
+  const wb = new V6Workbench({
+    store: { get: key => key === 'fileLoading' ? loading : null },
+    _currentDeltaFingerprint: () => fingerprint,
+  });
+  t.after(() => wb.dispose());
+  wb.displayHints.saved = 'hex';
+  const modal = wb.openExportInteropModal({
+    format: 'hexdb-delta-v2', document: doc, container: doc.createElement('div'),
+  });
+  assert.equal(modal.mounted, true);
+  const ctrl = wb.exportInteropController;
+  const raw = ctrl.getState().previewText;
+  const { sha256, sliceIndex, uuid } = JSON.parse(raw).fingerprint;
+  assert.deepEqual({ sha256, sliceIndex, uuid }, original);
+  wb.displayHints.saved = 'changed';
+  loading = true;
+  assert.equal(ctrl.applyImport(raw).ok, false);
+  assert.equal(wb.displayHints.saved, 'changed');
+  loading = false;
+  fingerprint = { ...original, sliceIndex: 1 };
+  assert.equal(ctrl.applyImport(raw).ok, false);
+  assert.equal(wb.displayHints.saved, 'changed');
+  fingerprint = original;
+  assert.equal(ctrl.applyImport(raw).ok, true);
+  assert.equal(wb.displayHints.saved, 'hex');
+
+  // #10297: older exports have no file identity. Only explicit consent
+  // may replace local settings, and never override a known mismatch.
+  const legacy = exportHexDbDeltaBundle({ displayHints:{ saved:'legacy' } }).json;
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'confirm');
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'confirm', prior);
+    else delete globalThis.confirm;
+  });
+  globalThis.confirm = undefined;
+  const noSlice = exportHexDbDeltaBundle({ fingerprint:{ sha256:original.sha256 } }).json;
+  assert.equal(ctrl.applyImport(noSlice).ok, false);
+  assert.equal(ctrl.applyImport(legacy).ok, false);
+  assert.equal(wb.displayHints.saved, 'hex');
+  let prompts = 0, accepted = false;
+  globalThis.confirm = () => { prompts++; return accepted; };
+  assert.equal(ctrl.applyImport(legacy).ok, false);
+  assert.equal(wb.displayHints.saved, 'hex');
+  assert.equal(prompts, 1);
+  accepted = true;
+  fingerprint = { ...original, sliceIndex:1 };
+  assert.equal(ctrl.applyImport(raw).ok, false);
+  assert.equal(prompts, 1);
+  assert.equal(ctrl.applyImport(legacy).ok, true);
+  assert.equal(prompts, 2);
+  assert.equal(wb.displayHints.saved, 'legacy');
 });

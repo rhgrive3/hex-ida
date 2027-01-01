@@ -1,3 +1,4 @@
+// @ts-check
 // Which debug file belongs to an image: the GNU build id, the Mach-O UUID and
 // the .gnu_debuglink name with its CRC32. A file name is never an identity.
 const MAX_NOTE_BYTES = 64 * 1024;

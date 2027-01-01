@@ -791,7 +791,7 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
   const key = (e) => {
     if (openDialogs[openDialogs.length - 1] !== d) return;
     if (e.key === 'Escape') {
-      if (e.defaultPrevented || openMenu) return;
+      if (e.defaultPrevented || openMenu || e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       e.stopPropagation();
       cancel();

@@ -66,6 +66,33 @@ function canonicalMetadataAddress(value) {
   return big;
 }
 
+// REG-SYMBOL-NAME-DELTA (tests/symbols-batch-rename-perf.test.mjs):
+// Adding a name at 0x4000 then renaming 0x1000 must refresh both labels.
+// Keep only address keys, never past symbol tables or their strings. Generation
+// numbers are shared by all files, so gaps in the numbers prove nothing.
+const NAME_CHANGE_LIMIT = 4096;
+/** @type {WeakMap<SymbolIndex, {gen:number, offsets:Map<number, number>, addresses:bigint[]}>} */
+const nameChanges = new WeakMap();
+
+/** @param {SymbolIndex} index @param {bigint[] | null} addresses */
+function publishNameChanges(index, addresses) {
+  const previous = index.gen;
+  index.gen = ++SymbolIndex.gen;
+  if (!addresses) {
+    nameChanges.delete(index);
+    return;
+  }
+  let log = nameChanges.get(index);
+  if (!log || log.gen !== previous || log.offsets.size >= NAME_CHANGE_LIMIT ||
+      log.addresses.length + addresses.length > NAME_CHANGE_LIMIT) {
+    log = { gen:previous, offsets:new Map(), addresses:[] };
+    nameChanges.set(index, log);
+  }
+  log.offsets.set(previous, log.addresses.length);
+  log.addresses.push(...addresses);
+  log.gen = index.gen;
+}
+
 const nativeIndex = Symbol.for('hex.autoIndex');
 export class SymbolIndex {
   get [Symbol.for('hex.standardExact')]() {
@@ -257,6 +284,21 @@ export class SymbolIndex {
     this.gen = ++SymbolIndex.gen;  // 解説のキャッシュ鍵に使う
   }
 
+  /**
+   * Addresses whose labels may have changed since a generation of this index.
+   * Null requires a rebuild: any non-name mutation breaks the recorded chain.
+   * @param {number} generation
+   * @returns {bigint[] | null}
+   */
+  nameChangesSince(generation) {
+    if (!Number.isSafeInteger(generation)) return null;
+    if (generation === this.gen) return [];
+    const log = nameChanges.get(this);
+    if (!log || log.gen !== this.gen) return null;
+    const offset = log.offsets.get(generation);
+    return offset === undefined ? null : [...new Set(log.addresses.slice(offset))];
+  }
+
   _refreshRenameAddrs() {
     const out = new Array(this.renames.size);
     let n = 0;
@@ -298,7 +340,7 @@ export class SymbolIndex {
         this._renameAddrs.splice(idx, 1);
       }
     }
-    this.gen = ++SymbolIndex.gen;
+    publishNameChanges(this, [big]);
   }
 
   /**
@@ -306,13 +348,14 @@ export class SymbolIndex {
    * ループ後に _refreshRenameAddrs() と gen 更新を 1 回だけ行う（O(N log N)）。
    */
   renameMany(entries, { replace = false } = {}) {
-    let changed = false;
-    if (replace && this.renames.size > 0) {
-      this.renames.clear();
-      changed = true;
-    }
+    // A replacement also removes labels omitted by the new batch.
+    let touched = [];
+    if (Array.isArray(entries) && entries.length > NAME_CHANGE_LIMIT) touched = null;
+    else if (replace) touched = this._renameAddrs.length > NAME_CHANGE_LIMIT ? null : this._renameAddrs.slice();
+    if (replace && this.renames.size > 0) this.renames.clear();
     let applied = 0;
-    if (entries != null && typeof entries[Symbol.iterator] === 'function') {
+    try {
+      if (entries == null || typeof entries[Symbol.iterator] !== 'function') return 0;
       for (const entry of entries) {
         if (entry == null) continue;
         let rawAddr;
@@ -329,21 +372,23 @@ export class SymbolIndex {
         const big = canonicalRenameAddress(rawAddr);
         if (big == null) continue;
         const k = big.toString();
-        if (rawName) {
-          this.renames.set(k, rawName);
-          changed = true;
-          applied++;
-        } else if (this.renames.delete(k)) {
-          changed = true;
-          applied++;
+        if (rawName) this.renames.set(k, rawName);
+        else if (!this.renames.delete(k)) continue;
+        applied++;
+        if (touched) {
+          if (touched.length === NAME_CHANGE_LIMIT) touched = null;
+          else touched.push(big);
         }
       }
+      return applied;
+    } finally {
+      // If an iterator throws after yielding 0x1000, the edit is already visible.
+      // REG-SYMBOL-NAME-DELTA: a later rename at 0x2000 must not hide the first.
+      if (applied || replace) {
+        this._refreshRenameAddrs();
+        publishNameChanges(this, touched);
+      }
     }
-    if (changed || replace) {
-      this._refreshRenameAddrs();
-      this.gen = ++SymbolIndex.gen;
-    }
-    return applied;
   }
 
   /** 自分で付けた名前だけを引く。 */
@@ -1042,7 +1087,7 @@ export class SymbolIndex {
       if (this._nameProvenanceOverrides === null) this._nameProvenanceOverrides = new Map();
       for (const e of fresh) this._nameProvenanceOverrides.set(e.addr.toString(), { ...provenance, ...(e.provenance || {}) });
     }
-    this.gen = ++SymbolIndex.gen;
+    publishNameChanges(this, fresh.length <= NAME_CHANGE_LIMIT && oldAddrs instanceof BigUint64Array ? [...freshSet] : null);
     return fresh.length;
   }
 

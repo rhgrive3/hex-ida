@@ -16,8 +16,8 @@ import {
   tabs, loadingLabel, noteButton, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { observedRangeBytesDiffer } from './diff-evidence.js';
-import { indexRowHeight } from './dense-rows.js';
-import { indexColumns, bindIndexColumns, indexRow, addressRow, refsButton } from './index-columns.js';
+import { indexRowHeight, indexHeightBeforeSearch } from './dense-rows.js';
+import { indexColumns, functionWindow, bindIndexColumns, indexRow, addressRow, refsButton } from './index-columns.js';
 import { readIndexView, applyIndexDensity, scopeColumns, INDEX_VIEW_EVENT } from './index-view.js';
 import { filterSegments, indexViewButton, indexFoot, indexPager } from './index-controls.js';
 import { rowGroup, actionRow } from './setting-rows.js';
@@ -633,11 +633,26 @@ export function editBookmarkNote(app, addr, name) {
       input.focus();
       return;
     }
-    if (!app.bookmarks?.has?.(addr)) app.bookmarks?.toggle?.(addr, { name });
-    app.bookmarks?.setNote?.(addr, { note, name });
+    // REG-BOOKMARK-NOTE-SAVE-FEEDBACK: setNote updates the in-memory
+    // bookmark and schedules autosave; it has no durable storage receipt.
+    let updated = false;
+    if (typeof app.bookmarks?.setNote === 'function') {
+      // setNote also creates an absent bookmark. A preliminary toggle could
+      // publish an empty entry (and evict another at capacity) before failure.
+      const result = app.bookmarks.setNote(addr, { note, name });
+      updated = result !== null && app.bookmarks.get?.(addr)?.note === note;
+    }
+    if (!updated) {
+      warning.textContent = text('ブックマークメモを更新できませんでした。入力したメモを残しています。もう一度お試しください。',
+        'Could not update the bookmark note. Your draft is still here. Try again.');
+      input.focus();
+      return;
+    }
     notifyMission();
     sheet.close();
-    toast(text('ブックマークメモを保存しました。', 'Bookmark note saved.'));
+    toast(app._isEphemeralMode?.()
+      ? text('ブックマークメモをこのタブ内だけで更新しました。端末には保存されません。', 'Bookmark note updated in this tab only. It will not be saved to this device.')
+      : text('ブックマークメモを更新しました。自動保存はまだ確認できていません。', 'Bookmark note updated. Automatic save has not yet been confirmed.'));
   };
   input.addEventListener('input', () => { warning.textContent = ''; input.removeAttribute('aria-invalid'); });
   field.append(input, button(text('保存', 'Save'), 'chip', save));
@@ -2004,6 +2019,14 @@ function sortFunctionItems(items, sortMode, app, editedMap = null) {
   return items;
 }
 
+// REG-REPEAT-FUNCTION-QUERY (tests/library-code.test.mjs): setPosterImage
+// has only three hits among 39,211 folded addresses on TsumTsum. The index
+// already owns exact decimal keys. Avoid rebuilding a BigInt set per search.
+export function libraryQueryFilter(query, folded) {
+  if (!folded?.size) return {};
+  return query ? { foldedKeys: folded } : { excludeSet: folded };
+}
+
 async function matchingFunctionItems(app, query, options = {}) {
   const q = String(query || '').trim();
   const sortMode = VALID_EXPLORER_SORTS.has(options?.sort) ? options.sort : 'address';
@@ -3026,15 +3049,21 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const routeSignal = routeContext.signal || fallbackRouteController.signal;
   const queryScope = createChildTaskScope(routeSignal);
 
-  const showRows = (items, renderRow, emptyText, emptyAction = null) => {
+  const showRows = (items, renderRow, emptyText, emptyAction = null, measureHeight = indexRowHeight, word = null) => {
+    // REG-INDEX-INPUT-TURN: read the density before replacing any rows.
+    // Reading computed style between the count and the list forces style
+    // calculation on a partially populated result.
+    const rowHeight = items?.length || pendingVirtualState ? measureHeight() : 0;
+    const output = document.createDocumentFragment();
     // The reader may keep scrolling the old page while Load more is pending.
     if (pendingVirtualState && virtual) {
       pendingVirtualState = virtual.getState();
       // Another row height (「表示」): stay at the same row.
-      pendingVirtualState.scrollTop = Math.round(pendingVirtualState.scrollTop * indexRowHeight() / virtual.rowHeight);
+      pendingVirtualState.scrollTop = Math.round(pendingVirtualState.scrollTop * rowHeight / virtual.rowHeight);
     }
-    virtual?.dispose(); virtual = null;
-    content.replaceChildren();
+    const retain = word && !pendingVirtualState && virtual?.root.hidden &&
+      virtual.functionWindow?.refresh(items, renderRow, rowHeight);
+    if (!retain) { virtual?.dispose(); virtual = null; }
     const page = items?.queryPage;
     let foot = null;
     let more = null;
@@ -3056,7 +3085,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       status.textContent = !items.length ? text('0 件', '0 results') + countSuffix : total != null
         ? text(`${start.toLocaleString()}–${end.toLocaleString()} / ${total.toLocaleString()} 件${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} results${countSuffix}`)
         : text(`${start.toLocaleString()}–${end.toLocaleString()} 件${continuation ? '（続きがあります）' : ''}${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} results${continuation ? ' (more available)' : ''}${countSuffix}`);
-      content.append(status);
+      output.append(status);
       if (continuation || page.offset > 0) {
         foot.root.append(indexPager({ page, size: pageSize, go: (offset) => { queryOffset = offset; pageLimit = pageSize; pendingVirtualState = null; void update(); } }));
       }
@@ -3095,7 +3124,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
               ? text(`一部の結果です（${scannedRegs}/${totalRegs} 領域を検索済み）。`, `Partial result (${scannedRegs}/${totalRegs} regions scanned).`)
               : text(`全領域を検索済み（${scannedRegs}/${totalRegs} 領域）。表示件数の上限により一部のみ表示しています。`, `Scanned all ${scannedRegs}/${totalRegs} regions; results capped by display limit.`))
             : '';
-          content.append(statusNotice(codes, {
+          output.append(statusNotice(codes, {
             lead,
             actionLabel: text('続きを調べる', 'Continue scanning'),
             onAction: canContinueStrings ? () => {
@@ -3105,7 +3134,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
         } else {
           const canContinue = codes.some((c) => String(c).includes('function-discovery-incomplete'))
             && (typeof app.discoverMoreFunctions === 'function' || typeof app.resumeDiscovery === 'function' || typeof app.ensureFunctions === 'function' || scope === 'functions');
-          content.append(statusNotice(codes, {
+          output.append(statusNotice(codes, {
             actionLabel: text('続きを調べる', 'Continue scanning'),
             onAction: canContinue ? () => {
               if (typeof app.discoverMoreFunctions === 'function') Promise.resolve(app.discoverMoreFunctions()).finally(() => void update());
@@ -3125,7 +3154,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
             onClick: () => runInvestigation(app, q),
           })
         : emptyAction;
-      content.append(emptyState(text('見つかりません', 'Nothing found'), emptyText, fallbackAction));
+      output.append(emptyState(text('見つかりません', 'Nothing found'), emptyText, fallbackAction));
+      content.replaceChildren(output);
       return;
     }
     // REG-INDEX-RESULT-COUNT (tests/ui/phone-status.browser.mjs): a class
@@ -3138,31 +3168,50 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const note = h('p', 'ui-hint ui-complete-note ui-index-count', resultCountText(counted, text, { query, atLeast }));
       note.setAttribute('role', 'status');
       if (!page) note.dataset.resultCount = resultCountText(counted, text, { atLeast });
-      (foot ? foot.words : content).append(note);
+      (foot ? foot.words : output).append(note);
     }
-    virtual = new VirtualList({ items, rowHeight: indexRowHeight(), dense: indexRowHeight() < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
+    if (!retain) virtual = new VirtualList({ items, rowHeight, dense: rowHeight < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     // Column titles sort the table of functions; the others have one order.
-    content.append(indexColumns(scope, scope === 'functions' ? { sort: sortMode, onSort: setSort } : {}), virtual.root);
+    output.append(indexColumns(scope, scope === 'functions' ? { sort: sortMode, onSort: setSort } : {}));
+    if (retain) {
+      // The rows stay mounted. Publish fresh counts, controls and status
+      // even if only the number of hidden library matches has changed.
+      content.firstElementChild.replaceWith(output);
+      virtual.root.hidden = false;
+      content.append(foot.root);
+      return foot.words;
+    }
+    if (word) virtual.functionWindow = functionWindow(app, word, virtual);
+    output.append(virtual.root);
     if (more) {
       // Continue scrolling without replacing the first page. Keep page jumps for
       // distant addresses and stop automatically growing very large queries.
       const list = virtual.root;
       if (queryOffset === 0 && items.length < 2000) {
         more.classList.add('is-auto'); // the list goes on by itself
-        content.append(more);
+        output.append(more);
         list.addEventListener('scroll', () => {
           if (!more.disabled && list.isConnected && list.clientHeight > 0 &&
               list.scrollTop + list.clientHeight >= list.scrollHeight - 2 * indexRowHeight()) more.click();
         }, { passive: true });
       } else foot.root.insertBefore(more, foot.words.nextSibling);
     }
-    if (foot) content.append(foot.root);
+    if (foot) output.append(foot.root);
+    content.replaceChildren(output);
     if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
     return foot?.words ?? null;
   };
 
-  const showSearching = () => {
-    if (!pendingVirtualState || !virtual) {
+  const showSearching = word => {
+    if (pendingVirtualState && virtual) return;
+    if (virtual?.functionWindow?.available(virtual, word)) {
+      // Never leave old rows visible or interactive during an async query.
+      const list = virtual.root;
+      list.hidden = true;
+      while (list.previousSibling) list.previousSibling.remove();
+      while (list.nextSibling) list.nextSibling.remove();
+      list.before(loadingState(text('索引を検索しています…', 'Searching index…')));
+    } else {
       virtual?.dispose(); virtual = null;
       content.replaceChildren(loadingState(text('索引を検索しています…', 'Searching index…')));
     }
@@ -3171,7 +3220,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     queryOffset = 0; pageLimit = pageSize;
     pendingVirtualState = null;
     void update();
-  }, 25);
+  }, 25, { eagerWholeInput: scope === 'functions' });
   if (scope === 'functions') search.addEventListener('keydown', event => {
     if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || indexSearch.composing || filterMode !== 'all') return;
     const submitted = search.value.trim();
@@ -3382,13 +3431,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
         return;
       }
 
-      showSearching();
+      const measureHeight = q && virtual && !pendingVirtualState
+        ? indexHeightBeforeSearch(content.ownerDocument?.defaultView)
+        : indexRowHeight;
+      showSearching(q);
       try {
         let library = null;
         try { library = await libraryIndexFor(app, { signal }); } catch (err) { if (err?.name === 'AbortError') throw err; library = null; }
         if (!current()) return;
-        const excludeSet = hideLibrary && library?.folded?.size ? library.folded : null;
-        const items = await matchingFunctionItems(app, q, { signal, offset: queryOffset, limit: pageLimit, sort: sortMode, excludeSet });
+        const filter = libraryQueryFilter(q, hideLibrary ? library?.folded : null);
+        const items = await matchingFunctionItems(app, q, { signal, offset: queryOffset, limit: pageLimit, sort: sortMode, ...filter });
         if (!current()) return;
         // Never open an earlier query if the user typed while the index yielded.
         if (submitted === q && search.value.trim() === q && items.length === 1
@@ -3424,7 +3476,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
           hiddenCount
             ? uiButton(text('ライブラリも表示', 'Show libraries'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) })
             // A word that is not a function name is often in a string: offer that search.
-            : (q ? uiButton(text(`「${q}」を文字列から探す`, `Search strings for "${q}"`), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/strings?q=' + encodeURIComponent(q)) }) : null));
+            : (q ? uiButton(text(`「${q}」を文字列から探す`, `Search strings for "${q}"`), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/strings?q=' + encodeURIComponent(q)) }) : null), measureHeight, q);
+        if (q) explorerIndex.prioritizeIndexPaint(app, signal, content.ownerDocument);
         if (words && library?.total) {
           if (!q) words.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));
           else if (hiddenCount) words.append(h('p', 'ui-library-hidden-note', text(`ライブラリの ${hiddenCount.toLocaleString()} 件を非表示`, `${hiddenCount.toLocaleString()} library matches hidden`)));
@@ -6875,7 +6928,11 @@ function temporaryImportMessage() {
   return text('このタブ内に復元しました。作業内容は端末には保存されません。', 'Restored in this tab only. Your work will not be saved to this device.');
 }
 
-function confirmDeltaReplacement({ added, overwritten, deleted, fields }) {
+function confirmDeltaReplacement({ added, overwritten, deleted, fields, unverifiedTarget }) {
+  const warning = unverifiedTarget ? text(
+    'この差分が現在のファイルとスライスのものか確認できません。\n\n',
+    'Cannot verify that these changes belong to the current file and slice.\n\n',
+  ) : '';
   const labels = {
     names: text('名前', 'Names'), comments: text('メモ', 'Notes'),
     bookmarks: text('ブックマーク', 'Bookmarks'), patches: text('書き換え', 'Patches'),
@@ -6885,7 +6942,7 @@ function confirmDeltaReplacement({ added, overwritten, deleted, fields }) {
   const affected = [...new Set(fields.map(field => labels[field] || text('表示・手動解析の設定', 'Display and analysis settings')))];
   return confirmActionDialog(
     text('現在の作業を置き換えますか？', 'Replace current work?'),
-    text(`追加 ${added} 件、上書き ${overwritten} 件、削除 ${deleted} 件\n${affected.join('、')}\n\n読み込むと元に戻せません。`,
+    warning + text(`追加 ${added} 件、上書き ${overwritten} 件、削除 ${deleted} 件\n${affected.join('、')}\n\n読み込むと元に戻せません。`,
       `Add ${added}, overwrite ${overwritten}, delete ${deleted}\n${affected.join(', ')}\n\nThis cannot be undone.`),
     text('置き換える', 'Replace'), text('キャンセル', 'Cancel'),
   );
@@ -6908,6 +6965,9 @@ async function importDeltaFromProduct(app, router = null) {
     assertCurrent();
     const options = { confirmReplace: confirmDeltaReplacement };
     let res = await app.importDeltaJson(raw, options);
+    // REG-DELTA-LATE-SAVE (wave5-app-panels-provenance.test.mjs): a
+    // completed import for A must not show success or rerender B.
+    assertCurrent();
     if (res?.hashMismatch) {
       const importedName = String(res?.record?.fingerprint?.name || file.name || text('不明', 'unknown'));
       const importedHash = String(res?.record?.fingerprint?.sha256 || '').slice(0, 12) || '—';
@@ -6929,6 +6989,7 @@ async function importDeltaFromProduct(app, router = null) {
       }
       assertCurrent();
       res = await app.importDeltaJson(raw, { ...options, allowMismatch: true });
+      assertCurrent();
     }
     if (res?.cancelled) {
       toast(text('差分の読み込みをキャンセルしました。', 'Delta import cancelled.'));
@@ -8947,7 +9008,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       }
       let library = null;
       try { library = await libraryIndexFor(app, { signal }); } catch (err) { if (err?.name === 'AbortError') throw err; library = null; }
-      return matchingFunctionItems(app, q, { signal, limit, excludeSet: !showLibraries && library?.folded?.size ? library.folded : null });
+      return matchingFunctionItems(app, q, { signal, limit, ...libraryQueryFilter(q, showLibraries ? null : library?.folded) });
     },
     labelOf: (item) => prettyName(item.name) || item.name,
     currentFunction: shownFunction,
@@ -9747,6 +9808,9 @@ export function installProductUI(app, { beforeStart } = {}) {
       // REG-NARROW-TOOLS: a menu over the inspector owns the first Escape.
       if (event.defaultPrevented) return;
       if (closeMenu()) { event.preventDefault(); return; }
+      // A confirmation owns Escape even before its deferred focus runs.
+      // Its document key handler will dismiss it; never close the sheet behind it.
+      if (overlaysRoot()?.querySelector?.('.dialog')) return;
       if (closeTopSheet()) {
         event.preventDefault();
         scheduleFocusRestore();

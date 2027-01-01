@@ -131,6 +131,12 @@ test('REG-AUTO-REF-YIELD: pending cancellation stops the next Wasm batch even wi
   const counts=new Map(), controller=new AbortController();
   queueMicrotask(()=>controller.abort());
   await assert.rejects(accumulateGlobalRefs(counts,scan,ranges,{autoWasm:true,signal:controller.signal}),{name:'AbortError'});
+  // REG-INDEX-TURNS: a file switch supplies a string reason. Both turn
+  // queues must still reject with the consumer's named cancellation error.
+  const switched = new AbortController();
+  queueMicrotask(() => switched.abort('file changed'));
+  await assert.rejects(accumulateGlobalRefs(new Map(),scan,ranges,{autoWasm:true,signal:switched.signal}),
+    {name:'AbortError',code:'ABORT_ERR',message:'file changed'});
   assert.equal(counts.get('1').refs,32768);
   assert.equal(counts.has('2'),false);
   counts.clear();
@@ -651,4 +657,21 @@ test('REG-STRING-FETCH-STATUS: a partial-only backend response remains retryable
   assert.ok(rows.reasons.includes('short-source'));
   assert.equal((await app.ensureStrings()).complete, true);
   assert.equal(calls, 2);
+});
+
+test('REG-INDEX-TURNS: yield during a large first string scan without a timer per batch', async t => {
+  const timers = t.mock.method(globalThis, 'setTimeout');
+  const turns = t.mock.method(globalThis, 'setImmediate');
+  const results = Array.from({ length:4097 }, (_, i) => ({ addr:0x1000n + BigInt(i * 8), text:'entry' }));
+  const app = requestedIndexApp(async opts => {
+    assert.equal(opts.autoWasm, true);
+    return { complete:true, scannedBytes:opts.maxBytes, results };
+  });
+  app.store.get('regions')[0].size = 3n * 1048576n; // one scan window, several batches of 2,048 rows
+  const rows = await app.ensureStrings({ autoWasm:true, completeScan:true });
+  assert.equal(rows.length, results.length);
+  assert.equal(rows.at(-1).addr, results.at(-1).addr);
+  assert.equal(rows.complete, true);
+  assert.equal(timers.mock.callCount(), 0);
+  assert.ok(turns.mock.callCount() >= 4, 'both scanning and publication give input and cancellation a turn');
 });

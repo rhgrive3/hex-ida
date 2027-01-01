@@ -25,3 +25,14 @@ export function rowHeightFor(extra = 0) {
     ? parseFloat(getComputedStyle(root).getPropertyValue('--line-h')) : NaN;
   return (Number.isFinite(line) ? line : 26) + extra;
 }
+
+// REG-INDEX-INPUT-DENSITY (tests/ui/index-view.test.mjs): for setPosterImage
+// reading the root style after replacing 40 rows by a spinner forced a
+// synchronous style pass. A longer query may span a resize or density change.
+/** @param {Pick<Window, 'requestAnimationFrame' | 'document'> | null} view */
+export function indexHeightBeforeSearch(view, measure = indexRowHeight) {
+  if (!view?.requestAnimationFrame || view.document?.hidden) return measure;
+  let height = measure();
+  view.requestAnimationFrame(() => { height = 0; });
+  return () => height || measure();
+}

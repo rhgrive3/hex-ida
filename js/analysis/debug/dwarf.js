@@ -913,6 +913,12 @@ function readRetCuIntervals(table, target, byteBudget, endian) {
  * `skeletons` marks the input as split DWARF (`.dwo`) and maps each unit's dwo
  * id to the skeleton facts the executable keeps (`{ addrBase }`). `typesOffset`
  * is where a DWARF 4 `.debug_types` section was appended to `.debug_info`.
+ *
+ * @param {Partial<Record<keyof typeof DEBUG_DEFAULT_BUDGET, number>> & {
+ *   maxAbbrevDeclarations?: number, maxAbbrevAttributes?: number,
+ *   maxDecodedStringBytes?: number, maxDieAttributeEntries?: number,
+ *   maxAddrContributionScans?: number
+ * }} [budget]
  */
 export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal = null, endian = null, skeletons = null, typesOffset = null } = {}) {
   const info = sections.debug_info;
@@ -1119,6 +1125,13 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       }
     }
 
+    /**
+     * @type {{
+     *   start: number, version: number, addressSize: number, offsetSize: number, abbrevOffset: number,
+     *   unitType: number, strOffsetsBase: number | null, addrBase: number | null, littleEndian: boolean,
+     *   split?: boolean, dwoId?: bigint | null, root?: number, language?: number, rangesUnsupportedReported?: boolean
+     * }}
+     */
     const unit = { start: unitStart, version, addressSize, offsetSize, abbrevOffset, unitType, strOffsetsBase: null, addrBase: null, littleEndian,
       ...(skeletons ? { split: true } : {}), ...(dwoId != null ? { dwoId } : {}) };
     if (typeSignature != null && !typeUnits.has(typeSignature)) typeUnits.set(typeSignature, unitStart + typeOffset);

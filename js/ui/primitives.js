@@ -22,18 +22,33 @@ export function plainTextInput(input, { enterKeyHint = 'done' } = {}) {
 // REG-UI-IME: rebuilding a virtual list on each conversion candidate lost
 // the user's place (tests/ui/design-refresh.browser.mjs). Some keyboards
 // send a final input after compositionend, others send only compositionend.
-export function bindIndexSearch(field, run, delay) {
+export function bindIndexSearch(field, run, delay, { eagerWholeInput = false } = {}) {
   let timer;
   let composing = false;
-  const cancel = () => clearTimeout(timer);
-  const schedule = () => {
+  let revision = 0;
+  let previous = field.value;
+  const cancel = () => { clearTimeout(timer); revision++; };
+  const schedule = (whole = false) => {
     cancel();
-    timer = setTimeout(run, delay); // clock-ok: debounce typing in the index
+    previous = field.value;
+    // REG-INDEX-INPUT-TURN (tests/ui/index-view.test.mjs): re-entering
+    // setPosterImage paid the typing timer even with a warm index. Coalesce
+    // complete edits in this turn, still allowing Enter or disposal to cancel.
+    if (whole) {
+      const current = revision;
+      queueMicrotask(() => { if (revision === current) run(); });
+    } else {
+      timer = setTimeout(run, delay); // clock-ok: debounce typing in the index
+    }
   };
   field.addEventListener('compositionstart', () => { composing = true; cancel(); });
   field.addEventListener('compositionend', () => { composing = false; schedule(); });
   field.addEventListener('input', event => {
-    if (!composing && !event.isComposing) schedule();
+    if (composing || event.isComposing) return;
+    const value = field.value;
+    schedule(eagerWholeInput && value.length > 1 && (
+      !previous || previous === value || event.inputType === 'insertFromPaste' || event.inputType === 'insertFromDrop'
+    ));
   });
   return { cancel, get composing() { return composing; } };
 }
@@ -494,7 +509,21 @@ export function noteButton(words, { label = isJa() ? '補足' : 'About this', wa
     // Product keyboard shortcuts listen on document in capture phase. A
     // note above a sheet must consume Escape before closing that sheet.
     window.addEventListener('keydown', event => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      // A background note must not consume a foreground dialog's Escape.
+      const layerSelector = 'dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"], .sheet:not(.parked), .dialog, .hex-modal:not([data-open="false"]), .menu';
+      const inactiveSelector = '[hidden], [inert], [aria-hidden="true"], .sheet.parked, [data-open="false"]';
+      const activeLayer = event.composedPath().find(el => el instanceof Element && el.matches(layerSelector));
+      if (wrap.closest(inactiveSelector) ||
+          (activeLayer instanceof Element && !activeLayer.contains(wrap))) return;
+      // Sheets/alerts can mount synchronously and move focus on the next frame.
+      // Use the live overlay order too, not just the stale key target.
+      const visibleLayers = [...document.querySelectorAll(layerSelector)].filter(el =>
+        !el.closest(inactiveSelector) && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+      const topLayer = visibleLayers.findLast(el => el.matches('.menu')) ??
+        visibleLayers.findLast(el => el.matches('dialog[open], .dialog, [role="alertdialog"]')) ??
+        visibleLayers.at(-1);
+      if (topLayer && !topLayer.contains(wrap)) return;
       let top = openNotes.length - 1;
       while (top >= 0 && !openNotes[top].isOpen()) top--;
       if (openNotes[top] !== owner) return;
@@ -996,6 +1025,12 @@ export class VirtualList {
     }
     const count = Math.max(1, Math.ceil((height + offsetInRow) / this.rowHeight) + overscan * 2);
     const last = Math.min(length, first + count);
+    // REG-INDEX-PAINT-WINDOW (tests/audit-track-9.test.mjs): mounting
+    // .cxx_destruct already painted 32 rows. The first resize to 670px
+    // needs 28, so avoid a second layout just to grow the trailing buffer.
+    // Only the unscrolled top has no leading buffer to replenish.
+    if (scrollTop === 0 && this.first === 0 && this._lastTranslateY === 0 &&
+        this.last < last && this.last >= Math.ceil(height / this.rowHeight) + Math.ceil(overscan / 2)) return;
     if (first === this.first && last === this.last) {
       if (translateY !== this._lastTranslateY) {
         this._lastTranslateY = translateY;

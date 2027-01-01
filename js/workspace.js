@@ -661,13 +661,18 @@ export function applyWorkspaceProject(app, project, options = {}){
   const announceSymbols = () => {
     try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { recordFallback('workspace:catch_L600'); }
   };
-  if(atomicNotes&&notes.canRestoreNotesFromMirror){
+  // #10290: keep a nonempty project even if the initial primary read failed.
+  // An empty project must still allow a later delta to supply the first memo.
+  const hasProjectNotes=Boolean(stagedNames.length||stagedComments.length||stagedTypes.length||stagedVars.length||stagedStructs.length);
+  if(atomicNotes&&(notes.canRestoreNotesFromMirror||(hasProjectNotes&&notes.needsMirrorSeedRecovery))){
     const guard=()=>app.notes===notes&&automaticGuard();
     // REG-NOTES-MIRROR-SEED: only a truly missing primary can be seeded,
     // and all note rows must commit before the old mirror becomes visible.
     return notes.restoreNotesFromMirror({names:stagedNames,comments:stagedComments,
-      types:stagedTypes,vars:replaceVars?stagedVars:notes.vars,structs:stagedStructs},{guard}).then(()=>{
-      if(guard()&&app.symbols){
+      types:stagedTypes,vars:replaceVars?stagedVars:notes.vars,structs:stagedStructs},{guard,project:hasProjectNotes}).then(result=>{
+      if(!guard())return false;
+      if(!result.refreshed)throw result.error||new Error('Project notes could not be restored.');
+      if(app.symbols){
         syncSymbolRenames(notes.nameEntries().map(entry=>[entry.addr,entry.name]),previous.names.map(([addr])=>addr));
         app.viewer?.setSymbols?.(app.symbols);app.syncSymbolsStore?.();
         announceSymbols();
@@ -838,6 +843,9 @@ export class ProductWorkspace{
     const revision=this.bindingRevision, sequence=this.bindSequence, notes=this.app?.notes, noteRevision=notes?._revCounter;
     const current=()=>revision===this.bindingRevision&&sequence===this.bindSequence&&this.app?.notes===notes&&this.isBoundForReset();
     if(!current())return 'failed';
+    // REG-TYPE-PRIMARY-SAVE (tests/notes-idb.test.mjs): Apply after a failed
+    // write must send the signature again. A comment's receipt stays its own.
+    if(commentAddr==null)notes?.saveTypeEdits?.();
     const primary=typeof notes?.confirmPrimarySave==='function'?await notes.confirmPrimarySave({commentAddr}):true;
     if(!current())return 'stale';
     if(!primary||!this.autosave({immediate:true}))return 'failed';

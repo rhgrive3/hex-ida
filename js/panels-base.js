@@ -18,7 +18,7 @@ import { MAX_BOOKMARK_NOTE_UNITS } from './cache/delta-session.js';
 import { attachTouchLongPress } from './ui/primitives.js';
 import { regionContainingAddress, isUnmappedFileRegion, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import {
-  Sheet, tagOpenSheet, el, button, list, groupRow, kvRow, tapRow, toast, copyText, alertDialog, menu,
+  Sheet, tagOpenSheet, el, button, list, groupRow, kvRow, tapRow, toast, reportAppearanceSave, copyText, alertDialog, menu,
   heading, para, codeBlock, noteBox, bullets, termChips, block, bigValue, disclosure, userError,
 } from './ui.js';
 import { addrHex, addrText, sizeText, parseAddress, parseHexPattern } from './format.js';
@@ -2710,11 +2710,11 @@ function classMethodRow(app, sheet, ownerName, m) {
 }
 
 /** クラス 1 つ。ここが「どれがどの処理か」のいちばん分かりやすい単位。 */
-export function showClass(app, className, kind = null) {
-  if (openClassSheet(app, className, kind) !== false) tagOpenSheet({ kind:'class', name:className, type:kind });
+export function showClass(app, className, kind = null, sourceClass = null) {
+  if (openClassSheet(app, className, kind, sourceClass) !== false) tagOpenSheet({ kind:'class', name:className, type:kind });
 }
 
-function openClassSheet(app, className, kind) {
+function openClassSheet(app, className, kind, sourceClass) {
   const def = kind === 'dwarf' ? app.symbols?.dwarfTypeByName?.(className) : null;
   if (def) {
     const sheet = new Sheet(className);
@@ -2736,8 +2736,12 @@ function openClassSheet(app, className, kind) {
     sheet.body.append(rows);
     return;
   }
-  const info = resolveObjcClassInfo(app, className);
-  const swiftType = findSwiftTypeInfo(app, className);
+  // REG-DROP-CLASS-LABELS (investigation-candidate-presentation): query
+  // RTTI may precede the workbench. Use the selected class even if another
+  // language has a class of the same name.
+  const selected = kind === 'cxx' && (sourceClass?.className || sourceClass?.name) === className ? sourceClass : null;
+  const info = selected ? null : resolveObjcClassInfo(app, className);
+  const swiftType = selected ? null : findSwiftTypeInfo(app, className);
 
   if (swiftType && (!info || demangleSwiftObjcBridgeName(info.name))) {
     renderSwiftTypeSheet(app, swiftType, info);
@@ -2751,7 +2755,7 @@ function openClassSheet(app, className, kind) {
     const rttiClasses = Array.isArray(cxxRtti?.classes) ? cxxRtti.classes : [];
     // The short name is only a guess for a name no list row has: with the
     // symbol class `Foo` open, the slots of `Ns::Foo` are another class's.
-    const cxxClass = rttiClasses.find((c) => c && (c.className || c.name) === className)
+    const cxxClass = selected || rttiClasses.find((c) => c && (c.className || c.name) === className)
       || (cxxSymClass ? null : rttiClasses.find((c) => c && c.shortClassName === className)) || null;
     const resolvedName = cxxClass?.className || cxxSymClass?.name || className;
     const classLayout = app.v6Workbench?.getClassFields?.(resolvedName)
@@ -6144,8 +6148,8 @@ function runTryAction(app, action) {
     case 'sections': showSections(app); break;
     case 'struct': showStructure(app); break;
     case 'explain':
-      app.setExplain(true);
-      toast(pick('解説の表示をオンにしました。', 'Explanations are on.'));
+      if (app.setExplain(true) === false) reportAppearanceSave(false);
+      else toast(pick('解説の表示をオンにしました。', 'Explanations are on.'));
       break;
     default: break;
   }

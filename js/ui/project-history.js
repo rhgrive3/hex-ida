@@ -36,6 +36,14 @@ export function openProjectHistory(app, t) {
     if (error.code === 'HEX_UNDO_CONFLICT') return t('競合したため、編集履歴は変更していません。','An edit conflicted. The history jump was rolled back.');
     if (error.code === 'HEX_HISTORY_PARTIAL') return t('復旧できない編集があります。現在の状態を確認してください。','Could not fully recover the previous edits. Inspect the current state.');
     if (error.code === 'HEX_SNAPSHOT_PINNED') return t('型を固定している間は保存世代を保存・復元できません。現在の編集は変更していません。','Cannot save or restore a snapshot while a type is pinned. Your current edits have not changed.');
+    // REG-SNAPSHOT-RECOVERY-FEEDBACK: readVersion rejects before import on
+    // missing or damaged storage. Explain recovery without suggesting deletion.
+    if (error.code === 'HEX_VERSION_MISSING')
+      return t('この保存世代は見つかりません。画面を開き直して一覧を更新してください。','This snapshot is no longer available. Reopen this panel to refresh the list.');
+    if (error.code === 'HEX_VERSION_INCOMPLETE')
+      return t('保存世代のデータが不完全または破損しているため、復元できませんでした。現在の編集は変更していません。別の保存世代または .hexproj のバックアップを使ってください。','This snapshot is incomplete or damaged and could not be restored. Your current edits have not changed. Use another snapshot or a .hexproj backup.');
+    if (error.code === 'HEX_VERSION_REPAIR_MARK_FAILED')
+      return t('保存世代のデータの破損を確認しましたが、保存領域にその情報を記録できませんでした。現在の編集は変更していません。ブラウザの保存領域を確認して再試行するか、別の保存世代または .hexproj のバックアップを使ってください。','The snapshot is damaged, but browser storage could not record the damage. Your current edits have not changed. Check browser storage and retry, or use another snapshot or a .hexproj backup.');
     if (error.code === 'HEX_VERSION_FULL') return t('保存上限です。不要な世代を削除して再試行してください。','Snapshot limit reached. Delete an older snapshot and try again.');
     if (error.code === 'HEX_PROJECT_TOO_LARGE') return t('プロジェクトが16 MiBを超えています。','The project exceeds 16 MiB.');
     if (error.name === 'QuotaExceededError' || error.code === 'QUOTA_EXCEEDED') return t('ブラウザの空き容量が不足しています。','The browser has insufficient free storage.');
@@ -53,7 +61,7 @@ export function openProjectHistory(app, t) {
     for (const control of body.querySelectorAll('button')) control.disabled = busy || !!confirmation;
     save.disabled = busy || !!confirmation || !ready;
   };
-  const run = async (fn, expected = revision) => {
+  const run = async (fn, expected = revision, onError = /** @type {((error: any) => void) | null} */ (null)) => {
     if (busy) {
       status.textContent = t('処理中です。完了してから再試行してください。','Operation in progress. Try again when it finishes.');
       return;
@@ -61,7 +69,7 @@ export function openProjectHistory(app, t) {
     const guard = guardAt(expected);
     busy = true; body.setAttribute('aria-busy','true'); syncActions();
     try { guard(); await fn(guard); }
-    catch (e) { status.textContent = problem(e); }
+    catch (e) { status.textContent = problem(e); onError?.(e); }
     finally { busy = false; body.removeAttribute('aria-busy'); syncActions(); }
   };
   const confirm = (title, message, fn) => {
@@ -85,6 +93,8 @@ export function openProjectHistory(app, t) {
     el('p','muted',t('このブラウザ・同じファイル専用。表示設定は変更せず、元ファイルと解析キャッシュは複製しません。32世代／重複を除く64 MiBまで。','Local to this browser and file. Keeps current display settings; does not copy the file or analysis caches. Up to 32 snapshots / 64 MiB of unique data.')));
   body.append(el('p','muted',t('名前やメモなどのプロジェクト編集を保存します。型の固定状態は含まれません。','Snapshots include project edits such as names and notes, but not type pinning.')));
   const name = el('input','mono');
+  let nameRevision = 0;
+  name.addEventListener('input', () => { nameRevision++; });
   name.maxLength = 80; name.placeholder = t('例：名前を変更する前','e.g. Before renaming');
   name.setAttribute('aria-label', t('保存世代の名前', 'Snapshot name'));
   const list = el('div','ui-list');
@@ -112,12 +122,16 @@ export function openProjectHistory(app, t) {
     }
   };
   const save = button(t('現在の状態を保存','Save current state'),'chip strong', () => run(async guard => {
-    const label = name.value.trim();
+    const submittedRevision = nameRevision, submittedName = name.value;
+    const label = submittedName.trim();
     if (!label) { status.textContent = t('保存世代の名前を入力してください。','Enter a snapshot name.'); name.focus(); return; }
     assertSnapshotScope();
     const packed = await packVersion(serializeVersionProject(ws.snapshot()));
     guard(); const rows = await saveVersion(db,ctx.owner,label,packed,guard);
-    ctx.guard(); name.value=''; drawVersions(rows); status.textContent=t('保存しました。','Saved.');
+    ctx.guard();
+    // REG-SNAPSHOT-NAME-DRAFT: an edit during saving belongs to the next snapshot.
+    if (nameRevision === submittedRevision && name.value === submittedName) name.value = '';
+    drawVersions(rows); status.textContent=t('保存しました。','Saved.');
   }));
   save.disabled=true;
   body.append(name,save,list,el('h3','',t('このセッションの編集履歴','Session edit history')));
@@ -141,8 +155,21 @@ export function openProjectHistory(app, t) {
     edits.append(picker,apply);
   };
   drawEdits(); body.append(edits,status);
+  // REG-SNAPSHOT-LOAD-RETRY: a transient opening/listing failure must not
+  // strand a name typed while loading. Retry in the same sheet, with the
+  // current visibility epoch and the normal operation lock.
+  const retry = button(t('保存世代の再読み込み','Retry loading snapshots'),'chip',() => loadSnapshots());
+  const loadSnapshots = (expected = revision) => run(async guard => {
+    db = await ws.idb.open(); guard();
+    const rows = await listVersions(db,ctx.owner,guard); guard();
+    drawVersions(rows); ready = true;
+    retry.remove(); status.textContent = '';
+  }, expected, error => {
+    if (error?.code === 'HEX_WORKSPACE_STALE') retry.remove();
+    else list.append(retry);
+  });
   if (!ws.idb?.open || app._isEphemeralMode?.() || !globalThis.crypto?.subtle || !globalThis.crypto?.randomUUID) {
     list.append(el('p','muted',t('このモードでは保存世代を利用できません。','Snapshots are unavailable in this mode.')));
-  } else void run(async guard => { db=await ws.idb.open(); guard(); const rows=await listVersions(db,ctx.owner,guard); guard(); drawVersions(rows); ready=true; }, null);
+  } else void loadSnapshots(null);
   return s;
 }

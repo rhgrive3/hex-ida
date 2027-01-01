@@ -1,3 +1,4 @@
+import { nextTurn } from '../core/steps.js';
 import { createProgramScanBudget } from '../core/budgets/region-scan.js';
 import { engineRequired, requestUsesEngine } from '../core/hex-engine-bridge.js';
 import { isStringCandidate } from '../binary/region-lookup.js';
@@ -155,6 +156,13 @@ function requestWithSignal(request, signal) {
 }
 function yieldMainRealm(signal) {
   throwIfAborted(signal);
+  // REG-INDEX-TURNS (tests/wasm-worker-strings.test.mjs): a cold index of
+  // 142,505 strings yields 138 times before publishing. Clamped timers
+  // add a delay to each batch. Use the same task queue as ranking and
+  // keep immediate cancellation, including during listener registration.
+  if (typeof MessageChannel === 'function') {
+    return requestWithSignal(nextTurn(), signal);
+  }
   return new Promise((resolve, reject) => {
     const onAbort = () => finish(reject, abortError(signal));
     const finish = finishOnce(signal, onAbort);

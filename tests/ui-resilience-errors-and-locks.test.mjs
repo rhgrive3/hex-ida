@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { t, setLang } from '../js/i18n.js';
 import { formatProjectError } from '../js/project/errors.js';
+import { PatchSet } from '../js/patch.js';
+import { BookmarkStore } from '../js/cache/delta-session.js';
 import { App } from '../js/app.js';
 import { NoteStore } from '../js/names.js';
 import { isTruncatedWithoutFunctions } from '../js/ui/product-base.js';
@@ -524,4 +526,336 @@ test('product-base.js capture-phase shortcut guards fileLoading and tools-base.j
   assert.ok(applyCalls.length >= 2, `expected _applySymbolRenames in both notes import and clear-all, got ${applyCalls.length}`);
   const emptyGuards = toolsBaseSrc.match(/app\.symbols\s*&&\s*app\.symbols\s*!==\s*EMPTY_INDEX/g) || [];
   assert.ok(emptyGuards.length >= 2, `expected EMPTY_INDEX guard in both fallback paths, got ${emptyGuards.length}`);
+});
+
+test('attached notes resume a failed delta restore once and keep intervening edits', async () => {
+  const file = Object.assign(new Blob(['test']), { name:'recovery.bin' });
+  const info = { name:file.name, size:4, slices:[] };
+  const store = makeMockStore({ file, fileInfo:info, sliceIndex:0, currentAddress:1n });
+  let offline = true, loads = 0, saves = 0;
+  const restored = Promise.withResolvers();
+  const applied = [], saved = [], errors = [];
+  const app = Object.assign(Object.create(App.prototype), {
+    store, backend:{gen:1,ensureBinaryId:async ()=>'bin_sha256_' + '1'.repeat(64)},
+    notesIdb:{async loadStore() {
+      if (offline) throw new Error('temporarily offline');
+      return {found:true, meta:{revision:1}, entries:{comments:new Map([['7','primary']])}};
+    }},
+    _currentDeltaKey:()=> 'recovery', _isEphemeralMode:()=>false,
+    _reportSaveError(){}, _clearSaveError(){}, _reportRestoreError:e=>errors.push(e),
+    deltaSession:{
+      async load() {
+        loads++;
+        return {savedCount:1,delta:{comments:{7:'stale'},bookmarks:[],projectAnnotations:['prior']},
+          resume:{lastAddress:2n,explorerSort:'name'}};
+      },
+      async save(key, record) { saved.push(record); return true; },
+    },
+    scheduleDeltaSave() { if (this._isDeltaReady()) saves++; },
+    _applyDeltaRecord(record, options) { applied.push({record,options}); restored.resolve(); },
+  });
+  const notes = await app.attachNotes(file,info,0,1);
+  try {
+    assert.ok(notes);
+    assert.equal(await app.restoreDeltaSession(),null);
+    assert.ok(errors.length);
+    assert.equal(await app.flushDeltaSave(),false);
+    assert.equal(saved.length,0);
+    store.set({currentAddress:9n});
+    app.projectAnnotations = ['new edit'];
+    offline=false;
+    await notes.hydrateFromIdb();
+    await restored.promise;
+    assert.equal(app._isDeltaReady(),true);
+    assert.equal(applied.length,1);
+    assert.equal(applied[0].options.restoreNavigation,false);
+    assert.deepEqual(applied[0].record.delta.projectAnnotations,['prior','new edit']);
+    assert.equal(applied[0].record.resume.explorerSort,'name');
+    assert.equal(notes.comment(7n),'primary');
+    assert.equal(saves,1);
+    assert.equal(await app.flushDeltaSave(),true);
+    assert.equal(saved[0].resume.lastAddress,9n);
+    assert.equal(saved[0].delta.comments['7'],'primary');
+    const previous=loads;
+    await notes.hydrateFromIdb();
+    assert.equal(loads,previous);
+    assert.equal(applied.length,1);
+  } finally { notes?.dispose(); }
+});
+
+test('pending restore replays individual edits and does not save a lossy patch merge', async () => {
+  const store = makeMockStore({fileInfo:{name:'edits.bin',size:256},sliceIndex:0});
+  const notes = {requiresAtomicMirrorSeed:true, needsMirrorSeedRecovery:true,
+    async hydrateFromIdb() { return {error:new Error('offline')}; }};
+  const patches = new PatchSet(), bookmarks = new BookmarkStore();
+  const saved = [], errors = [];
+  const backup = {
+    patches:[{offset:16n,before:[0,0],after:[1,1]},{offset:48n,before:[0],after:[3]}],
+    bookmarks:[{addr:16n},{addr:48n}],
+    projectAnnotations:[{id:'prior'},{id:'edited',value:'old'},{id:'deleted'}],
+    displayHints:{saved:'yes',deleted:'yes'},
+  };
+  const hints = {deleted:'yes'};
+  const app = Object.assign(Object.create(App.prototype), {
+    store,notes,patches,bookmarks,backend:{gen:1},_currentDeltaKey:()=> 'key',_isEphemeralMode:()=>false,
+    projectAnnotations:[{id:'edited',value:'old'},{id:'deleted'}],
+    v6:{exportV2DeltaFields:()=>({displayHints:{...hints}}),
+      importV2DeltaFields(delta) { Object.assign(hints,delta.displayHints); }},
+    _reportRestoreError:e=>errors.push(e),scheduleDeltaSave(){},updateChrome(){},
+    deltaSession:{async load(){return {delta:backup};},async save(key,record){saved.push(record);return true;}},
+  });
+  patches.add(48n,[0],[3]);
+  bookmarks.toggle(48n);
+  assert.equal(await app.restoreDeltaSession(),null);
+  assert.match(errors[0].message,/offline/);
+  patches.clear();
+  patches.add(32n,[0],[2]);
+  patches.add(17n,[0],[7]);
+  bookmarks.toggle(48n);
+  bookmarks.toggle(32n);
+  app.projectAnnotations[0].value = 'updated';
+  app.projectAnnotations.splice(1,1,{id:'new'});
+  delete hints.deleted;
+  hints.live = 'yes';
+  Object.assign(notes,{needsMirrorSeedRecovery:false,hasAuthoritativeNoteSnapshot:true});
+  assert.equal(await app.restoreDeltaSession(),null);
+  assert.match(errors[1].message,/overlaps/);
+  assert.deepEqual(patches.list().map(p=>p.offset),[17n,32n]);
+  assert.equal(await app.flushDeltaSave(),false);
+  assert.equal(saved.length,0);
+  patches.remove(17n);
+  assert.ok(await app.restoreDeltaSession());
+  assert.equal(await app.flushDeltaSave(),true);
+  const {delta} = saved[0];
+  assert.deepEqual(delta.patches.map(p=>[p.offset,p.after]),[[16n,[1,1]],[32n,[2]]]);
+  assert.deepEqual(delta.bookmarks.map(b=>b.addr),[16n,32n]);
+  assert.deepEqual(delta.projectAnnotations,[{id:'prior'},{id:'edited',value:'updated'},{id:'new'}]);
+  assert.deepEqual(delta.displayHints,{saved:'yes',live:'yes'});
+});
+
+test('pending recovery on a later edit is coalesced and fenced by file and slice', async (t) => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const info = {}, notes = {requiresAtomicMirrorSeed:true, needsMirrorSeedRecovery:true,
+    async hydrateFromIdb() { return {error:new Error('offline')}; }};
+  const store=makeMockStore({fileInfo:info,sliceIndex:0});
+  let loads=0;
+  const app=Object.assign(Object.create(App.prototype), {
+    notes,store,backend:{gen:1},_currentDeltaKey:()=> 'key',_isEphemeralMode:()=>false,
+    deltaSession:{async load(){ loads++; return {delta:{},savedCount:0}; }},
+    _reportRestoreError(){},_applyDeltaRecord(){},
+  });
+  await app.restoreDeltaSession();
+  assert.equal(loads,1);
+  assert.equal(app.scheduleDeltaSave(),false);
+  assert.equal(app.scheduleDeltaSave(),false);
+  store.set({sliceIndex:1});
+  t.mock.timers.tick(400);
+  assert.equal(loads,1);
+  store.set({sliceIndex:0});
+  notes.needsMirrorSeedRecovery=false;
+  notes.hasAuthoritativeNoteSnapshot=true;
+  // A blocked write still permits a read of the surviving fallback.
+  app.deltaSession.isSaveBlocked = () => true;
+  app.scheduleDeltaSave();
+  app.scheduleDeltaSave();
+  t.mock.timers.tick(400);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(loads,2);
+  assert.equal(app._isDeltaReady(),true);
+  assert.equal(app.scheduleDeltaSave(),false);
+  assert.equal(app._deltaSaveTimer,null);
+  assert.equal(await app.flushDeltaSave(),false);
+  app._resetDeltaReadiness();
+  assert.equal(app._pendingDeltaRecovery,null);
+  assert.equal(app._deltaSaveTimer,null);
+});
+
+function mockHistoryDom() {
+  const prevDoc=globalThis.document, prevRaf=globalThis.requestAnimationFrame;
+  class HistoryNode {
+    constructor(tag) {
+      this.tag=tag; this.childNodes=[]; this.parent=null; this.classList=makeClassList();
+      this.attributes=new Map(); this.listeners=new Map(); this.dataset={}; this.style={};
+      this.value=''; this.disabled=false; this._text='';
+    }
+    get isConnected() { return this===overlay || !!this.parent?.isConnected; }
+    get textContent() { return this._text+this.childNodes.map(n=>n.textContent).join(''); }
+    set textContent(value) { this.replaceChildren(); this._text=String(value); }
+    append(...nodes) {
+      for(const node of nodes){node.remove();node.parent=this;this.childNodes.push(node);}
+    }
+    replaceChildren(...nodes) {
+      for(const node of [...this.childNodes])node.remove();
+      this._text='';this.append(...nodes);
+    }
+    remove() {
+      if(!this.parent)return;
+      this.parent.childNodes=this.parent.childNodes.filter(n=>n!==this);
+      this.parent=null;
+    }
+    setAttribute(k,v){this.attributes.set(k,v);}
+    removeAttribute(k){this.attributes.delete(k);}
+    getAttribute(k){return this.attributes.get(k)??null;}
+    addEventListener(k,fn){this.listeners.set(k,fn);}
+    focus(){}
+    click(){if(!this.disabled)this.listeners.get('click')?.();}
+    querySelectorAll(tag){
+      const match=node=>tag.startsWith('.')?(node.className||'').split(' ').includes(tag.slice(1)):node.tag===tag;
+      return this.childNodes.flatMap(node=>[...(match(node)?[node]:[]),...node.querySelectorAll(tag)]);
+    }
+    querySelector(tag){return this.querySelectorAll(tag)[0]??null;}
+  }
+  const overlay=new HistoryNode('div');
+  globalThis.document={activeElement:null,documentElement:new HistoryNode('html'),
+    createElement:tag=>new HistoryNode(tag),createElementNS:(_ns,tag)=>new HistoryNode(tag),
+    getElementById:id=>id==='overlays'?overlay:null,addEventListener(){},removeEventListener(){}};
+  globalThis.requestAnimationFrame=()=>1;
+  return {overlay,settle:()=>new Promise(resolve=>setImmediate(resolve)),restore:()=>{
+    globalThis.document=prevDoc;
+    globalThis.requestAnimationFrame=prevRaf;
+  }};
+}
+
+// REG-SNAPSHOT-LOAD-RETRY: use the real history sheet with a synthetic
+// workspace. No binary is loaded; the deferred IDB open/list is the only fake
+// storage boundary. This lock regression also runs without Playwright.
+test('runtime: failed initial snapshot load can be retried without losing the draft', async () => {
+  const {openProjectHistory}=await import('../js/ui/project-history.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const {settle,restore}=mockHistoryDom();
+  try {
+    for(const failure of ['open','list','stale']){
+      let attempts=0, transactions=0, current=true, first, releaseRetry;
+      const cause=new Error('temporary connection problem');
+      const db={transaction(){
+        transactions++;
+        if(failure==='list'&&transactions===1)throw cause;
+        const tx={objectStore(){return {get(){
+          const req={};
+          queueMicrotask(()=>{req.result={versions:[]};req.onsuccess();tx.oncomplete();});
+          return req;
+        }};}};
+        return tx;
+      }};
+      const workspace={
+        historyBinding:()=>({owner:'synthetic',guard:()=>{
+          if(!current)throw Object.assign(new Error('stale owner'),{code:'HEX_WORKSPACE_STALE'});
+        }}),
+        idb:{open(){
+          attempts++;
+          if(attempts===1)return new Promise((resolve,reject)=>{first=()=>failure==='list'?resolve(db):reject(cause);});
+          return new Promise(resolve=>{releaseRetry=()=>resolve(db);});
+        }},
+      };
+      try {
+        const sheet=openProjectHistory({workspace},(_ja,en)=>en), body=sheet.body;
+        const button=label=>body.querySelectorAll('button').find(b=>b.textContent===label);
+        const name=body.querySelector('input'), save=button('Save current state');
+        const status=body.querySelectorAll('p').find(n=>n.getAttribute('role')==='status');
+        name.value='draft while waiting';name.listeners.get('input')();
+        assert.equal(save.disabled,true);
+        first();await settle();
+        assert.equal(status.textContent,'Operation failed: temporary connection problem');
+        assert.equal(save.disabled,true);
+        assert.equal(name.value,'draft while waiting');
+        const retry=button('Retry loading snapshots');
+        assert.ok(retry,`missing Retry after ${failure} failure`);
+        assert.equal(retry.disabled,false);
+        if(failure==='stale'){
+          current=false;retry.click();await settle();
+          assert.match(status.textContent,/file or history changed/i);
+          assert.equal(button('Retry loading snapshots'),undefined);
+          assert.equal(save.disabled,true);
+          assert.equal(attempts,1);
+          assert.equal(name.value,'draft while waiting');
+          continue;
+        }
+        retry.click();
+        assert.equal(retry.disabled,true);
+        assert.equal(save.disabled,true);
+        retry.click();
+        assert.equal(attempts,2,'disabled retry must not start another operation');
+        releaseRetry();await settle();
+        assert.equal(button('Retry loading snapshots'),undefined);
+        assert.equal(status.textContent,'');
+        assert.equal(save.disabled,false);
+        assert.equal(name.value,'draft while waiting');
+        assert.match(body.textContent,/No snapshots yet\./);
+      } finally {closeAllSheets();}
+    }
+  } finally {restore();}
+});
+
+// REG-SNAPSHOT-RECOVERY-FEEDBACK: exercise the actual confirmation and
+// named-version read/verify path. Only the browser storage boundary is fake.
+test('runtime: named snapshot recovery errors are localized and preserve edits', async () => {
+  const {openProjectHistory}=await import('../js/ui/project-history.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const {packVersion,readVersion}=await import('../js/project/named-versions.js');
+  const owner='synthetic-notes',key=(kind,id='')=>JSON.stringify(['hex.named-versions.v1',owner,kind,id]);
+  const text=note=>JSON.stringify({format:'hexproj',binary:{hash:owner,embedded:false},user:{comments:[note]}});
+  const bad=await packVersion(text('snapshot note')), good=await packVersion(text('backup note'));
+  const snapshot={id:'target',name:'Target',at:1,refs:bad.refs,manifestDigest:bad.manifestDigest};
+  const backup={id:'backup',name:'Backup',at:2,refs:good.refs,manifestDigest:good.manifestDigest};
+  const [damagedHash]=[...bad.unique].find(([,v])=>v==='["snapshot note"]');
+  const cases=[
+    ['missing','この保存世代は見つかりません。画面を開き直して一覧を更新してください。','This snapshot is no longer available. Reopen this panel to refresh the list.'],
+    ['incomplete','保存世代のデータが不完全または破損しているため、復元できませんでした。現在の編集は変更していません。別の保存世代または .hexproj のバックアップを使ってください。','This snapshot is incomplete or damaged and could not be restored. Your current edits have not changed. Use another snapshot or a .hexproj backup.'],
+    ['mark','保存世代のデータの破損を確認しましたが、保存領域にその情報を記録できませんでした。現在の編集は変更していません。ブラウザの保存領域を確認して再試行するか、別の保存世代または .hexproj のバックアップを使ってください。','The snapshot is damaged, but browser storage could not record the damage. Your current edits have not changed. Check browser storage and retry, or use another snapshot or a .hexproj backup.'],
+  ];
+  cases.push(['corrupt',...cases[1].slice(1)]);
+  const observed=[];
+  const {overlay,settle,restore}=mockHistoryDom();
+  try {
+    for(const locale of ['ja','en']) for(const [failure,ja,en] of cases){
+      const records=new Map([[key('manifest'),{versions:[snapshot,backup]}]]);
+      for(const [hash,payload] of [...bad.unique,...good.unique])records.set(key('part',hash),{payload});
+      let writes=0,imports=0,flushes=0,live='unsaved note';
+      const db={transaction(_store,mode){
+        if(mode==='readwrite'&&failure==='mark')throw new Error('storage unavailable');
+        const tx={abort(){aborted=true;queueMicrotask(()=>tx.onabort());},objectStore(){return store;}};
+        let pending=0,aborted=false;
+        const queue=fn=>{
+          pending++;
+          queueMicrotask(()=>{
+            if(!aborted)fn();
+            if(--pending===0&&!aborted)tx.oncomplete();
+          });
+        };
+        const store={get(id){const req={};queue(()=>{req.result=structuredClone(records.get(id));req.onsuccess();});return req;},
+          put(record){queue(()=>{writes++;records.set(record.projectKey,structuredClone(record));});}};
+        return tx;
+      }};
+      const app={workspace:{historyBinding:()=>({owner,guard(){}}),idb:{open:async()=>db},
+        flushAutosave:async()=>{flushes++;return true;}},
+        importProjectFile:async raw=>{imports++;live=JSON.parse(raw).user.comments[0];}};
+      try {
+        const sheet=openProjectHistory(app,(j,e)=>locale==='ja'?j:e),body=sheet.body;
+        const status=body.querySelectorAll('p').find(n=>n.getAttribute('role')==='status');
+        const input=body.querySelector('input');
+        await settle();
+        input.value='next snapshot';
+        const restoreLabel=locale==='ja'?'復元':'Restore';
+        const restoreButton=body.querySelectorAll('button').find(b=>b.textContent===restoreLabel);
+        assert.ok(restoreButton);
+        // Simulate an external removal or corrupted stored part after listing.
+        if(failure==='missing')records.set(key('manifest'),{versions:[backup]});
+        else if(failure==='corrupt')records.set(key('part',damagedHash),{payload:'["tampered note"]'});
+        else records.delete(key('part',damagedHash));
+        restoreButton.click();
+        const dialog=overlay.querySelectorAll('div').find(n=>n.getAttribute('role')==='alertdialog');
+        assert.ok(dialog);
+        dialog.querySelectorAll('button').at(-1).click();
+        for(let i=0;i<500&&body.getAttribute('aria-busy')!==null;i++)await new Promise(r=>setTimeout(r,1));
+        assert.equal(body.getAttribute('aria-busy'),null,'snapshot verification must finish');
+        observed.push({locale,failure,message:status.textContent,expected:locale==='ja'?ja:en});
+        assert.deepEqual([imports,flushes,live,input.value],[0,0,'unsaved note','next snapshot']);
+        assert.equal(restoreButton.disabled,false);
+        assert.equal(writes,['incomplete','corrupt'].includes(failure)?1:0,'only the existing damage marker may be written');
+        assert.deepEqual(records.get(key('manifest')).versions,failure==='missing'?[backup]:[snapshot,backup]);
+        assert.equal(await readVersion(db,owner,'backup',()=>{}),text('backup note'),'healthy saved data remains readable');
+      } finally{closeAllSheets();}
+    }
+    assert.deepEqual(observed,observed.map(row=>({...row,message:row.expected})));
+  } finally{restore();}
 });

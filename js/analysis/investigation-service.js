@@ -24,7 +24,7 @@ import { searchInvestigationStrings } from './investigation-string-search.js';
 import { packetRows, sharedEvidenceStrings } from './evidence-strings.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { nextTurn, paceSteps } from '../core/steps.js';
-import { QuestionGate } from './producer-wait.js';
+import { questionGateFor, deliverScanBlock } from './producer-wait.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { takeRegionFieldRows } from '../backend.js';
 
@@ -638,10 +638,11 @@ function typedRankedCandidates(ranked, context) {
 }
 
 export class InvestigationService {
-  #questions = new QuestionGate();
+  #questions;
 
   constructor(app) {
     this.app = app;
+    this.#questions = questionGateFor(app);
     this.shared = new Map();
     this.pinCache = new Map();
     // #5284: request-identity side cache for pinCache. One identity entry per
@@ -753,8 +754,21 @@ export class InvestigationService {
       const collect = kind === 'keys' ? collectStateKeys : kind === 'labels' ? collectFieldLabels : collectCountdowns;
       const codeTail = await this.#codeTail(input, signal);
       const { backend } = this.app;
-      const remote = typeof backend?.runEngineBlock === 'function'
-        ? { run:task => backend.runEngineBlock(task), blocks:backend.engineBlockLimit() } : null;
+      // REG-INDEX-PAINT-DELIVERY: foreground questions share these blocks.
+      // Only defer the background owner's success while it is still alone.
+      const background = priorityOf(options) === 'background';
+      const owner = options.signal;
+      const canWait = () => {
+        const entry = this.shared.get(key);
+        return !owner?.aborted && entry?.controller.signal === signal && entry.waiters === 1;
+      };
+      const remote = typeof backend?.runEngineBlock === 'function' ? {
+        blocks:backend.engineBlockLimit(),
+        run:task => {
+          const job = backend.runEngineBlock(task);
+          return background && canWait() ? deliverScanBlock(this.app, job, signal, canWait) : job;
+        },
+      } : null;
       return collect({ codeBytes:input.codeBytes, codeTail, textVa:input.textVa, regions, symbols, strings, signal, automatic, remote });
     }, options);
     this.shared.delete(key);
@@ -1382,7 +1396,7 @@ export class InvestigationService {
       });
     });
     const shapesP = shapeNeeded ? this.collectShapes(options) : Promise.resolve(null);
-    const metadataP = shapeNeeded ? this.ensureMetadata(options) : Promise.resolve({ fields:this.app.fields });
+    const metadataP = shapeNeeded ? this.ensureMetadata(options) : Promise.resolve(null);
     const programP = metadataP.then(() => this.buildProgram(options));
     const cryptoScanP = typeof this.app.ensureCryptoScan === 'function'
       ? this.app.ensureCryptoScan(options.autoWasm).catch(error => {
@@ -1391,14 +1405,27 @@ export class InvestigationService {
       })
       : Promise.resolve(null);
     const cxxEvidenceP = programP.then(() => this.#ensureClassOwnerEvidence(options));
-    const [strings, program, shapes, cryptoScan, metadata, cxxEvidence] =
-      await Promise.all([stringsP, programP, shapesP, cryptoScanP, metadataP, cxxEvidenceP]);
+    // REG-QUESTION-START (tests/investigation-metadata-readiness.test.mjs):
+    // the first phrase on bainary-test waited for the class table before
+    // reading referenced texts. Only the graph and strings are needed here.
+    const evidenceP = Promise.all([stringsP, programP]).then(([rows, program]) => {
+      abortIfNeeded(options.signal);
+      return sharedEvidenceStrings({ rows, program, automatic:options.autoWasm === true,
+        arm64:/^arm64(?:e)?$/i.test(analysisArchitecture(this.app) ?? ''),
+        read:typeof backend?.readAt === 'function'
+          ? (address, length) => requestWithSignal(backend.readAt(address, length, false), options.signal) : null,
+        check:() => abortIfNeeded(options.signal) });
+    });
+    // #2502–2522: keep the independent producers together. The derived
+    // text view runs alongside them and consumes the same rows and program.
+    const producersP = Promise.all([stringsP, programP, shapesP, cryptoScanP, metadataP, cxxEvidenceP]);
+    const [[strings, program, shapes, cryptoScan, collected, cxxEvidence], usedStrings] =
+      await Promise.all([producersP, evidenceP]);
     abortIfNeeded(options.signal);
-    const usedStrings = await sharedEvidenceStrings({ rows:strings, program, automatic:options.autoWasm === true,
-      arm64:/^arm64(?:e)?$/i.test(analysisArchitecture(this.app) ?? ''),
-      read:typeof backend?.readAt === 'function'
-        ? (address, length) => requestWithSignal(backend.readAt(address, length, false), options.signal) : null,
-      check:() => abortIfNeeded(options.signal) });
+    // "Widget" needs no metadata scan. Sample its fields with the other
+    // bindings, after discovery can publish a new index. Changes while
+    // taking the snapshot still invalidate the question.
+    const metadata = shapeNeeded ? collected : { fields:this.app.fields };
     if (epoch !== this.#syncEpoch() || sliceIndex !== strictInteger(storeValue(this.app, 'sliceIndex'), -1)) {
       throw Object.assign(new Error('investigation-analysis-binding-changed'), { code:'ANALYSIS_SNAPSHOT_STALE', stale:true });
     }
@@ -1724,6 +1751,14 @@ export class InvestigationService {
     const { assertAutoEngine } = await import('./auto-control-wasm.js');
     assertAutoEngine();
     const goal = { id:'overview', expects:{ numeric:true, store:true, call:true, compare:true } };
+    // REG-QUESTION-START (tests/question-first.test.mjs): the background
+    // overview published shapes mid-question on the first "Widget" search,
+    // invalidating the snapshot and forcing the UI to run the search again.
+    // Wait before starting any producers that the question might later join.
+    if (priorityOf(options) === 'background') {
+      await this.questionsIdle(options.signal);
+      abortIfNeeded(options.signal);
+    }
     const context = await this.prepareGoal(goal, { ...options, includeCxxRtti:false, autoWasm:true });
     const { queryIndices } = await import('./auto-query.js');
     const { program, symbols } = queryIndices(context);

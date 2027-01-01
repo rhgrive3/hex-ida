@@ -17,6 +17,12 @@ export async function collectInvestigationRtti(app, { signal, symbols, autoWasm 
   signal?.throwIfAborted();
   const input = await buildWasmAnalysisInputs(app, { rttiOnly:true, signal, autoWasm });
   signal?.throwIfAborted();
+  /**
+   * @type {Array<NonNullable<typeof input.dataSections>[number] & {
+   *   relocatedSlots?: ReturnType<typeof import('../binary/elf-relocation-target.js').relocatedPointerSlots>,
+   *   cxxRuntimeSlots?: ReturnType<typeof import('../binary/cxx-runtime-slots.js').cxxRuntimeSlots>
+   * }>}
+   */
   const sections = input.dataSections ?? [
     { name:'data', bytes:app.dataBytes, va:app.dataVa, scanVtables:true },
     { name:'text-const', bytes:app.textConstBytes, va:app.textConstVa, scanVtables:true },

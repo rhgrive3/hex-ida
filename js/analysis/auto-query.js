@@ -1,5 +1,8 @@
 // @ts-check
 import { rankQueryDictionary } from '../rank.js';
+import { getEngineMode } from '../core/hex-engine-bridge.js';
+import { paceSteps } from '../core/steps.js';
+import { scanLexiconSteps } from './auto-rank-text.js';
 import { goalLabelledTexts } from './auto-rank-presets.js';
 import { automaticWindows } from './auto-rank-bounds.js';
 import { conditionedStateChecks } from './auto-operation-wasm.js';
@@ -20,6 +23,27 @@ import { pinpointWorkerStartup } from '../pinpoint.js';
 export function requestTextScores(goal) {
   let dictionary = null;
   return texts => goalLabelledTexts(dictionary ??= rankQueryDictionary(goal), texts);
+}
+
+// REG-DROP-CLASS-LABELS (tests/ui/investigation-candidate-presentation.test.mjs).
+// CoinProbInfo suggests a probability table but does not identify a drop.
+// Keep these names outside ranking, the verdict and the evidence store.
+export async function probabilityClassLabels(classes, isCancelled) {
+  // Optional labels must not start an engine for an explicit JS request.
+  if (getEngineMode() === 'js' || typeof WebAssembly === 'undefined' || isCancelled()) return [];
+  const labels = new Map();
+  for (const cls of classes) {
+    const name = cls?.className || cls?.name;
+    if (typeof name === 'string' && name.length && name.length <= 240 && !labels.has(name)) labels.set(name, cls);
+  }
+  const names = [...labels.keys()];
+  const dictionary = rankQueryDictionary({
+    id:'free', text:'',
+    strong:[/(?:prob(?:ability)?|odds|chance)[ _-]*(?:table|data|info|config|list|entry|weights?)$/i, /確率(?:表|一覧|情報)$/],
+    avoid:[/(?:network|error|frame|packet|retry|debug|sample|telemetry|failure|analytics|advertising|^ad|[<>()$]).*$/i],
+  });
+  const matches = await paceSteps(scanLexiconSteps(dictionary, names, 0), { isCancelled });
+  return (matches.value ?? []).slice(0, 8).map(row => labels.get(names[row.index]));
 }
 
 // REG-QUERY-INDICES (tests/question-reuse.test.mjs): the overview and every

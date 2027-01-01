@@ -227,6 +227,10 @@ self.onmessage = async (event) => {
       if (stagedOpen) settleStagedOpen(false);
       currentEpoch = committedEpoch;
     }
+    // REG-SWIFT-POINTER-PASS: retiring the transport can precede an
+    // unsuccessful open. No later open or release is guaranteed.
+    if (msg.openOutcome == null && msg.requestId == null
+        && (msg.epoch == null || msg.epoch === currentEpoch)) importPasses.delete(image);
     for (const entry of scheduled) {
       if (cancellationMatches(msg, entry)) entry.cancelled = true;
     }
@@ -251,6 +255,7 @@ self.onmessage = async (event) => {
     // before epoch 3 opens 0x33, retire the epoch 2 snapshot. A late
     // rollback for 2 must never restore 0x11 over the standalone file.
     if (stagedOpen) settleStagedOpen(stagedOpen.confirmed);
+    importPasses.delete(image);
     currentEpoch = msg.epoch;
     for (const entry of active.values()) if (entry.epoch !== currentEpoch) entry.controller.abort();
     notifyForegroundWaiters();
@@ -378,6 +383,9 @@ async function handle(msg, signal, owner) {
     case 'strings': return scanStrings(msg, signal);
     case 'search': return runSearch(msg, signal);
     case 'readAt': return readAtAddress(msg, signal);
+    case 'releaseImportPass':
+      releasePointerPass(image, msg.importPass);
+      return null;
     case 'resolvePointer': return resolvePointer(msg, signal);
     case 'resolvePointers': return resolvePointers(msg, signal);
     case 'dataReferencesTo': {
@@ -400,7 +408,7 @@ async function handle(msg, signal, owner) {
     case 'sha256':
     case 'digest': return sha256File(msg, signal);
     case 'memoryStats': return memoryStats();
-    case 'cleanupMemory': source?.clear?.(); releaseDecoderRevalidationWorker(); return memoryStats();
+    case 'cleanupMemory': importPasses.delete(image); source?.clear?.(); releaseDecoderRevalidationWorker(); return memoryStats();
     case 'probe': return { ok: true, capability: descriptor?.capability || null };
     default: throw new Error(`Unknown platform request: ${msg.t}`);
   }
@@ -690,6 +698,51 @@ function elfPointerSlots(owner) {
   return slots;
 }
 
+// REG-OBJC-IMPORT-PASS (tests/macho-large-image-metadata.test.mjs):
+// bainary-test reaches the operations limit before 0x102802b58. The next
+// import in that scan still needs an exact word/site lookup, not a new
+// traversal of the same chains. Keep at most one pass per primary image.
+// Independent lookups and later scans must still retry (REG-MACHO-RETRY).
+const importPasses = new WeakMap();
+// REG-SWIFT-POINTER-PASS (tests/macho-large-image-metadata.test.mjs):
+// Swift windows and Objective-C imports may overlap on the same image.
+// Retain one traversal, with at most one owner per kind. A released slot
+// cannot be claimed by a later build, even if the other owner is still live.
+function releasePointerPass(opened, id) {
+  const pass = importPasses.get(opened);
+  if (!pass || !Number.isSafeInteger(id)) return;
+  if (pass.importPass === id) pass.importPass = null;
+  if (pass.swiftPass === id) pass.swiftPass = null;
+  if (!pass.importPass && !pass.swiftPass) importPasses.delete(opened);
+}
+
+async function passPointerImage(opened, msg, signal) {
+  const key = msg.swiftPass != null ? 'swiftPass' : 'importPass';
+  const id = msg[key];
+  if ((key === 'importPass' && msg.importName !== true) || !Number.isSafeInteger(id) || id <= 0
+      || opened !== image || !machOPointersCut(opened)) return completePointerImage(opened, msg.sliceIndex, signal);
+  let pass = importPasses.get(opened);
+  if (!pass || pass.sliceIndex !== msg.sliceIndex || (pass[key] !== undefined && pass[key] !== id)) {
+    pass = { sliceIndex:msg.sliceIndex, result:null };
+    importPasses.set(opened, pass);
+  }
+  pass[key] = id;
+  if (pass.result) return pass.result;
+  // completePointerImage still owns in-flight sharing and independent aborts.
+  const result = await completePointerImage(opened, msg.sliceIndex, signal);
+  const reasons = result.selected.metadata?.machoMetadata?.reasons ?? [];
+  const operationCut = reason => reason === 'budget:chained-pointer:operations'
+    || reason === 'budget:chained-site-insertion:operations';
+  if (result.failure === 'pointer-chains-incomplete' && !signal.aborted && opened === image
+      && reasons.some(operationCut) && reasons.every(reason => operationCut(reason)
+        || reason === 'chained-fixups:bindings-incomplete')) {
+    // Keep the partial status and reasons. A miss is never a negative fact.
+    pass.result = { ...result, stablePass:true };
+    return pass.result;
+  }
+  return result;
+}
+
 async function resolvePointer(msg, signal) {
   if (!image) return null;
   let raw, address = null;
@@ -703,7 +756,7 @@ async function resolvePointer(msg, signal) {
   }
   const opened = await pointerImageForSlice(msg.sliceIndex, signal);
   if (!opened) { recordFallback('platform-worker:pointer_image_unavailable'); return null; }
-  const { selected } = await completePointerImage(opened, msg.sliceIndex, signal);
+  const { selected } = await passPointerImage(opened, msg, signal);
   if (selected.format === 'elf' && address != null) {
     const slots = elfPointerSlots(selected);
     if (msg.importName === true) return slots.imports.get(address) ?? null;
@@ -725,7 +778,7 @@ async function resolvePointers(msg, signal) {
   const opened = await pointerImageForSlice(msg.sliceIndex, signal);
   if (!opened || opened.format !== 'macho') { recordFallback('platform-worker:pointer_image_unavailable'); return null; }
   // As in resolvePointer: a block must not answer from chains that were cut.
-  const { selected, failure } = await completePointerImage(opened, msg.sliceIndex, signal);
+  const { selected, failure, stablePass } = await passPointerImage(opened, msg, signal);
   const resolved = new Uint8Array(raws.length), targets = new BigUint64Array(raws.length);
   /** @type {[number, string][]} */
   const imports = [];
@@ -742,7 +795,7 @@ async function resolvePointers(msg, signal) {
   }
   const cut = selected.metadata?.chainedFixups?.bindingSitesComplete === false;
   const reasons = failure || cut ? [failure || 'pointer-chains-incomplete', ...(selected.metadata.machoMetadata?.reasons || [])] : [];
-  return { resolved, targets, imports, ...(reasons.length && { complete:false, partial:true, reasons }), __transfer: [resolved.buffer, targets.buffer] };
+  return { resolved, targets, imports, ...(stablePass && { stablePass }), ...(reasons.length && { complete:false, partial:true, reasons }), __transfer: [resolved.buffer, targets.buffer] };
 }
 
 // REG-T3-ELF-REMAP (tests/macho-large-image-metadata.test.mjs):
