@@ -58,7 +58,7 @@ export const GOALS = [
       // REG-QUERY-NOISE (tests/wasm-query-rank.test.mjs): short labels
       // embedded in punctuation or phonetic byte noise (Hp!v, ykʬHp)
       // do not say HP. Leave Japanese prefixes and numeric formats intact.
-      /hp(?:![a-z]|[`^|~])|[a-z][ɐ-˿]hp\b/i,
+      /hp(?:![a-z]$|`$)|[a-z][ɐ-˿]hp\b/i,
       // REG-QUERY-NOISE: spaced dollar-wrapped data can contain a
       // camel-case "Hp" by accident. Preserve ordinary "$ HP + 3 $" copy.
       /^\$[^$\s]{4,}[#^~\[\]|][^$\r\n]+\$$/i,
@@ -202,7 +202,7 @@ export const GOALS = [
     strong: [/(?:game(?:state)?|player(?:state|profile)?|profile|settings|progress)[\s_:./-]+save\b/i,
       /save[\s_-]*(?:data|file|game|progress)/i, /game[\s_-]*save/i, /autosave/i, /nskeyedarchiv/i,
       /セーブ/, /保存/, /記録/],
-    weak: [/write[\s_-]*(?:to[\s_-]*)?(?:disk|file|data|preferences)/i, /persist/i,
+    weak: [/\bwrite[\s_-]*(?:to[\s_-]*)?(?:disk|file|data|preferences)/i, /persist/i,
       /(?:game|player|load|save)[\s_-]*progress/i, /進行状況/, /user[\s_-]*defaults?/i, ...PERSISTENCE_STORES],
     avoid: [
       /restore|store[\s_-]*kit|store[\s_-]*front|store[\s_-]*view/i,

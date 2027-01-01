@@ -164,7 +164,7 @@ test('REG-QUERY-HOMONYM: keep transport records and numbered effect assets as we
 
 test('REG-QUERY-NOISE: diagnostics and malformed short labels are not health or damage', () => {
   for (const [text, noise, wanted] of [
-    ['HP', ['Hp!v', 'GPR:HP`', 'ykʬHp', '$WHpPr[ZP#VHLE 1m =$'], ['HP', 'HP: %d', '残りHP', 'MaxHP', '$ HP + 3 $']],
+    ['HP', ['Hp!v', 'GPR:HP`', 'ykʬHp', '$WHpPr[ZP#VHLE 1m =$'], ['HP', 'HP: %d', '残りHP', 'MaxHP', 'HP|MP', 'HP|%d', 'HP~100', 'HP^2', '$ HP + 3 $']],
     ['ダメージ', ['damaged LZ stream', 'sslv3 rollback attack', 'hitOrMissLogged',
       'Number of redirects hit maximum amount'], ['criticalHit', 'EnemyDamaged', 'hitEnemy', 'base_damage']],
   ]) {
@@ -183,11 +183,11 @@ test('REG-SAVE-DATA: saving an image or downloading a script is not game progres
     const lookup = automaticLookups(rankQueryDictionary(goal), [goal.id]).forGoal(autoQueryGoal(goal));
     for (const label of ['save location for downloading the JS file', 'forcing save of an unhandled chunk',
       'saveOperationIntoBuffer', 'saveRecentParametersWithNotificationRequest', 'saveNoticeInfos', 'ImageCache::saveData',
-      '^control_progress_move', 'progress_%02d_%02d', 'bad write retry']) {
+      '^control_progress_move', 'progress_%02d_%02d', 'bad write retry', 'overwriteData', 'OverwriteFile', 'overwritePreferences']) {
       assert.equal(matchText(goal, label), null, text + ' / ' + label);
       assert.equal(lookup.text(label), null, text + ' / ' + label);
     }
-    for (const label of ['saveGame', 'save_data', 'saveProgress', 'Player::saveData', 'セーブデータ']) {
+    for (const label of ['saveGame', 'save_data', 'saveProgress', 'writePreferences', 'writeToDisk', 'Player::saveData', 'セーブデータ']) {
       assert.ok(lookup.text(label), label);
       assert.ok(matchText(goal, label), label);
     }
