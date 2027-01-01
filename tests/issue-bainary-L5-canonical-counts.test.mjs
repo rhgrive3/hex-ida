@@ -537,3 +537,44 @@ test('Results never reuses the preceding symbol generation’s split, even with 
     assert.match(view.root.textContent,/a required WASM operation did not run/);
   } finally { view.dispose(); setLang('ja'); }
 });
+
+test('REG-PROBE-COUNT-SCOPE: different data regions and an instruction example are not conflicting totals', async () => {
+  const { countObservations, summarizeCounts } = await import('./perf/bainary-ux-probe/scenarios-ux.mjs');
+  const report = summarizeCounts([
+    ...countObservations('/explorer/data', ['0x00200200\nData Region · 36 bytes\n0x00200228\nData Region · 64 bytes']),
+    ...countObservations('/settings', ['Reserve 32 bytes of stack']),
+  ]);
+  assert.deepEqual(report.conflicts, []);
+  assert.deepEqual(report.observations.map(o => o.value), ['36 bytes', '64 bytes', '32 bytes']);
+  assert.equal(report.unlabeledAmbiguous, 3);
+});
+
+test('REG-PROBE-COUNT-SCOPE: compare the same totals across localized routes, units and display precision', async () => {
+  const { countObservations, summarizeCounts } = await import('./perf/bainary-ux-probe/scenarios-ux.mjs');
+  const observations = [
+    ...countObservations('/start', ['1,200 Functions (auto-detected) · File size 2.81 KB']),
+    ...countObservations('/advanced#file-info', [
+      'ファイルサイズ 2.81 KB (2880 bytes)', '選択中スライスのサイズ 1.00 KB (1024 bytes)',
+      '実行可能領域の合計サイズ 512 バイト (512 bytes)', '関数（自動検出） 1200（推定）', '呼び出しグラフの関数ノード 12',
+    ]),
+    ...countObservations('/explorer/functions', ['Functions 1,200 · Non-library 1,100 · Library 100']),
+    ...countObservations('/results', ['関数（自動検出） 8 件（解析途中の値）']),
+  ];
+  assert.deepEqual(observations.filter(o => o.label === '関数（自動検出）').map(o => o.value), ['1,200', '1200', '1,200']);
+  assert.deepEqual(summarizeCounts(observations).conflicts, []);
+  const mismatch = summarizeCounts([
+    ...observations,
+    ...countObservations('/explorer/sections', ['File size 2,881 bytes\n1,201 Functions (auto-detected)']),
+  ]);
+  assert.deepEqual(mismatch.conflicts.map(c => c.label).sort(), ['ファイルサイズ', '関数（自動検出）']);
+  assert.ok(mismatch.conflicts.find(c => c.label === 'ファイルサイズ').values.includes('2,881 bytes'));
+});
+
+test('REG-PROBE-COUNT-SCOPE: a size label does not leak to adjacent fields or examples', async () => {
+  const { countObservations, summarizeCounts } = await import('./perf/bainary-ux-probe/scenarios-ux.mjs');
+  const observations = countObservations('/start', ['File size 1 KiB / chunk 64 bytes\nCode size 2 KB · 3 functions', 'ファイルサイズ 1,024 バイト']);
+  assert.deepEqual(observations.map(o => o.label), ['ファイルサイズ', 'サイズ', 'コードサイズ', '関数', 'ファイルサイズ']);
+  assert.deepEqual(summarizeCounts(observations).conflicts, []);
+  const sameField = countObservations('/advanced#file-info', ['File size 2.81 KB (4096 bytes)']);
+  assert.deepEqual(summarizeCounts(sameField).conflicts, [{ label: 'ファイルサイズ', values: ['2.81 KB', '4096 bytes'] }]);
+});

@@ -425,81 +425,110 @@ export async function runCounts({ page, baseUrl, binaryPath, seed, timeoutMs }) 
     await page.evaluate((rt) => { window.__hexUi?.router?.navigate(rt); }, route);
     await page.waitForTimeout(350);
 
-    const routeObs = await page.evaluate((rt) => {
-      const found = [];
+    const texts = await page.evaluate(() => {
       const host = document.querySelector('.ui-route-host:not([hidden]), .ui-quickstart-host:not([hidden])');
-      const containers = [host, document.querySelector('.addrbar')].filter(Boolean);
-      const numUnitRe = /(\d[\d,]*(?:\.\d+)?)\s*(件|functions?|bytes?|KB|KiB|MB|MiB|GB|GiB)/gi;
-
-      for (const root of containers) {
-        const text = root.innerText || root.textContent || '';
-        const matches = text.matchAll(numUnitRe);
-        for (const m of matches) {
-          const idx = m.index ?? 0;
-          const ctx = text.slice(Math.max(0, idx - 24), Math.min(text.length, idx + m[0].length + 12)).replace(/\s+/g, ' ').trim();
-          const unit = m[2];
-          let label = null;
-          if (/関数|functions?/i.test(ctx)) label = /内部|internal/i.test(ctx) ? '内部関数数' : (/全体|total/i.test(ctx) ? '総関数数' : '関数');
-          else if (/bytes?|KB|KiB|MB|MiB|GB|GiB/i.test(unit)) { if (rt.startsWith('/explorer/sections')) label = null; else label = /ファイル|file/i.test(ctx) ? 'ファイルサイズ' : (/実行可能|executable/i.test(ctx) ? '実行可能領域サイズ' : (/スライス|slice/i.test(ctx) ? 'スライスサイズ' : (/コード|code/i.test(ctx) ? 'コードサイズ' : 'サイズ'))); }
-          if (label) {
-            found.push({ route: rt, label, value: m[1] + ' ' + m[2], context: ctx });
-          }
-        }
-      }
-      return found;
-    }, route);
-
-    observations.push(...routeObs.map(({ route: rt, label, value }) => ({ route: rt, label, value })));
+      return [host, document.querySelector('.addrbar')].filter(Boolean).map(root => root.innerText);
+    });
+    observations.push(...countObservations(route, texts));
 
     if (route === '/advanced') {
-      const opened = await page.evaluate(() => {
-        const row = [...document.querySelectorAll('.ui-route-host:not([hidden]) .ui-list-row')].find((r) =>
-          /ファイル情報|File information/i.test(r.textContent || ''),
-        );
-        if (!row) return false;
-        row.click();
-        return true;
-      });
-      if (opened) {
-        await page.waitForTimeout(250);
-        const sheetObs = await page.evaluate(() => {
-          const out = [];
-          const sheet = document.querySelector('#overlays .sheet:not(.parked)');
-          if (!sheet) return out;
-          for (const li of sheet.querySelectorAll('li')) {
-            const keyEl = li.querySelector('.k, .kv-k, .label, .t, span:first-child');
-            const rawKey = (keyEl?.textContent || '').replace(/\s+/g, ' ').trim();
-            const txt = (li.textContent || '').replace(/\s+/g, ' ').trim();
-            if (/関数|Function/i.test(txt)) {
-              const m = txt.match(/(\d[\d,]*)/);
-              const lbl = rawKey || '関数';
-              if (m) out.push({ route: '/advanced#file-info', label: lbl, value: m[1] });
-            }
-            if (/サイズ|Size/i.test(txt)) {
-              const m = txt.match(/(\d[\d,]*(?:\.\d+)?\s*(?:bytes?|KB|KiB|MB|MiB|GB|GiB))/i);
-              const lbl = rawKey || 'サイズ';
-              if (m) out.push({ route: '/advanced#file-info', label: lbl, value: m[1] });
-            }
-          }
-          return out;
-        });
-        observations.push(...sheetObs);
-        await closeAnyOverlays(page);
-      }
+      const row = page.locator('.ui-route-host:not([hidden]) .ui-action-row').filter({ hasText: /ファイル情報|File information/i });
+      await row.click({ timeout: timeoutMs });
+      const sheet = page.locator('#overlays .sheet:not(.parked) .kv-row');
+      await sheet.first().waitFor({ timeout: timeoutMs });
+      const fields = await sheet.evaluateAll(rows => rows.map(r =>
+        [r.querySelector('.k')?.textContent, r.querySelector('.v')?.textContent].join(' ')));
+      observations.push(...countObservations('/advanced#file-info', fields));
+      await closeAnyOverlays(page);
     }
   }
 
+  return summarizeCounts(observations);
+}
+
+// REG-PROBE-COUNT-SCOPE (issue-bainary-L5-canonical-counts.test.mjs). One run
+// opens one binary. Only explicit totals have a common subject across routes.
+// A nearby label in another field or row may refer to an entirely different item.
+const sizeLabels = [
+  [/^(?:ファイルサイズ|File size)$/i, 'ファイルサイズ'],
+  [/^(?:選択中スライスのサイズ|Selected slice size)$/i, 'スライスサイズ'],
+  [/^(?:実行可能領域の合計サイズ|Executable regions total size)$/i, '実行可能領域サイズ'],
+  [/^(?:コードサイズ|Code size)$/i, 'コードサイズ'],
+];
+const functionLabels = [
+  [/^(?:関数（自動検出）|Functions \(auto-detected\))$/i, '関数（自動検出）'],
+  [/^(?:呼び出しグラフの関数ノード|Call-graph function nodes)$/i, '呼び出しグラフの関数ノード'],
+  [/^(?:シンボル表の関数・名前|Symbol table entries)$/i, 'シンボル表の関数・名前'],
+  [/^(?:内部関数数?|Internal functions?)$/i, '内部関数数'],
+  [/^(?:総関数数?|Total functions?)$/i, '総関数数'],
+];
+
+export function countObservations(route, texts) {
+  const found = [];
+  const size = /(\d[\d,]*(?:\.\d+)?)\s*(バイト|bytes?\b|[KMGT]i?B\b)/gi;
+  for (const text of texts) {
+    for (const line of text.split('\n')) {
+      const partial = /増加中|索引作成中|解析途中|初期件数|一部の結果|総件数は不明|still growing|indexing|in progress|initial|partial|total: unknown/i.test(line);
+      for (const part of line.split('·')) {
+        const field = part.trim();
+        let end = 0, label = null;
+        for (const m of field.matchAll(size)) {
+          const key = field.slice(end, m.index).trim().replace(/[：:]$/, '');
+          // Only a parenthesized byte value inherits the preceding size label.
+          if (key !== '(') label = sizeLabels.find(([re]) => re.test(key))?.[1];
+          found.push({ route, label: label || 'サイズ', value: m[1] + ' ' + m[2] });
+          end = m.index + m[0].length;
+        }
+        if (end) continue;
+        const m = field.match(/(\d[\d,]*)/);
+        if (!m) continue;
+        const key = field.replace(m[0], '').replace(/件$|（推定）$|\(inferred\)$/i, '').trim().replace(/[：:]$/, '');
+        label = functionLabels.find(([re]) => re.test(key))?.[1];
+        if (/^(関数|Functions)$/i.test(key) && /· (ライブラリ以外|Non-library) /i.test(line)) label = '関数（自動検出）';
+        if (!label && !/\d\s*(?:functions?\b|件)/i.test(field)) continue;
+        if (!label && !/関数|functions?/i.test(field)) continue;
+        found.push({ route, label: partial || !label ? '関数' : label, value: m[1] });
+      }
+    }
+  }
+  return found;
+}
+
+// sizeText (js/format.js) uses powers of 1024 and rounds scaled values.
+// Compare the intersection of possible byte ranges, keeping exact counts exact.
+function countRange(value) {
+  const [number, unit] = value.replaceAll(',', '').split(' ');
+  const n = Number(number);
+  const power = unit && 'KMGT'.indexOf(unit[0].toUpperCase()) + 1;
+  if (!power) return [n, n];
+  const scale = 1024 ** power;
+  const decimals = number.split('.')[1]?.length ?? 0;
+  if (decimals === 0 && n < 100) return [n * scale, n * scale];
+  const halfStep = 0.5 / 10 ** decimals;
+  return [Math.ceil((n - halfStep) * scale), Math.ceil((n + halfStep) * scale) - 1];
+}
+
+export function summarizeCounts(observations) {
   const byLabel = new Map();
   let unlabeledAmbiguous = 0;
   for (const obs of observations) {
-    if (obs.label === '関数' || obs.label === 'サイズ') unlabeledAmbiguous += 1;
+    if (obs.label === '関数' || obs.label === 'サイズ') {
+      unlabeledAmbiguous += 1;
+      continue;
+    }
     if (!byLabel.has(obs.label)) byLabel.set(obs.label, new Set());
     byLabel.get(obs.label).add(obs.value);
   }
 
   const conflicts = [];
   for (const [label, vals] of byLabel.entries()) {
-    if (vals.size > 1) {
+    let min = 0, max = Infinity;
+    for (const value of vals) {
+      const [low, high] = countRange(value);
+      min = Math.max(min, low);
+      max = Math.min(max, high);
+    }
+    if (vals.size > 1 && min > max) {
       conflicts.push({ label, values: Array.from(vals) });
     }
   }
