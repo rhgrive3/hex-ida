@@ -5449,6 +5449,13 @@ export class App {
       }
       if (!removed) return false;
       reset.hasNewEdits = null;
+      // REG-DELTA-RESET-STATUS (#10298): the discarded draft no longer
+      // needs a retry. Settle it before the mirror wait allows new edits.
+      const failure = this._deltaSaveFailure;
+      if (failure?.key === deltaKey && failure.epoch === epoch) {
+        this._deltaSaveFailure = null;
+        if (this._lastSaveError === failure.error) this._clearSaveError();
+      }
     }
     if (!isCurrent()) return false;
     this._deltaReadyEpoch = epoch;

@@ -1074,3 +1074,55 @@ test('REG-ORDINARY-RESET-RECOVERY new ordinary edit retains its own mirror recei
   assert.equal(await ws.flushAutosave(),true);
   assert.equal(parseHexProject(rows.get(key)).user.comments[0].value,'new ordinary edit');
 });
+
+// #10298 REG-DELTA-RESET-STATUS: a confirmed removal retires the old
+// failure before the independently persisted project mirror can settle.
+test('REG-DELTA-RESET-STATUS: only a confirmed removal clears the discarded draft warning', async () => {
+  const { app, saved } = pendingEditableReset();
+  await app.workspace.bind();
+  app.notes.setComment(16n, 'discard this draft');
+  const old = { code: 'ENTRY_TOO_LARGE' };
+  saved.save = async () => { saved.lastError = old; return false; };
+  assert.equal(await app.flushDeltaSave(), false);
+  assert.equal(app._lastSaveError, old);
+  const remove = saved.remove.bind(saved);
+  saved.remove = async () => false;
+  assert.equal(await app.resetDeltaSession(), false);
+  app._clearSaveError();
+  assert.equal(app._lastSaveError, old);
+  saved.remove = remove;
+  assert.equal(await app.resetDeltaSession(), true);
+  app._clearSaveError();
+  assert.equal(app._saveErrorActive, false);
+  assert.equal(app.store.get('saveError'), null);
+});
+
+test('REG-DELTA-RESET-STATUS: a newer write failure survives the late reset receipt', async () => {
+  const { app, saved } = pendingEditableReset();
+  await app.workspace.bind();
+  app.notes.setComment(16n, 'old');
+  const old = { code: 'ENTRY_TOO_LARGE' }, later = { code: 'STORAGE_UNAVAILABLE' };
+  let failure = old;
+  saved.save = async () => { saved.lastError = failure; return false; };
+  assert.equal(await app.flushDeltaSave(), false);
+  assert.equal(app._lastSaveError, old);
+  const started = resetSignal(), hold = resetSignal();
+  const persist = app.workspace.persistReset.bind(app.workspace);
+  app.workspace.persistReset = async receipt => {
+    const result = await persist(receipt);
+    started.release();
+    await hold.pending;
+    return result;
+  };
+  const reset = app.resetDeltaSession();
+  await started.pending;
+  try {
+    assert.equal(app._saveErrorActive, false);
+    app.notes.setComment(17n, 'new draft');
+    failure = later;
+    assert.equal(await app.flushDeltaSave(), false);
+  } finally { hold.release(); }
+  assert.equal(await reset, true);
+  app._clearSaveError();
+  assert.equal(app._lastSaveError, later);
+});
