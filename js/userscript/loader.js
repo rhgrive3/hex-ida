@@ -72,7 +72,11 @@ function isAllowedEmbedFrame() {
 async function boot() {
   await waitForDocumentElement();
   if (!globalThis.crypto?.subtle) throw new Error('WebCrypto is required to start Hex.');
-  const status = launcher(`Loading Hex ${LOADER_LABEL}…`, true);
+  // REG-LOADER-LANG (tests/ui/app-version): the app's translator is
+  // still loading. Keep the build label visible in either language.
+  const ja = /^ja(?:-|$)/i.test(globalThis.navigator?.language || '');
+  const label = `Hex ${LOADER_LABEL}`;
+  const status = launcher(ja ? `${label} を読み込んでいます…` : `Loading ${label}…`, true);
   let error = null;
   for (let attempt = 0; attempt <= RETRIES; attempt++) {
     try { await loadRuntime(); status.remove(); return; }

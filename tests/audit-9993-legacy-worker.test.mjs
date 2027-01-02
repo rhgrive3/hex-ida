@@ -718,6 +718,18 @@ test('REG-MOV-ALIAS: the numeric MOVZ row and displayed MOV find the same instru
   }
 });
 
+test('REG-9999: bainary-test numeric operand, copied disassembly and mnemonic', async () => {
+  const engine = await import('../js/core/scan-worker-bridge.js');
+  const {ctx, request} = worker({__HEX_ENGINE_BRIDGE__:engine});
+  await request(open(1,1,new Uint8Array([0xf0,0xe1,0x84,0x52])));
+  vm.runInContext("cs = { M:{}, handle:1 }; disasm = () => ({mn:['mov'],ops:['w16, #0x270f']});",ctx);
+  for (const [i,query] of ['MOVZ W16, #0x270f', 'movz w16, #0x270f', 'movz', 'MOVZ W16, #0x270f (9999)', '10000A7C4 F0 E1 84 52 mov w16, #0x270f'].entries()) {
+    const r = await request({ t:'search', id:2+i, requestId:2+i, epoch:1, regionId:'raw', kind:'asm', query, from:0 });
+    assert.equal(r.t,'ok',r.error);
+    assert.deepEqual([...r.result.results].map(row=>row.addr), [0n],query);
+  }
+});
+
 test('#10273: a thousand excluded data rows do not exhaust the instruction hit limit', async () => {
   const {ctx, request} = worker();
   await request(open(1,1,'x'.repeat(4004)));
