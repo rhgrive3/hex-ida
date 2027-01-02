@@ -141,6 +141,11 @@ test('REG-WASM-LAYOUT: generated loader reports only the selected module’s ver
     assert.equal(e.HEX_ENGINE_INITIAL_MEMORY_BYTES, 2 * 65536);
     assert.equal(read(), 2 * 65536);
     globalThis.atob = decoder;
+    // build-userscript.mjs removes the inline bytes from its workers.
+    const strippedSource = source.replace(sized(2).toString('base64'), '');
+    const worker = await import('data:text/javascript;base64,' + Buffer.from(strippedSource).toString('base64'));
+    assert.equal(worker.HEX_ENGINE_WASM_BASE64, '');
+    assert.equal(worker.getHexEngineInitialMemoryBytes(), null, 'no package or verified injection');
     const selectedBytes = sized(3);
     globalThis.__HEX_ENGINE_WASM_BYTES__ = selectedBytes;
     assert.equal(read(), null, 'unverified injected input is not a published module');

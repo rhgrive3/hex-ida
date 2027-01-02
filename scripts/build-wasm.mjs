@@ -809,7 +809,9 @@ const moduleInitialBytes = new WeakMap();
 export function getHexEngineInitialMemoryBytes() {
   const mod = cachedModule || readInjectedWasmModule() || recoveryInput?.module;
   if (mod) return moduleInitialBytes.get(mod) ?? null;
-  return readInjectedWasmBytes() ? null : HEX_ENGINE_INITIAL_MEMORY_BYTES;
+  // #10308 (REG-WASM-LAYOUT): userscript workers strip inline bytes.
+  // Until an injection is verified, they have no package to describe.
+  return !HEX_ENGINE_WASM_BASE64 || readInjectedWasmBytes() ? null : HEX_ENGINE_INITIAL_MEMORY_BYTES;
 }
 registerEngineLayout(getHexEngineInitialMemoryBytes);
 let probingBulkMemory = false;
