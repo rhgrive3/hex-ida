@@ -1773,9 +1773,13 @@ function parseElf64SectionsAndRelocs(fileBytes, includeSymbols = false) {
         const rInfo = dv.getBigUint64(ep + 8, true);
         const rType = rInfo & 0xFFFFFFFFn;
         const isRel = (eMachine === 62) ? (rType === 8n) : (rType === 1027n);
+        // #10308 REG-TYPED-GUARD-GOT: if an ARM64 guard image was retagged
+        // EM_X86_64, its old slot is still loader-owned. Keep it unresolved
+        // in the guard scan, but never publish that name to the x86 backend.
+        const armSymbol = rType === 1025n || rType === 1026n || rType === 257n;
         const isSymRel = (eMachine === 62)
-          ? (rType === 6n || rType === 7n || rType === 1n) // R_X86_64_GLOB_DAT, JUMP_SLOT, 64
-          : (rType === 1025n || rType === 1026n || rType === 257n);
+          ? (rType === 6n || rType === 7n || rType === 1n || (!includeSymbols && armSymbol))
+          : armSymbol;
         if (rela && isRel) {
           const rAddend = dv.getBigInt64(ep + 16, true);
           relativeRelocs.push({ offset: rOffset, addend: rAddend });
