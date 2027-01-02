@@ -43,6 +43,11 @@ try {
     const language = document.documentElement.lang;
     document.documentElement.lang = 'ja';
     try {
+      // REG-WEBKIT-SCRIPT: Safari omits BigInt from the conversion error.
+      for (const message of ['JSON.stringify cannot serialize BigInt.', 'Not an integer', 'Load failed']) {
+        const r = await run('throw new Error(' + JSON.stringify(message) + ')');
+        if (!/[ぁ-ん]/u.test(r.error) || (message !== 'Load failed' && !r.error.includes('BigInt'))) throw new Error(JSON.stringify(r));
+      }
       for (const expr of ['1n + 1', 'BigInt("bad")', 'BigInt(1.25)', 'JSON.stringify(1n)']) {
         const r = await run(expr);
         if (!/BigInt.*[ぁ-ん]/u.test(r.error)) throw new Error(JSON.stringify(r));

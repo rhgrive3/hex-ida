@@ -8863,6 +8863,26 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     bookmarkLabel,
     functionName,
     matchingFunctionItems,
+    // REG-STRIPPED-CLASS: use the same verified owner names as the class index.
+    classSearch: (app, qualified, call) => {
+      const items = getClassEntities(app);
+      // PR #10317: cocos2d::Director is itself a class. Keep the full
+      // name before considering the owner of a possible method.
+      if (!call && items.some(item => item.name === qualified)) return { query: qualified, exact: true };
+      const owner = qualified.slice(0, qualified.lastIndexOf('::'));
+      if (owner && items.some(item => item.name === owner)) return { query: owner, exact: true };
+      const target = call || owner.includes('::') ? owner : qualified;
+      const split = target.lastIndexOf('::');
+      const prefix = split < 0 ? '' : target.slice(0, split + 2);
+      const leaf = target.slice(prefix.length);
+      if (!leaf) return null;
+      // The older cocos2d::CCDirector is a related class, not an alias
+      // for cocos2d::Director. Offer a search, never a method address.
+      const related = prefix && items.some(item => item.name.startsWith(prefix)
+        && item.name.endsWith(leaf));
+      if (related || classesIncomplete(app) || app.classInfoPending?.()) return { query: leaf, exact: false };
+      return null;
+    },
     externalItems,
     dataItems,
     // The string scan is cached on app.stringIndex (see App#ensureStrings).
