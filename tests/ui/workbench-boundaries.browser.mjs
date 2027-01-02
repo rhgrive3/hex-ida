@@ -662,6 +662,27 @@ async function narrowToolSheets(page, main) {
   await page.keyboard.press('Escape');
   assert.equal(await current.locator('.sheet-title').textContent(), 'Arguments, Return & Variables');
   assert.equal(await page.locator('.menu').count(),0);
+  // REG-TYPE-OVERRIDE: the method encoding is shared by all declared rows.
+  for (const allCustom of [false, true]) {
+    await page.evaluate(async all => {
+      (await import('/js/ui.js')).closeAllSheets();
+      const {showTypes} = await import('/js/tools-base.js');
+      const method = {imp:1n, raw:{implementationProven:true}, selector:'take:', types:'v24@0:8@16'};
+      await showTypes({
+        store:{get:key=>({architecture:'arm64',currentRegion:{}})[key]},
+        objcRuntime:{methodsByIMP:new Map([['1',[method]]])},
+        analyzeFunctionAt:async()=>({model:{startAddress:1n,instructions:[]}}),
+        notes:{typeOf:(_a,k)=>all || k==='ret' ? 'CUSTOM_T' : null},
+      }, 1n);
+    }, allCustom);
+    const evidence = current.locator('details.type-evidence');
+    assert.equal(await current.getByRole('button',{name:/Custom type/}).count(), allCustom ? 4 : 1);
+    if (allCustom) assert.equal(await evidence.count(), 0);
+    else {
+      assert.equal(await evidence.locator('p').count(), 1);
+      assert.match(await evidence.textContent(), /Method encoding.*v24@0:8@16/);
+    }
+  }
   await page.evaluate(async () => {
     (await import('/js/ui.js')).closeAllSheets();
     (await import('/js/ui/panels/search.js')).showSearch(window.__app,{kind:'hex'});

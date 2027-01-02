@@ -1046,7 +1046,13 @@ export async function showTypes(app, addr) {
     const ret = list();
     ret.append(groupRow(declared ? pick('戻り値（Objective-C の宣言）', 'Return type (Objective-C declaration)') : pick('返しているもの（戻り値）', 'Return value')));
     const rt = overrides.get(types.ret) || types.ret.type;
-    if (!overrides.get(types.ret)) explain(declared ? pick('メソッドの型', 'Method encoding') : pick('戻り値', 'Return value'), types.ret.why);
+    if (declared) {
+      // REG-TYPE-OVERRIDE: a custom return can leave declared arguments visible.
+      const original = [types.ret, ...types.args].find(v => !overrides.get(v));
+      if (original) explain(pick('メソッドの型', 'Method encoding'), original.why);
+    } else if (!overrides.get(types.ret)) {
+      explain(pick('戻り値', 'Return value'), types.ret.why);
+    }
     ret.append(tapRow(rt, {
       mono: true,
       sub: pick(typeJa(rt) === rt ? '' : typeJa(rt), ''),
