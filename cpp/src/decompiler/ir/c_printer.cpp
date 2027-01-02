@@ -172,7 +172,7 @@ struct CallExternSet {
   bool uses_frame = false;
   VarDeclIndex* vars = nullptr;
   bool uses_word_access = false;
-  // Amortize a local type declaration across repeated raw word accesses.
+  // Share a compact byte-copy spelling across repeated raw word accesses.
   static constexpr unsigned kCompactWordMin = 16;
   unsigned raw_word_candidates = 0;
   bool alias_conflict = false;
@@ -2398,9 +2398,9 @@ class CPrinter {
       // snippets use the embedding application's type environment.
       // #10308 / test_ir_large_function_native: spelling 8,000 raw
       // byte-safe loads/stores as nested memcpy/memmove exhausted the fixed
-      // output arena. An aligned(1), may_alias word is an equivalent scalar
-      // access in our GCC/Clang C dialect. Keep frame, volatile/inherited
-      // qualifiers, pointer slots and colliding names on their original paths.
+      // output arena. Emit 8-byte memmoves for same-width raw transfers,
+      // without dereferencing a misaligned pointer or overlapping scalar
+      // assignments. Frame/qualifiers/pointer slots keep their own paths.
       const bool repeated_words = call_decls.raw_word_candidates >= CallExternSet::kCompactWordMin &&
                                   !call_decls.uses_frame && !func.arm64_frame_steps && !func.resume_sites;
       if (((opts_.emit_stdint_header && call_decls.uses_word_access) || repeated_words) &&
@@ -2623,12 +2623,6 @@ class CPrinter {
 
     const uint32_t body_indent = opts_.emit_function_header ? 1u : 0u;
     bool emitted_decls = false;
-    if (compact_words_ && word_alias_.empty()) {
-      // Headerless embeddings own file scope. A candidate can turn out to
-      // have a known pointer-table type, in which case this alias is unused.
-      emit_indent(body_indent);
-      emit_c("typedef uint64_t __attribute__((aligned(1), may_alias, unused)) __hex_alias_u64;\n");
-    }
     if (call_decls_ && call_decls_->needs_gp_bank()) {
       // #10016 / 4927999910. Only entry leaves need initialization.
       // Other omitted registers are defined by a dominating bridge or
@@ -7945,6 +7939,18 @@ typedef struct {
            e->lhs->kind == CEXPR_FIELD && !(e->lhs->flags & kCExprFlagFrameMember);
   }
 
+  // Pointer compatibility (unlike scalar compatibility) distinguishes
+  // qualifications on its pointee. Select a pointer to the *IR type*
+  // carrying just q, never the size or arithmetic of an external char/void
+  // pointee. All expressions involving the field are unevaluated.
+  void emit_qualified_slot_pointer(const CExpr* e, const char* q, uint32_t depth) {
+    emit_c("__builtin_choose_expr(__builtin_types_compatible_p(__typeof__(");
+    emit_expr(e->lhs, depth + 1u); emit_c("), "); emit_c(q); emit_c(" __typeof__(*(");
+    emit_expr(e->lhs, depth + 1u); emit_c(")) *), ("); emit_c(q);
+    emit_c(" __typeof__("); emit_type(e->type); emit_c(")*)0, (");
+    emit_type(CType::ptr_to(e->type)); emit_c(")0)");
+  }
+
   // Keep an lvalue for compound assignments and increment/decrement. The
   // single packed member has alignment one and may alias any byte of the
   // frame. Never evaluate a read-modify-write address twice.
@@ -7953,7 +7959,10 @@ typedef struct {
     if (external_slot(e)) {
       // A struct pointer field is not variably modified: typeof does not
       // evaluate its operand. The runtime address is evaluated exactly once.
-      emit_c("__typeof__(*("); emit_expr(e->lhs, depth + 1u); emit_c("))");
+      // The conditional combines const and volatile on the pointed-to
+      // type (C11 6.5.15p6), without dropping the modeled access width.
+      emit_c("__typeof__(*(0 ? "); emit_qualified_slot_pointer(e, "const", depth);
+      emit_c(" : "); emit_qualified_slot_pointer(e, "volatile", depth); emit_c("))");
     } else {
       emit_type(e->type);
     }
@@ -8043,29 +8052,25 @@ typedef struct {
     return compact_words_ && e && e->type.equals(CType::u(64)) && !external_slot(e);
   }
 
-  // The exact validated slot address is evaluated once. Never form a
-  // naturally aligned uint64_t* before the unaligned alias pointer.
-  void emit_compact_slot(const CExpr* e, const CExpr* address, uint32_t depth) {
-    // A dereference already has unary precedence in the AST. An index
-    // has postfix precedence, so only that spelling needs outer parentheses.
-    if (e->kind == CEXPR_INDEX) emit_ch('(');
-    emit_c("*(__hex_alias_u64*)");
-    if (e->kind == CEXPR_INDEX) {
-      emit_transfer_address(e, address, depth);
-    } else {
-      const auto* addr = peel_address_casts(address);
-      emit_child_expr(addr, expr_precedence(addr) < 14u, depth);
-    }
-    if (e->kind == CEXPR_INDEX) emit_ch(')');
+  // The exact validated slot address is evaluated once. Do not introduce
+  // a naturally aligned word pointer solely to pass a byte address to C.
+  void emit_compact_address(const CExpr* e, const CExpr* address, uint32_t depth, bool read) {
+    const auto* addr = peel_address_casts(address);
+    if (e->kind == CEXPR_INDEX) { emit_transfer_address(e, addr, depth, read); return; }
+    const auto printed = printed_type(addr);
+    const bool cast = !is_data_ptr(printed) || (!read && printed.is_const);
+    if (cast) emit_c(read ? "(const void*)(" : "(void*)(");
+    emit_child_expr(addr, !cast && expr_precedence(addr) < 2u, depth);
+    if (cast) emit_ch(')');
   }
 
   // Copy directly to a matching destination or to a typed compound
   // literal at the original evaluation point. memmove returns the aligned
   // destination, so the only typed dereference is of the new object.
   void emit_slot_load(const CExpr* access, const CExpr* address, const CExpr* dst, uint32_t depth) {
-    if (compact_slot(access)) {
-      if (dst) { emit_expr(dst, depth + 1u); emit_c(" = "); }
-      emit_compact_slot(access, address, depth);
+    if (dst && compact_slot(access)) {
+      emit_c("__builtin_memmove(&"); emit_expr(dst, depth + 1u); emit_c(", ");
+      emit_compact_address(access, address, depth, true); emit_c(", 8)");
       return;
     }
     if (dst) {
@@ -9045,7 +9050,12 @@ typedef struct {
   void emit_discarded_expr(const CExpr* e, uint32_t depth) {
     const auto* saved = suppress_call_site_cast_expr_;
     suppress_call_site_cast_expr_ = e;
+    // Same generated expression must compile with plain or volatile field
+    // declarations; explicitly discarding it preserves the volatile load.
+    const bool slot = external_slot(e) && byte_frame_address(e);
+    if (slot) emit_c("(void)(");
     emit_expr(e, depth);
+    if (slot) emit_ch(')');
     suppress_call_site_cast_expr_ = saved;
   }
 
@@ -9289,9 +9299,19 @@ typedef struct {
         const auto* load = plain && !external_slot(r) ? byte_frame_address(r) : nullptr;
         if (plain && !load) load = raw_slot_address(r);
         if (store && !frame_store && compact_slot(l)) {
-          emit_compact_slot(l, store, depth);
-          emit_c(" = ");
-          emit_assigned_value(l->type, r, depth);
+          // #10308 / test_compact_raw_words: aligned(1),may_alias does not
+          // legalize assignment between partly overlapping scalar objects
+          // (C11 6.5.16.1p3). Use memmove's as-if temporary for raw-to-raw;
+          // all other values are converted into a fresh compound literal.
+          const bool transfer = load && compact_slot(r);
+          emit_c(transfer ? "__builtin_memmove(" : "__builtin_memcpy(");
+          emit_compact_address(l, store, depth, false); emit_c(", ");
+          if (transfer) {
+            emit_compact_address(r, load, depth, true);
+          } else {
+            emit_c("&(uint64_t){"); emit_assigned_value(l->type, r, depth); emit_ch('}');
+          }
+          emit_c(", 8)");
         } else if (store) {
           emit_c("__builtin_memcpy(");
           emit_transfer_address(l, store, depth);

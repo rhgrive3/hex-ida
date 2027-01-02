@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -5996,7 +5997,7 @@ int main(void) {
 // discarded read too: a nonvolatile copy in this position can disappear.
 static void test_external_slot_after_frame_publication() {
   static uint8_t storage[512 * 1024];
-  std::string code = "#include <stdint.h>\nstruct Box { volatile uint64_t *slot; };\n";
+  std::string bodies;
   for (bool indexed : {false, true}) {
     hex::Arena a;
     init_arena(storage, sizeof(storage), a);
@@ -6018,18 +6019,41 @@ static void test_external_slot_after_frame_publication() {
     const auto out = print_c_function(a, f);
     assert(out.ok && !contains(out.text, "__builtin_memmove"));
     assert(contains(out.text, "__typeof__(")); // qualifiers from the actual C slot
-    code += out.text;
+    bodies += out.text;
   }
-  code += R"(
+  // A real header may declare the field as a byte/void pointer. Inherit
+  // its qualifications only; ld64 is not a one-byte load and an indexed
+  // word advances by eight. All targets below provide two full words.
+  for (const char* slot : {"volatile uint64_t*", "volatile unsigned char*", "const volatile uint16_t*",
+                           "volatile void*", "void*", "const unsigned char*"}) {
+    std::string code = "#include <stdint.h>\nstruct Box { ";
+    code += slot; code += " slot; };\n"; code += bodies;
+    // Value results alone cannot expose dropped or manufactured volatile
+    // reads. Inspect optimized Clang IR for these two tiny emitted bodies.
+    const auto dir = native_exec::make_workspace("hex-slot-qual-");
+    assert(!dir.empty());
+    const auto input = (dir / "read.c").string(), ir = (dir / "read.ll").string();
+    { std::ofstream out(input); out << code; assert(out.good()); }
+    const char* const flags[] = {"clang", "-std=c11", "-O2", "-S", "-emit-llvm", input.c_str(), "-o", ir.c_str(), nullptr};
+    assert(run_argv_wait(flags) == 0);
+    std::ifstream in(ir);
+    const std::string llvm{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    assert(llvm.find("@read_first") != std::string::npos && llvm.find("@read_second") != std::string::npos);
+    const bool observable = std::strstr(slot, "volatile") != nullptr;
+    assert(count_occurrences(llvm.c_str(), "load volatile ") == (observable ? 4u : 0u));
+    assert(count_occurrences(llvm.c_str(), "load volatile i64") == (observable ? 4u : 0u));
+    in.close(); std::filesystem::remove_all(dir);
+    code += R"(
 void publish(uint8_t *p) { (void)p; }
 int main(void) {
-  volatile uint64_t words[2] = {10, 20};
-  struct Box b = {words};
-  return read_first(&b) != 10 || read_second(&b) != 20;
+  uint64_t words[2] = {UINT64_C(0x0807060504030201), UINT64_C(0xfedcba9876543210)};
+  struct Box b = {(void*)words};
+  return read_first(&b) != words[0] || read_second(&b) != words[1];
 }
 )";
-  for (const char* cc : {"gcc", "clang"})
-    assert(compile_and_run_c_cc(cc, code, "-O2", true, true));
+    for (const char* cc : {"gcc", "clang"})
+      assert(compile_and_run_c_cc(cc, code, "-O2", true, true));
+  }
 }
 
 // REG-FRAME-LVALUE. Preserve the identity of frame members and &*p,
@@ -6178,8 +6202,18 @@ static void test_compact_raw_words() {
     f.params = params; f.param_count = 3; f.ret_type = word; f.body = b.make_block(body, 21);
     const auto out = print_c_function(arena, f);
     assert(out.ok && contains(out.text, "return *box->p;"));
-    assert(contains(out.text, "may_alias") == !collision);
-    assert(contains(out.text, "__builtin_memmove") == collision);
+    // 2-byte displacement: a scalar assignment between the two raw
+    // 8-byte objects would itself be undefined (C11 6.5.16.1p3), even
+    // when both pointers use aligned(1), may_alias. Require an actual
+    // overlap-safe transfer, not luck on the observed compiler.
+    assert(!contains(out.text, " = *(__hex_alias_u64*)"));
+    assert(contains(out.text, "__builtin_memmove("));
+    if (!collision) {
+      assert(contains(out.text, "__builtin_memmove((uint8_t*)out + 1, (uint8_t*)src + 1, 8);"));
+      assert(!contains(out.text, "__builtin_memcpy("));
+    } else {
+      assert(!contains(out.text, " may_alias"));
+    }
     code += out.text;
   }
   code += R"(
