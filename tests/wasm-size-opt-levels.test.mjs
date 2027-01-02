@@ -65,12 +65,13 @@ test('REG-WASM-DEMANGLE-SIZE: all freestanding demanglers use the size policy', 
   for (const abi of ['llvm', 'swift', 'msvc']) {
     const rel = `cpp/src/analysis/${abi}_demangle_wasm.cpp`;
     assert.ok(fs.existsSync(path.join(ROOT, rel)), rel);
+    const expected = abi === 'llvm' ? '-Os' : '-Oz';
     const args = build.demanglerCompileArgs(path.join(ROOT, rel), 'stub-dir', 'demangler.o');
-    assert.deepEqual(args.filter(arg => arg.startsWith('-O')), ['-Oz'], rel);
+    assert.deepEqual(args.filter(arg => arg.startsWith('-O')), [expected], rel);
     assert.deepEqual(args.slice(-5), ['-Istub-dir', '-c', '-o', 'demangler.o', path.join(ROOT, rel)]);
     assert.equal(args.includes('-DHEX_HAS_SWIFT_DEMANGLE=1'), abi === 'llvm');
     assert.equal(args.includes('-DHEX_HAS_MSVC_DEMANGLE=1'), abi === 'llvm');
     assert.equal(args.includes(`-I${path.join(ROOT, 'third_party/swift-demangle/include')}`), abi === 'swift');
-    assert.equal(level(rel), '-Oz', rel);
+    assert.equal(level(rel), expected, rel);
   }
 });

@@ -224,6 +224,10 @@ const OPTIONAL_RUNTIME_SRCS = [
 // -O3: they run over whole binaries. Only code generation changes, never
 // semantics. Regression: tests/wasm-size-opt-levels.test.mjs.
 const HEX_ENGINE_OS_SRCS = new Set([
+  // REG-WASM-DEMANGLE-SIZE: Clang 18.1.3 at -Oz retains a reference to
+  // __cxa_pure_virtual in this freestanding unit. There is no C++ runtime
+  // to resolve it. Test the effective arguments in wasm-size-opt-levels.
+  'cpp/src/analysis/llvm_demangle_wasm.cpp',
   'cpp/src/decompiler/ir/ir_ssa.cpp',
   'cpp/src/decompiler/ir/ir_c_backend.cpp',
   'cpp/src/decompiler/ir/c_printer.cpp',
@@ -235,7 +239,6 @@ const HEX_ENGINE_OZ_SRC = /^cpp\/src\/(?:decompiler\/|abi\/|targets\/x86_64_(?:d
 // against the 1,572,864 cap. These units handle one function, type or user
 // edit per call, so they are built for size too.
 const HEX_ENGINE_OZ_UNITS = new Set([
-  'cpp/src/analysis/llvm_demangle_wasm.cpp',
   'cpp/src/analysis/swift_demangle_wasm.cpp',
   'cpp/src/analysis/msvc_demangle_wasm.cpp',
   'cpp/src/semantics/resident_ir.cpp',
