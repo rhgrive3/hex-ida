@@ -53,6 +53,10 @@ struct IrV2Inputs {
   const hex::til::TilView* til = nullptr;
   bool (*read_mem)(void* user, uint64_t addr, uint32_t size, uint8_t* out) = nullptr;
   void* read_mem_user = nullptr;
+  // Optional read-only callee instruction regions (Arm64CodeRegion[]) for
+  // resolving outlined epilogues/trampolines and pure register-shuffle tail thunks.
+  const void* callee_code_regions = nullptr;
+  uint32_t callee_code_count = 0u;
   IrV2OutputIntent output_intent = IrV2OutputIntent::Display;
   bool display_objc_void_method = false;
   bool sole_renderer = false;

@@ -142,7 +142,10 @@ export const MOBILE_RUNTIME_PROFILE = Object.freeze({
     emuMaxCowPages: 64,
   }),
   wasm: Object.freeze({
-    initialMemoryBytes: WASM_INITIAL_MEMORY_BYTES,
+    get initialMemoryBytes() {
+      // #10312: fetched modules can differ from the embedded generation.
+      return Reflect.get(engineLoader, 'getHexEngineInitialMemoryBytes')?.() ?? WASM_INITIAL_MEMORY_BYTES;
+    },
     // REG-WASM-PROFILE (tests/wasm-memory-ceiling.test.mjs): the
     // 18 MiB arena already exceeds the old 15.625 MiB linear estimate.
     maxLinearBytes: WASM_MAX_MEMORY_BYTES,
@@ -183,7 +186,10 @@ export const DESKTOP_RUNTIME_PROFILE = Object.freeze({
     emuMaxCowPages: 512,
   }),
   wasm: Object.freeze({
-    initialMemoryBytes: WASM_INITIAL_MEMORY_BYTES,
+    get initialMemoryBytes() {
+      // #10312: fetched modules can differ from the embedded generation.
+      return Reflect.get(engineLoader, 'getHexEngineInitialMemoryBytes')?.() ?? WASM_INITIAL_MEMORY_BYTES;
+    },
     maxLinearBytes: WASM_MAX_MEMORY_BYTES,
     typeArenaMaxBytes: DESKTOP_CPP_RUNTIME_LIMITS.type_arena_max_bytes,
   }),

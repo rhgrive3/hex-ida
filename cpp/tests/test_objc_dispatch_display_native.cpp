@@ -36,8 +36,8 @@ std::string emit(const char* method, std::initializer_list<uint32_t> words, uint
 void sdk_class_methods() {
   constexpr uint64_t base = 0x100000000ull;
   constexpr uint32_t size = 0x10000;
-  for (const auto* sel : {"arrayWithCapacity:", "dictionaryWithObjects:forKeys:", "defaultCenter", "array", "assemble", "dictionary"}) {
-    const bool local = !std::strcmp(sel, "assemble");
+  for (const auto* sel : {"arrayWithCapacity:", "dictionaryWithObjects:forKeys:", "defaultCenter", "array", "assemble", "assemble:", "dictionary"}) {
+    const bool local = !std::strcmp(sel, "assemble") || !std::strcmp(sel, "assemble:");
     const bool factory = !std::strcmp(sel, "dictionary");
     const bool empty = factory || local || !std::strcmp(sel, "array");
     const bool array = sel[0] == 'a', dict = sel[1] == 'i';
@@ -109,7 +109,7 @@ void sdk_class_methods() {
       }
       put(0xc06c, 1); put(0xc070, (16u << 9) | 2u | (is("weak") ? 0x100u : 0u));
       const auto strings = instance ? 0xc078u : 0xc074u;
-      text(strings, "_objc_msgSend"); text(strings+16, is("class") ? "_OBJC_CLASS_$_NSArray" : owner);
+      text(strings, "_objc_msgSend"); text(strings+16, is("class") ? (array && !std::strcmp(sel, "array") ? "_OBJC_CLASS_$_NSDate" : "_OBJC_CLASS_$_NSArray") : owner);
       wide(0x4100, 1ull << 63); wide(0x8100, 0x2400 | (is("unchained") ? 0 : 2ull << 51));
       wide(0x8108, (1ull << 63) | (2ull << 51) | 1); wide(0x8110, (1ull << 63) | 1);
       text(0x2400, is("selector") ? "description" : sel);
@@ -155,14 +155,19 @@ void sdk_class_methods() {
         if (is("ordinal")) put(0xc070, (16u << 9) | 3);
         put(0x8300, 0x80); put(0x8350, is("instance") ? 0x80 : 0x81);
         text(0x2600, is("collision") ? "NSMutableArray" : "Sample");
-        text(0x2680, is("scalar") ? "B16@0:8" : "@16@0:8");
+        text(0x2680, is("variadic") ? "q24@0:8q16" : is("narrow-ret") ? "s16@0:8" : is("scalar") ? "B16@0:8"
+             : is("struct") ? "{CGSize=dd}16@0:8"
+             : is("union") ? "(U=iq)16@0:8"
+             : is("unknown-enc") ? "X16@0:8"
+             : is("colon-mismatch") ? "@24@0:8@16"
+             : "@16@0:8");
         put(0x2500, 0x8000000c); put(0x2504, is("duplicate") || alias ? 2 : 1);
         if (is("overflow")) put(0x2504, UINT32_MAX);
         if (alias) {
           put(0xc060, 0x00f80001);
           link(0x80f8, 0x2420, 0x8100);
           text(0x2420, is("other") ? "another" : sel);
-          if (is("unterminated")) std::memset(f + 0x2420, 'a', 96);
+          if (is("unterminated")) std::memset(f + 0x2420, 'a', 160);
         }
         for (unsigned e : {0x2508u, 0x2514u}) {
           put(e, (is("wrong-ref") ? 0x8108u : alias && e == 0x2514u ? 0x80f8u : 0x8100u) - e);
@@ -218,7 +223,14 @@ void sdk_class_methods() {
         if (empty && is("overwrite")) words[n++] = 0x910003e0; // ADD X0,SP,#0
         if (array && !empty) words[n++] = 0x528000a2; // W2 = 5
         if (dict && !factory) { words[n++] = 0xaa1303e2; words[n++] = is("use") ? 0xaa0103e3u : 0xaa1303e3u; }
+        if (is("variadic")) {
+          words[n++] = 0xd10043ffu; // reserve 16-byte outgoing stack area
+          words[n++] = 0xd2800042u; // X2 = fixed 2
+          words[n++] = 0xd28000e8u; // X8 = anonymous 7
+          words[n++] = 0xf90003e8u; // outgoing Darwin stack argument
+        }
         send();
+        if (is("variadic")) words[n++] = 0x910043ffu; // release outgoing area
         if (instance) {
           words[n++] = is("replace") ? 0xaa1303e0u : 0xaa1d03fdu;
           words[n] = 0x94000000 | (0x400 - n); // BL ARC helper
@@ -293,7 +305,7 @@ void sdk_class_methods() {
             if (typed) assert(c.find("_dictionary((void*)*(uint64_t*)unk_100008108)") != std::string::npos);
             return;
           }
-          if (is("")) {
+          if (is("") || is("wrong-base") || is("back-load")) {
             assert(typed && !(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
             const auto* call = "_dictionary((void*)*(uint64_t*)unk_100008108)";
             const auto first = c.find(call);
@@ -310,9 +322,18 @@ void sdk_class_methods() {
             constexpr auto call = "_assemble((void*)*(uint64_t*)unk_100008108)";
             const auto first = c.find(call);
             assert(first != std::string::npos && c.find(call, first+1) != std::string::npos);
+          } else if (is("scalar")) {
+            assert(!loss);
+            assert(c.find("extern uint8_t objc_0000000100002200_assemble();") != std::string::npos);
+            constexpr auto call = "_assemble(*(uint64_t*)unk_100008108)";
+            const auto first = c.find(call);
+            assert(first != std::string::npos && c.find(call, first+1) != std::string::npos);
+            assert(c.find("return (uint8_t)objc_0000000100002200_assemble(") != std::string::npos);
           } else {
             assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
             assert(c.find(decl) == std::string::npos);
+            if (is("narrow-ret")) assert(c.find("extern int32_t objc_") == std::string::npos);
+            if (is("variadic")) assert(c.find("unresolved stack arguments") != std::string::npos);
           }
           return;
         }
@@ -360,7 +381,9 @@ void sdk_class_methods() {
 
     };
     if (local) {
+      if (!std::strcmp(sel, "assemble:")) { run("variadic"); continue; }
       for (auto* c : {"", "unlisted", "isa", "gap", "category", "ordinal", "collision", "scalar",
+                      "struct", "union", "unknown-enc", "colon-mismatch", "narrow-ret",
                       "instance", "duplicate", "wrong-ref", "bad-imp", "short", "stale", "skip", "different",
                       "alias", "other", "unterminated", "overflow"})
         run(c);
@@ -963,12 +986,1348 @@ void selrefs() {
   assert(emit("f", words).find("_objc_msgSend(") != std::string::npos);
 }
 
+// REG-OBJC-NON-NULLARY-X1: plain C selector stubs (objc_<VA>_<sel>) for
+// verified non-nullary SDK class/instance methods supply X1 themselves.
+// Calling one after a clobbering BL must omit the clobbered X1 instead of
+// triggering OP_CALL_CLOBBER VAL_FAIL rollback. Inferred or variadic
+// prototypes must NOT trigger skip_stub_x1 (fail-closed).
+void non_nullary_supplies_x1_stub() {
+  struct Case {
+    const char* name;
+    const uint8_t kinds[4];
+    uint32_t argc;
+    uint32_t proto_flags;
+    bool expect_two_args;
+    bool expect_resolved;
+  };
+  const Case cases[] = {
+      {"objc_0000000000004100_numberWithBool_",
+       {PK_PTR, PK_PTR, PK_INT, 0u}, 3u, 0u, true, true},
+      {"objc_0000000000004100_stringWithUTF8String_",
+       {PK_PTR, PK_PTR, PK_PTR, 0u}, 3u, 0u, true, true},
+      {"objc_0000000000004100_setObject_forKey_",
+       {PK_PTR, PK_PTR, PK_PTR, PK_PTR}, 4u, 0u, false, true},
+      // Negative controls: inferred (flag=2) and variadic (flag=1) stay fail-closed.
+      {"objc_0000000000004100_numberWithBool_",
+       {PK_PTR, PK_PTR, PK_INT, 0u}, 3u, 2u, false, false},
+      {"objc_0000000000004100_stringWithFormat_",
+       {PK_PTR, PK_PTR, PK_PTR, 0u}, 3u, 1u, false, false},
+  };
+  for (const auto& tc : cases) {
+    hex_engine_user_ctx_reset();
+    hex_engine_scratch_reset();
+    bind(0x4200, "helper", 0u, 0u);
+    assert(hex_engine_user_ctx_add_name(0x4100, tc.name, std::strlen(tc.name)) == HEX_OK);
+    auto& ctx = const_cast<hex::decompiler::UserDecompileContext&>(
+        hex::decompiler::get_user_decompile_context());
+    auto* entry = const_cast<hex::decompiler::CallNameEntry*>(
+        ctx.lookup_name_entry(0x4100));
+    assert(entry);
+    entry->supplies_x1 = true;
+    entry->nullary_selector = false;
+    assert(hex_engine_user_ctx_add_call_proto(
+               0x4100, tc.argc, RET_PTR, tc.proto_flags, tc.kinds, tc.argc) == HEX_OK);
+    // Caller at 0x4000:
+    //   stp x29, x30, [sp, #-16]!
+    //   mov x29, sp
+    //   mov x19, x0
+    //   mov x20, x2
+    //   mov x21, x3
+    //   bl  0x4200          ; clobbers X1 (caller-saved)
+    //   mov x0, x19
+    //   mov x2, x20
+    //   mov x3, x21
+    //   bl  0x4100          ; objc_<VA>_<sel>
+    //   ldp x29, x30, [sp], #16
+    //   ret
+    const std::initializer_list<uint32_t> words = {
+        0xa9bf7bfdu, 0x910003fdu, 0xaa0003f3u, 0xaa0203f4u,
+        0xaa0303f5u, 0x9400007bu, 0xaa1303e0u, 0xaa1403e2u,
+        0xaa1503e3u, 0x94000037u, 0xa8c17bfdu, 0xd65f03c0u,
+    };
+    if (tc.expect_resolved) {
+      const auto out = emit("f", words);
+      assert(out.find(tc.name) != std::string::npos);
+      assert(out.find("__hex_unknown_post_call_x") == std::string::npos);
+      assert((hex_engine_decompile_get_loss_flags() & 2u) == 0u);
+      const auto call_pos = out.rfind(std::string(tc.name) + "(");
+      assert(call_pos != std::string::npos);
+      const auto end_pos = out.find(")", call_pos);
+      assert(end_pos != std::string::npos);
+      const std::string call_args = out.substr(call_pos, end_pos - call_pos + 1);
+      // Count commas in the emitted call argument list:
+      //   argc=3 (X0, X2)     -> 1 comma (2 args, X1 omitted)
+      //   argc=4 (X0, X2, X3) -> 2 commas (3 args, X1 omitted)
+      size_t commas = 0;
+      for (char ch : call_args) if (ch == ',') ++commas;
+      assert(commas == (tc.expect_two_args ? 1u : 2u));
+    } else {
+      // Negative control: must fail closed (reject with VAL_FAIL / non-OK, or keep loss flags set).
+      const auto st = hex_engine_decompile_arm64(words.begin(), words.size(), 0x4000, "f", 1u, display);
+      if (st == HEX_OK) {
+        const std::string out(hex_engine_decompile_get_text_ptr(),
+                              hex_engine_decompile_get_text_len());
+        assert((hex_engine_decompile_get_loss_flags() & 2u) != 0u ||
+               out.find("__hex_unknown_post_call_x") != std::string::npos);
+      }
+    }
+  }
+}
+
+void direct_objc_dispatch_proto_and_super2() {
+  constexpr uint64_t base = 0x100000000ull;
+  constexpr uint32_t size = 0x10000;
+  enum Variation { Normal, Bypass, PairLoad, PopPair, PopSingle, BadOrdinal, ImportedSelf, ZeroSelf, PrototypeOnly };
+  struct DirectCase {
+    const char* name;
+    bool is_super2;
+    const char* sel;
+    const char* owner;       // nullptr => no classref proof
+    const char* provider;
+    bool expect_resolved;
+    bool expect_bool_ret;
+    bool numeric = false;
+    bool manual = false;
+    bool nslog = false;
+    bool pair_overwrite = false;
+    Variation variation = Normal;
+  };
+  static constexpr DirectCase cases[] = {
+      {"msgSend_class_proto", false, "class", nullptr, nullptr, false, false},
+      {"msgSend_init_proto", false, "init", nullptr, nullptr, false, false},
+      {"msgSend_isEqual_proto", false, "isEqual:", nullptr, nullptr, false, false},
+      {"msgSend_fastenum_proto", false, "countByEnumeratingWithState:objects:count:", nullptr, nullptr, false, false},
+      // REG-DISPLAY-REVIEW-SELECTOR: Clang accepts a root-class declaration
+      // of -(double)valueForKey:(double)x. D0=1.0 must not turn into GP a3.
+      {"numeric_selector", false, "valueForKey:", nullptr, nullptr, false, false, true},
+      {"numeric_manual", false, "valueForKey:", nullptr, nullptr, true, false, true, true},
+      // A known SDK class is deliberately paired with a user-declared ABI
+      // to test explicit override precedence even when inference would succeed.
+      {"numeric_sdk_manual", false, "invocationWithMethodSignature:", "_OBJC_CLASS_$_NSInvocation",
+       "/System/Library/Frameworks/Foundation.framework/Foundation", true, false, true, true},
+      {"numeric_proto_only", false, "invocationWithMethodSignature:", "_OBJC_CLASS_$_NSInvocation",
+       "/System/Library/Frameworks/Foundation.framework/Foundation", true, false, true, true, false, false, PrototypeOnly},
+      {"nslog_constant", false, "unused", nullptr, nullptr, true, false, false, false, true, false},
+      {"nslog_pair_overwrite", false, "unused", nullptr, nullptr, false, false, false, false, true, true},
+      {"nslog_bypass", false, "unused", nullptr, nullptr, false, false, false, false, true, false, Bypass},
+      {"msgSend_description_neg", false, "description", nullptr, nullptr, false, false},
+      {"msgSend_count_neg", false, "count", nullptr, nullptr, false, false},
+      {"msgSend_textchecking_sdk", false, "regularExpressionCheckingResultWithRanges:count:regularExpression:",
+       "_OBJC_CLASS_$_NSTextCheckingResult", "/System/Library/Frameworks/Foundation.framework/Foundation", true, false},
+      {"msgSend_isMainThread", false, "isMainThread", "_OBJC_CLASS_$_NSThread",
+       "/System/Library/Frameworks/Foundation.framework/Foundation", true, true},
+      {"msgSend_invocation_sdk", false, "invocationWithMethodSignature:",
+       "_OBJC_CLASS_$_NSInvocation", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", true, false},
+      {"msgSend_PairLoad", false, "invocationWithMethodSignature:",
+       "_OBJC_CLASS_$_NSInvocation", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+       false, false, false, false, false, false, PairLoad},
+      {"msgSend_PopPair", false, "invocationWithMethodSignature:",
+       "_OBJC_CLASS_$_NSInvocation", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+       false, false, false, false, false, false, PopPair},
+      {"msgSend_PopSingle", false, "invocationWithMethodSignature:",
+       "_OBJC_CLASS_$_NSInvocation", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+       false, false, false, false, false, false, PopSingle},
+      {"msgSend_BadOrdinal", false, "invocationWithMethodSignature:",
+       "_OBJC_CLASS_$_NSInvocation", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+       false, false, false, false, false, false, BadOrdinal},
+      {"msgSendSuper2_init_pos", true, "init",
+       "_OBJC_CLASS_$_NSObject", "/usr/lib/libobjc.A.dylib", true, false},
+      {"msgSendSuper2_imported_self", true, "init",
+       "_OBJC_CLASS_$_NSObject", "/usr/lib/libobjc.A.dylib", false, false, false, false, false, false, ImportedSelf},
+      {"msgSendSuper2_zero_self", true, "init",
+       "_OBJC_CLASS_$_NSObject", "/usr/lib/libobjc.A.dylib", false, false, false, false, false, false, ZeroSelf},
+      {"msgSendSuper2_unknown_neg", true, "unknownLocalSelector:",
+       "_OBJC_CLASS_$_NSObject", "/usr/lib/libobjc.A.dylib", false, false},
+  };
+  for (const auto& tc : cases) {
+    hex_engine_user_ctx_reset();
+    hex_engine_scratch_reset();
+    auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(f);
+    std::memset(f, 0, size);
+    auto put = [&](uint32_t at, uint32_t x) { std::memcpy(f + at, &x, 4); };
+    auto wide = [&](uint32_t at, uint64_t x) { std::memcpy(f + at, &x, 8); };
+    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s)); };
+
+    const bool has_owner = tc.owner != nullptr;
+    const bool owner_is_objc = has_owner && !std::strcmp(tc.provider, "/usr/lib/libobjc.A.dylib");
+    const uint32_t num_dylibs = (has_owner && !owner_is_objc) ? 2u : 1u;
+
+    auto adrp = [&](uint32_t from_off, uint32_t to_page, uint32_t rd) -> uint32_t {
+      const int64_t pd = (int64_t(to_page & ~0xfffu) - int64_t(from_off & ~0xfffu)) >> 12;
+      const uint32_t imm = uint32_t(pd) & 0x1fffffu;
+      return 0x90000000u | ((imm & 3u) << 29) | ((imm >> 2) << 5) | (rd & 31u);
+    };
+
+    // Mach-O 64 header: 4 segments + dylibs + LC_DYLD_CHAINED_FIXUPS (matches sdk_class_methods layout)
+    put(0, 0xfeedfacf); put(4, 0x100000c); put(12, 2);
+    put(16, 4u + num_dylibs + 1u);
+    put(24, 0x80);
+    uint32_t cmd = 32;
+    auto segment = [&](const char* name, uint32_t start, uint32_t prot, uint32_t n) {
+      put(cmd, 0x19); put(cmd + 4, 72 + 80 * n); text(cmd + 8, name);
+      wide(cmd + 24, base + start); wide(cmd + 32, 0x4000);
+      put(cmd + 40, start); put(cmd + 48, 0x4000);
+      put(cmd + 60, prot); put(cmd + 64, n);
+      if (start == 0x4000) put(cmd + 68, 16);
+      for (unsigned i = 0; i < n; ++i) text(cmd + 72 + 80 * i + 16, name);
+      cmd += 72;
+    };
+    auto section = [&](const char* name, uint32_t at, uint32_t n, uint32_t flags) {
+      text(cmd, name); wide(cmd + 32, base + at); put(cmd + 40, n);
+      put(cmd + 48, at); put(cmd + 64, flags);
+      cmd += 80;
+    };
+
+    const bool local_self = tc.is_super2 && tc.variation != ImportedSelf;
+    segment("__TEXT", 0, 5, local_self ? 7 : tc.nslog ? 5 : 4);
+    section("__text", 0x1000, 128, 0x80000400);
+    put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
+    section("__objc_stubs", 0x2200, 32, 0x80000400);
+    section("__objc_methname", 0x2400, 128, 2);
+    if (tc.nslog) section("__cstring", 0x2500, 64, 2);
+
+    if (local_self) {
+      section("__objc_classname", 0x2600, 32, 2);
+      section("__objc_methlist", 0x2700, 32, 0);
+      section("__objc_methtype", 0x2800, 32, 2);
+    }
+    segment("__DATA_CONST", 0x4000, 3, tc.nslog || local_self ? 2 : 1);
+    section("__got", 0x4100, 8, 6);
+    if (tc.nslog) {
+      section("__cfstring", 0x4200, 32, 0);
+      wide(0x4208, 0x7c8); wide(0x4210, 0x2500);
+      wide(0x4218, 2); text(0x2500, "ok");
+    }
+
+    if (local_self) section("__objc_classlist", 0x4200, 8, 0x10000000);
+    segment("__DATA", 0x8000, 3, local_self ? 4u : has_owner ? 2u : 1u);
+    section("__objc_selrefs", 0x8100, 8, 0x10000005);
+    if (has_owner) section("__objc_classrefs", 0x8108, 8, 0x10000000);
+
+    if (local_self) {
+      section("__objc_data", 0x8200, 40, 0);
+      section("__objc_const", 0x8300, 80, 0);
+    }
+    segment("__LINKEDIT", 0xc000, 1, 0);
+    put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24);
+    text(cmd + 24, tc.nslog ? "/System/Library/Frameworks/Foundation.framework/Foundation" : "/usr/lib/libobjc.A.dylib"); cmd += 112;
+    if (num_dylibs == 2u) {
+      put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24);
+      text(cmd + 24, tc.provider); cmd += 112;
+    }
+    put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 256);
+    put(20, cmd + 16 - 32);
+
+    // Chained fixups: import 0 = _objc_msgSend / _objc_msgSendSuper2; import 1 = owner (if any).
+    const uint32_t import_count = has_owner ? 2u : 1u;
+    const uint32_t sym_off = 108u + import_count * 4u;
+    put(0xc004, 32); put(0xc008, 108); put(0xc00c, sym_off);
+    put(0xc010, import_count); put(0xc014, 1);
+    put(0xc020, 4); put(0xc028, 20); put(0xc02c, 44);
+    for (uint32_t i : {0u, 1u}) {
+      const auto p = 0xc034 + 24 * i;
+      put(p, 24); put(p + 4, 0x64000); put(p + 8, 0x4000 * (1 + i)); put(p + 20, 0x01000001);
+    }
+    const char* stub_name = tc.nslog ? "_NSLog" : tc.is_super2 ? "_objc_msgSendSuper2" : "_objc_msgSend";
+    const uint32_t name0_off = 0u;
+    const uint32_t name1_off = uint32_t(std::strlen(stub_name)) + 1u;
+    put(0xc06c, (name0_off << 9) | (tc.variation == BadOrdinal ? 255u : 1u));
+    if (has_owner) put(0xc06c + 4, (name1_off << 9) | (owner_is_objc ? 1u : 2u));
+    text(0xc000 + sym_off + name0_off, stub_name);
+    if (has_owner) text(0xc000 + sym_off + name1_off, tc.owner);
+
+    // __DATA_CONST.__got[0] -> bind import 0 (stub target)
+    wide(0x4100, 1ull << 63);
+    // __TEXT.__stubs[0]: adrp x16, #0x4000; ldr x16, [x16, #0x100]; br x16
+    put(0x2000, adrp(0x2000u, 0x4000u, 16u));
+    put(0x2004, 0xf9408210u);
+    put(0x2008, 0xd61f0200u);
+    // __TEXT.__objc_methname selector string
+    text(0x2400, tc.sel);
+    // __DATA.__objc_selrefs[0] -> rebase to 0x2400 (with chain next=2 if classrefs follows)
+    wide(0x8100, 0x2400ull | (has_owner ? (2ull << 51) : 0ull));
+    // __DATA.__objc_classrefs[0] -> bind import 1 (owner)
+    if (local_self) {
+      // REG-OBJC-SUPER2: the current class has a proven NSObject superclass.
+      wide(0x4100, (1ull << 63) | (64ull << 51));
+      wide(0x4200, 0x8200);
+      wide(0x8108, (64ull << 51) | 0x8200);
+      wide(0x8208, (1ull << 63) | 1ull);
+    } else if (has_owner) wide(0x8108, (1ull << 63) | 1ull);
+
+    // Build caller at 0x100001000 (allocate from scratch arena for live_display_input):
+    auto* code = static_cast<uint32_t*>(hex_engine_scratch_alloc(64));
+    assert(code);
+    std::memset(code, 0, 64);
+    uint32_t n = 0;
+    auto bl_to = [&](uint32_t from_idx, uint32_t to_off) -> uint32_t {
+      const int32_t delta = (int32_t(to_off) - int32_t(0x1000u + from_idx * 4u)) / 4;
+      return 0x94000000u | (uint32_t(delta) & 0x3ffffffu);
+    };
+    if (!tc.is_super2) {
+      code[n++] = 0xa9bf7bfdu; // stp x29, x30, [sp, #-16]!
+      code[n++] = 0x910003fdu; // mov x29, sp
+      if (has_owner) {
+        code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
+        code[n++] = 0xf9408500u; // ldr x0, [x8, #0x108] (__objc_classrefs[0])
+      }
+      if (tc.numeric) code[n++] = 0x1e6e1000u; // FMOV D0,#1.0
+      if (tc.nslog) {
+        if (tc.variation == Bypass) code[n++] = 0xb4000062u; // CBZ X2, call
+        code[n] = adrp(0x1000u + n * 4u, 0x4000u, 0u); ++n;
+        code[n++] = 0x91080000u; // ADD X0,X0,#0x200
+        if (tc.pair_overwrite) code[n++] = 0xa9400041u; // LDP X1,X0,[X2]
+      } else {
+        code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
+        code[n++] = 0xf9408101u; // ldr x1, [x8, #0x100] (__objc_selrefs[0])
+        if (tc.variation == PairLoad) code[n++] = 0xa94007e9u; // LDP X9,X1,[SP]
+        if (tc.variation == PopPair) code[n++] = 0xa8c107e9u; // LDP X9,X1,[SP],#16
+        if (tc.variation == PopSingle) code[n++] = 0xf84107e1u; // LDR X1,[SP],#16
+      }
+      code[n] = bl_to(n, 0x2000u); ++n; // bl _objc_msgSend
+      code[n++] = 0xa8c17bfdu; // ldp x29, x30, [sp], #16
+      code[n++] = 0xd65f03c0u; // ret
+    } else {
+      code[n++] = 0xd10083ffu; // sub sp, sp, #32
+      code[n++] = 0xa9017bfdu; // stp x29, x30, [sp, #16]
+      code[n++] = 0x910043fdu; // add x29, sp, #16
+      code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
+      code[n++] = 0xf9408508u; // ldr x8, [x8, #0x108] (current class)
+      code[n++] = 0xa90023e0u; // stp x0, x8, [sp, #0] (objc_super{self, class})
+      code[n++] = tc.variation == ZeroSelf ? 0xaa1f03e0u : 0x910003e0u; // MOV X0,XZR or SP
+      code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
+      code[n++] = 0xf9408101u; // ldr x1, [x8, #0x100] (__objc_selrefs[0])
+      code[n] = bl_to(n, 0x2000u); ++n; // bl _objc_msgSendSuper2
+      code[n++] = 0xa9417bfdu; // ldp x29, x30, [sp, #16]
+      code[n++] = 0x910083ffu; // add sp, sp, #32
+      code[n++] = 0xd65f03c0u; // ret
+    }
+    std::memcpy(f + 0x1000, code, n * 4u);
+
+    auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(264));
+    assert(plan);
+    std::memset(plan, 0, 264);
+    uint32_t psize = hex_engine_macho_display_ranges(code, n, base + 0x1000, f, size, plan);
+    assert(psize > 0);
+    auto* payload = static_cast<uint8_t*>(hex_engine_scratch_alloc(0x40000));
+    assert(payload);
+    uint32_t pos = 0;
+    for (int k = 0; k < 6; ++k) {
+      std::memcpy(payload + pos, f + plan[2 * k], plan[2 * k + 1]);
+      pos += plan[2 * k + 1];
+    }
+    for (int step = 0; step < 8; ++step) {
+      std::memset(plan, 0, 264);
+      const uint32_t more = hex_engine_macho_selector_ranges(code, n, base + 0x1000, f, size, payload, psize, plan);
+      if (!more) break;
+      for (int k = 0; k < 33; ++k) {
+        if (!plan[2 * k + 1]) continue;
+        std::memcpy(payload + pos, f + plan[2 * k], plan[2 * k + 1]);
+        pos += plan[2 * k + 1];
+      }
+      psize += more;
+    }
+    assert(pos == psize);
+    if (tc.manual) {
+      const uint8_t args[] = {PK_PTR, PK_PTR, PK_DOUBLE};
+      if (tc.variation != PrototypeOnly) assert(hex_engine_user_ctx_add_name(base + 0x2000, "_objc_msgSend", 13) == HEX_OK);
+      assert(hex_engine_user_ctx_add_call_proto(base + 0x2000, 3, RET_DOUBLE, 0u, args, 3) == HEX_OK);
+    }
+    const auto st = hex_engine_decompile_arm64_macho_display(
+        code, n, base + 0x1000, tc.name, std::strlen(tc.name), display, f, size, payload, psize);
+    assert(st == HEX_OK);
+    const uint32_t flags = hex_engine_decompile_get_loss_flags();
+    const std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    if (tc.numeric) {
+      assert(out.find("1.0") != std::string::npos);
+      if (tc.manual) assert(out.find(tc.variation == PrototypeOnly ? "extern double sub_100002000(" : "extern double _objc_msgSend(") != std::string::npos);
+    }
+    assert((out.find("extern uint8_t _objc_msgSend(") != std::string::npos) == tc.expect_bool_ret);
+    if (tc.expect_bool_ret) assert(out.find("return (uint8_t)_objc_msgSend(") != std::string::npos);
+    if (tc.expect_resolved == bool(flags & 2u)) fprintf(stderr, "%s flags=%u\n", tc.name, flags);
+    if (tc.expect_resolved) {
+      assert((flags & 2u) == 0u);
+      assert(out.find(tc.variation == PrototypeOnly ? "sub_100002000" : stub_name) != std::string::npos);
+    } else {
+      assert((flags & 2u) != 0u);
+    }
+  }
+}
+
+void w4_return_class_propagation() {
+  // Verify return-class propagation through _objc_retainAutoreleasedReturnValue
+  // using a minimal Mach-O fixture with two __objc_stubs (factory + instance).
+  const auto run_case = [](const char* owner, const char* factory_sel, const char* inst_sel,
+                           bool override_arc, bool expect_resolved, bool writeback = false) {
+    hex_engine_user_ctx_reset();
+    hex_engine_scratch_reset();
+    constexpr uint64_t base = 0x100000000ull;
+    constexpr uint32_t size = 0x10000;
+    auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(f);
+    std::memset(f, 0, size);
+    auto put = [&](uint32_t at, uint32_t v) { std::memcpy(f + at, &v, 4); };
+    auto wide = [&](uint32_t at, uint64_t v) { std::memcpy(f + at, &v, 8); };
+    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s)); };
+    put(0, 0xfeedfacf); put(4, 0x0100000c); put(12, 2); put(16, 7); put(24, 0x80);
+    uint32_t cmd = 32;
+    auto segment = [&](const char* name, uint32_t vm, uint32_t nsec, uint32_t prot) {
+      put(cmd, 0x19); put(cmd + 4, 72 + 80 * nsec); text(cmd + 8, name);
+      wide(cmd + 24, base + vm); wide(cmd + 32, 0x4000); wide(cmd + 40, vm); wide(cmd + 48, 0x4000);
+      put(cmd + 56, prot); put(cmd + 60, prot); put(cmd + 64, nsec);
+      if (vm == 0x4000u) put(cmd + 68, 16);
+      for (uint32_t i = 0; i < nsec; ++i) text(cmd + 72 + 80 * i + 16, name);
+      cmd += 72;
+    };
+    auto section = [&](const char* name, uint32_t at, uint32_t len, uint32_t kind) {
+      text(cmd, name); wide(cmd + 32, base + at); wide(cmd + 40, len);
+      put(cmd + 48, at); put(cmd + 64, kind); cmd += 80;
+    };
+    segment("__TEXT", 0, 4, 5);
+    section("__text", 0x1000, 128, 0x80000400);
+    put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
+    section("__objc_stubs", 0x2200, 64, 0x80000400);
+    section("__objc_methname", 0x2400, 192, 2);
+    segment("__DATA_CONST", 0x4000, 1, 3);
+    section("__got", 0x4100, 16, 6);
+    segment("__DATA", 0x8000, 2, 3);
+    section("__objc_selrefs", 0x80f8, 16, 0x10000005);
+    section("__objc_classrefs", 0x8108, 16, 0x10000000);
+    segment("__LINKEDIT", 0xc000, 0, 1);
+    for (const auto* lib : {"/usr/lib/libobjc.A.dylib", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"}) {
+      put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24); text(cmd + 24, lib); cmd += 112;
+    }
+    put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 256);
+    put(20, cmd + 16 - 32);
+    put(0xc004, 32); put(0xc008, 108); put(0xc00c, 120); put(0xc010, 3); put(0xc014, 1);
+    put(0xc020, 4); put(0xc028, 20); put(0xc02c, 44);
+    for (uint32_t i : {0u, 1u}) {
+      const auto p = 0xc034 + 24 * i;
+      put(p, 24); put(p + 4, 0x64000); put(p + 8, 0x4000 * (1 + i)); put(p + 20, 0x01000001);
+    }
+    put(0xc060, 0x00f80001); put(0xc06c, 1);
+    put(0xc070, (16u << 9) | 2u);
+    put(0xc074, (64u << 9) | 1u);
+    text(0xc078, "_objc_msgSend");
+    text(0xc078 + 16, owner);
+    text(0xc078 + 64, "_objc_retainAutoreleasedReturnValue");
+    wide(0x4100, (1ull << 63) | (2ull << 51));
+    wide(0x4108, (1ull << 63) | 2ull);
+    wide(0x80f8, (2ull << 51) | 0x2460);
+    wide(0x8100, (2ull << 51) | 0x2400);
+    wide(0x8108, (1ull << 63) | 1);
+    text(0x2400, factory_sel);
+    text(0x2460, inst_sel);
+    // Stubs: 0x2000 -> _objc_retainAutoreleasedReturnValue, 0x2200 -> factory, 0x2220 -> instance
+    put(0x2000, 0xd0000010); put(0x2004, 0xf9408610); put(0x2008, 0xd61f0200);
+    put(0x2200, 0xd0000021); put(0x2204, 0xf9408021);
+    put(0x2208, 0xd0000010); put(0x220c, 0xf9408210); put(0x2210, 0xd61f0200);
+    put(0x2220, 0xd0000021); put(0x2224, 0xf9407c21);
+    put(0x2228, 0xd0000010); put(0x222c, 0xf9408210); put(0x2230, 0xd61f0200);
+
+    bind(base + 0x2000, "_objc_retainAutoreleasedReturnValue", 1, override_arc ? 0u : 2u);
+    bind(base + 0x2220, (std::string("_objc_msgSend$") + inst_sel).c_str(), 1);
+
+    // Build caller:
+    //   STP X20, X19, [SP, #-32]!
+    //   STP X29, X30, [SP, #16]
+    //   MOV X19, X0            ; save arg for x2/x3
+    //   ADRP X0, 0x100008000
+    //   LDR X0, [X0, #0x108]   ; classref
+    //   BL factory (0x2200)
+    //   BL retain (0x2000)
+    //   MOV X20, X0            ; save instance
+    //   MOV X2, X19
+    //   MOV X3, X19
+    //   MOV X0, X20
+    //   BL instance (0x2220)
+    //   MOV W0, #1
+    //   LDP X29, X30, [SP, #16]
+    //   LDP X20, X19, [SP], #32
+    //   RET
+    // REG-OBJC-W4: the caller must be live scratch and match the image bytes.
+    auto* words = static_cast<uint32_t*>(hex_engine_scratch_alloc(32 * sizeof(uint32_t)));
+    assert(words);
+    uint32_t n = 0;
+    words[n++] = 0xa9be4ff4u;
+    words[n++] = 0xa9017bfdu;
+    words[n++] = 0xaa0003f3u;
+    words[n++] = 0xf0000020u; // ADRP X0, +0x7000 -> 0x100008000
+    words[n++] = 0xf9408400u; // LDR X0, [X0, #0x108]
+    if (writeback) words[n++] = 0xf8408409u; // LDR X9,[X0],#8 invalidates the classref
+    words[n] = 0x94000000u | (0x480u - n); ++n; // BL 0x2200
+    words[n] = 0x94000000u | (0x400u - n); ++n; // BL 0x2000
+    words[n++] = 0xaa0003f4u; // MOV X20, X0
+    words[n++] = 0xaa1303e2u; // MOV X2, X19
+    if (std::strcmp(inst_sel, "setObject:forKeyedSubscript:") == 0)
+      words[n++] = 0xaa1303e3u; // MOV X3, X19
+    words[n++] = 0xaa1403e0u; // MOV X0, X20
+    words[n] = 0x94000000u | (0x488u - n); ++n; // BL 0x2220
+    words[n++] = 0x52800020u; // MOV W0, #1
+    words[n++] = 0xa9417bfdu;
+    words[n++] = 0xa8c24ff4u;
+    words[n++] = 0xd65f03c0u;
+
+    std::memcpy(f + 0x1000, words, n * sizeof(uint32_t));
+    auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33 * 8));
+    auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(data && plan);
+    uint32_t used = 0;
+    for (unsigned i = 0; i <= 8; ++i) {
+      std::memset(plan, 0, 33 * 8);
+      const auto more = i ? hex_engine_macho_selector_ranges(words, n, base + 0x1000, f, size, data, used, plan)
+                          : hex_engine_macho_display_ranges(words, n, base + 0x1000, f, size, plan);
+      if (!more) break;
+      const auto end = used + more;
+      for (unsigned j = 0; j < (i ? 33u : 6u); ++j) {
+        const auto at = plan[j * 2], len = plan[j * 2 + 1];
+        assert(len <= size - used && at <= size - len);
+        std::memcpy(data + used, f + at, len);
+        used += len;
+      }
+      assert(used == end);
+    }
+    assert(used > 0u);
+    const char* method = "-[W4Owner test]";
+    assert(hex_engine_decompile_arm64_macho_display(words, n, base + 0x1000, method, std::strlen(method),
+        display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
+    const auto loss = hex_engine_decompile_get_loss_flags();
+    const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    if (expect_resolved) {
+      assert((loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) == 0u);
+      assert(c.find("extern void* objc_0000000100002200_dictionary(void*);") != std::string::npos);
+      if (std::strcmp(inst_sel, "setObject:forKeyedSubscript:") == 0)
+        assert(c.find("setObject:self forKeyedSubscript:self];") != std::string::npos);
+      else if (std::strcmp(inst_sel, "removeObjectForKey:") == 0)
+        assert(c.find("removeObjectForKey:self];") != std::string::npos);
+      assert(c.find("__hex_unknown_post_call_x") == std::string::npos);
+    } else {
+      assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    }
+  };
+  // Positive: NSMutableDictionary +dictionary -> setObject:forKeyedSubscript:
+  run_case("_OBJC_CLASS_$_NSMutableDictionary", "dictionary", "setObject:forKeyedSubscript:", false, true);
+  // Positive: NSMutableDictionary +dictionary -> removeObjectForKey:
+  run_case("_OBJC_CLASS_$_NSMutableDictionary", "dictionary", "removeObjectForKey:", false, true);
+  run_case("_OBJC_CLASS_$_NSMutableDictionary", "dictionary", "removeObjectForKey:", false, false, true);
+  // Negative: user-overridden _objc_retainAutoreleasedReturnValue must block propagation
+  run_case("_OBJC_CLASS_$_NSMutableDictionary", "dictionary", "setObject:forKeyedSubscript:", true, false);
+  // Negative: wrong receiver class (NSString does not respond to removeObjectForKey:)
+  run_case("_OBJC_CLASS_$_NSString", "stringWithUTF8String:", "removeObjectForKey:", false, false);
+}
+
+void w5c_proto_hoist_weak_and_sdk() {
+  // REG-DISPLAY-REVIEW-SELECTOR: without classrefs the same selector can
+  // have independently declared local ABI. No selector-alone completion.
+  const auto run_proto_no_classrefs = [](const char* sel, bool has_arg, bool expect_resolved) {
+    hex_engine_user_ctx_reset();
+    constexpr uint64_t base = 0x100000000ull;
+    constexpr uint32_t size = 0x10000;
+    auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(f);
+    std::memset(f, 0, size);
+    auto put = [&](uint32_t at, uint32_t v) { std::memcpy(f + at, &v, 4); };
+    auto wide = [&](uint32_t at, uint64_t v) { std::memcpy(f + at, &v, 8); };
+    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s) + 1); };
+    put(0, 0xfeedfacf); put(4, 0x0100000c); put(12, 2); put(16, 6); put(24, 0x80);
+    uint32_t cmd = 32;
+    const char* cur_seg = "";
+    auto segment = [&](const char* name, uint32_t vm, uint32_t nsec, uint32_t prot) {
+      cur_seg = name;
+      put(cmd, 0x19); put(cmd + 4, 72 + 80 * nsec); text(cmd + 8, name);
+      wide(cmd + 24, base + vm); wide(cmd + 32, 0x4000); wide(cmd + 40, vm); wide(cmd + 48, 0x4000);
+      put(cmd + 56, prot); put(cmd + 60, prot); put(cmd + 64, nsec); cmd += 72;
+    };
+    auto section = [&](const char* name, uint32_t at, uint32_t len, uint32_t kind) {
+      text(cmd, name); text(cmd + 16, cur_seg); wide(cmd + 32, base + at); wide(cmd + 40, len);
+      put(cmd + 48, at); put(cmd + 64, kind); cmd += 80;
+    };
+    segment("__TEXT", 0, 4, 5);
+    section("__text", 0x1000, 64, 0x80000400);
+    put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
+    section("__objc_stubs", 0x2200, 32, 0x80000400);
+    section("__objc_methname", 0x2400, 64, 2);
+    segment("__DATA_CONST", 0x4000, 1, 3);
+    put(cmd - 4, 0x10);
+    section("__got", 0x4100, 8, 6);
+    segment("__DATA", 0x8000, 1, 3);
+    section("__objc_selrefs", 0x8100, 8, 0x10000005);  // deliberately NO __objc_classrefs!
+    segment("__LINKEDIT", 0xc000, 0, 1);
+    put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24); text(cmd + 24, "/usr/lib/libobjc.A.dylib"); cmd += 112;
+    put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 256);
+    put(20, cmd + 16 - 32);
+    put(0xc004, 32); put(0xc008, 108); put(0xc00c, 120); put(0xc010, 1); put(0xc014, 1);
+    put(0xc020, 4); put(0xc028, 20); put(0xc02c, 44);
+    for (uint32_t i : {0u, 1u}) {
+      const auto p = 0xc034 + 24 * i;
+      put(p, 24); put(p + 4, 0x64000); put(p + 8, 0x4000 * (1 + i)); put(p + 20, 0x01000001);
+    }
+    put(0xc060, 0x01000001); put(0xc06c, 1);
+    put(0xc070, 1u);
+    text(0xc078, "_objc_msgSend");
+    wide(0x4100, 1ull << 63);
+    wide(0x8100, (2ull << 51) | 0x2400);
+    text(0x2400, sel);
+    put(0x2200, 0xd0000021); put(0x2204, 0xf9408021);
+    put(0x2208, 0xd0000010); put(0x220c, 0xf9408010); put(0x2210, 0xd61f0200);
+    const std::string nm = std::string("_objc_msgSend$") + sel;
+    assert(hex_engine_user_ctx_add_name(base + 0x2200, nm.c_str(), nm.size()) == HEX_OK);
+    const uint8_t k = 1;
+    assert(hex_engine_user_ctx_add_call_proto(base + 0x2200, 1, 1, 2u, &k, 1) == HEX_OK);
+
+    auto* words = static_cast<uint32_t*>(hex_engine_scratch_alloc(8 * 4));
+    assert(words);
+    uint32_t n = 0;
+    words[n++] = 0xa9bf7bfdu;
+    if (has_arg) words[n++] = 0xaa0103e2u; // MOV X2, X1
+    words[n] = 0x94000000u | (0x480u - n); ++n; // BL 0x2200
+    words[n++] = 0xa8c17bfdu;
+    words[n++] = 0xd65f03c0u;
+
+    auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33 * 8));
+    auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(data && plan);
+    uint32_t used = 0;
+    for (unsigned i = 0; i <= 8; ++i) {
+      const auto more = i ? hex_engine_macho_selector_ranges(words, n, base + 0x1000, f, size, data, used, plan)
+                          : hex_engine_macho_display_ranges(words, n, base + 0x1000, f, size, plan);
+      if (!more) break;
+      const auto end = used + more;
+      for (unsigned j = 0; j < (i ? 33u : 6u); ++j) {
+        const auto at = plan[j * 2], len = plan[j * 2 + 1];
+        assert(len <= size - used && at <= size - len);
+        std::memcpy(data + used, f + at, len);
+        used += len;
+      }
+      assert(used == end);
+    }
+    const char* method = "-[W5CProto test]";
+    assert(hex_engine_decompile_arm64_macho_display(words, n, base + 0x1000, method, std::strlen(method),
+        display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
+    const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    const auto loss = hex_engine_decompile_get_loss_flags();
+    if (expect_resolved) {
+      assert(c.find(sel) != std::string::npos ||
+             (has_arg && c.find("conformsToProtocol:") != std::string::npos));
+      assert(c.find("__hex_unknown_post_call_x") == std::string::npos);
+    } else {
+      assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    }
+  };
+  run_proto_no_classrefs("alloc", false, false);
+  run_proto_no_classrefs("self", false, false);
+  run_proto_no_classrefs("conformsToProtocol:", true, false);
+  // Negative controls MUST stay excluded from proto_table:
+  run_proto_no_classrefs("description", false, false);
+  run_proto_no_classrefs("count", false, false);
+  run_proto_no_classrefs("code", false, false);
+
+  // 2) Weak-import allowlist: _connectx weak bind resolves; arbitrary weak bind (_malloc) fails closed.
+  const auto run_weak_case = [](const char* sym, bool weak_bind, bool expect_named) {
+    hex_engine_user_ctx_reset();
+    constexpr uint64_t base = 0x100000000ull;
+    constexpr uint32_t size = 0x10000;
+    auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(f);
+    std::memset(f, 0, size);
+    auto put = [&](uint32_t at, uint32_t v) { std::memcpy(f + at, &v, 4); };
+    auto wide = [&](uint32_t at, uint64_t v) { std::memcpy(f + at, &v, 8); };
+    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s) + 1); };
+    put(0, 0xfeedfacf); put(4, 0x0100000c); put(12, 2); put(16, 5); put(24, 0x80);
+    uint32_t cmd = 32;
+    const char* cur_seg = "";
+    auto segment = [&](const char* name, uint32_t vm, uint32_t nsec, uint32_t prot) {
+      cur_seg = name;
+      put(cmd, 0x19); put(cmd + 4, 72 + 80 * nsec); text(cmd + 8, name);
+      wide(cmd + 24, base + vm); wide(cmd + 32, 0x4000); wide(cmd + 40, vm); wide(cmd + 48, 0x4000);
+      put(cmd + 56, prot); put(cmd + 60, prot); put(cmd + 64, nsec); cmd += 72;
+    };
+    auto section = [&](const char* name, uint32_t at, uint32_t len, uint32_t kind) {
+      text(cmd, name); text(cmd + 16, cur_seg); wide(cmd + 32, base + at); wide(cmd + 40, len);
+      put(cmd + 48, at); put(cmd + 64, kind); cmd += 80;
+    };
+    segment("__TEXT", 0, 2, 5);
+    section("__text", 0x1000, 32, 0x80000400);
+    put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
+    segment("__DATA_CONST", 0x4000, 1, 3);
+    put(cmd - 4, 0x10);
+    section("__got", 0x4100, 8, 6);
+    segment("__LINKEDIT", 0xc000, 0, 1);
+    put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24); text(cmd + 24, "/usr/lib/libSystem.B.dylib"); cmd += 112;
+    put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 256);
+    put(20, cmd + 16 - 32);
+    put(0xc004, 32); put(0xc008, 108); put(0xc00c, 120); put(0xc010, 1); put(0xc014, 1);
+    put(0xc020, 3); put(0xc028, 16);
+    const auto p = 0xc030;
+    put(p, 24); put(p + 4, 0x00064000); put(p + 8, 0x4000); put(p + 20, 0x01000001);
+    put(0xc06c, (weak_bind ? 0x100u : 0u) | 1u);
+    text(0xc078, sym);
+    wide(0x4100, 1ull << 63);
+    put(0x2000, 0xd0000010); put(0x2004, 0xf9408210); put(0x2008, 0xd61f0200);
+    auto* words = static_cast<uint32_t*>(hex_engine_scratch_alloc(4 * 4));
+    assert(words);
+    words[0] = 0xa9bf7bfdu; words[1] = 0x940003ffu; words[2] = 0xa8c17bfdu; words[3] = 0xd65f03c0u;
+    auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33 * 8));
+    auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(data && plan);
+    uint32_t used = 0;
+    for (unsigned i = 0; i <= 4; ++i) {
+      const auto more = i ? hex_engine_macho_selector_ranges(words, 4, base + 0x1000, f, size, data, used, plan)
+                          : hex_engine_macho_display_ranges(words, 4, base + 0x1000, f, size, plan);
+      if (!more) break;
+      const auto end = used + more;
+      for (unsigned j = 0; j < (i ? 33u : 6u); ++j) {
+        const auto at = plan[j * 2], len = plan[j * 2 + 1];
+        assert(len <= size - used && at <= size - len);
+        std::memcpy(data + used, f + at, len);
+        used += len;
+      }
+      assert(used == end);
+    }
+    const char* method = "-[W5CWeak test]";
+    assert(hex_engine_decompile_arm64_macho_display(words, 4, base + 0x1000, method, std::strlen(method),
+        display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
+    const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    const bool found = c.find(sym) != std::string::npos;
+    assert(found == expect_named);
+  };
+  run_weak_case("_connectx", true, true);
+  run_weak_case("_malloc", true, false);
+  run_weak_case("_malloc", false, true);
+
+  // 3) New SDK instance methods: NSBundle +mainBundle -> bundleIdentifier
+  {
+    hex_engine_user_ctx_reset();
+    constexpr uint64_t base = 0x100000000ull;
+    constexpr uint32_t size = 0x10000;
+    auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(f);
+    std::memset(f, 0, size);
+    auto put = [&](uint32_t at, uint32_t v) { std::memcpy(f + at, &v, 4); };
+    auto wide = [&](uint32_t at, uint64_t v) { std::memcpy(f + at, &v, 8); };
+    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s) + 1); };
+    put(0, 0xfeedfacf); put(4, 0x0100000c); put(12, 2); put(16, 7); put(24, 0x80);
+    uint32_t cmd = 32;
+    const char* cur_seg = "";
+    auto segment = [&](const char* name, uint32_t vm, uint32_t nsec, uint32_t prot) {
+      cur_seg = name;
+      put(cmd, 0x19); put(cmd + 4, 72 + 80 * nsec); text(cmd + 8, name);
+      wide(cmd + 24, base + vm); wide(cmd + 32, 0x4000); wide(cmd + 40, vm); wide(cmd + 48, 0x4000);
+      put(cmd + 56, prot); put(cmd + 60, prot); put(cmd + 64, nsec); cmd += 72;
+    };
+    auto section = [&](const char* name, uint32_t at, uint32_t len, uint32_t kind) {
+      text(cmd, name); text(cmd + 16, cur_seg); wide(cmd + 32, base + at); wide(cmd + 40, len);
+      put(cmd + 48, at); put(cmd + 64, kind); cmd += 80;
+    };
+    segment("__TEXT", 0, 4, 5);
+    section("__text", 0x1000, 128, 0x80000400);
+    put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
+    section("__objc_stubs", 0x2200, 64, 0x80000400);
+    section("__objc_methname", 0x2400, 192, 2);
+    segment("__DATA_CONST", 0x4000, 1, 3);
+    put(cmd - 4, 0x10);
+    section("__got", 0x4100, 16, 6);
+    segment("__DATA", 0x8000, 2, 3);
+    section("__objc_selrefs", 0x80f8, 16, 0x10000005);
+    section("__objc_classrefs", 0x8108, 16, 0x10000000);
+    segment("__LINKEDIT", 0xc000, 0, 1);
+    for (const auto* lib : {"/usr/lib/libobjc.A.dylib", "/System/Library/Frameworks/Foundation.framework/Foundation"}) {
+      put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24); text(cmd + 24, lib); cmd += 112;
+    }
+    put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 256);
+    put(20, cmd + 16 - 32);
+    put(0xc004, 32); put(0xc008, 108); put(0xc00c, 120); put(0xc010, 3); put(0xc014, 1);
+    put(0xc020, 4); put(0xc028, 20); put(0xc02c, 44);
+    for (uint32_t i : {0u, 1u}) {
+      const auto p = 0xc034 + 24 * i;
+      put(p, 24); put(p + 4, 0x64000); put(p + 8, 0x4000 * (1 + i)); put(p + 20, 0x01000001);
+    }
+    put(0xc060, 0x00f80001); put(0xc06c, 1);
+    put(0xc070, (16u << 9) | 2u);
+    put(0xc074, (64u << 9) | 1u);
+    text(0xc078, "_objc_msgSend");
+    text(0xc078 + 16, "_OBJC_CLASS_$_NSBundle");
+    text(0xc078 + 64, "_objc_retainAutoreleasedReturnValue");
+    wide(0x4100, 1ull << 63);
+    wide(0x4108, (1ull << 63) | 2ull);
+    wide(0x80f8, (2ull << 51) | 0x2460);
+    wide(0x8100, (2ull << 51) | 0x2400);
+    wide(0x8108, (1ull << 63) | (2ull << 51) | 1);
+    text(0x2400, "mainBundle");
+    text(0x2460, "bundleIdentifier");
+    put(0x2000, 0xd0000010); put(0x2004, 0xf9408610); put(0x2008, 0xd61f0200);
+    put(0x2200, 0xd0000021); put(0x2204, 0xf9408021);
+    put(0x2208, 0xd0000010); put(0x220c, 0xf9408210); put(0x2210, 0xd61f0200);
+    put(0x2220, 0xd0000021); put(0x2224, 0xf9407c21);
+    put(0x2228, 0xd0000010); put(0x222c, 0xf9408210); put(0x2230, 0xd61f0200);
+    auto bind_stub = [&](uint64_t va, const char* nm) {
+      assert(hex_engine_user_ctx_add_name(va, nm, std::strlen(nm)) == HEX_OK);
+      const uint8_t k = 1;
+      assert(hex_engine_user_ctx_add_call_proto(va, 1, 1, 2u, &k, 1) == HEX_OK);
+    };
+    bind_stub(base + 0x2000, "_objc_retainAutoreleasedReturnValue");
+    bind_stub(base + 0x2200, "_objc_msgSend$mainBundle");
+    bind_stub(base + 0x2220, "_objc_msgSend$bundleIdentifier");
+    auto* words = static_cast<uint32_t*>(hex_engine_scratch_alloc(16 * 4));
+    assert(words);
+    uint32_t n = 0;
+    words[n++] = 0xa9bf7bfdu;
+    words[n++] = 0xf0000020u; // ADRP X0, 0x100008000
+    words[n++] = 0xf9408400u; // LDR X0, [X0, #0x108]
+    words[n] = 0x94000000u | (0x480u - n); ++n; // BL mainBundle
+    words[n] = 0x94000000u | (0x400u - n); ++n; // BL retain
+    words[n] = 0x94000000u | (0x488u - n); ++n; // BL bundleIdentifier
+    words[n++] = 0xa8c17bfdu;
+    words[n++] = 0xd65f03c0u;
+    auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33 * 8));
+    auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(data && plan);
+    uint32_t used = 0;
+    for (unsigned i = 0; i <= 8; ++i) {
+      const auto more = i ? hex_engine_macho_selector_ranges(words, n, base + 0x1000, f, size, data, used, plan)
+                          : hex_engine_macho_display_ranges(words, n, base + 0x1000, f, size, plan);
+      if (!more) break;
+      const auto end = used + more;
+      for (unsigned j = 0; j < (i ? 33u : 6u); ++j) {
+        const auto at = plan[j * 2], len = plan[j * 2 + 1];
+        assert(len <= size - used && at <= size - len);
+        std::memcpy(data + used, f + at, len);
+        used += len;
+      }
+      assert(used == end);
+    }
+    const char* method = "-[W5CBundle test]";
+    assert(hex_engine_decompile_arm64_macho_display(words, n, base + 0x1000, method, std::strlen(method),
+        display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
+    const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    assert(c.find("mainBundle") != std::string::npos);
+    assert(c.find("bundleIdentifier") != std::string::npos);
+    assert(c.find("__hex_unknown_post_call_x") == std::string::npos);
+  }
+}
+
+void w6a_metadata_receiver_propagation() {
+  // Helper builder for a minimal Mach-O with __cfstring in __DATA_CONST, up to 4
+  // __objc_stubs, up to 2 external classrefs, and _objc_retainAutoreleasedReturnValue.
+  struct StubDef { const char* sel; };
+  auto run_case = [&](const char* cls1, const char* cls2,
+                      std::initializer_list<StubDef> stub_defs,
+                      auto&& build_body) -> std::string {
+    hex_engine_user_ctx_reset();
+    constexpr uint64_t base = 0x100000000ull;
+    constexpr uint32_t size = 0x10000;
+    auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(f);
+    std::memset(f, 0, size);
+    auto put = [&](uint32_t at, uint32_t v) { std::memcpy(f + at, &v, 4); };
+    auto wide = [&](uint32_t at, uint64_t v) { std::memcpy(f + at, &v, 8); };
+    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s) + 1); };
+    put(0, 0xfeedfacf); put(4, 0x0100000c); put(12, 2); put(16, 7); put(24, 0x80);
+    uint32_t cmd = 32;
+    const char* cur_seg = "";
+    auto segment = [&](const char* name, uint32_t vm, uint32_t nsec, uint32_t prot) {
+      cur_seg = name;
+      put(cmd, 0x19); put(cmd + 4, 72 + 80 * nsec); text(cmd + 8, name);
+      wide(cmd + 24, base + vm); wide(cmd + 32, 0x4000); wide(cmd + 40, vm); wide(cmd + 48, 0x4000);
+      put(cmd + 56, prot); put(cmd + 60, prot); put(cmd + 64, nsec); cmd += 72;
+    };
+    auto section = [&](const char* name, uint32_t at, uint32_t len, uint32_t kind) {
+      text(cmd, name); text(cmd + 16, cur_seg); wide(cmd + 32, base + at); wide(cmd + 40, len);
+      put(cmd + 48, at); put(cmd + 64, kind); cmd += 80;
+    };
+    const uint32_t nstubs = static_cast<uint32_t>(stub_defs.size());
+    segment("__TEXT", 0, 4, 5);
+    section("__text", 0x1000, 256, 0x80000400);
+    put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
+    section("__objc_stubs", 0x2200, nstubs * 32u, 0x80000400);
+    section("__objc_methname", 0x2400, 256, 2);
+    segment("__DATA_CONST", 0x4000, 2, 3);
+    put(cmd - 4, 0x10);
+    section("__got", 0x4100, 16, 6);
+    section("__cfstring", 0x4200, 64, 0); // 2 x 32-byte CFString slots
+    segment("__DATA", 0x8000, 2, 3);
+    section("__objc_selrefs", 0x80e0, 32, 0x10000005); // 4 slots: 0x80e0, 0x80e8, 0x80f0, 0x80f8
+    section("__objc_classrefs", 0x8108, 16, 0x10000000); // 2 slots: 0x8108, 0x8110
+    segment("__LINKEDIT", 0xc000, 0, 1);
+    for (const auto* lib : {"/usr/lib/libobjc.A.dylib", "/System/Library/Frameworks/Foundation.framework/Foundation"}) {
+      put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24); text(cmd + 24, lib); cmd += 112;
+    }
+    put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 320);
+    put(20, cmd + 16 - 32);
+    // Fixups: 4 imports (_objc_msgSend, cls1, _objc_retainAutoreleasedReturnValue, cls2)
+    put(0xc004, 32); put(0xc008, 108); put(0xc00c, 124); put(0xc010, 4); put(0xc014, 1);
+    put(0xc020, 4); put(0xc028, 20); put(0xc02c, 44);
+    for (uint32_t i : {0u, 1u}) {
+      const auto p = 0xc034 + 24 * i;
+      put(p, 24); put(p + 4, 0x64000); put(p + 8, 0x4000 * (1 + i)); put(p + 20, 0x01000001);
+    }
+    put(0xc060, 0x00e00001); put(0xc06c, 1);
+    put(0xc070, (16u << 9) | 2u);
+    put(0xc074, (64u << 9) | 1u);
+    put(0xc078, (112u << 9) | 2u);
+    text(0xc07c, "_objc_msgSend");
+    text(0xc07c + 16, cls1);
+    text(0xc07c + 64, "_objc_retainAutoreleasedReturnValue");
+    text(0xc07c + 112, cls2 ? cls2 : "_OBJC_CLASS_$_NSObject");
+    wide(0x4100, 1ull << 63);
+    wide(0x4108, (1ull << 63) | 2ull);
+    wide(0x8108, (1ull << 63) | (2ull << 51) | 1ull);
+    wide(0x8110, (1ull << 63) | 3ull);
+    // Stub for _objc_retainAutoreleasedReturnValue at 0x2000
+    put(0x2000, 0xd0000010); put(0x2004, 0xf9408610); put(0x2008, 0xd61f0200);
+    auto bind_stub = [&](uint64_t va, const char* nm) {
+      assert(hex_engine_user_ctx_add_name(va, nm, std::strlen(nm)) == HEX_OK);
+      const uint8_t k = 1;
+      assert(hex_engine_user_ctx_add_call_proto(va, 1, 1, 2u, &k, 1) == HEX_OK);
+    };
+    bind_stub(base + 0x2000, "_objc_retainAutoreleasedReturnValue");
+    uint32_t si = 0, name_off = 0x2400;
+    for (const auto& sd : stub_defs) {
+      const uint32_t selref_off = 0x80e0 + si * 8u;
+      wide(selref_off, (2ull << 51) | name_off);
+      text(name_off, sd.sel);
+      name_off += static_cast<uint32_t>(std::strlen(sd.sel)) + 1u;
+      const uint32_t stub_va = 0x2200 + si * 32u;
+      // ADRP X1, 0x100008000; LDR X1, [X1, #selref_off]; ADRP X16, 0x100004000; LDR X16, [X16, #0x100]; BR X16
+      const uint32_t page_delta1 = ((0x8000u - 0x2000u) >> 12);
+      const uint32_t adrp_x1 = 0x90000001u | ((page_delta1 & 3u) << 29) | (((page_delta1 >> 2) & 0x7ffffu) << 5);
+      const uint32_t ldr_x1 = 0xf9400021u | (((selref_off & 0xfffu) / 8u) << 10);
+      put(stub_va, adrp_x1); put(stub_va + 4, ldr_x1);
+      put(stub_va + 8, 0xd0000010); put(stub_va + 12, 0xf9408210); put(stub_va + 16, 0xd61f0200);
+      const std::string sym = std::string("_objc_msgSend$") + sd.sel;
+      bind_stub(base + stub_va, sym.c_str());
+      ++si;
+    }
+    auto* words = static_cast<uint32_t*>(hex_engine_scratch_alloc(64 * 4));
+    assert(words);
+    const uint32_t n = build_body(words);
+    auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33 * 8));
+    auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(data && plan);
+    uint32_t used = 0;
+    for (unsigned i = 0; i <= 8; ++i) {
+      const auto more = i ? hex_engine_macho_selector_ranges(words, n, base + 0x1000, f, size, data, used, plan)
+                          : hex_engine_macho_display_ranges(words, n, base + 0x1000, f, size, plan);
+      if (!more) break;
+      const auto end = used + more;
+      for (unsigned j = 0; j < (i ? 33u : 6u); ++j) {
+        const auto at = plan[j * 2], len = plan[j * 2 + 1];
+        assert(len <= size - used && at <= size - len);
+        std::memcpy(data + used, f + at, len);
+        used += len;
+      }
+      assert(used == end);
+    }
+    const char* method = "-[W6A test]";
+    assert(hex_engine_decompile_arm64_macho_display(words, n, base + 0x1000, method, std::strlen(method),
+        display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+
+  auto bl_stub = [](uint32_t n, uint32_t idx) -> uint32_t {
+    return 0x94000000u | (0x480u + idx * 8u - n);
+  };
+  auto bl_retain = [](uint32_t n) -> uint32_t {
+    return 0x94000000u | (0x400u - n);
+  };
+
+  // P1 positive: alloc-only -> initWithString: -> length (no sdk_table factory in function)
+  {
+    const auto c = run_case("_OBJC_CLASS_$_NSString", nullptr,
+        {{"alloc"}, {"initWithString:"}, {"length"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xaa0003f3u; // MOV X19, X0
+          w[n++] = 0xf0000020u; // ADRP X0, 0x100008000
+          w[n++] = 0xf9408400u; // LDR X0, [X0, #0x108] (NSString)
+          w[n] = bl_stub(n, 0); ++n; // alloc
+          w[n++] = 0xaa1303e2u; // MOV X2, X19
+          w[n] = bl_stub(n, 1); ++n; // initWithString:
+          w[n] = bl_stub(n, 2); ++n; // length
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert(c.find("length") != std::string::npos);
+    assert(c.find("__hex_unknown_post_call_x") == std::string::npos);
+  }
+
+  // P1 positive: NSArray +array -> mutableCopy -> addObject:
+  {
+    const auto c = run_case("_OBJC_CLASS_$_NSArray", nullptr,
+        {{"array"}, {"mutableCopy"}, {"addObject:"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xaa0003f3u;
+          w[n++] = 0xf0000020u;
+          w[n++] = 0xf9408400u; // NSArray
+          w[n] = bl_stub(n, 0); ++n; // array
+          w[n] = bl_retain(n); ++n;
+          w[n] = bl_stub(n, 1); ++n; // mutableCopy -> NSMutableArray
+          w[n++] = 0xaa1303e2u; // X2 = arg
+          w[n] = bl_stub(n, 2); ++n; // addObject:
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert(c.find("addObject:") != std::string::npos);
+    assert(c.find("__hex_unknown_post_call_x") == std::string::npos);
+  }
+
+  // P1 negative: NSNumber +numberWithInt: -> mutableCopy -> addObject: (NSNumber has no mutable counterpart)
+  {
+    const auto c = run_case("_OBJC_CLASS_$_NSNumber", nullptr,
+        {{"numberWithInt:"}, {"mutableCopy"}, {"addObject:"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xaa0003f3u;
+          w[n++] = 0xf0000020u;
+          w[n++] = 0xf9408400u; // NSNumber
+          w[n++] = 0x52800022u; // W2 = 1
+          w[n] = bl_stub(n, 0); ++n; // numberWithInt:
+          w[n] = bl_retain(n); ++n;
+          w[n] = bl_stub(n, 1); ++n; // mutableCopy -> ClsNone
+          w[n++] = 0xaa1303e2u;
+          w[n] = bl_stub(n, 2); ++n; // addObject: MUST NOT resolve
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  }
+
+  // P2 positive: BLR x8 earlier in function must NOT abort propagate_instance_classes()
+  {
+    const auto c = run_case("_OBJC_CLASS_$_NSString", nullptr,
+        {{"string"}, {"length"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xd63f0100u; // BLR X8 (unrelated indirect call)
+          w[n++] = 0xf0000020u;
+          w[n++] = 0xf9408400u; // NSString
+          w[n] = bl_stub(n, 0); ++n; // string
+          w[n] = bl_retain(n); ++n;
+          w[n] = bl_stub(n, 1); ++n; // length
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert(c.find("length") != std::string::npos);
+    assert(c.find("__hex_unknown_post_call_x") == std::string::npos);
+  }
+
+  // P2 negative: BLR x8 between factory and length MUST clobber x0 and fail to resolve length
+  {
+    (void)run_case("_OBJC_CLASS_$_NSString", nullptr,
+        {{"string"}, {"length"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xf0000020u;
+          w[n++] = 0xf9408400u; // NSString
+          w[n] = bl_stub(n, 0); ++n; // string
+          w[n] = bl_retain(n); ++n;
+          w[n++] = 0xd63f0100u; // BLR X8 clobbers X0
+          w[n] = bl_stub(n, 1); ++n; // length MUST NOT resolve
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  }
+
+  // P2 negative: non-x16/x17 BR x9 prevents inter-block propagation into arbitrary target block
+  {
+    (void)run_case("_OBJC_CLASS_$_NSString", nullptr,
+        {{"string"}, {"length"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xf0000020u;
+          w[n++] = 0xf9408400u; // NSString
+          w[n] = bl_stub(n, 0); ++n; // string
+          w[n] = bl_retain(n); ++n;
+          w[n++] = 0xb4000053u; // CBZ X19, +2 -> target
+          w[n++] = 0xd61f0120u; // BR X9 (indirect branch)
+          w[n] = bl_stub(n, 1); ++n; // target: length MUST NOT inherit string across BR X9 function
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  }
+
+  // P3 positive: __DATA_CONST,__cfstring literal (aligned) -> length (no factory call!)
+  {
+    const auto c = run_case("_OBJC_CLASS_$_NSString", nullptr,
+        {{"length"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xf0000000u; // ADRP X0, 0x100004000
+          w[n++] = 0x91080000u; // ADD X0, X0, #0x200 (__cfstring slot 0, 32-byte aligned)
+          w[n] = bl_stub(n, 0); ++n; // length
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert(c.find("length") != std::string::npos);
+    assert(c.find("__hex_unknown_post_call_x") == std::string::npos);
+  }
+
+  // P3 negative: unaligned offset inside __cfstring must NOT infer ClsNSString
+  {
+    (void)run_case("_OBJC_CLASS_$_NSString", nullptr,
+        {{"length"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xf0000000u; // ADRP X0, 0x100004000
+          w[n++] = 0x91084000u; // ADD X0, X0, #0x210 (misaligned inside __cfstring)
+          w[n] = bl_stub(n, 0); ++n; // length MUST NOT resolve
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  }
+}
+
+void w29_objc_alloc_dominance_and_sdk() {
+  struct StubDef { const char* sel; };
+  auto run_case = [&](const char* cls1,
+                      std::initializer_list<StubDef> stub_defs,
+                      auto&& build_body) -> std::string {
+    hex_engine_user_ctx_reset();
+    constexpr uint64_t base = 0x100000000ull;
+    constexpr uint32_t size = 0x10000;
+    auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(f);
+    std::memset(f, 0, size);
+    auto put = [&](uint32_t at, uint32_t v) { std::memcpy(f + at, &v, 4); };
+    auto wide = [&](uint32_t at, uint64_t v) { std::memcpy(f + at, &v, 8); };
+    auto text = [&](uint32_t at, const char* str) { std::memcpy(f + at, str, std::strlen(str) + 1); };
+    put(0, 0xfeedfacf); put(4, 0x0100000c); put(12, 2); put(16, 7); put(24, 0x80);
+    uint32_t cmd = 32;
+    const char* cur_seg = "";
+    auto segment = [&](const char* name, uint32_t vm, uint32_t nsec, uint32_t prot) {
+      cur_seg = name;
+      put(cmd, 0x19); put(cmd + 4, 72 + 80 * nsec); text(cmd + 8, name);
+      wide(cmd + 24, base + vm); wide(cmd + 32, 0x4000); wide(cmd + 40, vm); wide(cmd + 48, 0x4000);
+      put(cmd + 56, prot); put(cmd + 60, prot); put(cmd + 64, nsec); cmd += 72;
+    };
+    auto section = [&](const char* name, uint32_t at, uint32_t len, uint32_t kind) {
+      text(cmd, name); text(cmd + 16, cur_seg); wide(cmd + 32, base + at); wide(cmd + 40, len);
+      put(cmd + 48, at); put(cmd + 64, kind); cmd += 80;
+    };
+    const uint32_t nstubs = static_cast<uint32_t>(stub_defs.size());
+    segment("__TEXT", 0, 4, 5);
+    section("__text", 0x1000, 256, 0x80000400);
+    put(cmd + 72, 12); section("__stubs", 0x2000, 24, 0x80000008);
+    section("__objc_stubs", 0x2200, nstubs * 32u, 0x80000400);
+    section("__objc_methname", 0x2400, 256, 2);
+    segment("__DATA_CONST", 0x4000, 1, 3);
+    put(cmd - 4, 0x10);
+    section("__got", 0x4100, 16, 6);
+    segment("__DATA", 0x8000, 2, 3);
+    section("__objc_selrefs", 0x80e0, 32, 0x10000005);
+    section("__objc_classrefs", 0x8108, 16, 0x10000000);
+    segment("__LINKEDIT", 0xc000, 0, 1);
+    for (const auto* lib : {"/usr/lib/libobjc.A.dylib", "/System/Library/Frameworks/Foundation.framework/Foundation"}) {
+      put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24); text(cmd + 24, lib); cmd += 112;
+    }
+    put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 320);
+    put(20, cmd + 16 - 32);
+    // Fixups: 3 imports (_objc_msgSend, cls1, _objc_alloc_init)
+    put(0xc004, 32); put(0xc008, 108); put(0xc00c, 120); put(0xc010, 3); put(0xc014, 1);
+    put(0xc020, 4); put(0xc028, 20); put(0xc02c, 44);
+    for (uint32_t i : {0u, 1u}) {
+      const auto p = 0xc034 + 24 * i;
+      put(p, 24); put(p + 4, 0x64000); put(p + 8, 0x4000 * (1 + i)); put(p + 20, 0x01000001);
+    }
+    put(0xc060, 0x00e00001); put(0xc06c, 1);
+    put(0xc070, (16u << 9) | 2u);
+    put(0xc074, (64u << 9) | 1u);
+    text(0xc078, "_objc_msgSend");
+    text(0xc078 + 16, cls1);
+    text(0xc078 + 64, "_objc_alloc_init");
+    wide(0x4100, (1ull << 63) | (2ull << 51)); // GOT[0] -> _objc_msgSend (chain to 0x4108)
+    wide(0x4108, (1ull << 63) | 2ull); // GOT[1] -> _objc_alloc_init
+    wide(0x8108, (1ull << 63) | 1ull); // classref[0] -> cls1
+    // Stub 0 at 0x2000: _objc_alloc_init (GOT 0x4108)
+    put(0x2000, 0xd0000010); put(0x2004, 0xf9408610); put(0x2008, 0xd61f0200);
+    // Stub 1 at 0x200c: _objc_msgSend (GOT 0x4100)
+    put(0x200c, 0xd0000010); put(0x2010, 0xf9408210); put(0x2014, 0xd61f0200);
+    auto bind_stub = [&](uint64_t va, const char* nm, bool with_proto = true) {
+      assert(hex_engine_user_ctx_add_name(va, nm, std::strlen(nm)) == HEX_OK);
+      if (with_proto) {
+        const uint8_t k = 1;
+        assert(hex_engine_user_ctx_add_call_proto(va, 1, 1, 2u, &k, 1) == HEX_OK);
+      }
+    };
+    // _objc_alloc_init at 0x2000 is resolved directly from __stubs + LC_DYLD_CHAINED_FIXUPS
+    bind_stub(base + 0x200c, "_objc_msgSend", false);
+    uint32_t si = 0, name_off = 0x2400;
+    for (const auto& sd : stub_defs) {
+      const uint32_t selref_off = 0x80e0 + si * 8u;
+      const uint64_t next_words = (si + 1u == nstubs) ? ((0x8108u - selref_off) / 4u) : 2ull;
+      wide(selref_off, (next_words << 51) | name_off);
+      text(name_off, sd.sel);
+      name_off += static_cast<uint32_t>(std::strlen(sd.sel)) + 1u;
+      const uint32_t stub_va = 0x2200 + si * 32u;
+      const uint32_t page_delta1 = ((0x8000u - 0x2000u) >> 12);
+      const uint32_t adrp_x1 = 0x90000001u | ((page_delta1 & 3u) << 29) | (((page_delta1 >> 2) & 0x7ffffu) << 5);
+      const uint32_t ldr_x1 = 0xf9400021u | (((selref_off & 0xfffu) / 8u) << 10);
+      put(stub_va, adrp_x1); put(stub_va + 4, ldr_x1);
+      put(stub_va + 8, 0xd0000010); put(stub_va + 12, 0xf9408210); put(stub_va + 16, 0xd61f0200);
+      // __objc_stubs are discovered directly by MachoDisplayImports
+      ++si;
+    }
+    auto* words = static_cast<uint32_t*>(hex_engine_scratch_alloc(64 * 4));
+    assert(words);
+    const uint32_t n = build_body(words);
+    std::memcpy(f + 0x1000, words, n * 4u);
+    auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33 * 8));
+    auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(data && plan);
+    uint32_t used = 0;
+    for (unsigned i = 0; i <= 8; ++i) {
+      const auto more = i ? hex_engine_macho_selector_ranges(words, n, base + 0x1000, f, size, data, used, plan)
+                          : hex_engine_macho_display_ranges(words, n, base + 0x1000, f, size, plan);
+      if (!more) break;
+      const auto end = used + more;
+      for (unsigned j = 0; j < (i ? 33u : 6u); ++j) {
+        const auto at = plan[j * 2], len = plan[j * 2 + 1];
+        assert(len <= size - used && at <= size - len);
+        std::memcpy(data + used, f + at, len);
+        used += len;
+      }
+      assert(used == end);
+    }
+    const char* method = "-[W29 test]";
+    assert(hex_engine_decompile_arm64_macho_display(words, n, base + 0x1000, method, std::strlen(method),
+        display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+
+  auto bl_alloc_init = [](uint32_t n) -> uint32_t { return 0x94000000u | (0x400u - n); };
+  auto bl_msgsend = [](uint32_t n) -> uint32_t { return 0x94000000u | (0x403u - n); };
+  auto bl_stub = [](uint32_t n, uint32_t idx) -> uint32_t { return 0x94000000u | (0x480u + idx * 8u - n); };
+
+  // W29-1 positive: _objc_alloc_init(NSMutableData) -> mutableBytes resolves cleanly
+  {
+    const auto c = run_case("_OBJC_CLASS_$_NSMutableData",
+        {{"mutableBytes"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xf0000020u; // ADRP X0, 0x100008000
+          w[n++] = 0xf9408400u; // LDR X0, [X0, #0x108] (NSMutableData classref)
+          w[n] = bl_alloc_init(n); ++n;
+          w[n] = bl_stub(n, 0); ++n; // mutableBytes
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert(c.find("mutableBytes") != std::string::npos);
+    assert((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) == 0u);
+  }
+
+  // W29-1 negative: _objc_alloc_init(UnknownW29Cls) -> mutableBytes must NOT resolve
+  {
+    (void)run_case("_OBJC_CLASS_$_UnknownW29Cls",
+        {{"mutableBytes"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xf0000020u;
+          w[n++] = 0xf9408400u;
+          w[n] = bl_alloc_init(n); ++n;
+          w[n] = bl_stub(n, 0); ++n; // mutableBytes MUST stay unknown
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+  }
+
+  // REG-DISPLAY-REVIEW-SELECTOR: unknown receiver remains unknown even for common KVC selector
+  {
+    const auto c = run_case("_OBJC_CLASS_$_NSObject",
+        {{"setValue:forKey:"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xd2800002u; // MOV X2, #0
+          w[n++] = 0xd2800003u; // MOV X3, #0
+          w[n] = bl_stub(n, 0); ++n; // setValue:forKey:
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert(c.find("setValue") != std::string::npos);
+    assert((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+  }
+
+  // W29-2 negative: non-universal selector on unknown receiver must NOT resolve
+  {
+    (void)run_case("_OBJC_CLASS_$_NSObject",
+        {{"unknownCustomMethod:"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xd2800002u;
+          w[n] = bl_stub(n, 0); ++n;
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+  }
+
+  // Dominating selector reference does not establish receiver type or method ABI.
+  {
+    const auto c = run_case("_OBJC_CLASS_$_NSObject",
+        {{"setValue:forKey:"}},
+        [&](uint32_t* w) {
+          uint32_t n = 0;
+          w[n++] = 0xa9bf7bfdu;
+          w[n++] = 0xf0000033u; // ADRP X19, 0x100008000
+          w[n++] = 0xf9407273u; // LDR X19, [X19, #0xe0] (selref[0] = "setValue:forKey:")
+          w[n++] = 0xb40000a0u; // CBZ X0, +5 insns (skip call block)
+          w[n++] = 0xaa1303e1u; // MOV X1, X19
+          w[n++] = 0xd2800002u; // MOV X2, #0
+          w[n++] = 0xd2800003u; // MOV X3, #0
+          w[n] = bl_msgsend(n); ++n; // BL _objc_msgSend
+          w[n++] = 0xd2800000u; // MOV X0, #0
+          w[n++] = 0xa8c17bfdu;
+          w[n++] = 0xd65f03c0u;
+          return n;
+        });
+    assert(c.find("if (self != 0)") != std::string::npos);
+    assert(c.find("_objc_msgSend(") != std::string::npos);
+    assert(c.find(", 0, 0)") != std::string::npos);
+    assert((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+  }
+}
+
 } // namespace
 
 int main() {
   assert(hex_engine_init() == HEX_OK);
   tail();
   sdk_class_methods();
+  non_nullary_supplies_x1_stub();
+  direct_objc_dispatch_proto_and_super2();
+  w4_return_class_propagation();
+  w5c_proto_hoist_weak_and_sdk();
+  w6a_metadata_receiver_propagation();
+  w29_objc_alloc_dominance_and_sdk();
   indirect_forwarding();
   verified_boolean_tail();
   forwarded();

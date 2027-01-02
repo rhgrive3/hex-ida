@@ -45,6 +45,7 @@ function deferred() {
 
 function assertIdle() {
   assert.ok(engine.getHexEngineWasmModule() === null);
+  assert.equal(engine.getHexEngineInitialMemoryBytes(), null);
   assert.deepEqual(engine.getHexEngineStatus(), {
     ready: false, failed: false, source: null, error: null, bulkMemorySupported: true,
   });
@@ -99,6 +100,25 @@ test('legacy void init remains supported; every trap clears status and memory ow
   assert.ok(engine.getHexEngineLastError());
   engine.recoverHexEngineAfterTrap();
   assertIdle();
+});
+
+test('#10312 initial memory belongs to the successful module, not its grown memory or previous instance', () => {
+  const bytes = Buffer.from(good, 'base64');
+  // Change only the tiny test module's initial memory from 1 to 2 pages.
+  const memorySection = bytes.indexOf(Buffer.from([5, 3, 1, 0, 1]));
+  assert.notEqual(memorySection, -1);
+  bytes[memorySection + 4] = 2;
+  globalThis[injected] = new WebAssembly.Module(bytes);
+  assert.equal(engine.getHexEngineInitialMemoryBytes(), null);
+  const first = engine.getHexEngineExports(wasm);
+  assert.equal(engine.getHexEngineInitialMemoryBytes(), 2 * 65536);
+  first.memory.grow(1);
+  assert.equal(engine.getHexEngineInitialMemoryBytes(), 2 * 65536);
+  engine.resetHexEngineForTest();
+  assert.equal(engine.getHexEngineInitialMemoryBytes(), null);
+  globalThis[injected] = moduleOf(good);
+  assert.ok(engine.getHexEngineExports(wasm));
+  assert.equal(engine.getHexEngineInitialMemoryBytes(), 65536);
 });
 
 test('404 fallback stays single-flight through instantiate, including a late async caller', async t => {

@@ -185,6 +185,7 @@ struct CallProtoEntry {
   uint8_t leaf_gp_writes;  // Bits 1..7, meaningful only with leaf_evidence.
   uint8_t leaf_gp_defined;  // Subset of leaf_gp_writes defined on all paths.
   bool word_accessor;  // Private machine-code evidence. Cleared on prototype replacement.
+  bool proven_leaf;    // Display-only pure leaf proof (no SP/X8/calls/V0..V7 mismatch). Cleared on replacement.
   bool verified_printf;  // Private Mach-O literal proof, never set by user flags.
 };
 
@@ -196,6 +197,52 @@ struct UserDecompileContext {
   ObjcDisplaySlot objc_slots[HEX_MAX_OBJC_SLOTS];
   uint32_t selref_count;
   uint32_t objc_slot_count;
+  // Scoped per-emission list of verified __DATA_CONST.__got ___chkstk_darwin BLR PCs.
+  const uint64_t* chkstk_blr_pcs;
+  uint32_t chkstk_blr_count;
+  // Scoped per-emission verified Mach-O S_THREAD_LOCAL_VARIABLES (__DATA,__thread_vars) range.
+  uint64_t tlv_vars_va = 0ULL;
+  uint64_t tlv_vars_size = 0ULL;
+  uint64_t macho_image_base = 0ULL;
+  bool disable_outlined_reg_shuffle = false;
+  // Scoped per-emission table of verified direct _objc_msgSend / _objc_msgSendSuper2
+  // callsite prototypes keyed by exact BL/B instruction PC.
+  struct ObjcCallSiteProto {
+    uint64_t pc;
+    uint8_t arg_count;
+    uint8_t ret_kind;
+    uint8_t proto_flags;
+    bool is_verified_nslog;
+    uint8_t arg_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
+  };
+  const ObjcCallSiteProto* objc_callsite_protos;
+  uint32_t objc_callsite_proto_count;
+  const ObjcCallSiteProto* lookup_objc_callsite_proto(uint64_t pc) const {
+    if (!objc_callsite_protos || !pc) return nullptr;
+    for (uint32_t i = 0u; i < objc_callsite_proto_count; ++i) {
+      if (objc_callsite_protos[i].pc == pc) return &objc_callsite_protos[i];
+    }
+    return nullptr;
+  }
+  // Scoped per-emission list of verified transitive Mach-O import stub summaries
+  // (hex::decompiler::ir::Arm64KnownCallee[]) called inside mapped callee_code regions.
+  const void* extra_known_callees;
+  uint32_t extra_known_callee_count;
+  // Scoped per-emission read-only data slices (hex::decompiler::ir::Arm64RodataRegion[])
+  // for bounded jump-table recovery inside mapped callee_code regions.
+  const void* callee_rodata;
+  uint32_t callee_rodata_count;
+  bool is_chkstk_blr(uint64_t pc) const {
+    if (!chkstk_blr_pcs || !pc) return false;
+    for (uint32_t i = 0u; i < chkstk_blr_count; ++i) {
+      if (chkstk_blr_pcs[i] == pc) return true;
+    }
+    return false;
+  }
+  bool is_tlv_descriptor_va(uint64_t va) const {
+    return tlv_vars_size != 0ULL && va >= tlv_vars_va &&
+           va - tlv_vars_va < tlv_vars_size && ((va - tlv_vars_va) % 24ULL) == 0ULL;
+  }
 
   // Function-level overrides.
   uint16_t func_name_len;
