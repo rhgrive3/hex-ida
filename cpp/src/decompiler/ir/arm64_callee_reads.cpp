@@ -85,6 +85,7 @@ struct Leader {
   bool returns;       // Some path from here ends in a conforming return.
   uint32_t succ[2];
   uint64_t unpassed;  // Entry registers outside kPassed read in this block.
+  uint16_t branch_in_count;
 };
 
 struct Ctx {
@@ -309,6 +310,7 @@ struct BodyWalk {
   static constexpr uint32_t kMaxJtEdges = 512u;
   JtEdge* jt_edges = nullptr;
   uint32_t jt_edge_count = 0u;
+  bool jt_edges_truncated = false;
   int32_t stack_hi = 0;
   bool abi_stack = false;
   bool uses_incoming_flags = false;
@@ -332,8 +334,19 @@ struct BodyWalk {
     leaders[leader_count].returns = false;
     leaders[leader_count].succ[0] = leaders[leader_count].succ[1] = UINT32_MAX;
     leaders[leader_count].unpassed = 0u;
+    leaders[leader_count].branch_in_count = 0u;
     hash[h] = leader_count + 1u;
     return leader_count++;
+  }
+
+  bool single_entry_preheader(uint64_t init_pc, uint64_t header_pc) {
+    if (header_pc <= init_pc || leader_count == 0u || header_pc == leaders[0].pc) return false;
+    const uint32_t hl = find(header_pc, false);
+    if (hl == UINT32_MAX || leaders[hl].branch_in_count != 1u) return false;
+    for (uint64_t a = init_pc + 4u; a < header_pc; a += 4u) {
+      if (find(a, false) != UINT32_MAX) return false;
+    }
+    return true;
   }
 
   void push(uint32_t l) {
@@ -352,12 +365,17 @@ struct BodyWalk {
     Leader& from = leaders[current];
     if (from.succ[0] == UINT32_MAX || from.succ[0] == l) from.succ[0] = l;
     else if (from.succ[1] == UINT32_MAX || from.succ[1] == l) from.succ[1] = l;
-    else if (jt_edges && jt_edge_count < kMaxJtEdges) {
+    else {
       bool seen_e = false;
-      for (uint32_t ei = 0u; ei < jt_edge_count; ++ei) {
-        if (jt_edges[ei].from == current && jt_edges[ei].to == l) { seen_e = true; break; }
+      if (jt_edges) {
+        for (uint32_t ei = 0u; ei < jt_edge_count; ++ei) {
+          if (jt_edges[ei].from == current && jt_edges[ei].to == l) { seen_e = true; break; }
+        }
       }
-      if (!seen_e) jt_edges[jt_edge_count++] = JtEdge{current, l};
+      if (!seen_e) {
+        if (jt_edges && jt_edge_count < kMaxJtEdges) jt_edges[jt_edge_count++] = JtEdge{current, l};
+        else jt_edges_truncated = true;
+      }
     }
     Leader& t = leaders[l];
     if (!t.reached) {
@@ -536,6 +554,7 @@ struct BodyWalk {
     if (n.uses_incoming_flags) uses_incoming_flags = true;
     s.flags_defined = false;
     if (n.verified_noreturn) {
+      if (n.abi_stack) unknown_callee(s);
       if (n.stack_hi == kUnbounded) {
         stack_unbounded();
       } else if (n.stack_hi > 0) {
@@ -618,7 +637,7 @@ struct BodyWalk {
     }
     uint64_t out = 0u;
     for (uint32_t l = 0u; l < leader_count; ++l)
-      if (!exit_conforms || leaders[l].returns) out |= leaders[l].unpassed;
+      if (!exit_conforms || jt_edges_truncated || leaders[l].returns) out |= leaders[l].unpassed;
     return out;
   }
 
@@ -983,13 +1002,14 @@ void step(const Ctx& c, uint64_t pc, BodyWalk& bw, State& s, uint32_t w, const D
                 uint32_t pw = 0u;
                 if (back_edge_target < 4u * k || !fetch(c, ppc, &pw)) break;
                 if (pw == (0xD2800000u | idx_r) || pw == (0x52800000u | idx_r)) {
-                  idx_zero_init = true;
+                  idx_zero_init = bw.single_entry_preheader(ppc, back_edge_target);
                   break;
                 }
                 DecInsn pd{};
                 if (!decode_arm64_for_lifting(pw, ppc, ppc, 1u, &pd)) break;
                 if (is_cond_branch(pd.kind) || pd.kind == DEC_B || pd.kind == DEC_B_TAIL ||
-                    pd.kind == DEC_BL || is_return(pd) || is_indirect_jump(pd)) break;
+                    pd.kind == DEC_BL || pd.kind == DEC_BLR || pd.kind == DEC_SVC ||
+                    is_return(pd) || is_indirect_jump(pd)) break;
                 if ((arm64_reg_effects(pw, pd).may_write & gp(idx_r)) != 0u) break;
               }
             }
@@ -1109,7 +1129,7 @@ void step(const Ctx& c, uint64_t pc, BodyWalk& bw, State& s, uint32_t w, const D
                   uint32_t pw = 0u;
                   if (back_edge_target < 4u * k || !fetch(c, ppc, &pw)) break;
                   if (pw == (0xD2800000u | idx_r) || pw == (0x52800000u | idx_r)) {
-                    idx_zero_init = true;
+                    idx_zero_init = bw.single_entry_preheader(ppc, back_edge_target);
                     break;
                   }
                   DecInsn pd{};
@@ -1186,7 +1206,7 @@ void step(const Ctx& c, uint64_t pc, BodyWalk& bw, State& s, uint32_t w, const D
         //   (b) SUB xCnt, xCnt, #step; CMN/CMP xCnt, #lim; B.NE loop (or SUBS xCnt, xCnt, #step; B.NE)
         //       with straight-line preheader constant init proving base + iters * d.imm_s <= 0,
         // then stabilize rn at the proven upper bound (<= 0, inexact) so the loop join stays local.
-        if (post && rn != 31u && rn != 29u &&
+        if (post && rn != 31u && rn != 29u && !rn_inex &&
             base != kNotStack && base != kUnknownStack && base < 0 && d.imm_s > 0) {
           bool bounded_post = false;
           int32_t bounded_post_hi = base;
@@ -1215,6 +1235,7 @@ void step(const Ctx& c, uint64_t pc, BodyWalk& bw, State& s, uint32_t w, const D
                 nd.rd == 31u && ((nw >> 31u) != 0u) && nd.rn == rn && nd.rm < 31u) {
               end_reg = nd.rm;
               has_cmp = true;
+              is_subs_cnt = false;
               continue;
             }
             // SUB[S] xCnt, xCnt, #step
@@ -1223,6 +1244,7 @@ void step(const Ctx& c, uint64_t pc, BodyWalk& bw, State& s, uint32_t w, const D
               cnt_reg = nd.rd;
               cnt_step = static_cast<uint32_t>(nd.imm_s);
               is_subs_cnt = (nd.flags & DEC_FLAG_SETS_FLAGS) != 0u;
+              if (is_subs_cnt) { has_cmp = false; end_reg = 31u; }
               continue;
             }
             // CMN/CMP xCnt, #imm12
@@ -1232,12 +1254,14 @@ void step(const Ctx& c, uint64_t pc, BodyWalk& bw, State& s, uint32_t w, const D
               is_cmn = (nd.kind == DEC_ADD_IMM);
               cmp_lim = static_cast<int32_t>(nd.imm_s);
               has_cmp = true;
+              end_reg = 31u;
               continue;
             }
             if (nd.kind == DEC_B_COND && nd.target_addr <= pc) {
               const uint8_t cc = static_cast<uint8_t>(nw & 0xFu);
               back_edge_target = nd.target_addr;
-              if (end_reg < 31u && has_cmp && (cc == 1u || cc == 3u || cc == 11u)) {
+              if (end_reg < 31u && has_cmp && (cc == 1u || cc == 3u || cc == 11u) &&
+                  (s.off_inexact & (1u << end_reg)) == 0u) {
                 const int32_t eoff = s.off[end_reg];
                 if (eoff != kNotStack && eoff != kUnknownStack && eoff <= 0 && eoff >= base) {
                   const int64_t diff = static_cast<int64_t>(eoff) - static_cast<int64_t>(base);
@@ -1271,7 +1295,7 @@ void step(const Ctx& c, uint64_t pc, BodyWalk& bw, State& s, uint32_t w, const D
                   if (!fetch(c, ppc, &pw) || !decode_arm64_for_lifting(pw, ppc, ppc, 1u, &pd)) break;
                   if (pd.kind == DEC_MOVZ && pd.rd == cnt_reg && pd.aux == 0u) {
                     cnt_init = static_cast<int64_t>(pd.imm_u);
-                    cnt_init_ok = true;
+                    cnt_init_ok = bw.single_entry_preheader(ppc, back_edge_target);
                     break;
                   }
                   if (is_cond_branch(pd.kind) || pd.kind == DEC_B || pd.kind == DEC_B_TAIL ||
@@ -1288,7 +1312,7 @@ void step(const Ctx& c, uint64_t pc, BodyWalk& bw, State& s, uint32_t w, const D
                     const int64_t iters = span / static_cast<int64_t>(cnt_step);
                     if (iters > 0 && iters <= 4096) {
                       const int64_t hi = static_cast<int64_t>(base) + iters * static_cast<int64_t>(d.imm_s);
-                      if (hi <= 0) {
+                      if (hi > kUnknownStack && hi <= 0) {
                         bounded_post = true;
                         bounded_post_hi = static_cast<int32_t>(hi);
                       }
@@ -1299,6 +1323,7 @@ void step(const Ctx& c, uint64_t pc, BodyWalk& bw, State& s, uint32_t w, const D
               break;
             }
             if (is_cond_branch(nd.kind)) { bad = true; break; }
+            if ((nd.flags & DEC_FLAG_SETS_FLAGS) != 0u) { has_cmp = false; is_subs_cnt = false; }
             const uint64_t mw = arm64_reg_effects(nw, nd).may_write;
             if ((mw & gp(rn)) != 0u) { bad = true; break; }
             if (end_reg < 31u && (mw & gp(end_reg)) != 0u) { bad = true; break; }
@@ -1572,11 +1597,21 @@ bool decode_vreg_only_fallback(uint32_t w, Arm64RegEffects* out) {
     out->writes = out->may_write = vec(rd);
     return true;
   }
-  // Crypto 2-register (SHA1H, SHA1SU1, SHA256SU0, AESE, AESD, AESMC, AESIMC).
+  // Crypto 2-register SHA (SHA1H=0, SHA1SU1=1, SHA256SU0=2).
   if ((w & 0xffff0c00u) == 0x5e280800u) {
     const uint32_t opc = (w >> 12u) & 0xfu;
-    if (opc <= 2u || (opc >= 4u && opc <= 7u)) {
-      const bool reads_rd = (opc == 1u || opc == 2u || opc == 4u || opc == 5u);
+    if (opc <= 2u) {
+      const bool reads_rd = (opc == 1u || opc == 2u);
+      out->reads = vec(rn) | (reads_rd ? vec(rd) : 0ULL);
+      out->writes = out->may_write = vec(rd);
+      return true;
+    }
+  }
+  // Crypto 2-register AES (AESE=4, AESD=5, AESMC=6, AESIMC=7).
+  if ((w & 0xffff0c00u) == 0x4e280800u) {
+    const uint32_t opc = (w >> 12u) & 0xfu;
+    if (opc >= 4u && opc <= 7u) {
+      const bool reads_rd = (opc == 4u || opc == 5u);
       out->reads = vec(rn) | (reads_rd ? vec(rd) : 0ULL);
       out->writes = out->may_write = vec(rd);
       return true;
@@ -1770,7 +1805,7 @@ uint32_t resolve_callee_jump_table(Ctx& c, uint64_t entry, uint64_t br_pc, uint3
       const uint32_t immlo = (w >> 29u) & 3u;
       const uint32_t immhi = (w >> 5u) & 0x7FFFFu;
       const int32_t imm21 = static_cast<int32_t>(((immhi << 2u) | immlo) << 11u) >> 11;
-      anchor_va = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm21);
+      anchor_va = pc + static_cast<uint64_t>(static_cast<int64_t>(imm21));
       found_adr = true;
       if (found_ldr) break;
       continue;
@@ -1966,7 +2001,7 @@ uint32_t resolve_callee_jump_table(Ctx& c, uint64_t entry, uint64_t br_pc, uint3
       const int32_t sv = static_cast<int32_t>(u); (void)elem_signed;
       delta = static_cast<int64_t>(sv) << add_shift;
     }
-    const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(anchor_va) + delta);
+    const uint64_t target = anchor_va + static_cast<uint64_t>(delta);
     if ((target & 3u) != 0u) return 0u;
     const uint64_t dist = target >= entry ? (target - entry) : (entry - target);
     if (dist > 0x10000ULL) return 0u;
@@ -2051,7 +2086,9 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         const uint32_t jn = resolve_callee_jump_table(c, entry, pc, d.rn, jt, 64u);
         if (jn > 0u) {
           for (uint32_t ji = 0u; ji < jn; ++ji) {
-            if (bw.find(jt[ji], true) == UINT32_MAX) return false;
+            const uint32_t ti = bw.find(jt[ji], true);
+            if (ti == UINT32_MAX) return false;
+            if (bw.leaders[ti].branch_in_count < 0xFFFFu) ++bw.leaders[ti].branch_in_count;
           }
         } else if (c.missing != nullptr && c.rodata_count == 0u && d.rn < 31u && pc >= entry + 12u) {
           // Discovery-only mode (rodata not yet supplied): if this is a jump-table
@@ -2101,7 +2138,9 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       const bool jump = d.kind == DEC_B || d.kind == DEC_B_TAIL;
       if (!jump && !is_cond_branch(d.kind)) continue;
       if (jump && find_known(c, d.target_addr)) break;
-      if (bw.find(d.target_addr, true) == UINT32_MAX) return false;
+      const uint32_t ti = bw.find(d.target_addr, true);
+      if (ti == UINT32_MAX) return false;
+      if (bw.leaders[ti].branch_in_count < 0xFFFFu) ++bw.leaders[ti].branch_in_count;
       if (!jump && bw.find(pc + 4u, true) == UINT32_MAX) return false;
       break;
     }
@@ -3168,7 +3207,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       out[i].proven_noreturn = f.verified_noreturn;
       out[i].proven_gp_argc = argc;
       out[i].proven_gp_mask = static_cast<uint8_t>(gp_mask);
-      out[i].proven_gp_returns_x0 = (f.x0_ret == 2u) || (f.x0_ret == 3u && !x0_poisoned);
+      out[i].proven_gp_returns_x0 = (f.x0_ret == 2u) || (f.x0_ret == 3u && !x0_poisoned && (gp_mask & 1u) != 0u);
       out[i].proven_gp_returns_x0_x1 = (f.x0_ret == 2u) && (f.x1_ret == 2u) && !v0_scalar_ret;
       out[i].proven_gp_passthrough_x0 = !x0_poisoned && f.x0_ret == 1u && (gp_mask & 1u) != 0u;
       out[i].proven_vec_argc = vec_argc;
@@ -3199,8 +3238,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
         out[i].proven_vec_arg_bits[k] = (code == 1u) ? 32u : (code == 2u) ? 64u : 128u;
       }
     } else if (!f.saw_unknown_callee && out[i].stack && f.stack_hi > 0 && f.stack_hi != kUnbounded && !f.abi_stack &&
-               !f.uses_incoming_flags &&
-               ((f.sp_exit == 0 && !x0_poisoned && !v0_poisoned) || f.verified_noreturn) &&
+               !f.uses_incoming_flags && f.clobbers == 0u && contiguous_gp && exit_ok &&
                out[i].never_reads_gp(8u) &&
                contiguous_vec) {
       uint8_t argc = 0u;
@@ -3213,7 +3251,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       out[i].proven_gp_mask = static_cast<uint8_t>(gp_mask);
       out[i].proven_vec_argc = vec_argc;
       out[i].proven_noreturn = f.verified_noreturn;
-      out[i].proven_gp_returns_x0 = (f.x0_ret == 2u) || (f.x0_ret == 3u && !x0_poisoned);
+      out[i].proven_gp_returns_x0 = (f.x0_ret == 2u) || (f.x0_ret == 3u && !x0_poisoned && (gp_mask & 1u) != 0u);
       out[i].proven_gp_passthrough_x0 = !x0_poisoned && f.x0_ret == 1u && (gp_mask & 1u) != 0u;
       if (v0_scalar_ret && !out[i].proven_gp_returns_x0) {
         out[i].proven_vec_ret = (f.v0_ret_bits == 1u) ? 32u : 64u;

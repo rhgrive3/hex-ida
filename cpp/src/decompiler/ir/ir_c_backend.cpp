@@ -3331,13 +3331,13 @@ struct LoweringCtx {
     // Verified non-weak __DATA_CONST.__got chained bind to libSystem's
     // ___chkstk_darwin. It reads only X9 (probe size), returns void, and
     // preserves X0..X15, X19..X28, V0..V31, and SP.
-    if (ins.op == OP_ICALL && ins.subop == BLR_CHKSTK_DARWIN &&
+    if (display_abi_gaps && ins.op == OP_ICALL && ins.subop == BLR_CHKSTK_DARWIN &&
         ins.src0 != kNoVal && ins.src0 < inst_count) {
       CExpr* arg = build_val_expr(ins.src0, depth + 1u);
       return builder->make_call(hex::StringView("___chkstk_darwin"), &arg, 1u,
                                 CType::void_t(), ins.pc, ins.block);
     }
-    if (ins.op == OP_ICALL && ins.subop == BLR_TLV_BOOTSTRAP &&
+    if (display_abi_gaps && ins.op == OP_ICALL && ins.subop == BLR_TLV_BOOTSTRAP &&
         ins.src0 != kNoVal && ins.src0 < inst_count) {
       CExpr* arg = build_val_expr(ins.src0, depth + 1u);
       return builder->make_call(hex::StringView("__tlv_get_addr"), &arg, 1u,
@@ -3345,7 +3345,7 @@ struct LoweringCtx {
     }
     // Swift 5+ Value Witness Table indirect call (verified self == xMeta):
     // lower to a clean typed vwt_<name>(...) call with no unresolved stack args.
-    if (ins.op == OP_ICALL && ins.subop == BLR_SWIFT_VWT) {
+    if (display_abi_gaps && ins.op == OP_ICALL && ins.subop == BLR_SWIFT_VWT) {
       const char* vwt_name = nullptr;
       uint32_t vwt_argc = 0u;
       bool vwt_void = false;
@@ -14827,6 +14827,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // The named helpers have no C declaration, so an annotated operation alone
   // must not change how the remaining calls are declared.
   func_ast.diagnostic_unsupported_calls = res.unhandled_op_count != res.annotated_op_count;
+  func_ast.display_abi_gaps = lctx.display_abi_gaps;
   func_ast.arm64_unmodeled_notes = lctx.unmodeled_notes;
 
   if (builder.oom()) {

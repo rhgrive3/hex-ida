@@ -1273,9 +1273,13 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     ctx.disable_outlined_reg_shuffle = !allow_shuf;
     const uint64_t prev_tlv_va = ctx.tlv_vars_va;
     const uint64_t prev_tlv_size = ctx.tlv_vars_size;
+    const uint64_t prev_img_base = ctx.macho_image_base;
     if (imports.tlv_vars_size()) {
       ctx.tlv_vars_va = imports.tlv_vars_va();
       ctx.tlv_vars_size = imports.tlv_vars_size();
+    }
+    if (imports.image_base() != 0ULL) {
+      ctx.macho_image_base = imports.image_base();
     }
     constexpr uint32_t kMaxExtraKnown = 4096u;
     hex::ArenaScope extra_known_scope(g_scratch_arena);
@@ -1312,7 +1316,8 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           char sym_buf[192]{};
           hex::mem_copy(sym_buf, sym.data(), sym.size());
           sym_buf[sym.size()] = '\0';
-          if (hex_engine_decompile_get_abi_profile() != 2u) {
+          const uint32_t abi_prof = hex_engine_decompile_get_abi_profile();
+          if (abi_prof == 1u || abi_prof == 2u) {
             uint64_t dv_reads = 0u;
             uint64_t dv_written = 1ULL;
             if (sym == "_printf") dv_reads = 0x1ULL;
@@ -1398,8 +1403,10 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             else if (proto.ret.is_hfa == hex::abi::TriBool::TRUE_VAL &&
                      proto.ret.member_count >= 1u && proto.ret.member_count <= 4u) {
               wmask = ((1ULL << proto.ret.member_count) - 1ULL) << 32u;
-              if (proto.ret.members && proto.ret.members[0].bits == 32u) v0_bits = 1u;
-              else if (proto.ret.members && proto.ret.members[0].bits == 64u) v0_bits = 2u;
+              if (proto.ret.member_count == 1u && proto.ret.members) {
+                if (proto.ret.members[0].bits == 32u) v0_bits = 1u;
+                else if (proto.ret.members[0].bits == 64u) v0_bits = 2u;
+              }
             }
             else if (proto.ret.is_aggregate == hex::abi::TriBool::TRUE_VAL &&
                      proto.ret.bits == 128u && proto.ret.is_hfa != hex::abi::TriBool::TRUE_VAL) {
@@ -1493,6 +1500,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     ctx.disable_outlined_reg_shuffle = prev_disable_shuf;
     ctx.tlv_vars_va = prev_tlv_va;
     ctx.tlv_vars_size = prev_tlv_size;
+    ctx.macho_image_base = prev_img_base;
     for (uint32_t i = 0; i < named_count; ++i) ctx.names[named_stubs[i]].supplies_x1 = false;
     ctx.name_count = names;
     ctx.call_proto_count = protos;

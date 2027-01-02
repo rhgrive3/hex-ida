@@ -2180,6 +2180,91 @@ static void test_w28_bounded_up_local_guards() {
   }
 }
 
+static void test_round1_hardening_negative_controls() {
+  alignas(8) static uint8_t buf[1u << 21];
+  auto run_one = [&](const uint32_t* words, uint32_t count) -> Arm64CalleeReads {
+    const Arm64CodeRegion reg{0x10000ULL, words, count};
+    const uint64_t tgts[1] = {0x10000ULL};
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, &reg, 1u, tgts, 1u, out, nullptr, 0u, nullptr) == HEX_OK);
+    return out[0];
+  };
+
+  // 1) Bounded post-index loop negative controls:
+  // (a) MOVZ with lsl #16 (non-zero shift) must NOT prove bounded_post.
+  {
+    const uint32_t w[] = {
+        0xD10103FFu,  // sub sp, sp, #64
+        0x910003E8u,  // mov x8, sp
+        0x52A00049u,  // movz w9, #2, lsl #16 (aux != 0)
+        0xF800851Fu,  // str xzr, [x8], #8
+        0xD1000529u,  // sub x9, x9, #1
+        0xF100013Fu,  // cmp x9, #0
+        0x54FFFFA1u,  // b.ne -12 (loop)
+        0x910103FFu,  // add sp, sp, #64
+        0xD65F03C0u,  // ret
+    };
+    const auto r = run_one(w, 9u);
+    CHECK(r.stack);
+  }
+  // (b) Intervening flag-clobbering ADDS between CMP x8, x9 and B.NE must NOT prove bounded_post.
+  {
+    const uint32_t w[] = {
+        0xD10103FFu,  // sub sp, sp, #64
+        0x910003E8u,  // mov x8, sp
+        0x910103E9u,  // add x9, sp, #64
+        0xF800851Fu,  // str xzr, [x8], #8
+        0xEB09011Fu,  // cmp x8, x9
+        0xB100054Au,  // adds x10, x10, #1 (clobbers NZCV!)
+        0x54FFFFA1u,  // b.ne -12
+        0x910103FFu,  // add sp, sp, #64
+        0xD65F03C0u,  // ret
+    };
+    const auto r = run_one(w, 9u);
+    CHECK(r.stack);
+  }
+  // (c) External branch into loop header bypassing MOVZ must NOT prove bounded_post.
+  {
+    const uint32_t w[] = {
+        0xD10103FFu,  // sub sp, sp, #64
+        0x910003E8u,  // mov x8, sp
+        0xB4000040u,  // cbz x0, +8 (jumps over movz directly into loop header!)
+        0x52800049u,  // movz w9, #2
+        0xF800851Fu,  // str xzr, [x8], #8  <-- header has 2 branch_in edges
+        0xF1000529u,  // subs x9, x9, #1
+        0x54FFFFC1u,  // b.ne -8
+        0x910103FFu,  // add sp, sp, #64
+        0xD65F03C0u,  // ret
+    };
+    const auto r = run_one(w, 9u);
+    CHECK(r.stack);
+  }
+
+  // 2) AES 2-reg: AESE v0.16b, v1.16b reads BOTH v0 and v1; AESMC reads v1 only.
+  {
+    const uint32_t w_aese[] = {0x4E284820u, 0xD65F03C0u};   // aese v0.16b, v1.16b; ret
+    const auto r_aese = run_one(w_aese, 2u);
+    CHECK(((r_aese.reads >> 32u) & 0x3u) == 0x3u);
+
+    const uint32_t w_aesmc[] = {0x4E286820u, 0xD65F03C0u};  // aesmc v0.16b, v1.16b; ret
+    const auto r_aesmc = run_one(w_aesmc, 2u);
+    CHECK(((r_aesmc.reads >> 32u) & 0x3u) == 0x2u);
+  }
+
+  // 3) proven_gp_returns_x0 must be FALSE when x0_ret == 3u and X0 is NOT an input.
+  {
+    const uint32_t w[] = {
+        0xB4000041u,  // cbz x1, +8 (ret with untouched X0)
+        0xD2800020u,  // mov x0, #1
+        0xD65F03C0u,  // ret
+    };
+    const auto r = run_one(w, 3u);
+    CHECK(!r.proven_gp_returns_x0);
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -2210,6 +2295,7 @@ int main() {
   test_wave17_uniform_passthrough_self_call_and_clobber_guard();
   test_wave18_vreg_fallback_and_gp2_return();
   test_w28_bounded_up_local_guards();
+  test_round1_hardening_negative_controls();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

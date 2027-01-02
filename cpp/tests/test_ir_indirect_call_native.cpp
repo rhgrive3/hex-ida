@@ -1390,6 +1390,161 @@ static void test_outlined_reg_shuffle_tail_thunk() {
   CHECK(run_case(true, true) == kThunkBase);
 }
 
+static void test_round1_hardening_negative_controls() {
+  static uint8_t arena_buf[512u * 1024u];
+  // 1) Outlined reg-shuffle: verify pending_snap->vec[0] updates to d8 (not stale d0),
+  //    and Recompile mode (check_executable_return_abi = true) never rewrites the thunk.
+  {
+    constexpr uint64_t kFnBase = 0x100020000ULL;
+    constexpr uint64_t kThunkBase = 0x100020100ULL;
+    constexpr uint64_t kFinalTgt = 0x100020200ULL;
+    // caller: bl kThunkBase; ret
+    const uint32_t caller[2] = {
+        0x94000000u | ((static_cast<uint32_t>((kThunkBase - kFnBase) >> 2u)) & 0x03FFFFFFu),
+        0xD65F03C0u,
+    };
+    // thunk: fmov d0, d8; b kFinalTgt
+    const uint32_t thunk[2] = {
+        0x1E604100u,
+        0x14000000u | ((static_cast<uint32_t>((kFinalTgt - (kThunkBase + 4ULL)) >> 2u)) & 0x03FFFFFFu),
+    };
+    const Arm64CodeRegion reg{kThunkBase, thunk, 2u};
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+
+    // Display mode: call target rewritten to kFinalTgt AND snapshot vec[0] == entry param d8.
+    uctx.reset();
+    const uint8_t kinds[1] = {3u};
+    uctx.add_call_proto(kFinalTgt, 1u, 1u, 0u, kinds, 1u);
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.darwin_abi = true;
+    opts.run_optimize = false;
+    opts.callee_code_regions = &reg;
+    opts.callee_code_count = 1u;
+    CHECK(build_arm64_ssa(arena, caller, 2u, kFnBase, &opts, &fn) == HEX_OK);
+    CHECK(fn.num_call_snaps >= 1u);
+    const uint32_t snap_v0 = fn.call_snaps[0].vec[0];
+    CHECK(snap_v0 != kNoVal && snap_v0 < fn.num_insts);
+    CHECK(fn.insts[snap_v0].op == OP_CALLEE_SAVED && fn.insts[snap_v0].reg_class == REG_CLASS_VEC &&
+          fn.insts[snap_v0].imm == 8ULL);
+
+    // Recompile mode: thunk must NOT be rewritten.
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaFunction fn_recomp{};
+    opts.check_executable_return_abi = true;
+    CHECK(build_arm64_ssa(arena, caller, 2u, kFnBase, &opts, &fn_recomp) == HEX_OK);
+    uint64_t call_imm = 0ULL;
+    for (uint32_t i = 0u; i < fn_recomp.num_insts; ++i) {
+      if (!fn_recomp.insts[i].dead && fn_recomp.insts[i].op == OP_CALL) {
+        call_imm = fn_recomp.insts[i].imm;
+        break;
+      }
+    }
+    CHECK(call_imm == kThunkBase);
+    uctx.reset();
+  }
+
+  // 2) Swift VWT mem_token relaxation negative controls:
+  //    (a) intervening unknown-base STR x9, [x10] rejects BLR_SWIFT_VWT.
+  //    (b) intervening BL rejects BLR_SWIFT_VWT.
+  {
+    constexpr uint64_t kBase = 0x100021000ULL;
+    // LDUR x8, [x1, #-8]; STR x9, [x10]; LDR x9, [x8, #0x08]; BLR x9; RET
+    const uint32_t words_store[5] = {
+        0xF85F8028u,  // ldur x8, [x1, #-8]
+        0xF9000149u,  // str  x9, [x10]
+        0xF9400509u,  // ldr  x9, [x8, #8] (destroy, argc=2, self=x1)
+        0xD63F0120u,  // blr  x9
+        0xD65F03C0u,  // ret
+    };
+    // LDUR x8, [x1, #-8]; BL +0x100; LDR x9, [x8, #0x08]; BLR x9; RET
+    const uint32_t words_call[5] = {
+        0xF85F8028u,  // ldur x8, [x1, #-8]
+        0x94000040u,  // bl   +0x100
+        0xF9400509u,  // ldr  x9, [x8, #8]
+        0xD63F0120u,  // blr  x9
+        0xD65F03C0u,  // ret
+    };
+    auto has_vwt = [&](const uint32_t* w, uint32_t n) -> bool {
+      hex::Arena arena;
+      arena.init_fixed(arena_buf, sizeof(arena_buf));
+      SsaFunction fn{};
+      SsaBuildOptions opts{};
+      opts.darwin_abi = true;
+      opts.run_optimize = false;
+      CHECK(build_arm64_ssa(arena, w, n, kBase, &opts, &fn) == HEX_OK);
+      for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+        if (!fn.insts[i].dead && fn.insts[i].op == OP_ICALL && fn.insts[i].subop == BLR_SWIFT_VWT) {
+          return true;
+        }
+      }
+      return false;
+    };
+    CHECK(!has_vwt(words_store, 5u));
+    CHECK(!has_vwt(words_call, 5u));
+  }
+
+  // 3) Darwin TLV stack-spill negative controls + Recompile mode isolation:
+  //    (a) partial overlapping 4-byte STR w9, [sp, #0x10] rejects BLR_TLV_BOOTSTRAP.
+  //    (b) Recompile mode rejects BLR_TLV_BOOTSTRAP and BLR_CHKSTK_DARWIN.
+  {
+    constexpr uint64_t kBase = 0x100022000ULL;
+    constexpr uint64_t kTlvVa = 0x100023000ULL;
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    uctx.tlv_vars_va = kTlvVa;
+    uctx.tlv_vars_size = 48ULL;
+    // adrp x0, +0x1000 (0x100023000); ldr x8, [x0]; str x8, [sp, #0x10];
+    // str w9, [sp, #0x10]; ldr x8, [sp, #0x10]; blr x8; ret
+    const uint32_t words_partial[7] = {
+        0xB0000000u,  // adrp x0, +0x1000 (immhi=0, immlo=1 -> +0x1000)
+        0xF9400008u,  // ldr x8, [x0]
+        0xF9000BE8u,  // str x8, [sp, #0x10]
+        0xB90013E9u,  // str w9, [sp, #0x10] (partial 4-byte clobber!)
+        0xF9400BE8u,  // ldr x8, [sp, #0x10]
+        0xD63F0100u,  // blr x8
+        0xD65F03C0u,  // ret
+    };
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.darwin_abi = true;
+    opts.run_optimize = false;
+    CHECK(build_arm64_ssa(arena, words_partial, 7u, kBase, &opts, &fn) == HEX_OK);
+    bool found_tlv = false;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (!fn.insts[i].dead && fn.insts[i].op == OP_ICALL && fn.insts[i].subop == BLR_TLV_BOOTSTRAP) {
+        found_tlv = true;
+      }
+    }
+    CHECK(!found_tlv);
+
+    // Recompile mode must NOT emit BLR_TLV_BOOTSTRAP even on a direct TLV call.
+    const uint32_t words_direct[4] = {
+        0xB0000000u,  // adrp x0, +0x1000
+        0xF9400008u,  // ldr x8, [x0]
+        0xD63F0100u,  // blr x8
+        0xD65F03C0u,  // ret
+    };
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaFunction fn_rec{};
+    opts.check_executable_return_abi = true;
+    CHECK(build_arm64_ssa(arena, words_direct, 4u, kBase, &opts, &fn_rec) == HEX_OK);
+    bool found_tlv_rec = false;
+    for (uint32_t i = 0u; i < fn_rec.num_insts; ++i) {
+      if (!fn_rec.insts[i].dead && fn_rec.insts[i].op == OP_ICALL &&
+          fn_rec.insts[i].subop == BLR_TLV_BOOTSTRAP) {
+        found_tlv_rec = true;
+      }
+    }
+    CHECK(!found_tlv_rec);
+    uctx.reset();
+  }
+}
+
 int main() {
   test_func_ptr_ctype_and_printer();
   test_decompile_arm64_blr_vtable_and_zero_arg();
@@ -1405,6 +1560,7 @@ int main() {
   test_outlined_epilogues_and_trampolines();
   test_tlv_bootstrap_blr();
   test_outlined_reg_shuffle_tail_thunk();
+  test_round1_hardening_negative_controls();
   std::printf("[PASS] test_ir_indirect_call_native (%u checks)\n", g_checks);
   return 0;
 }

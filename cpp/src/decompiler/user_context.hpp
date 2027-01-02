@@ -201,9 +201,10 @@ struct UserDecompileContext {
   const uint64_t* chkstk_blr_pcs;
   uint32_t chkstk_blr_count;
   // Scoped per-emission verified Mach-O S_THREAD_LOCAL_VARIABLES (__DATA,__thread_vars) range.
-  uint64_t tlv_vars_va;
-  uint64_t tlv_vars_size;
-  bool disable_outlined_reg_shuffle;
+  uint64_t tlv_vars_va = 0ULL;
+  uint64_t tlv_vars_size = 0ULL;
+  uint64_t macho_image_base = 0ULL;
+  bool disable_outlined_reg_shuffle = false;
   // Scoped per-emission table of verified direct _objc_msgSend / _objc_msgSendSuper2
   // callsite prototypes keyed by exact BL/B instruction PC.
   struct ObjcCallSiteProto {

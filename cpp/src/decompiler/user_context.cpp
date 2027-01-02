@@ -242,6 +242,8 @@ void UserDecompileContext::reset() {
   chkstk_blr_count = 0u;
   tlv_vars_va = 0ULL;
   tlv_vars_size = 0ULL;
+  macho_image_base = 0ULL;
+  disable_outlined_reg_shuffle = false;
   objc_callsite_protos = nullptr;
   objc_callsite_proto_count = 0u;
   extra_known_callees = nullptr;

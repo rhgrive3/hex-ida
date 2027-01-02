@@ -672,6 +672,20 @@ static bool decompose_ssa_base_disp_local(const IrInst* insts, uint32_t num_inst
         return true;
       }
     }
+  } else if (a.op == OP_SUB && a.src0 != kNoVal && a.src1 != kNoVal &&
+             a.src0 < num_insts && a.src1 < num_insts) {
+    const uint32_t s1 = follow_ssa_copies_local(insts, num_insts, a.src1);
+    if (s1 != kNoVal && s1 < num_insts && insts[s1].op == OP_CONST) {
+      const int64_t imm = static_cast<int64_t>(insts[s1].imm);
+      if (imm != INT64_MIN) {
+        const uint32_t b0 = follow_ssa_copies_local(insts, num_insts, a.src0);
+        if (b0 != kNoVal && b0 < num_insts) {
+          *out_base = b0;
+          *out_disp = -imm;
+          return true;
+        }
+      }
+    }
   }
   *out_base = addr_id;
   *out_disp = 0;
@@ -727,15 +741,25 @@ static bool try_match_swift_vwt_ssa(const SsaFunction* fn,
     return false;
   }
   // Swift 5+ Value Witness Table pointers at [meta - 8] and their witness entries
-  // are immutable once published. If an intervening store or call advanced mem_token,
-  // still reject if any OP_MEM_STORE in the function directly targets [meta - 8] or [vwt + off].
+  // are immutable once published. Allow an intervening mem_token change ONLY when
+  // both loads are in the same block (vwt_base < fn_id), meta_val is not entry SP,
+  // and every memory-modifying op in (vwt_base, fn_id) is strictly an SP-based spill.
   if (vwt_ins.mem_token != fn_ins.mem_token) {
-    for (uint32_t si = 0u; si < n; ++si) {
-      if (insts[si].op != OP_MEM_STORE) continue;
-      uint32_t sb = kNoVal;
-      int64_t sd = 0;
-      if (decompose_ssa_base_disp_local(insts, n, insts[si].src0, &sb, &sd)) {
-        if ((sb == meta_val && sd == -8) || (sb == vwt_base && sd == vwt_disp)) {
+    if (vwt_ins.block != fn_ins.block || vwt_base >= fn_id) return false;
+    if (insts[meta_val].op == OP_PARAM && insts[meta_val].reg_class == REG_CLASS_SP) return false;
+    for (uint32_t si = vwt_base + 1u; si < fn_id; ++si) {
+      const IrInst& mi = insts[si];
+      if (mi.block != vwt_ins.block) continue;
+      if (mi.op == OP_CALL || mi.op == OP_ICALL || mi.op == OP_TAILCALL ||
+          ir_op_is_atomic(mi.op)) {
+        return false;
+      }
+      if (mi.op == OP_MEM_STORE) {
+        uint32_t sb = kNoVal;
+        int64_t sd = 0;
+        if (!decompose_ssa_base_disp_local(insts, n, mi.src0, &sb, &sd) ||
+            sb == kNoVal || sb >= n ||
+            insts[sb].op != OP_PARAM || insts[sb].reg_class != REG_CLASS_SP) {
           return false;
         }
       }
@@ -905,6 +929,7 @@ static bool resolve_outlined_reg_shuffle_tailcall(const uint32_t* words,
   if (!out_moves || !out_move_count || !out_target) return false;
   *out_move_count = 0u;
   *out_target = initial_target;
+  if (opts.check_executable_return_abi) return false;
   // Detect a 1..8-insn pure register-shuffle tail-call thunk (e.g. LLVM MachineOutliner
   // `fmov d0..d3, d8..d11; b _CGRectGetMinX`): only caller-saved arg regs (x0..x7 / v0..v7)
   // are written, no stack/memory/flags/callee-saved effects, ending in unconditional B.
@@ -1057,7 +1082,8 @@ static bool decode_chained_rebase_ptr(uint64_t raw, uint64_t fn_base, uint64_t* 
   if (((raw >> 36) & 0xFFULL) != 0ULL) return false;
   const uint64_t off = raw & 0xFFFFFFFFFULL;
   if (off == 0ULL) return false;
-  const uint64_t image_base = fn_base & ~0xFFFFFFFFULL;
+  const uint64_t ubase = hex::decompiler::get_user_decompile_context().macho_image_base;
+  const uint64_t image_base = (ubase != 0ULL) ? ubase : (fn_base & ~0xFFFFFFFFULL);
   if (off > UINT64_MAX - image_base) return false;
   *out_pc = image_base + off;
   return true;
@@ -5515,6 +5541,16 @@ static HexStatus build_arm64_ssa_sized(
                     if (mv.rd == 0u) any_x0_written = true;
                   }
                 }
+                if (pending_snap) {
+                  for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) {
+                    const uint32_t s = reg_slot_gp(static_cast<uint8_t>(r));
+                    pending_snap->gp[r] = (s < nslots) ? cur_val[s] : kNoVal;
+                  }
+                  for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
+                    const uint32_t s = reg_slot_vec(static_cast<uint8_t>(v));
+                    pending_snap->vec[v] = (s < nslots) ? cur_val[s] : kNoVal;
+                  }
+                }
               }
               IrInst call = make_base_inst(OP_CALL, 64u, b, d.pc);
               call.reg_class = REG_CLASS_GP;
@@ -5537,7 +5573,8 @@ static HexStatus build_arm64_ssa_sized(
               // Verified non-weak __DATA_CONST.__got chained bind to libSystem's
               // ___chkstk_darwin. It reads only X9 (probe size), returns void, and
               // preserves X0..X15, X19..X28, V0..V31, and SP.
-              if (d.subop == BLR_REG && hex::decompiler::get_user_decompile_context().is_chkstk_blr(d.pc)) {
+              if (!opts.check_executable_return_abi && d.subop == BLR_REG &&
+                  hex::decompiler::get_user_decompile_context().is_chkstk_blr(d.pc)) {
                 const uint32_t probe_bytes = read_gp(b, 9u, 64u, d.pc, false);
                 if (probe_bytes == kNoVal) return HEX_ERR_OOM;
                 IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
@@ -5555,7 +5592,8 @@ static HexStatus build_arm64_ssa_sized(
               // TLV bootstrap call: X0 is a 24-byte-aligned descriptor address in
               // __DATA,__thread_vars. Darwin _tlv_get_addr takes X0=&desc, returns
               // void* in X0, and preserves all other volatile/argument registers.
-              if (d.subop == BLR_REG && hex::decompiler::get_user_decompile_context().tlv_vars_size != 0ULL) {
+              if (!opts.check_executable_return_abi && d.subop == BLR_REG &&
+                  hex::decompiler::get_user_decompile_context().tlv_vars_size != 0ULL) {
                 const uint32_t x0_raw = cur_val[reg_slot_gp(0u)];
                 const uint32_t x0_def = follow_ssa_copies_local(out->insts, out->num_insts, x0_raw);
                 uint64_t tlv_va = 0ULL;
@@ -5627,51 +5665,77 @@ static HexStatus build_arm64_ssa_sized(
                       }
                       return any_non_self;
                     }
-                    // Unwrap single-definition local stack spill of the TLV thunk pointer.
-                    if (fi.op == OP_MEM_LOAD && fi.width == 64u && fi.mem_bytes == 8u) {
+                    // Unwrap same-block local stack spill of the TLV thunk pointer.
+                    if (fi.op == OP_MEM_LOAD && fi.width == 64u && fi.mem_bytes == 8u &&
+                        fi.block == b) {
                       uint32_t sb = kNoVal;
                       int64_t sd = 0;
                       if (decompose_ssa_base_disp_local(out->insts, out->num_insts, fi.src0, &sb, &sd) &&
                           sb != kNoVal && sb < out->num_insts &&
+                          sd <= INT64_MAX - 8 &&
                           out->insts[sb].op == OP_PARAM &&
                           out->insts[sb].reg_class == REG_CLASS_SP) {
+                        auto is_sp_derived = [&](uint32_t val_id) -> bool {
+                          uint32_t vb = kNoVal;
+                          int64_t vd = 0;
+                          return val_id != kNoVal && val_id < out->num_insts &&
+                                 decompose_ssa_base_disp_local(out->insts, out->num_insts, val_id, &vb, &vd) &&
+                                 vb == sb;
+                        };
+                        uint32_t reaching_store = kNoVal;
                         bool slot_safe = true;
-                        uint32_t matched_stores = 0u;
-                        for (uint32_t si = 0u; si < out->num_insts; ++si) {
+                        for (uint32_t si = cand; si-- > 0u;) {
                           const IrInst& st = out->insts[si];
+                          if (st.block != b) break;
+                          if (ir_op_is_atomic(st.op)) { slot_safe = false; break; }
+                          if (st.op == OP_CALL || st.op == OP_ICALL || st.op == OP_TAILCALL) {
+                            if (is_sp_derived(st.src0) || is_sp_derived(st.src1) || is_sp_derived(st.src2)) {
+                              slot_safe = false; break;
+                            }
+                            if (out->call_args && st.call_arg_off <= out->num_call_args &&
+                                st.call_arg_cnt <= out->num_call_args - st.call_arg_off) {
+                              for (uint32_t ca = 0u; ca < st.call_arg_cnt; ++ca) {
+                                if (is_sp_derived(out->call_args[st.call_arg_off + ca])) {
+                                  slot_safe = false; break;
+                                }
+                              }
+                              if (!slot_safe) break;
+                            }
+                            continue;
+                          }
                           if (st.op != OP_MEM_STORE) continue;
                           uint32_t stb = kNoVal;
                           int64_t std = 0;
                           if (!decompose_ssa_base_disp_local(out->insts, out->num_insts, st.src0, &stb, &std) ||
                               stb == kNoVal || stb >= out->num_insts) {
-                            slot_safe = false;
-                            break;
+                            slot_safe = false; break;
                           }
                           if (stb == sb) {
                             const int64_t st_bytes = static_cast<int64_t>(st.mem_bytes ? st.mem_bytes : 8u);
+                            if (std > INT64_MAX - st_bytes) { slot_safe = false; break; }
                             if (std == sd && st_bytes == 8) {
-                              if (!self(self, st.src1, depth + 1u)) { slot_safe = false; break; }
-                              ++matched_stores;
-                            } else if (std < sd + 8 && std + st_bytes > sd) {
-                              slot_safe = false;
+                              reaching_store = si;
                               break;
+                            } else if (std < sd + 8 && std + st_bytes > sd) {
+                              slot_safe = false; break;
                             }
-                          } else if (out->insts[stb].reg_class == REG_CLASS_SP ||
-                                     out->insts[stb].op == OP_PHI ||
-                                     out->insts[stb].op == OP_SELECT) {
-                            slot_safe = false;
-                            break;
-                          }
-                          // If entry SP itself is stored into memory, an indirect reload could alias [sb + sd].
-                          uint32_t vb = kNoVal;
-                          int64_t vd = 0;
-                          if (decompose_ssa_base_disp_local(out->insts, out->num_insts, st.src1, &vb, &vd) &&
-                              vb == sb) {
-                            slot_safe = false;
-                            break;
+                          } else {
+                            // Any non-SP store between spill and reload could alias [sb + sd] if SP escaped.
+                            slot_safe = false; break;
                           }
                         }
-                        if (slot_safe && matched_stores > 0u) return true;
+                        if (slot_safe && reaching_store != kNoVal) {
+                          // Also reject if SP escaped into memory before the reload in this block.
+                          for (uint32_t si = 0u; si < cand && slot_safe; ++si) {
+                            const IrInst& st = out->insts[si];
+                            if (st.op == OP_MEM_STORE && is_sp_derived(st.src1)) {
+                              slot_safe = false;
+                            }
+                          }
+                          if (slot_safe && self(self, out->insts[reaching_store].src1, depth + 1u)) {
+                            return true;
+                          }
+                        }
                       }
                     }
                     return false;
@@ -5796,6 +5860,16 @@ static HexStatus build_arm64_ssa_sized(
                       if (res == kNoVal) return HEX_ERR_OOM;
                       if (!set_slot(reg_slot_gp(mv.rd), res)) return HEX_ERR_OOM;
                       if (mv.rd == 0u) any_x0_written = true;
+                    }
+                  }
+                  if (pending_snap) {
+                    for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) {
+                      const uint32_t s = reg_slot_gp(static_cast<uint8_t>(r));
+                      pending_snap->gp[r] = (s < nslots) ? cur_val[s] : kNoVal;
+                    }
+                    for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
+                      const uint32_t s = reg_slot_vec(static_cast<uint8_t>(v));
+                      pending_snap->vec[v] = (s < nslots) ? cur_val[s] : kNoVal;
                     }
                   }
                   tc_target = shuf_target;

@@ -700,6 +700,21 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
             }
             if (dup) continue;
             const hex::StringView raw_nsv(ne.name, ne.name_len);
+            if (raw_nsv == "_swift_getSingletonMetadata" || raw_nsv == "swift_getSingletonMetadata") {
+              known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{
+                  ne.addr, 0x3ULL, 0x3ULL, false, 0u, false, false};
+              continue;
+            }
+            if (raw_nsv == "_swift_allocError" || raw_nsv == "swift_allocError") {
+              known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{
+                  ne.addr, 0xFULL, 0x3ULL, false, 0u, false, false};
+              continue;
+            }
+            if (raw_nsv == "_swift_getAssociatedTypeWitness" || raw_nsv == "swift_getAssociatedTypeWitness") {
+              known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{
+                  ne.addr, 0x1FULL, 0x3ULL, false, 0u, false, false};
+              continue;
+            }
             if (raw_nsv == "_swift_getGenericMetadata" || raw_nsv == "swift_getGenericMetadata") {
               // Swift 5+ runtime ABI (C calling convention):
               // MetadataResponse swift_getGenericMetadata(MetadataRequest req, const void *const *args,
@@ -1435,19 +1450,19 @@ bool resolve_known_library_call_proto(
         fixed("__ZnwmSt11align_val_t", RET_PTR, PK_SIZE, PK_SIZE),
         fixed("_sel_registerName", RET_PTR, PK_PTR),
         fixed("_sel_getName", RET_PTR, PK_PTR),
-        fixed("_sel_isEqual", RET_INT, PK_PTR, PK_PTR),
+        fixed("_sel_isEqual", RET_UINT, PK_PTR, PK_PTR),
         fixed("_objc_lookUpClass", RET_PTR, PK_PTR),
         fixed("_pthread_threadid_np", RET_INT, PK_PTR, PK_PTR),
         fixed("_method_getName", RET_PTR, PK_PTR),
         fixed("_method_getImplementation", RET_PTR, PK_PTR),
         fixed("_method_getTypeEncoding", RET_PTR, PK_PTR),
         fixed("_method_exchangeImplementations", RET_VOID, PK_PTR, PK_PTR),
-        fixed("_class_addMethod", RET_INT, PK_PTR, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_class_addMethod", RET_UINT, PK_PTR, PK_PTR, PK_PTR, PK_PTR),
         fixed("_class_replaceMethod", RET_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR),
         fixed("_class_copyMethodList", RET_PTR, PK_PTR, PK_PTR),
-        fixed("_CFStringHasPrefix", RET_INT, PK_PTR, PK_PTR),
+        fixed("_CFStringHasPrefix", RET_UINT, PK_PTR, PK_PTR),
         fixed("_CFStringGetCharacterAtIndex", RET_UINT, PK_PTR, PK_LONG),
-        fixed("_CFStringGetCString", RET_INT, PK_PTR, PK_PTR, PK_LONG, PK_UINT),
+        fixed("_CFStringGetCString", RET_UINT, PK_PTR, PK_PTR, PK_LONG, PK_UINT),
         fixed("_CFStringCreateWithSubstring", RET_PTR, PK_PTR, PK_PTR, PK_LONG, PK_LONG),
         fixed("_CFArrayGetValues", RET_VOID, PK_PTR, PK_LONG, PK_LONG, PK_PTR),
         fixed("_CGRectGetMinX", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
@@ -1458,9 +1473,9 @@ bool resolve_known_library_call_proto(
         fixed("_CGRectGetMidY", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
         fixed("_CGRectGetWidth", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
         fixed("_CGRectGetHeight", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
-        fixed("_CGRectIsEmpty", RET_INT, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
-        fixed("_CGRectIsNull", RET_INT, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
-        fixed("_CGRectEqualToRect", RET_INT, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE,
+        fixed("_CGRectIsEmpty", RET_UINT, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_CGRectIsNull", RET_UINT, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_CGRectEqualToRect", RET_UINT, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE,
               PK_DOUBLE, PK_DOUBLE, PK_DOUBLE, PK_DOUBLE),
         fixed("_swift_getDynamicType", RET_PTR, PK_PTR, PK_PTR, PK_INT),
         fixed("__Znwm", RET_PTR, PK_SIZE),
@@ -1694,6 +1709,9 @@ bool resolve_known_library_call_proto(
       arg_buf[1] = make_param_type_desc(hex_known_sigs::PK_PTR);
       arg_buf[2] = make_param_type_desc(hex_known_sigs::PK_PTR);
       arg_buf[3] = make_param_type_desc(hex_known_sigs::PK_UINT);
+      arg_buf[3].bits = 8u;
+      arg_buf[3].bytes = 1u;
+      arg_buf[3].type_name = "bool";
       out->args = arg_buf;
       return true;
     }
@@ -1887,7 +1905,14 @@ bool resolve_known_library_call_proto(
        hex::StringView(sym_name) == "_$sSo13os_log_type_ta0A0E5debugABvgZ" ||
        hex::StringView(sym_name) == "_$sSo13os_log_type_ta0A0E5errorABvgZ" ||
        hex::StringView(sym_name) == "_swift_dynamicCast" ||
-       hex::StringView(sym_name) == "__availability_version_check")) {
+       hex::StringView(sym_name) == "__availability_version_check" ||
+       hex::StringView(sym_name) == "_sel_isEqual" ||
+       hex::StringView(sym_name) == "_class_addMethod" ||
+       hex::StringView(sym_name) == "_CFStringHasPrefix" ||
+       hex::StringView(sym_name) == "_CFStringGetCString" ||
+       hex::StringView(sym_name) == "_CGRectIsEmpty" ||
+       hex::StringView(sym_name) == "_CGRectIsNull" ||
+       hex::StringView(sym_name) == "_CGRectEqualToRect")) {
     out->ret.bits = 8u;
     out->ret.bytes = 1u;
     const bool is_u8 = hex::StringView(sym_name) == "_CFNumberGetValue" ||

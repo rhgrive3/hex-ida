@@ -598,7 +598,7 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
       // Optional-proto void vs non-void GP sites (e.g. BL discarding X0 vs
       // tailcall B or pointer view): widen to DirectX0Widened (or keep shared
       // optional prototype when parameter types match) instead of conflicting.
-      if (!sig_requires_proto(set.sigs[i]) && !sig_requires_proto(call_sig)) {
+      if (func.display_abi_gaps && !sig_requires_proto(set.sigs[i]) && !sig_requires_proto(call_sig)) {
         const bool prev_is_void =
             set.ret_types[i].kind == CTYPE_VOID && set.ret_types[i].ptr_depth == 0u;
         const bool cur_is_void = site.kind == CTYPE_VOID && site.ptr_depth == 0u;

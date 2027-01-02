@@ -63,6 +63,7 @@ class MachoDisplayImports {
   // chained bind to ___chkstk_darwin exported directly by /usr/lib/libSystem.B.dylib.
   // Fails closed on weak binds, addends, non-System dylibs, or non-__got slots.
   uint64_t tlv_vars_va() const { return tlv_vars_va_; }
+  uint64_t image_base() const { return image_; }
   uint64_t tlv_vars_size() const { return tlv_vars_size_; }
 
   uint32_t collect_got_chkstk_blr(Caller caller, uint64_t* out_pcs, uint32_t max_out) const {
@@ -1278,6 +1279,7 @@ class MachoDisplayImports {
       if (!decode_arm64_word(w[i], c.base + uint64_t(i) * 4u, c.base, c.count, &d)) continue;
       if (d.kind != DEC_BL || d.target_addr != row.target) continue;
       uint64_t cf_va = 0u;
+      uint32_t cf_def_idx = 0u;
       bool x0_clobbered = false;
       const uint32_t lo = (i > 8u) ? (i - 8u) : 0u;
       for (uint32_t k = i; k > lo; --k) {
@@ -1295,6 +1297,7 @@ class MachoDisplayImports {
             if (va >= cfstring_va_ && va - cfstring_va_ + 32u <= cfstrings_.size &&
                 ((va - cfstring_va_) & 31u) == 0u) {
               cf_va = va;
+              cf_def_idx = idx - 1u;
             }
           }
           break;
@@ -1307,6 +1310,21 @@ class MachoDisplayImports {
         }
       }
       if (!cf_va || x0_clobbered) continue;
+      // Reject if any branch in the caller targets inside (cf_def_idx, i].
+      const uint64_t span_lo = c.base + uint64_t(cf_def_idx + 1u) * 4u;
+      const uint64_t span_hi = c.base + uint64_t(i) * 4u;
+      bool has_inner_branch_target = false;
+      for (uint32_t bi = 0u; bi < c.count; ++bi) {
+        DecInsn bd{};
+        if (!decode_arm64_word(w[bi], c.base + uint64_t(bi) * 4u, c.base, c.count, &bd)) continue;
+        if ((bd.kind == DEC_B || bd.kind == DEC_B_COND || bd.kind == DEC_CBZ ||
+             bd.kind == DEC_CBNZ || bd.kind == DEC_TBZ || bd.kind == DEC_TBNZ) &&
+            bd.target_addr >= span_lo && bd.target_addr <= span_hi) {
+          has_inner_branch_target = true;
+          break;
+        }
+      }
+      if (has_inner_branch_target) continue;
       sites[ns++] = NslogSite{c.base + uint64_t(i) * 4u,
                               cfstrings_.offset + uint32_t(cf_va - cfstring_va_), 0u, 0u, false};
     }
@@ -1325,7 +1343,7 @@ class MachoDisplayImports {
       const uint64_t flags = u64(cf + 8u);
       const uint64_t sptr = u64(cf + 16u);
       const uint64_t slen = u64(cf + 24u);
-      if (flags != 0x7c8ull || slen > 256ull) continue;
+      if (flags != 0x7c8ull || slen > 256ull || (sptr >> 63) != 0ull) continue;
       uint64_t rel = 0u;
       if ((sptr & 0x8007fff000000000ull) == 0u) {
         rel = sptr & 0xfffffffffull;
@@ -3439,41 +3457,49 @@ class MachoDisplayImports {
                   else if (cn == "NSBundle") owner_cls = ClsNSBundle;
                 }
               }
-              if (mlist && !(mlist & 3) && contains(methodLists_, mlist, 20)) {
-                const uint32_t mleft = methodLists_.offset + methodLists_.size - mlist;
-                const uint32_t mfetch = mleft < (8u + 12u * 64u) ? mleft : (8u + 12u * 64u);
-                if (lp.add(mlist, mfetch) && lp.ready()) {
-                  const auto* mp = lp.at(mlist, mfetch);
-                  const uint32_t mcnt = u32(mp + 4);
-                  if (u32(mp) == 0x8000000cu && mcnt > 0 && mcnt <= 64u && 8u + 12u * mcnt <= mleft) {
-                    for (uint32_t mi = 0; mi < mcnt; ++mi) {
-                      const uint32_t delta = 8u + 12u * mi;
-                      const auto rel = [&](uint32_t field) -> uint32_t {
-                        const int64_t dst = int64_t(mlist + delta + field) + int32_t(u32(mp + delta + field));
-                        return (dst < 0 || dst > UINT32_MAX) ? 0u : uint32_t(dst);
-                      };
-                      const uint32_t slot = rel(0), typ = rel(4), imp = rel(8);
-                      if (imp == uint32_t(c.base - image_)) {
-                        local_meta.self_owner_idx = uint8_t(ci);
-                        if (owner_cls != ClsNone) local_meta.self_cls = owner_cls;
-                      }
-                      if ((slot & 7) || slot < uint32_t(ref_va_ - image_) || slot - uint32_t(ref_va_ - image_) >= refs_.size) continue;
-                      if (!contains(types_, typ, 1)) continue;
-                      if (!lp.add(typ, 1) || !lp.ready()) continue;
-                      const uint8_t tc = *lp.at(typ, 1);
-                      if (tc != '@' && tc != 0) {
-                        if (!bound(info, selectors, sel_first - seg_off, slot - seg_off)) continue;
-                        const uint64_t sw = u64(selectors + slot - sel_first);
-                        if ((sw & 0x8007ffff00000000ull) || !contains(methods_, uint32_t(sw), 1)) continue;
-                        const uint32_t sleft = methods_.offset + methods_.size - uint32_t(sw);
-                        const uint32_t sfetch = sleft < 96u ? sleft : 96u;
-                        if (!lp.add(uint32_t(sw), sfetch) || !lp.ready()) continue;
-                        const StringView sname = text(lp.at(uint32_t(sw), sfetch), sfetch);
-                        if (!sname.empty() && (is_init_sel(sname) || sname == "copy" || sname == "mutableCopy")) {
-                          if (local_meta.veto_count < kMaxLocalVeto)
-                            local_meta.veto_sels[local_meta.veto_count++] = sname;
-                          else
-                            local_meta.veto_overflow = true;
+              if (mlist) {
+                if ((mlist & 3) || !contains(methodLists_, mlist, 20)) {
+                  local_meta.veto_overflow = true;
+                } else {
+                  const uint32_t mleft = methodLists_.offset + methodLists_.size - mlist;
+                  const uint32_t mfetch = mleft < (8u + 12u * 64u) ? mleft : (8u + 12u * 64u);
+                  if (!lp.add(mlist, mfetch) || !lp.ready()) {
+                    local_meta.veto_overflow = true;
+                  } else {
+                    const auto* mp = lp.at(mlist, mfetch);
+                    const uint32_t mcnt = mp ? u32(mp + 4) : 0u;
+                    if (!mp || u32(mp) != 0x8000000cu || mcnt == 0u || mcnt > 64u || 8u + 12u * mcnt > mleft) {
+                      local_meta.veto_overflow = true;
+                    } else {
+                      for (uint32_t mi = 0; mi < mcnt; ++mi) {
+                        const uint32_t delta = 8u + 12u * mi;
+                        const auto rel = [&](uint32_t field) -> uint32_t {
+                          const int64_t dst = int64_t(mlist + delta + field) + int32_t(u32(mp + delta + field));
+                          return (dst < 0 || dst > UINT32_MAX) ? 0u : uint32_t(dst);
+                        };
+                        const uint32_t slot = rel(0), typ = rel(4), imp = rel(8);
+                        if (imp == uint32_t(c.base - image_)) {
+                          local_meta.self_owner_idx = uint8_t(ci);
+                          if (owner_cls != ClsNone) local_meta.self_cls = owner_cls;
+                        }
+                        if ((slot & 7) || slot < uint32_t(ref_va_ - image_) || slot - uint32_t(ref_va_ - image_) >= refs_.size) { local_meta.veto_overflow = true; continue; }
+                        if (!contains(types_, typ, 1)) { local_meta.veto_overflow = true; continue; }
+                        if (!lp.add(typ, 1) || !lp.ready()) { local_meta.veto_overflow = true; continue; }
+                        const uint8_t tc = *lp.at(typ, 1);
+                        if (tc != '@' && tc != 0) {
+                          if (!bound(info, selectors, sel_first - seg_off, slot - seg_off)) { local_meta.veto_overflow = true; continue; }
+                          const uint64_t sw = u64(selectors + slot - sel_first);
+                          if ((sw & 0x8007ffff00000000ull) || !contains(methods_, uint32_t(sw), 1)) { local_meta.veto_overflow = true; continue; }
+                          const uint32_t sleft = methods_.offset + methods_.size - uint32_t(sw);
+                          const uint32_t sfetch = sleft < 96u ? sleft : 96u;
+                          if (!lp.add(uint32_t(sw), sfetch) || !lp.ready()) { local_meta.veto_overflow = true; continue; }
+                          const StringView sname = text(lp.at(uint32_t(sw), sfetch), sfetch);
+                          if (!sname.empty() && (is_init_sel(sname) || sname == "copy" || sname == "mutableCopy")) {
+                            if (local_meta.veto_count < kMaxLocalVeto)
+                              local_meta.veto_sels[local_meta.veto_count++] = sname;
+                            else
+                              local_meta.veto_overflow = true;
+                          }
                         }
                       }
                     }
@@ -4505,9 +4531,7 @@ class MachoDisplayImports {
             clear_stack_slot(off | 0x80000000u);
             clear_stack_slot((off + 8u) | 0x80000000u);
           } else {
-            for (uint32_t s = 0u; s < stack_count; ++s) {
-              if (stack_slots[s].kind == 1u) stack_slots[s].kind = 0u;
-            }
+            for (uint32_t s = 0u; s < stack_count; ++s) stack_slots[s].kind = 0u;
           }
           continue;
         }
@@ -4528,10 +4552,8 @@ class MachoDisplayImports {
               }
             }
           } else {
-            // Unknown-base store could alias a local slot: clear selref spills conservatively.
-            for (uint32_t s = 0u; s < stack_count; ++s) {
-              if (stack_slots[s].kind == 1u) stack_slots[s].kind = 0u;
-            }
+            // Unknown-base store could alias any local stack slot.
+            for (uint32_t s = 0u; s < stack_count; ++s) stack_slots[s].kind = 0u;
           }
           continue;
         }
@@ -4539,11 +4561,24 @@ class MachoDisplayImports {
           clear_reg(iw & 31u);
           continue;
         }
-        // Any other instruction that writes a GP register: conservatively clear rd.
+        // Any other instruction: invalidate all stack slots on unhandled stores,
+        // and conservatively clear rd, LDP rm, and pre/post-index writeback rn.
         DecInsn di{};
-        if (decode_arm64_word(iw, ipc, caller.base, caller.count, &di) && di.rd < 31u) {
-          clear_reg(di.rd);
+        if (decode_arm64_word(iw, ipc, caller.base, caller.count, &di)) {
+          if (di.kind == DEC_MEM_STORE || di.kind == DEC_STP ||
+              di.kind == DEC_ATOMIC_STXR || di.kind == DEC_ATOMIC_RMW ||
+              di.kind == DEC_ATOMIC_SWP || di.kind == DEC_ATOMIC_CAS ||
+              di.kind == DEC_SIMD_STRUCT_LDST || di.kind == DEC_RCPC_STORE ||
+              di.kind == DEC_STGP) {
+            for (uint32_t s = 0u; s < stack_count; ++s) stack_slots[s].kind = 0u;
+          }
+          if (di.rd < 31u) clear_reg(di.rd);
+          if (di.kind == DEC_LDP && di.rm < 31u) clear_reg(di.rm);
+          if ((di.addr_mode == ADDR_PRE_INDEX || di.addr_mode == ADDR_POST_INDEX) && di.rn < 31u) {
+            clear_reg(di.rn);
+          }
         } else {
+          for (uint32_t s = 0u; s < stack_count; ++s) stack_slots[s].kind = 0u;
           clear_reg(iw & 31u);
         }
       }
@@ -4672,11 +4707,56 @@ class MachoDisplayImports {
       if (out_super_off) *out_super_off = 0u;
       if (out_has_ext_super) *out_has_ext_super = false;
       if (!local_sections()) return false;
-      if (cls_off < objects_.offset || !fits(cls_off - objects_.offset, 40u, objects_.size)) return false;
+      const uint32_t constant = uint32_t(data_ - image_);
+      if ((cls_off & 7u) || cls_off < objects_.offset || !fits(cls_off - objects_.offset, 40u, objects_.size)) return false;
+      if (lists_.offset < constant || cats_.size / 8u > 64u) return false;
+      uint32_t tbl_last = lists_.offset + lists_.size;
+      const Range cat_tables[] = {cats_, nlCats_};
+      for (const auto r : cat_tables) {
+        if (!r.size) continue;
+        if (r.offset < tbl_last) return false;
+        tbl_last = r.offset + r.size;
+      }
+      const uint32_t tbl_first = lists_.offset - (lists_.offset - constant) % got_chain_.page_size;
+      if (tbl_last - tbl_first > 65536u || !p.add(tbl_first, tbl_last - tbl_first)) return false;
       const uint32_t cls_pg = page(cls_off);
       if (cls_off - cls_pg + 40u > data.page_size) return false;
       if (!p.add(cls_pg, data.page_size)) return false;
       if (!p.ready()) { if (need_pages) *need_pages = true; return false; }
+      auto read_tbl_word = [&](uint32_t pos) -> uint64_t {
+        const uint32_t fpg = pos - (pos - constant) % got_chain_.page_size;
+        const uint8_t* tb = p.at(fpg, pos - fpg + 8u);
+        if (!tb || !bound(got_chain_, tb, fpg - constant, pos - constant)) return 0u;
+        return u64(tb + (pos - fpg));
+      };
+      auto read_tbl_local = [&](uint32_t pos) -> uint32_t {
+        const uint64_t w = read_tbl_word(pos);
+        return (w & 0x8007ffff00000000ull) ? 0u : uint32_t(w);
+      };
+      // Verify cls_off is uniquely listed in __objc_classlist.
+      bool listed_cls = false;
+      for (uint32_t li = lists_.offset; li < lists_.offset + lists_.size; li += 8u) {
+        const uint8_t* lp_at = p.at(li, 8u);
+        if (!lp_at || uint32_t(u64(lp_at)) != cls_off) continue;
+        if (listed_cls || read_tbl_local(li) != cls_off) return false;
+        listed_cls = true;
+      }
+      if (!listed_cls) return false;
+      // Load and validate category tables (cats_ / nlCats_) identically to local_method.
+      uint32_t cat_offs[64]{};
+      const uint32_t cat_cnt = cats_.size / 8u;
+      for (uint32_t ci = 0u; ci < cat_cnt; ++ci) {
+        cat_offs[ci] = read_tbl_local(cats_.offset + ci * 8u);
+        if ((cat_offs[ci] & 7u) || cat_offs[ci] < ro_.offset || !fits(cat_offs[ci] - ro_.offset, 16u, ro_.size)) return false;
+        const uint32_t cpg = page(cat_offs[ci]);
+        if (cat_offs[ci] - cpg + 16u > data.page_size || !p.add(cpg, data.page_size)) return false;
+      }
+      for (uint32_t ci = 0u; ci < nlCats_.size / 8u; ++ci) {
+        const uint32_t addr = read_tbl_local(nlCats_.offset + ci * 8u);
+        bool in_cats = false;
+        for (uint32_t cj = 0u; cj < cat_cnt; ++cj) in_cats |= (addr == cat_offs[cj]);
+        if (!in_cats) return false;
+      }
       const uint8_t* cbuf = p.at(cls_pg, data.page_size);
       if (!cbuf) return false;
       // Check superclass slot at cls_off + 8
@@ -4691,33 +4771,77 @@ class MachoDisplayImports {
           }
         }
       }
-      uint32_t target_cls = cls_off;
-      if (class_method) {
-        if (!bound(data, cbuf, cls_pg - segment, cls_off - segment)) return false;
-        const uint64_t mw = u64(cbuf + (cls_off - cls_pg));
-        if (!mw || (mw & 0x8007ffff00000000ull)) return false;
-        target_cls = uint32_t(mw);
-        if (target_cls == cls_off || target_cls < objects_.offset ||
-            !fits(target_cls - objects_.offset, 40u, objects_.size)) return false;
-        const uint32_t m_pg = page(target_cls);
-        if (target_cls - m_pg + 40u > data.page_size) return false;
-        if (!p.add(m_pg, data.page_size)) return false;
-        if (!p.ready()) { if (need_pages) *need_pages = true; return false; }
-        cbuf = p.at(m_pg, data.page_size);
-        if (!cbuf) return false;
-      }
-      const uint32_t t_pg = page(target_cls);
-      if (!bound(data, cbuf, t_pg - segment, target_cls + 32u - segment)) return false;
-      const uint64_t ro_w = u64(cbuf + (target_cls + 32u - t_pg));
-      if (!ro_w || (ro_w & 0x8007ffff00000000ull)) return false;
-      const uint32_t ro_off = uint32_t(ro_w);
-      if (ro_off < ro_.offset || !fits(ro_off - ro_.offset, 72u, ro_.size)) return false;
-      const uint32_t ro_pg = page(ro_off);
-      if (ro_off - ro_pg + 72u > data.page_size) return false;
-      if (!p.add(ro_pg, data.page_size)) return false;
+      // Validate both class and metaclass records and their class_ro_t flags & names.
+      if (!bound(data, cbuf, cls_pg - segment, cls_off - segment) ||
+          !bound(data, cbuf, cls_pg - segment, cls_off + 32u - segment)) return false;
+      const uint64_t mw = u64(cbuf + (cls_off - cls_pg));
+      if (!mw || (mw & 0x8007ffff00000000ull)) return false;
+      const uint32_t meta_off = uint32_t(mw);
+      if (meta_off == cls_off || (meta_off & 7u) || meta_off < objects_.offset ||
+          !fits(meta_off - objects_.offset, 40u, objects_.size)) return false;
+      const uint32_t m_pg = page(meta_off);
+      if (meta_off - m_pg + 40u > data.page_size || !p.add(m_pg, data.page_size)) return false;
+      const uint64_t cls_ro_w = u64(cbuf + (cls_off + 32u - cls_pg));
+      if (!cls_ro_w || (cls_ro_w & 0x8007ffff00000000ull)) return false;
+      const uint32_t cls_ro_off = uint32_t(cls_ro_w);
+      if ((cls_ro_off & 7u) || cls_ro_off < ro_.offset || !fits(cls_ro_off - ro_.offset, 72u, ro_.size)) return false;
+      const uint32_t cls_ro_pg = page(cls_ro_off);
+      if (cls_ro_off - cls_ro_pg + 72u > data.page_size || !p.add(cls_ro_pg, data.page_size)) return false;
       if (!p.ready()) { if (need_pages) *need_pages = true; return false; }
-      const uint8_t* rbuf = p.at(ro_pg, data.page_size);
-      if (!rbuf || !bound(data, rbuf, ro_pg - segment, ro_off + 32u - segment)) return false;
+      const uint8_t* mbuf = p.at(m_pg, data.page_size);
+      if (!mbuf || !bound(data, mbuf, m_pg - segment, meta_off + 32u - segment)) return false;
+      const uint64_t meta_ro_w = u64(mbuf + (meta_off + 32u - m_pg));
+      if (!meta_ro_w || (meta_ro_w & 0x8007ffff00000000ull)) return false;
+      const uint32_t meta_ro_off = uint32_t(meta_ro_w);
+      if ((meta_ro_off & 7u) || meta_ro_off < ro_.offset || !fits(meta_ro_off - ro_.offset, 72u, ro_.size)) return false;
+      const uint32_t meta_ro_pg = page(meta_ro_off);
+      if (meta_ro_off - meta_ro_pg + 72u > data.page_size || !p.add(meta_ro_pg, data.page_size)) return false;
+      if (!p.ready()) { if (need_pages) *need_pages = true; return false; }
+      const uint8_t* crbuf = p.at(cls_ro_pg, data.page_size);
+      const uint8_t* mrbuf = p.at(meta_ro_pg, data.page_size);
+      if (!crbuf || !mrbuf) return false;
+      const uint32_t cf = u32(crbuf + (cls_ro_off - cls_ro_pg));
+      const uint32_t mf = u32(mrbuf + (meta_ro_off - meta_ro_pg));
+      constexpr uint32_t kSafeRoFlags = 0x194u;
+      if ((cf & ~kSafeRoFlags) != 0u || mf != (cf | 1u)) return false;
+      if (!bound(data, crbuf, cls_ro_pg - segment, cls_ro_off + 24u - segment) ||
+          !bound(data, mrbuf, meta_ro_pg - segment, meta_ro_off + 24u - segment)) return false;
+      const uint64_t cname_w = u64(crbuf + (cls_ro_off + 24u - cls_ro_pg));
+      const uint64_t mname_w = u64(mrbuf + (meta_ro_off + 24u - meta_ro_pg));
+      if (!cname_w || (cname_w & 0x8007ffff00000000ull) || cname_w != mname_w) return false;
+      const uint32_t cname_off = uint32_t(cname_w);
+      if (cname_off < classNames_.offset || !fits(cname_off - classNames_.offset, 1u, classNames_.size)) return false;
+      const uint32_t cnames_rem = classNames_.offset + classNames_.size - cname_off;
+      const uint32_t cname_len = cnames_rem < 96u ? cnames_rem : 96u;
+      if (!p.add(cname_off, cname_len)) return false;
+      if (!p.ready()) { if (need_pages) *need_pages = true; return false; }
+      const StringView owner = text(p.at(cname_off, cname_len), cname_len);
+      if (owner.empty()) return false;
+      // Reject if any local category exists or any category targets this class.
+      for (uint32_t ci = 0u; ci < cat_cnt; ++ci) {
+        const uint32_t cpg = page(cat_offs[ci]);
+        const uint8_t* catb = p.at(cpg, data.page_size);
+        if (!catb || !bound(data, catb, cpg - segment, cat_offs[ci] + 8u - segment)) return false;
+        const uint64_t cw = u64(catb + (cat_offs[ci] + 8u - cpg));
+        const uint32_t cidx = uint32_t(cw & 0xffffffu);
+        if (!(cw >> 63) || (cw & 0x0007ffffff000000ull) || cidx >= count_) return false;
+        const auto* fixes = part_[Fixups];
+        const uint32_t cbind = u32(fixes + imports_ + 4u * cidx);
+        const uint32_t cord = cbind & 255u;
+        const uint32_t cpos = names_ + (cbind >> 9);
+        if (!cord || cord > 0xf0u || !direct_library_[cord] || cpos >= ranges_[Fixups].size) return false;
+        constexpr char kClsPrefix[] = "_OBJC_CLASS_$_";
+        const StringView cn = text(fixes + cpos, ranges_[Fixups].size - cpos);
+        if (cn.size() <= sizeof(kClsPrefix) - 1u ||
+            StringView(cn.data(), sizeof(kClsPrefix) - 1u) != kClsPrefix ||
+            StringView(cn.data() + sizeof(kClsPrefix) - 1u, cn.size() - (sizeof(kClsPrefix) - 1u)) == owner) {
+          return false;
+        }
+      }
+      const uint32_t ro_off = class_method ? meta_ro_off : cls_ro_off;
+      const uint32_t ro_pg = class_method ? meta_ro_pg : cls_ro_pg;
+      const uint8_t* rbuf = class_method ? mrbuf : crbuf;
+      if (!bound(data, rbuf, ro_pg - segment, ro_off + 32u - segment)) return false;
       const uint64_t list_w = u64(rbuf + (ro_off + 32u - ro_pg));
       if (!list_w || (list_w & 0x8007ffff00000000ull)) return false;
       const uint32_t list_off = uint32_t(list_w);
@@ -4803,8 +4927,12 @@ class MachoDisplayImports {
       if (!p.add(matched_type, tlen)) return false;
       if (!p.ready()) { if (need_pages) *need_pages = true; return false; }
       const StringView enc = text(p.at(matched_type, tlen), tlen);
-      return parse_objc_type_encoding(enc, out_argc, out_ret, out_pflags, out_kinds,
-                                      HEX_USER_CTX_MAX_CALL_PROTO_ARGS);
+      if (!parse_objc_type_encoding(enc, out_argc, out_ret, out_pflags, out_kinds,
+                                    HEX_USER_CTX_MAX_CALL_PROTO_ARGS)) return false;
+      uint32_t colons = 0u;
+      for (size_t si = 0u; si < sel.size(); ++si) colons += (sel[si] == ':');
+      if (!out_argc || *out_argc < 2u || colons != static_cast<uint32_t>(*out_argc - 2u)) return false;
+      return true;
     };
 
     auto decode_ext_class = [&](uint64_t word, Library* out_lib, StringView* out_owner) -> bool {
@@ -4970,6 +5098,7 @@ class MachoDisplayImports {
                   &dp.argc, &dp.ret_kind, &dp.proto_flags, dp.arg_kinds,
                   nullptr, nullptr, nullptr, &need);
               if (need && extra) return p.request;
+              if (!resolved) continue;
             }
           }
         }

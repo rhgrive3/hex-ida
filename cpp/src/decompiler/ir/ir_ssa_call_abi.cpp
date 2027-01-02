@@ -2823,9 +2823,12 @@ static bool is_call_result_truly_used(const SsaFunction& fn, hex::Arena& scratch
   push_val(call_id);
   if (extra_val != kNoVal) push_val(extra_val);
 
+  constexpr uint32_t kMaxUseScanSteps = 65536u;
+  uint32_t use_scan_steps = 0u;
   while (head < tail) {
     const uint32_t cur = work[head++];
     for (uint32_t ui = 0u; ui < fn.num_insts; ++ui) {
+      if (++use_scan_steps > kMaxUseScanSteps) return true;
       const auto& u = fn.insts[ui];
       if (u.dead != 0u || u.op == OP_CALL_CLOBBER) continue;
       if (u.reg_class == REG_CLASS_MEM) {
@@ -2937,6 +2940,7 @@ static bool is_call_result_truly_used(const SsaFunction& fn, hex::Arena& scratch
                   fn.insts[pv].reg_class == REG_CLASS_GP && fn.insts[pv].imm == 0u) {
                 bool param_used_elsewhere = false;
                 for (uint32_t ui = 0u; ui < fn.num_insts && !param_used_elsewhere; ++ui) {
+                  if (++use_scan_steps > kMaxUseScanSteps) { param_used_elsewhere = true; break; }
                   const IrInst& u = fn.insts[ui];
                   if (u.dead || ui == v) continue;
                   if (u.src0 == pv || u.src1 == pv || u.src2 == pv) { param_used_elsewhere = true; break; }
@@ -3550,7 +3554,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 const bool is_gap = ((r->proven_gp_mask >> a) & 1u) == 0u;
                 if (is_gap) continue;
                 const uint32_t av = csnap->gp[a];
-                if (av == kNoVal || av >= fn.num_insts ||
+                if (av == kNoVal || av >= fn.num_insts || fn.insts[av].dead != 0u ||
                     fn.insts[av].op == OP_CALL_CLOBBER) {
                   has_clobbered_arg = true;
                   break;
@@ -3562,9 +3566,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) {
               if (r->proven_sparse_gp_contract && ((r->proven_gp_mask >> a) & 1u) == 0u) continue;
               const uint32_t av = gp_snap->gp[a];
-              if (r->proven_sparse_gp_contract && !is_bare_tail_thunk &&
-                  (av == kNoVal || av >= fn.num_insts ||
-                   fn.insts[av].op == OP_CALL_CLOBBER)) {
+              if (r->proven_sparse_gp_contract &&
+                  (av == kNoVal || av >= fn.num_insts || fn.insts[av].dead != 0u ||
+                   (!is_bare_tail_thunk && fn.insts[av].op == OP_CALL_CLOBBER))) {
                 has_clobbered_arg = true;
                 break;
               }
@@ -4364,7 +4368,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // [entry_sp + 0..), no outgoing stack arguments exist under any ABI.
       const bool proven_zero_stack_self_call =
           s.callee_unread_stack ||
-          (ins.op == OP_ICALL && (ins.subop == BLR_CHKSTK_DARWIN || ins.subop == BLR_TLV_BOOTSTRAP || ins.subop == BLR_SWIFT_VWT)) ||
+          (!plan_guard_copy && ins.op == OP_ICALL && (ins.subop == BLR_CHKSTK_DARWIN || ins.subop == BLR_TLV_BOOTSTRAP || ins.subop == BLR_SWIFT_VWT)) ||
           (self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr);
       uint32_t frame_bytes = 0u;
       bool mirror_guard = false;
@@ -4377,15 +4381,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                                             !has_any_sp_x8, &used_d1);
       if (used_d1 && k > 0u) d1_site[k - 1u] = 1u;
       if (snap) bind_stack(s, *snap, frame_bytes, mirror_guard);
-      if (!plan_guard_copy && s.unprototyped_stack_args_unknown && s.target != fn.base_addr &&
-          callee_reads && callee_reads_count > 0u && s.target != 0u) {
-        if (const auto* r_stk = find_callee_reads(callee_reads, callee_reads_count, s.target)) {
-          if (r_stk->proven_fixed_stack_contract && r_stk->proven_stack_hi > 0u &&
-              frame_bytes >= r_stk->proven_stack_hi) {
-            s.unprototyped_stack_args_unknown = false;
-          }
-        }
-      }
       continue;
     }
 
@@ -4468,15 +4463,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           b.regs[0].bank == hex::abi::RegBank::GP && b.regs[0].index < 8u &&
           ((s.proven_sparse_gp_mask >> b.regs[0].index) & 1u) == 0u;
       if (sparse_gp_gap) {
-        const uint32_t v = snapshot_value(snap, b.regs[0]);
-        if (v == kNoVal || v >= fn.num_insts ||
-            fn.insts[v].op == OP_CALL_CLOBBER ||
-            fn.insts[v].op == OP_PARAM || fn.insts[v].op == OP_PHI) {
-          s.arg_piece_value_ids[a][0] = kNoVal;
-          s.arg_value_ids[a] = kNoVal;
-          s.abi.args[a].ir_value_id = kNoVal;
-          continue;
-        }
+        s.arg_piece_value_ids[a][0] = kNoVal;
+        s.arg_value_ids[a] = kNoVal;
+        s.abi.args[a].ir_value_id = kNoVal;
+        continue;
       }
       bool all = true;
       for (uint32_t p = 0u; p < b.reg_count && p < hex::abi::kMaxClassifierPieces; ++p) {
@@ -4565,7 +4555,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       const auto& ins = fn.insts[site.call_inst_id];
       if (site.has_proto || site.unprototyped_stack_args_unknown || site.outgoing_frame_bytes ||
           (ins.op != OP_CALL && ins.op != OP_ICALL) ||
-          (ins.op == OP_ICALL && (ins.subop == BLR_CHKSTK_DARWIN || ins.subop == BLR_TLV_BOOTSTRAP || ins.subop == BLR_SWIFT_VWT)) ||
+          (!plan_guard_copy && ins.op == OP_ICALL && (ins.subop == BLR_CHKSTK_DARWIN || ins.subop == BLR_TLV_BOOTSTRAP || ins.subop == BLR_SWIFT_VWT)) ||
           site.callee_unread_stack ||
           (self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr)) continue;
       const auto id = site.call_inst_id;
