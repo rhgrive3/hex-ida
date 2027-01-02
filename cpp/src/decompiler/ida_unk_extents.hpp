@@ -108,10 +108,23 @@ inline bool operand(char ch) {
 // REG-EXTENT-DEFINITION (tests/wasm-pseudoc-batch.test.mjs): neither
 // "unk_1000 = 1" nor return unk_1000[1] supplies storage. Recognize only
 // the declarator on a masked line, never a name inside its initializer.
-inline Str definitionName(Str line) {
+inline Str definitionName(Str line,Table& ids) {
   Cursor c{line};
   c.space();
   if (c.take("#define") && c.space()) return c.id();
+  // PR #10321 (test_wasm_batch_native.cpp): after typedef int Table;
+  // Table unk_1000[4]; also supplies storage. Remember simple file-scope
+  // aliases in source order. Without this evidence n * unk_1000[1] can
+  // be multiplication. Alias slots have no row id and cannot mark a use.
+  if (c.one("typedef") && c.space()) {
+    const Binding alias=binding(sub(line,c.i,line.n));
+    if (alias.declared && !unk_globals::unknown(alias.name)) {
+      Cursor tail{line,U(alias.name.p-line.p)+alias.name.n};
+      tail.space();
+      if (tail.take(';')) ids.find(alias.name,true);
+    }
+    return {};
+  }
   if (c.take("_Alignas(")) {
     if (!is_digit(c.at())) return {};
     while (is_digit(c.at())) ++c.i;
@@ -129,7 +142,8 @@ inline Str definitionName(Str line) {
       return {};
     }
     if (!any(word,"const volatile restrict")) {
-      if (!storage && !integer(word) && !any(word,"signed unsigned float double _Bool bool __int128")) return {};
+      if (!storage && !integer(word) && !any(word,"signed unsigned float double _Bool bool __int128")
+          && !ids.find(word)) return {};
       typed=true;
     }
     while (c.take('*')) c.space();
@@ -543,7 +557,7 @@ inline int32_t run(U* buffer,U bytes,U mode,U length) {
   Arena a{reinterpret_cast<char*>(buffer),12+length,bytes};
   char* source=a.data+12;
   const Str text{source,length};
-  U lastBracket=0,occurrences=0;
+  U lastBracket=0,occurrences=0,aliases=0;
   bool needsMask=mode!=1;
   for (U i=0;i<length;++i) {
     // Keep byte offsets stable while supporting ECMAScript whitespace
@@ -555,6 +569,7 @@ inline int32_t run(U* buffer,U bytes,U mode,U length) {
       }
     }
     if (source[i]==']') lastBracket=i;
+    if (source[i]=='t' && (!i || !is_word(source[i-1])) && Cursor{text,i}.take("typedef")) ++aliases;
     // NEW-5 (tests/wasm-pseudoc-batch.test.mjs): unk_1 / 2 fits the
     // same mode 1 lease as unk_1 + 2. Only comments need slash masking.
     if ((source[i]=='/' && i+1<length && (source[i+1]=='/' || source[i+1]=='*')) ||
@@ -563,7 +578,10 @@ inline int32_t run(U* buffer,U bytes,U mode,U length) {
         source[i+3]=='_' && is_hex(source[i+4]) && (!i || !is_word(source[i-1]))) ++occurrences;
   }
   const U bound=occurrences<unk_globals::MaxTokens?occurrences:unk_globals::MaxTokens;
-  Table ids(a,bound);
+  // A typedef token also consumes at least six source bytes. Preserve
+  // the packet's existing upper bound on the combined symbol table.
+  const U symbols=occurrences ? bound+aliases : 0;
+  Table ids(a,symbols<unk_globals::MaxTokens?symbols:unk_globals::MaxTokens);
   // Each spelling occurrence can supply at most one typed and one raw offset.
   Refs refs{a.alloc<Ref>(2*occurrences)};
   auto* rows=a.alloc<Entry>(bound);
@@ -608,7 +626,7 @@ inline int32_t run(U* buffer,U bytes,U mode,U length) {
     unk_globals::MaskState mask;
     auto startsExtern=[](Cursor c) { return c.take("extern") && is_ws(c.at()); };
     auto markDefined=[&](Str declaration) {
-      if (const U id=ids.get(definitionName(declaration))) rows[id-1].flags|=Defined;
+      if (const U id=ids.get(definitionName(declaration,ids))) rows[id-1].flags|=Defined;
     };
     U depth=0;
     bool inDirective=false;

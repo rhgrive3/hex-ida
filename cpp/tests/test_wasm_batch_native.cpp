@@ -233,6 +233,14 @@ int main() {
     check("void g(void) { int x; static int unk_1000 = 0; }", 8, 0, 0);
     check("struct S { int x; uint64_t unk_1000; };", 8, 0, 0);
     check("#define BODY int x; static int unk_1000;", 8, 0, 0);
+    // PR #10321: plain aliases need file-scope typedef evidence. In
+    // particular "n * unk_1000[1]" alone may be multiplication.
+    check("typedef unsigned char Table; static Table unk_1000[4];", 1, 0, 0);
+    check("typedef unsigned char Table; Table unk_1000[4];", 1, 0, 0);
+    check("typedef uint8_t Item;\ntypedef Item Table;\nconst Table *unk_1000;", 1, 0, 0);
+    check("void f(void) { typedef int n; } n * unk_1000[1];", 8, 0, 0);
+    check("/* typedef int n; */ n * unk_1000[1];", 8, 0, 0);
+    check("n * unk_1000[1]; typedef int n;", 8, 0, 0);
     // R3-2 / R3-4: both cross-line comments and local externs require retention.
     check("/* open\n/* inner */ extern unsigned char unk_1000[];", 1, 0, 0);
     check("void g(void) { extern unsigned char unk_1000[]; return; }", 1, 0, 0);

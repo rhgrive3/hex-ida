@@ -1283,6 +1283,19 @@ test('REG-EXTENT-MODES: read bounds, BSS widths and ELF guard requests stay dist
         'void g(void) { int x; extern uint8_t unk_1000[]; }', 'void g(void) {\n  extern uint8_t unk_1000[];\n}']) {
       for (const mode of [1,3,5,6]) assert.equal(flags(source, mode) & 1, 1, source);
     }
+    // PR #10321: preserve definitions following a delimiter or a visible
+    // typedef in each ABI mode. A local or a masked alias is not a global.
+    for (const source of ['static int x; static unsigned char unk_1000[256];',
+        'void f(void) {} static char unk_1000[1];',
+        'typedef unsigned char Table; Table unk_1000[4];',
+        'typedef uint8_t Item;\ntypedef Item Table;\nconst Table *unk_1000;']) {
+      for (const mode of [1,3,5,6]) assert.equal(flags(source, mode) & 1, 1, source);
+    }
+    for (const source of ['void f(void) { int x; static int unk_1000; }',
+        'void g(void) { typedef int n; } n * unk_1000[1];',
+        '/* typedef int n; */ n * unk_1000[1];', 'n * unk_1000[1]; typedef int n;']) {
+      for (const mode of [1,3,5,6]) assert.equal(flags(source, mode) & 1, 0, source);
+    }
     // A mode 1 packet that fits ordinary code must also fit a division.
     const division = 'return unk_1 / 2;'.padEnd(128);
     flags(division.replace('/', '+'), 1);
