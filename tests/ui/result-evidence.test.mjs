@@ -93,3 +93,11 @@ test('REG-RESULT-NEXT-FUNCTION: code of variable length ends where its function 
   assert.deepEqual(lines({ functionAt: () => ({ start: 0x1000n, index: 0 }), funcs: [0x1000n, 0x1001n] }), ['ret'], 'no size: up to the next function');
   assert.deepEqual(lines({ functionAt: () => null }), ['ret', 'push', 'mov'], 'nothing known about the end');
 });
+
+test('REG-SCORE-EXCERPT: preserve the matched word beyond the first record', () => {
+  for (const code of ['fn-string-ref', 'fn-string-exclusive']) {
+    const row = evidenceItem({code, lr:3, detail:{text:'unrelated'.repeat(8) + '\0ScoreTotal\0noise', term:'score', users:1}});
+    assert.match(row.text, /「ScoreTotal」/);
+    assert.doesNotMatch(row.text, /unrelated|noise/);
+  }
+});

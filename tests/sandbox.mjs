@@ -29,6 +29,27 @@ page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
 try {
   await page.goto(`http://127.0.0.1:${server.address().port}/index.html`);
+  // REG-STRINGS-QUERY: an unfiltered answer would exceed the 16 MiB limit.
+  await page.evaluate(async () => {
+    const { createApi } = await import('/js/script.js');
+    const { runInSandbox } = await import('/js/sandbox.js');
+    const rows = [{text:'GoldCoin'}, ...Array.from({length:22000}, () => ({text:'x'.repeat(860)}))];
+    const { api } = createApi({stringIndex:rows}, () => {});
+    const source = `const rows = await hex.strings('coin');
+      print(rows.length, rows[0].text, rows.scanned, rows.reason);`;
+    const lines = [];
+    const run = src => runInSandbox({source:src,api,out:(...a) => lines.push(a),timeout:15000});
+    const filtered = await run(source);
+    if (!filtered.ok || JSON.stringify(lines) !== '[[1,"GoldCoin",10000,"scan-budget-exhausted"]]') {
+      throw new Error(JSON.stringify({filtered,lines}));
+    }
+    rows.length = 1;
+    rows.push({text:'coin' + 'x'.repeat(8 * 1024 * 1024)});
+    const capped = await run(source);
+    if (!capped.ok || JSON.stringify(lines[1]) !== '[1,"GoldCoin",2,"output-budget-exhausted"]') {
+      throw new Error(JSON.stringify({capped,lines}));
+    }
+  });
   const result = await page.evaluate(async () => {
     const { runInSandbox } = await import('/js/sandbox.js');
     const lines = [];

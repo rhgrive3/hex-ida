@@ -641,8 +641,8 @@ export function showFeatures(app) {
       'Pick a feature, then a word, then the code that uses it.');
 
     const ul = list();
-    status.textContent += ' ' + pick(index.count + ' 件の文字列（各項目は最大 200 件）。',
-      index.count + ' strings scanned. Up to 200 shown per group.');
+    status.textContent += ' ' + pick(index.count + ' 件の文字列を走査しました。同じ文字列が複数の分類に入るため、分類の合計は走査件数と異なることがあります。各分類は最大 200 件表示します。',
+      index.count + ' strings scanned. Groups can overlap, so their counts may not add up to the scan total. Up to 200 shown per group.');
     if (index.partial) status.textContent += pick(' 走査途中の集計です。', ' Partial scan.');
     if (!index.features.length && !index.metadata.length) {
       ul.append(tapRow(pick(

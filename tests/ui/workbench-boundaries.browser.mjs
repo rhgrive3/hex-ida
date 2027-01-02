@@ -1,6 +1,7 @@
 // Exercise the browser's search decoration, the virtual listing and the real
 // sample's direct calls through the same routes as the workbench.
 import assert from 'node:assert/strict';
+import { stat } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import { serve } from '../ai-ui-support.mjs';
 
@@ -551,6 +552,43 @@ async function toastClearance(page, main) {
 
 // REG-NARROW-TOOLS: exercise the shipped cascade, overlay stack and keyboard
 // routing. Examples are selected only; their code is never run.
+// REG-SEARCH-RECEIPTS: a narrow screen must still show the decimal syntax,
+// the file that was saved and the distinction between scanned and shown.
+async function searchReceipts(page) {
+  const input = page.locator('.ui-command-center > .ui-global-command');
+  const digits = '4294968384';
+  await input.fill(digits);
+  const row = page.locator('.ui-command-result').filter({hasText:'#' + digits});
+  await row.waitFor({timeout:5000});
+  assert.ok(await row.evaluate(el => [el, ...el.querySelectorAll('span')].every(node => {
+    const box = node.getBoundingClientRect();
+    return box.left >= 0 && box.right <= innerWidth && node.scrollWidth <= node.clientWidth + 1;
+  })), 'the number and decimal jump syntax fit');
+  await input.press('Escape');
+  for (const command of ['export', 'markdown', 'export changes']) {
+    await input.fill('> ' + command);
+    const [download] = await Promise.all([page.waitForEvent('download', {timeout:8000}), input.press('Enter')]);
+    const name = download.suggestedFilename();
+    const {size} = await stat(await download.path());
+    const sizeText = await page.evaluate(async n => (await import('/js/format.js')).sizeText(n), size);
+    const toast = page.locator('.toast').filter({hasText:name});
+    await toast.waitFor({timeout:5000});
+    assert.ok((await toast.innerText()).includes(sizeText));
+    assert.ok(await toast.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  }
+  await page.evaluate(async () => {
+    const {classifyFeaturesAndEngineAsync} = await import('/js/features.js');
+    const strings = Array.from({length:260}, (_, i) => ({text:'user_login_token_reward_' + i}));
+    const index = await classifyFeaturesAndEngineAsync(strings);
+    (await import('/js/panels-base.js')).showFeatures({
+      store:window.__app.store, backend:{}, stringIndex:strings, featureIndex:{...index,source:strings},
+    });
+  });
+  const sheet = page.locator('.sheet:not(.parked)').last();
+  await sheet.getByText(/260 strings scanned.*Groups can overlap/).waitFor({timeout:5000});
+  assert.ok(await sheet.getByText('200 shown / 260 matched', {exact:true}).count() >= 2);
+}
+
 async function narrowToolSheets(page, main) {
   await page.evaluate(async () => {
     (await import('/js/i18n.js')).setLang('en');
@@ -640,6 +678,7 @@ async function samplePage(browser, server, locale, width, height, check) {
 const browser = await chromium.launch();
 const server = await serve();
 try {
+  await samplePage(browser, server, 'en', 320, 740, searchReceipts);
   await samplePage(browser, server, 'en', 360, 740, narrowToolSheets);
   for (const locale of ['ja-JP', 'en']) {
     for (const [width, height] of [[1440, 900], [820, 1180]]) {

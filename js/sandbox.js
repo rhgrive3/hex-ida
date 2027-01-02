@@ -1150,6 +1150,9 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
           // positional arguments.
           const hostContext = Object.freeze({
             [SANDBOX_EXECUTION_CONTEXT]: true,
+            // REG-STRINGS-QUERY (tests/sandbox.mjs): let searches return a
+            // partial page before a single huge match would stop the script.
+            remainingOutputBytes: MAX_RPC_OUTPUT_BYTES - rpcOutputBytes,
             signal: runController.signal,
           });
           value = await fn(...m.args, hostContext);
@@ -1202,4 +1205,4 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
   });
 }
 
-export { MAX_PLUGIN_DEFINITIONS, MAX_PLUGIN_METADATA_BYTES, SANDBOX_EXECUTION_CONTEXT, buildFrameSrcdoc, inheritedCspNonce };
+export { MAX_PLUGIN_DEFINITIONS, MAX_PLUGIN_METADATA_BYTES, SANDBOX_EXECUTION_CONTEXT, buildFrameSrcdoc, inheritedCspNonce, valueSize as rpcValueSize };

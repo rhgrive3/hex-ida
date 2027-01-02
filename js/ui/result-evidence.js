@@ -12,7 +12,7 @@
 import { evidenceInfo } from '../evidence.js';
 import { missingText, proofText, reasonText } from '../narrate.js';
 import { pick } from '../i18n.js';
-import { clipAround } from '../format.js';
+import { clipAround, evidenceExcerpt } from '../format.js';
 import { savedPlace, structuralReason } from './auto-report-view.js';
 
 /** @typedef {'code' | 'clue' | 'against' | 'missing'} EvidenceGroup */
@@ -20,6 +20,8 @@ import { savedPlace, structuralReason } from './auto-report-view.js';
 
 const clip = (value, max = 40) => clipAround(String(value ?? '').replace(/\s+/g, ' ').trim(), max);
 const quote = (value, max) => pick(`「${clip(value, max)}」`, `“${clip(value, max)}”`);
+// REG-SCORE-EXCERPT (tests/ui/result-evidence.test.mjs)
+const quoteString = d => quote(evidenceExcerpt(d.text, 40, d.term));
 const count = (n) => Number(n || 0).toLocaleString();
 
 /** @param {unknown} value */
@@ -79,11 +81,11 @@ const LINES = {
   'fn-name-exact':(d) => pick(`関数名が${quote(d.name)}`, `The function is named ${quote(d.name)}`),
   'fn-name-match':(d) => pick(`関数名${quote(d.name)}に関係する言葉がある`, `The function name ${quote(d.name)} has a related word`),
   'fn-selector':(d) => pick(`メソッド名が${quote(d.sel)}`, `The method is named ${quote(d.sel)}`),
-  'fn-string-ref':(d) => d.text ? pick(`文字列${quote(d.text)}を使う`, `Uses the string ${quote(d.text)}`)
+  'fn-string-ref':(d) => d.text ? pick(`文字列${quoteString(d)}を使う`, `Uses the string ${quoteString(d)}`)
     : pick('関係する文字列を使う', 'Uses related text'),
   'fn-string-exclusive':(d) => d.users === 1
-    ? pick(`文字列${quote(d.text)}を使うのはこの関数だけ`, `The only function that uses the string ${quote(d.text)}`)
-    : pick(`文字列${quote(d.text)}を使うのは ${count(d.users)} 個の関数だけ`, `One of only ${count(d.users)} functions that use the string ${quote(d.text)}`),
+    ? pick(`文字列${quoteString(d)}を使うのはこの関数だけ`, `The only function that uses the string ${quoteString(d)}`)
+    : pick(`文字列${quoteString(d)}を使うのは ${count(d.users)} 個の関数だけ`, `One of only ${count(d.users)} functions that use the string ${quoteString(d)}`),
   'fn-numeric':() => pick('数値を計算する', 'Does arithmetic'),
   'fn-store-observed':() => pick('メモリへ書き込む', 'Writes to memory'),
   'fn-owner-class':(d) => pick(`クラス名が${quote(d.className ?? d.owner)}`, `In the class ${quote(d.className ?? d.owner)}`),

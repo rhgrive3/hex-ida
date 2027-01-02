@@ -408,6 +408,17 @@ test('candidate sheet separates field evidence from navigable function candidate
   sheet = await show({ ...measuredPlace, top:{ ...measuredPlace.top, evidence:[{ code:'loc-in-goal-fn', lr:7, id:true }] } }, formRows, 'en', 'HP', {total:5});
   await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
   assert.doesNotMatch(await sheet.locator('.answer-summary').innerText(), /Nothing found ties/);
+  // REG-HP-MIXED: an identifying clue and a form reason can come from different sources.
+  for (const pin of [
+    { ...measuredPlace, top:{ ...measuredPlace.top, reasons:[form], evidence:[{code:'loc-in-goal-fn', lr:7, id:true}] } },
+    { ...measuredPlace, reasons:[{code:'string-ref', detail:{text:'boss_hp'}}] },
+  ]) {
+    sheet = await show(pin, formRows, 'en', 'HP', {total:5});
+    await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+    const summary = await sheet.locator('.answer-summary').innerText();
+    assert.doesNotMatch(summary, /Nothing found ties/);
+    assert.match(summary, pin.reasons ? /boss_hp/ : /references matching text/);
+  }
   // The only rows there are open by themselves.
   sheet = await show(null, [formRows[0], formRows[2]], 'en', 'HP', {total:2});
   await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();

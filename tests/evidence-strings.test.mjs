@@ -401,4 +401,19 @@ test('#10273: one quoted text cannot span a terminator or decoding error', async
   assert.equal(evidenceExcerpt('unrelated\0Total score\0next', 36, 'score'), 'Total score');
   assert.equal(evidenceExcerpt('one\ufffdtwo', 36), 'one');
   assert.equal(evidenceExcerpt('通常の文章', 36), '通常の文章');
+  assert.equal(evidenceExcerpt('XscoreYYY', 36, 'score'), '…score…');
+  for (const label of ['highScore', 'highScoreTotal', 'scoreboard', 'score_total']) {
+    assert.equal(evidenceExcerpt(label, 36, 'score'), label);
+  }
+});
+
+test('REG-SCORE-EXCERPT: only the matching record is quoted in both evidence paths', () => {
+  for (const text of ['noise\0highScore\0tail', 'noise\n highScore\r\ntail', 'noise\u2028highScore\ufffdtail']) {
+    const detail = { text, term:'score', addr:0x20n };
+    for (const candidate of [{ evidence:[{ code:'fn-string-ref', detail }] }, { reasons:[{ code:'string-ref', detail }] }]) {
+      const [reason] = extractCandidateReasons(candidate);
+      assert.match(reason.text, /"highScore"/);
+      assert.doesNotMatch(reason.text, /noise|tail/);
+    }
+  }
 });

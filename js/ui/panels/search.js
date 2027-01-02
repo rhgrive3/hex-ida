@@ -1,7 +1,7 @@
 import { capturePanelBinary } from './binary-snapshot.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, tapRow, toast, alertDialog, userError } from '../../ui.js';
-import { addrText, parseAddress, parseHexPattern, instructionLabelQuery } from '../../format.js';
+import { addrText, addrHex, parseAddress, parseHexPattern, instructionLabelQuery } from '../../format.js';
 import { numberQuery } from '../numeric-pattern.js';
 import { t, pick } from '../../i18n.js';
 import { showCandidates } from './investigation.js';
@@ -984,7 +984,8 @@ export function showSearch(app, opts = {}) {
         const item = items[shown];
         const owner = kind === 'num' ? numericResultOwner(app, item) : '';
         const sub = [owner, item?.regionName, item?.text].filter(Boolean).join(' · ');
-        frag.append(tapRow(item?.addr != null ? addrText(item.addr) : '—', { sub, onTap:() => navigateToAddress(item) }));
+        const formatAddress = kind === 'num' ? addrHex : addrText;
+        frag.append(tapRow(item?.addr != null ? formatAddress(item.addr) : '—', { sub, onTap:() => navigateToAddress(item) }));
       }
       results.append(frag);addMore();
       if (followPage) (results.children[firstNew] || results.lastElementChild || sheet.root).focus({preventScroll:true});

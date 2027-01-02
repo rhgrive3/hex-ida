@@ -36,7 +36,7 @@ import { architectureAdapter, unsupportedArchitectureResult, UnsupportedArchitec
 import { Emulator, emulatorImage } from './emu.js';
 
 export { UnsupportedArchitectureError } from './architecture/index.js';
-import { runInSandbox, SANDBOX_EXECUTION_CONTEXT } from './sandbox.js';
+import { runInSandbox, rpcValueSize, SANDBOX_EXECUTION_CONTEXT } from './sandbox.js';
 import { investigationServiceFor } from './analysis/investigation-service.js';
 
 function executableRegionForAddress(app, address) {
@@ -602,8 +602,13 @@ export function createApi(app, out, options = {}) {
 
     /* ── 文字列 ───────────────────────────────────────── */
 
-    /** 集めた文字列（あらかじめ「文字列」画面を開くか、await hex.loadStrings() が要る）。 */
-    strings() { return app.stringIndex || []; },
+    /** 収集済みの文字列。引数なしで一覧、await hex.strings('coin') は findStrings と同じ上限付き検索。 */
+    // REG-STRINGS-QUERY (tests/issue-5900-findstrings-cancellation.test.mjs):
+    // keep strings() synchronous on the host. Filter queries before the RPC.
+    strings(...rawArgs) {
+      const { args } = resolveExecution(rawArgs, 2);
+      return args.length ? api.findStrings(...rawArgs) : app.stringIndex || [];
+    },
 
     async loadStrings(...rawArgs) {
       const { signal } = resolveExecution(rawArgs, 0);
@@ -633,12 +638,20 @@ export function createApi(app, out, options = {}) {
         ? Math.min(MAX_STRING_SCAN, requestedScan)
         : MAX_STRING_SCAN;
       const total = source.length;
+      // Reserve room for the array and its scan metadata. The sandbox still
+      // checks the entire reply independently, including earlier calls.
+      let remaining = hasHostContext ? trailingContext.remainingOutputBytes - 512 : Infinity;
+      let outputLimited = false;
       let scanned = 0;
       while (scanned < total && scanned < maxScanned) {
         throwIfAborted(signal);
         const s = source[scanned++];
         const text = s?.text;
         if (typeof text === 'string' && (!q || text.toLowerCase().includes(q))) {
+          if (Number.isFinite(remaining)) {
+            remaining -= rpcValueSize(s);
+            if (remaining < 0) { outputLimited = true; break; }
+          }
           results.push(s);
           if (results.length >= max) break;
         }
@@ -649,14 +662,14 @@ export function createApi(app, out, options = {}) {
         }
       }
       throwIfAborted(signal);
-      const complete = scanned >= total;
+      const complete = !outputLimited && scanned >= total;
       Object.assign(results, {
         complete,
         completeness: complete ? 'complete' : 'partial',
         scanned,
         total,
-        capped: results.length >= max && total > results.length,
-        reason: complete ? null : (scanned >= maxScanned ? 'scan-budget-exhausted' : 'result-limit'),
+        capped: outputLimited || (results.length >= max && total > results.length),
+        reason: outputLimited ? 'output-budget-exhausted' : complete ? null : (scanned >= maxScanned ? 'scan-budget-exhausted' : 'result-limit'),
       });
       return results;
     },

@@ -576,6 +576,9 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     side.setAttribute('aria-label', pick('サイドバー', 'Sidebar'));
     edit.textContent = pick('サイドバーを編集', 'Edit sidebar');
     edge.setAttribute('aria-label', pick('サイドバーの幅', 'Sidebar width'));
+    edge.title = pick('ドラッグか左右キーで幅を変更。ダブルクリックで自動幅に戻す',
+      'Drag or use the arrow keys to resize. Double-click for automatic width.');
+    edge.setAttribute('aria-description', edge.title);
     const open = pick('一覧を開く', 'Show the source list');
     sideButton.setAttribute('aria-label', open);
     sideButton.title = open;

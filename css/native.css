@@ -690,6 +690,8 @@
 .app .ui-command-result { min-height: 28px; padding: 3px 10px; border: 0; border-radius: 5px; background: transparent; box-shadow: none; }
 .app .ui-command-result :is(.ui-command-result-title, .ui-command-result-badge) { font-size: 13px; font-weight: 400; color: var(--nt-label); } .app .ui-command-result .ui-command-result-badge { width: 18px; color: var(--nt-label-2); }
 .app .ui-command-result :is(.ui-command-result-addr, .ui-command-result-note) { font-size: 11px; color: var(--nt-label-2); }
+.app .ui-command-result.is-number-search { flex-wrap: wrap; row-gap: 2px; }
+.app .is-number-search :is(.ui-command-result-title, .ui-command-result-addr) { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 .app .ui-command-result .ui-command-result-title.mono {
   white-space: normal; overflow-wrap: anywhere; line-height: 1.25;
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;

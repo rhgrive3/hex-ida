@@ -66,6 +66,7 @@
   .nt-side-resizing, .nt-side-resizing * { cursor: col-resize !important; -webkit-user-select: none; user-select: none; }
 
   .nt-source-edge { position: absolute; inset: 0 -4px 0 auto; width: 8px; cursor: col-resize; touch-action: none; outline: 0; }
+  .nt-source-edge::before { content: ""; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 4px; height: 36px; border-radius: 2px; background: var(--nt-label-2); }
   .nt-source-edge::after { content: ""; position: absolute; inset: 0 3px 0 auto; width: 2px; background: var(--nt-tint); opacity: 0; transition: opacity .12s; }
   :is(.nt-source-edge:focus-visible, .nt-side-resizing .nt-source-edge)::after { opacity: 1; }
   @media (hover: hover) { .nt-source-edge:hover::after { opacity: .5; } }
