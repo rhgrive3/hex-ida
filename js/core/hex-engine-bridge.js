@@ -5543,10 +5543,10 @@ function materializeIrV2Relro(input, text, ident, use, table, file, elf, loads, 
   // must return the same pointer. Each verified cold initializer has one
   // image-address symbol; an actual linked owner overrides its weak copy.
   // Guards also permit the same single-image definitions in a combined TU.
-  const define = (kind, va, decl, value) => {
-    const key = '__HEX_RELRO_' + kind + '_' + va.toString(16);
-    declarations.push('#ifndef ' + key, '#define ' + key,
-      decl + ' __asm__("unk_' + va.toString(16) + '") __attribute__((weak)) = ' + value + ';', '#endif');
+  const define = (id, va, decl, value) => {
+    const key = id.toUpperCase() + '_DEFINED';
+    declarations.push('#ifndef ' + key, '#define ' + key, '#pragma weak ' + id,
+      decl + ' __asm__("unk_' + va.toString(16) + '") = ' + value + ';', '#endif');
   };
   const addresses = [...plan.strings.keys()].sort((a,b) => a < b ? -1 : a > b ? 1 : 0);
   let limit = 0n;
@@ -5554,9 +5554,9 @@ function materializeIrV2Relro(input, text, ident, use, table, file, elf, loads, 
     const value = plan.strings.get(va);
     if (va < limit || /[^\x09\x0a\x0d\x20-\x7e]/.test(value)) return null;
     limit = va + BigInt(value.length + 1);
-    define('STRING', va, 'const char ' + str(va) + '[]', escapeCStringLiteral(textEncoder.encode(value)));
+    define(str(va), va, 'const char ' + str(va) + '[]', escapeCStringLiteral(textEncoder.encode(value)));
   }
-  define('TABLE', table.addr, 'const char *const ' + name + '[' + plan.entries.length + ']', '{ ' + plan.entries.map(str).join(', ') + ' }');
+  define(name, table.addr, 'const char *const ' + name + '[' + plan.entries.length + ']', '{ ' + plan.entries.map(str).join(', ') + ' }');
   const lines = input.split('\n');
   const at = lines.findIndex(line => IR_V2_UNK_EXTERN_LINE_RE.exec(line)?.[1] === ident);
   const body = rewritten.split('\n');

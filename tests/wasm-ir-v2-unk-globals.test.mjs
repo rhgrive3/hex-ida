@@ -2045,14 +2045,15 @@ test('REG-ELF-RELRO-STRINGS materializes an immutable exact table and preserves 
   const code = '#include <stdint.h>\nextern unsigned char unk_3000[];\nvoid* pick(void)\n{\n    return *(void**)((uint8_t*)unk_3000 + 0x8);\n}';
   const emit = (fileBytes,text = code) => materializeIrV2UnkGlobals(text,{fileBytes,linkedImageStorage:true,autoWasm:true});
   const out = emit(relroStringsFixture().buf);
-  assert.match(out.text,/const char\s*\*\s*const \w+\[3\] __asm__\("unk_3000"\) __attribute__\(\(weak\)\)/);
+  assert.match(out.text,/const char\s*\*\s*const \w+\[3\] __asm__\("unk_3000"\)/);
+  assert.match(out.text,/#pragma weak __hex_reloc_table_3000\b/);
   assert.doesNotMatch(out.text,/constructor|__hex_live_|extern unsigned char/);
   const {mkdtempSync,rmSync} = await import('node:fs');
   const {tmpdir} = await import('node:os');
   const {execFileSync} = await import('node:child_process');
   const dir = mkdtempSync(tmpdir() + '/hex-relro-');
   t.after(() => rmSync(dir,{recursive:true,force:true}));
-  const array = /const char\s*\*\s*const (\w+)\[3\] __asm__\("unk_3000"\) __attribute__\(\(weak\)\)/.exec(out.text)[1];
+  const array = /const char\s*\*\s*const (\w+)\[3\] __asm__\("unk_3000"\)/.exec(out.text)[1];
   execFileSync('cc',['-std=gnu11','-O2','-fstrict-aliasing','-x','c','-','-o',dir+'/check'],
     {input:out.text + '\nint main(void) { return __builtin_strcmp(pick(),"pear") || ' + array + '[0] != ' + array + '[2]; }'});
   execFileSync(dir+'/check');
