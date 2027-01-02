@@ -22,7 +22,15 @@ globalThis.importScripts = (...urls) => {
       const factory = vm.runInThisContext(`(function(require,__dirname,__filename,module,exports){${source}\nreturn MCapstone;})`, {filename:file});
       const module = {exports:{}};
       globalThis.MCapstone = factory(require,path.dirname(file),file,module,module.exports);
-    } else vm.runInThisContext(source, {filename:file});
+    } else {
+      // REG-BENCH-PRODUCT-ROUTE (#10308): the shipped classic worker runs
+      // Words.initWasmBridge() using a relative dynamic import. Without a
+      // VM import loader Node rejected it before the engine was available,
+      // and the old benchmark host silently used compatibility output.
+      // Resolve local module imports against the real script filename, as
+      // browser importScripts does. The network-disabled fetch above stays.
+      vm.runInThisContext(source, {filename:file, importModuleDynamically:vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER});
+    }
   }
 };
 if (workerData.type === 'module') await import(target.href);

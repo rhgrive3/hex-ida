@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openProduct } from './product-host.mjs';
+import { openEngineOnlyProduct } from './product-host.mjs';
 import { classifySubjectResult, SUBJECT_RESULT_SCHEMA } from './outcome.mjs';
 import {
   atomicWriteJson,
@@ -45,7 +45,7 @@ export async function runFreshSubject({
   retryStates = new Set(),
   inflightFile = path.join(receiptDir, 'inflight.json'),
   now = () => performance.now(),
-  openProductFn = openProduct,
+  openProductFn = openEngineOnlyProduct,
 } = {}) {
   if (!binary || !caseId || !receiptDir || !sourceIdentity) throw new Error('fresh-subject-required-argument-missing');
   if (!Number.isSafeInteger(functionTimeoutMs) || functionTimeoutMs < 100 || functionTimeoutMs > 900000) throw new Error('fresh-subject-timeout-invalid');
@@ -84,6 +84,7 @@ export async function runFreshSubject({
       configHash:effectiveConfigHash,
       architecture:product.architecture,
       endianness:product.endianness,
+      productEngineOnly:product.productEngineOnly,
     });
 
     const rows = [];
@@ -124,6 +125,7 @@ export async function runFreshSubject({
           end:fn.end == null ? null : String(fn.end),
           state:value ? (completeness === 'complete' ? 'PASS' : String(completeness).toUpperCase()) : 'UNSUPPORTED',
           completeness,
+          ...(response?.status?.reason ? { reason:response.status.reason } : {}),
           pseudocode:value?.pseudocode ?? value?.code ?? null,
         };
       } catch (error) {
@@ -163,6 +165,7 @@ export async function runFreshSubject({
       state:'PASS',
       inputSha256:product.sha,
       productRoute:product.app.backend.analysisRouteInfo(),
+      ...(typeof product.productEngineOnly === 'boolean' ? { productEngineOnly:product.productEngineOnly } : {}),
       functionDiscoveryComplete:product.app.symbols.functionStartsComplete === true,
       functions:rows,
       performance:{

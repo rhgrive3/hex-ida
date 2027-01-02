@@ -573,6 +573,7 @@ async function runOneCase({ task, opt, outDir, provenance = null }) {
     provenance,
     original: 'PASS',
     engine: parsed.engine ?? null,
+    productEngineOnly: parsed.productEngineOnly === true,
     raw: results.raw,
     clean: results.clean,
     rawLog: logs.raw,

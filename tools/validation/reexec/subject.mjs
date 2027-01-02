@@ -20,7 +20,7 @@
  */
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { openProduct } from '../public-benchmark/product-host.mjs';
+import { openEngineOnlyProduct } from '../public-benchmark/product-host.mjs';
 import * as telemetry from '../../../js/core/wasm-telemetry.js';
 import { formatCleanViewLines } from '../../../js/decompiler/clean-view.js';
 
@@ -77,11 +77,12 @@ async function main() {
   let product;
   const out = { schema: REEXEC_SUBJECT_SCHEMA, state: 'ERROR', functionName };
   try {
-    product = await openProduct(binary);
+    product = await openEngineOnlyProduct(binary);
     if (product.unsupported) {
       out.state = 'UNSUPPORTED';
       out.reason = product.reason ?? 'unsupported';
     } else {
+      out.productEngineOnly = product.productEngineOnly;
       const snapshot = await product.query.snapshot();
       let fn = null;
       let offset = 0;
@@ -113,6 +114,7 @@ async function main() {
           out.cleanStats = clean.stats;
         } else {
           out.state = 'NO_OUTPUT';
+          out.reason = response?.status?.reason ?? null;
         }
       }
     }

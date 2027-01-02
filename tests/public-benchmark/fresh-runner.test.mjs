@@ -103,6 +103,22 @@ test('receipt cache never crosses architecture or endianness', () => {
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
 
+test('REG-BENCH-PRODUCT-ROUTE: fresh receipts and subject digests never cross compatibility mode', () => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-fresh-engine-policy-'));
+  try {
+    putReceipt(dir,identity());
+    assert.equal(loadReceipt(dir,identity({productEngineOnly:true}),'4096'),null);
+    putReceipt(dir,identity({productEngineOnly:false}));
+    assert.equal(loadReceipt(dir,identity({productEngineOnly:true}),'4096'),null);
+    putReceipt(dir,identity({productEngineOnly:true}));
+    assert.ok(loadReceipt(dir,identity({productEngineOnly:true}),'4096'));
+    assert.equal(loadReceipt(dir,identity(),'4096'),null);
+    const result={schema:SUBJECT_RESULT_SCHEMA,state:'PASS',functions:[functionResult()]};
+    assert.notEqual(semanticSubjectDigest(result),semanticSubjectDigest({...result,productEngineOnly:true}));
+    assert.notEqual(semanticSubjectDigest({...result,productEngineOnly:false}),semanticSubjectDigest({...result,productEngineOnly:true}));
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
 test('interrupted case can resume from durable completed receipt', () => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-fresh-interrupt-'));
   try { const row=putReceipt(dir,identity()); assert.equal(loadReceipt(dir,identity(),'4096').resultDigest,row.resultDigest); }

@@ -193,6 +193,7 @@ export async function runOneCase({ task, opt, outDir, toolchain }) {
   const subject = await runSubject(origExe, task.funcName);
   receipt.subject = {
     state: subject.state,
+    productEngineOnly: subject.productEngineOnly === true,
     completeness: subject.completeness ?? null,
     lossReasons: subject.lossReasons ?? [],
     telemetry: subject.telemetry ?? null,
