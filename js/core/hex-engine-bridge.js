@@ -1615,11 +1615,11 @@ function setBoundedCacheEntry(map, key, value, maxSize) {
   map.set(key, value);
 }
 
-function parseElf64SectionsAndSyms(fileBytes) {
+function parseElf64SectionsAndSyms(fileBytes, useCache = true) {
   if (!(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
   if (fileBytes[0] !== 0x7f || fileBytes[1] !== 0x45 || fileBytes[2] !== 0x4c || fileBytes[3] !== 0x46) return null;
   if (fileBytes[4] !== 2 || fileBytes[5] !== 1) return null; // 64-bit little-endian
-  const cached = ELF64_INFO_CACHE.get(fileBytes);
+  const cached = useCache ? ELF64_INFO_CACHE.get(fileBytes) : null;
   if (cached) return cached;
   const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
   const shoff = Number(dv.getBigUint64(40, true));
@@ -1753,7 +1753,7 @@ function parseElf64SectionsAndSyms(fileBytes) {
     }
   }
   const info = { secs, syms, globalFuncSyms, localFuncSyms, dataSyms, relativeRelocs, symbolRelocs };
-  ELF64_INFO_CACHE.set(fileBytes, info);
+  if (useCache) ELF64_INFO_CACHE.set(fileBytes, info);
   return info;
 }
 
@@ -9962,7 +9962,12 @@ function verifiedIntegerFormals(words, baseAddr, fileBytes, proto) {
   if (!elfPrintfCallImageMatches(words, baseAddr, fileBytes)) return null;
   const h = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
   if (![2, 3].includes(h.getUint16(16, true)) || h.getUint16(18, true) !== 183) return null;
-  const elf = parseElf64SectionsAndSyms(fileBytes);
+  // REG-DWARF-GP-FORMAL-BITS (#10314): changing only the symbol name
+  // in a previously parsed Uint8Array must invalidate the source witness.
+  // Identity caching cannot prove current metadata; read fresh bounded ELF
+  // sections instead. Shared buffers cannot give a stable synchronous proof.
+  if (typeof SharedArrayBuffer !== 'undefined' && fileBytes.buffer instanceof SharedArrayBuffer) return null;
+  const elf = parseElf64SectionsAndSyms(fileBytes, false);
   if (!elf || elf.syms.get(baseAddr) !== d.size ||
       (elf.globalFuncSyms.get(baseAddr) ?? elf.localFuncSyms.get(baseAddr)) !== d.name) return null;
   return d.params.map(t => Number(t.match(/[0-9]+/)[0]) | (t.startsWith('u') ? 0 : 128));

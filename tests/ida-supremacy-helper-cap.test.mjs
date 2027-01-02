@@ -261,7 +261,10 @@ test('decompile: preserves SXTH in IR v2 and lifts typed K&R functions without u
   // #9903: IR v2 bypasses legacy prototype substitution. An unverified
   // model annotation cannot change the native ABI or discard the SXTH.
   assert.equal(out.engine, 'wasm');
-  assert.match(out.pseudocode, /^uint32_t process_short\(uint64_t a1, uint64_t a2\)\n\{\n    return \(int16_t\)\(a2 \+ a1\);/m);
+  // #10314: Display's signed carrier interpretation is inferred from SXTH,
+  // not the unverified short prototype. WS-1 deep-audit-wasm-10swarm keeps
+  // the exact uint32_t Recompile signature and checks 65,536 raw observations.
+  assert.match(out.pseudocode, /^int32_t process_short\(uint64_t a1, uint64_t a2\)\n\{\n    return \(int16_t\)\(a2 \+ a1\);/m);
   const typed = decompile(model, { functionPrototype: model.functionPrototype });
   assert.match(typed.pseudocode, /^short process_short\(uint64_t a1, uint64_t a2\)\n\{\n    return \(int16_t\)\(a2 \+ a1\);/m);
 

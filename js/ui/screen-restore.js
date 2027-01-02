@@ -171,8 +171,10 @@ export function createScreenRestore(app, router, ui) {
         // A file that is still opening reports itself through fileOpened().
         if (app.store.get('fileInfo') || app.store.get('fileLoading')) return;
         if (app.startupRestoreSkipped) {
-          settle(false);
-          router.resetFileHistory('/code');
+          // REG-RESUME-ROUTE-LOCALE (#10313, reload-resume.browser):
+          // Skip rejects the inherited file history, not a newer Settings
+          // navigation selected while the choice was pending.
+          discard();
           return;
         }
         showMissing();

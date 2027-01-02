@@ -638,18 +638,24 @@ export function createApi(app, out, options = {}) {
       throwIfAborted(signal);
       const q = String(query ?? '').toLowerCase();
       const max = Math.max(1, Math.min(5000, Number(limit) || 200));
+      const requestedScan = userOptions?.maxScanned ?? trailingContext?.maxScanned;
+      const bounded = Number.isSafeInteger(requestedScan) && requestedScan > 0;
       let source = app.stringIndex ?? app.strings?.items;
-      if (full && (!source || source.complete === false || (!source.length && source.complete !== true)) && typeof app.ensureStrings === 'function') {
-        source = await app.ensureStrings({signal, completeScan:true});
+      // REG-STRING-HYDRATION-BUDGET (#10313; issue-5900-findstrings-cancellation):
+      // maxScanned:1 must not hydrate 24,000 more rows before returning a
+      // matching first row. An explicitly bounded query uses the available
+      // prefix, or one initial collection batch when no index is available.
+      // Incomplete prefixes retain their partial receipt; only unbounded full
+      // queries may request complete index collection.
+      if (full && (!source || (!source.length && source.complete !== true) || (!bounded && source.complete === false))
+          && typeof app.ensureStrings === 'function') {
+        source = await app.ensureStrings({signal, completeScan:!bounded});
         throwIfAborted(signal);
       }
       const missing = full && !source;
       source ??= [];
       const results = [];
-      const requestedScan = userOptions?.maxScanned ?? trailingContext?.maxScanned;
-      const maxScanned = Number.isSafeInteger(requestedScan) && requestedScan > 0
-        ? Math.min(MAX_STRING_SCAN, requestedScan)
-        : full ? source.length : MAX_STRING_SCAN;
+      const maxScanned = bounded ? Math.min(MAX_STRING_SCAN, requestedScan) : full ? source.length : MAX_STRING_SCAN;
       const total = source.length;
       let scanned = 0;
       while (scanned < total && scanned < maxScanned) {

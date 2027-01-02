@@ -589,6 +589,42 @@ test('REG-DWARF-GP-FORMAL-BITS ordinary product query keeps signed formal and in
       assert.ok(reads>2);
     }
 
+    // The formal witness must also match the current symbol table, not a
+    // previous parse keyed by mutable Uint8Array identity. Preserve every
+    // instruction and DWARF byte, changing only this symbol's spelling.
+    const mutableImage = new Uint8Array(bytes);
+    const view = new DataView(mutableImage.buffer, mutableImage.byteOffset, mutableImage.byteLength);
+    const shoff = Number(view.getBigUint64(40,true));
+    const stride = view.getUint16(58,true);
+    const count = view.getUint16(60,true);
+    const symName = Buffer.from('word_as_u\0');
+    const offsets = [];
+    for (let i = 0; i < count; i++) {
+      const section = shoff + i * stride;
+      if (view.getUint32(section + 4,true) !== 2) continue; // SHT_SYMTAB
+      const str = shoff + view.getUint32(section + 40,true) * stride;
+      const symStart = Number(view.getBigUint64(section + 24,true));
+      const symSize = Number(view.getBigUint64(section + 32,true));
+      const symStride = Number(view.getBigUint64(section + 56,true));
+      const strStart = Number(view.getBigUint64(str + 24,true));
+      for (let off = symStart; off < symStart + symSize; off += symStride) {
+        if ((mutableImage[off + 4] & 15) !== 2 || view.getBigUint64(off + 8,true) !== addr) continue;
+        const nameOff = strStart + view.getUint32(off,true);
+        if (Buffer.from(mutableImage.subarray(nameOff,nameOff + symName.length)).equals(symName)) offsets.push(nameOff);
+      }
+    }
+    assert.equal(offsets.length,1);
+    const direct = fileBytes => wasmDecompileArm64Function({words:[0x2a0003e0,0xd65f03c0],baseAddr:addr,
+      funcName:'word_as_u',fileBytes,functionPrototype:app.symbols.functionPrototypeAt(addr),
+      allowLinkedStorageDisplay:false,globalDataDisplay:false})?.pseudocode;
+    assert.match(direct(mutableImage),/word_as_u\(int32_t hex_formal_1\)/);
+    mutableImage[offsets[0] + symName.length - 2] = 'v'.charCodeAt(0);
+    const cold = direct(new Uint8Array(mutableImage));
+    assert.match(cold,/word_as_u\(uint32_t a1\)/);
+    assert.equal(direct(mutableImage),cold);
+    mutableImage[offsets[0] + symName.length - 2] = 'u'.charCodeAt(0);
+    assert.match(direct(mutableImage),/word_as_u\(int32_t hex_formal_1\)/);
+
     for (const options of [{}, {autoWasm:true}]) {
       const q=await query.decompile(await query.snapshot(),addr,options);
       assert.equal(q.value?.wasmAccelerated,true);

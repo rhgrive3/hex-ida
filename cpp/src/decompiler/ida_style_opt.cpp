@@ -1,5 +1,6 @@
 #include "decompiler/ida_style_common.hpp"
 #include "ida_message_send.hpp"
+#include "ida_expr_ast.hpp"
 
 namespace hex_style {
 
@@ -1737,6 +1738,9 @@ struct OptState {
   AVec<DeclEntry> decls;
   AVec<Str> decl_reg_cmt;
   StrMap types;
+  StrMap forward_returns;
+  StrMap forward_arrays;
+  bool guarded_forward_scope = false;
   StrSet float_names;
   StrSet addr_taken_set;
   StrSet pinned;
@@ -2616,9 +2620,168 @@ struct OptState {
     return changed;
   }
 
+  // REG-IDA-FORWARD-CONVERSION (#10314): exact parsed expression types,
+  // matching the JS proof in ida-expr.js. No display heuristics or guessed
+  // call result. *p and int si + 1 may replace a same-type assignment;
+  // uint32_t -> uint64_t must still preserve the widening before a shift.
+  uint8_t same_forward_integer_type(Str dst, Str rhs) {
+    using namespace hex_expr;
+    if (rhs.n > 1024u || ctx.a.oom || dst.eq_c("char") || rhs.has_word(str_c("volatile"))) return false;
+    const StrMap* maps[] = {&types,&forward_arrays};
+    for (const auto* map : maps) {
+      for (uint32_t i=0u; i<map->items.len; ++i) {
+        const auto& item = map->items[i];
+        if (item.val.has_word(str_c("volatile")) && rhs.has_word(item.key)) return false;
+      }
+    }
+    const uint32_t mark = ctx.a.mark();
+    AstPool pool(ctx.a);
+    const uint32_t node = parse_expr(pool, rhs, [](void* self, Str name) {
+      auto* st = static_cast<OptState*>(self);
+      return st->types.has(name) || st->forward_arrays.has(name);
+    }, this);
+    const auto declared = [&](Str text) -> Type {
+      if (!text.n || text.has_word(str_c("volatile")) || text.eq_c("char")) return kUnknown;
+      Type t = parse_type_arena(ctx.a, text);
+      if (!is_int(t) || t.w != 64u) return t;
+      Str family = text.trim();
+      if (family.eq_c("long") || family.eq_c("unsigned long") || family.eq_c("long int") || family.eq_c("unsigned long int")) family = str_c("long");
+      else if (family.eq_c("long long") || family.eq_c("unsigned long long") || family.eq_c("long long int") || family.eq_c("unsigned long long int")) family = str_c("long-long");
+      else if (family.eq_c("uint64_t") || family.eq_c("int64_t") || family.eq_c("uint64") || family.eq_c("int64")) family = str_c("fixed64");
+      else if (family.eq_c("__int64") || family.eq_c("unsigned __int64") || family.eq_c("_QWORD")) family = str_c("ida64");
+      t.str = family;
+      return t;
+    };
+    const auto computation = [](Type a, Type b) -> Type {
+      Type t = arith_type(a,b);
+      if (!is_int(t) || t.w != 64u) return t;
+      if (a.w == 64u && b.w == 64u && !a.str.eq(b.str)) return kUnknown;
+      t.str = a.w == 64u ? a.str : b.str;
+      return t.str.n ? t : kUnknown;
+    };
+    const auto infer = [&](auto&& self, uint32_t id, uint32_t depth) -> Type {
+      if (id >= pool.nodes.len || depth > 24u) return kUnknown;
+      const auto& n = pool.nodes[id];
+      auto get = [&](uint32_t j) { return self(self, j, depth + 1u); };
+      switch (n.kind) {
+        case NK_NUM: {
+          const Str lit = n.text;
+          if (lit.n > 1u && lit.p[0] == '0' && is_digit(lit.p[1])) return kUnknown;
+          NumVal v = parse_num_val(lit);
+          if (!v.valid || v.overflow_u64 ||
+              (!lit.starts_with_c("0x") && !lit.starts_with_c("0X") &&
+               v.suf.find_char('u') < 0 && v.suf.find_char('U') < 0 && v.val > 0x7FFFFFFFFFFFFFFFULL)) return kUnknown;
+          Type t = literal_type_str(lit);
+          if (is_int(t) && t.w == 64u) t.str = v.suf.find_c("ll") >= 0 || v.suf.find_c("LL") >= 0 ? str_c("long-long") : str_c("long");
+          return t;
+        }
+        case NK_ID: {
+          const Str elem = forward_arrays.get(n.text);
+          if (elem.n) return !elem.has_word(str_c("volatile")) ? make_ptr(elem) : kUnknown;
+          return declared(types.get(n.text));
+        }
+        case NK_CAST: return declared(n.text);
+        case NK_IDX: {
+          const Type t = get(n.a);
+          return t.k == TK_PTR ? declared(t.str) : kUnknown;
+        }
+        case NK_UN: {
+          const Type t = get(n.a);
+          if (n.text.eq_c("*")) return t.k == TK_PTR ? declared(t.str) : kUnknown;
+          if (n.text.eq_c("!")) return t.k == TK_UNKNOWN || t.k == TK_OTHER ? kUnknown : kI32;
+          return (n.text.eq_c("+") || n.text.eq_c("-") || n.text.eq_c("~")) && is_int(t) ? promote(t) : kUnknown;
+        }
+        case NK_BIN: {
+          const Type l = get(n.a), r = get(n.b);
+          if (is_cmp_logic_op(n.text)) return l.k != TK_UNKNOWN && l.k != TK_OTHER && r.k != TK_UNKNOWN && r.k != TK_OTHER ? kI32 : kUnknown;
+          if (!is_int(l) || !is_int(r)) return kUnknown;
+          return n.text.eq_c("<<") || n.text.eq_c(">>") ? promote(l) : computation(l,r);
+        }
+        case NK_TERN: return computation(get(n.b),get(n.c));
+        case NK_CALL: {
+          if (n.a >= pool.nodes.len) return kUnknown;
+          const auto& fn = pool.nodes[n.a];
+          return fn.kind == NK_ID && !types.has(fn.text) && !forward_arrays.has(fn.text) ? declared(forward_returns.get(fn.text)) : kUnknown;
+        }
+        default: return kUnknown;
+      }
+    };
+    const Type d = declared(dst), r = infer(infer, node, 0u);
+    const bool value_same = !ctx.a.oom && is_int(d) && is_int(r) && d.w == r.w && d.s == r.s;
+    const uint8_t proof = !value_same ? 0u : (d.w != 64u || d.str.eq(r.str)) ? 2u : 1u;
+    ctx.a.rewind(mark);
+    return proof;
+  }
+
+  // REG-IDA-FORWARD-EVALUATION (#10314): prove a read-only unconditional
+  // use and non-observing sibling operands before moving a value. Calls
+  // can change global/state observations, so their siblings must be literal;
+  // a pure memory read may also cross a local nonvolatile scalar read.
+  bool proven_evaluated_forward_use(Str expr, Str name, uint8_t ordering) {
+    using namespace hex_expr;
+    if (expr.n > 1024u || ctx.a.oom) return false;
+    const uint32_t mark=ctx.a.mark();
+    AstPool pool(ctx.a);
+    const uint32_t node=parse_expr(pool,expr,[](void* self,Str n){return static_cast<OptState*>(self)->types.has(n);},this);
+    const auto local_scalar=[&](uint32_t id)->bool {
+      if(id>=pool.nodes.len || pool.nodes[id].kind!=NK_ID) return false;
+      const Str local=pool.nodes[id].text;
+      const Str text=types.get(local);
+      if(protected_local(local)||!text.n || text.has_word(str_c("volatile"))) return false;
+      const Type t=parse_type_arena(ctx.a,text);
+      return is_int(t)||t.k==TK_PTR||t.k==TK_FLOAT;
+    };
+    const auto literal=[&](auto&& self,uint32_t id,uint32_t depth)->bool {
+      if(id>=pool.nodes.len||depth>24u) return false;
+      const auto& n=pool.nodes[id];
+      if(n.kind==NK_NUM||n.kind==NK_FNUM||n.kind==NK_STR) return true;
+      return (n.kind==NK_CAST||(n.kind==NK_UN&&(n.text.eq_c("+")||n.text.eq_c("-")||n.text.eq_c("~")||n.text.eq_c("!"))))&&self(self,n.a,depth+1u);
+    };
+    const auto pure_value=[&](auto&& self,uint32_t id,uint32_t depth)->bool {
+      if(id>=pool.nodes.len||depth>24u) return false;
+      if(literal(literal,id,0u)||local_scalar(id)) return true;
+      const auto& n=pool.nodes[id];
+      if(n.kind==NK_BIN) return !n.text.eq_c("&&")&&!n.text.eq_c("||")&&self(self,n.a,depth+1u)&&self(self,n.b,depth+1u);
+      return (n.kind==NK_CAST||(n.kind==NK_UN&&(n.text.eq_c("+")||n.text.eq_c("-")||n.text.eq_c("~")||n.text.eq_c("!"))))&&self(self,n.a,depth+1u);
+    };
+    const auto other=[&](uint32_t id){return literal(literal,id,0u)||(ordering!=2u&&local_scalar(id))||(ordering==0u&&pure_value(pure_value,id,0u));};
+    const auto find=[&](auto&& self,uint32_t id,uint32_t depth)->bool {
+      if(id>=pool.nodes.len||depth>24u) return false;
+      const auto& n=pool.nodes[id];
+      auto child=[&](uint32_t k){return self(self,k,depth+1u);};
+      switch(n.kind) {
+        case NK_ID: return n.text.eq(name);
+        case NK_CAST: return child(n.a);
+        case NK_UN: return (n.text.eq_c("+")||n.text.eq_c("-")||n.text.eq_c("~")||n.text.eq_c("!")||n.text.eq_c("*"))&&child(n.a);
+        case NK_BIN: return !n.text.eq_c("&&")&&!n.text.eq_c("||")&&((child(n.a)&&other(n.b))||(child(n.b)&&other(n.a)));
+        case NK_ASG: return n.a<pool.nodes.len&&pool.nodes[n.a].kind==NK_ID&&!pool.nodes[n.a].text.eq(name)&&child(n.b)&&(n.text.eq_c("=")||other(n.a));
+        case NK_IDX: return (child(n.a)&&other(n.b))||(child(n.b)&&other(n.a));
+        case NK_CALL: {
+          if(n.a>=pool.nodes.len||n.b>pool.call_args.len||n.c>pool.call_args.len-n.b) return false;
+          const auto& fn=pool.nodes[n.a];
+          if(fn.kind!=NK_ID||fn.text.starts_with_c("__builtin_")||types.has(fn.text)||!forward_returns.get(fn.text).n) return false;
+          for(uint32_t j=0u;j<n.c;++j) if(child(pool.call_args[n.b+j])) {
+            bool safe=true;
+            for(uint32_t k=0u;k<n.c;++k) if(k!=j&&!other(pool.call_args[n.b+k])) safe=false;
+            if(safe) return true;
+          }
+          return false;
+        }
+        default: return false;
+      }
+    };
+    const bool ok=find(find,node,0u)&&!ctx.a.oom;
+    ctx.a.rewind(mark);
+    return ok;
+  }
+
   // ---- forwardSubstitute (JS L3078-3236) ----
 
   bool forward_substitute() {
+    // REG-IDA-FORWARD-SCOPE (#10314): a uint32_t inner a1 shadows an
+    // outer uint64_t a1. The flat map cannot establish the RHS type;
+    // preserve its assignment conversion instead of guessing bindings.
+    if (ctx.reexecutable() && guarded_forward_scope) return false;
     bool changed = false;
     AVec<uint32_t> rs{};
     collect_stmt_idxs(rs);
@@ -2639,19 +2802,10 @@ struct OptState {
       // to u64) before x << 34 changes the operator's type and definedness.
       // Only substitute integer expressions with a proved matching type;
       // literal copies are separately converted by typed_constant below.
+      uint8_t type_proof = 2u;
       if (ctx.reexecutable() && c_int_info(types.get(v)) && !is_const_rhs_re(a.rhs)) {
-        bool same = is_ident_only(a.rhs) && c_same_type(types.get(v), types.get(a.rhs));
-        Str rhs = a.rhs.trim();
-        if (!same && rhs.n > 0u && rhs.p[0] == '(') {
-          const int32_t cl = match_paren(rhs, 0u);
-          if (cl > 1 && c_same_type(types.get(v), rhs.slice(1u, static_cast<uint32_t>(cl)))) {
-            Str operand = rhs.slice(static_cast<uint32_t>(cl) + 1u, rhs.n).trim();
-            same = is_ident_only(operand) ||
-                (operand.n > 0u && operand.p[0] == '(' &&
-                 match_paren(operand, 0u) == static_cast<int32_t>(operand.n - 1u));
-          }
-        }
-        if (!same) continue;
+        type_proof = same_forward_integer_type(types.get(v), a.rhs);
+        if (!type_proof) continue;
       }
       if (is_const_rhs_re(a.rhs)) {
         a.rhs = typed_constant(v, a.rhs);
@@ -2699,6 +2853,40 @@ struct OptState {
       }
       if (blocked || j >= rs.len) continue;
       StyleRec& use = body[rs[j]];
+      // REG-IDA-FORWARD-ADJACENT (#10314): hidden alias writes in an
+      // intervening call/store are not syntactic writes to dependencies.
+      // Never cross any intervening live record or address-taken input.
+      if (ctx.reexecutable() && (c_int_info(types.get(v)) || !pure || c_reads_memory(a.rhs))) {
+        bool safe=true;
+        for(uint32_t k=rs[i]+1u;k<rs[j];++k) if(!body[k].removed()&&!body[k].blank()) {safe=false;break;}
+        if(!safe) continue;
+        for(uint32_t k=0u;k<deps.items.len;++k) {
+          const Str dep=deps.items[k];
+          if ((types.has(dep)||forward_arrays.has(dep))&&protected_local(dep)) {safe=false;break;}
+        }
+        if(!safe) continue;
+      }
+      // REG-IDA-OWN-PROTOTYPE-VOID-PTR: uintptr_t -> uint64_t ->
+      // uint64_t. A plain receiving assignment re-establishes its type;
+      // a distinct rank must not be forwarded into an operator or call.
+      if (type_proof == 1u) {
+        const AssignPair copy = c_parse_assign(use.code);
+        if (!copy.valid || !copy.rhs.eq(v) || !c_same_type(types.get(copy.lhs), types.get(v))) continue;
+      }
+      // Type observers and short-circuit reads cannot consume a forwarded
+      // expression in place of an already evaluated local value.
+      if (ctx.reexecutable() && (use.code.has_word(str_c("_Generic")) || use.code.has_word(str_c("sizeof")) ||
+          use.code.has_word(str_c("typeof")) || use.code.has_word(str_c("__typeof__")) || use.code.has_word(str_c("__typeof")) ||
+          use.code.has_word(str_c("_Alignof")) || use.code.has_word(str_c("__alignof__")) ||
+          (c_reads_memory(a.rhs) && (use.code.find_char('?') >= 0 || use.code.find_c("&&") >= 0 || use.code.find_c("||") >= 0)))) continue;
+
+      if (ctx.reexecutable() && (c_writes_anywhere(use.code,v) || c_int_info(types.get(v)) || !pure || c_reads_memory(a.rhs))) {
+        Str expr=use.code.trim();
+        if (starts_with_word_c(expr,"return")) expr=expr.slice(6u,expr.n).trim();
+        if (expr.ends_with_c(";")) expr=expr.slice(0u,expr.n-1u).trim();
+        const uint8_t order=!pure?2u:c_reads_memory(a.rhs)?1u:0u;
+        if (!proven_evaluated_forward_use(expr,v,order)) continue;
+      }
 
       // Case A: `if (...) {` or `switch (...) {`
       Str kw{}, cond{};
@@ -6372,8 +6560,74 @@ bool run_pre_tidy_optimization(
     StyleRec& sig_rec,
     SigInfo& sig,
     AVec<StyleRec>& body,
+    const AVec<StyleRec>& prelude,
     StrSet& renamed_float_names) {
   OptState st(ctx, sig_rec, sig, body);
+  if (!st.forward_returns.set(ctx.a, sig.name, sig.ret)) return false;
+  for (uint32_t i = 0u; i < prelude.len; ++i) {
+    const Str t = prelude[i].code.trim();
+    if (!t.starts_with_c("extern ") || !t.ends_with_c(";")) continue;
+    const SigInfo p = parse_signature(ctx.a, t.slice(0u,t.n-1u));
+    if (!p.valid) continue;
+    const Str ret = st.forward_returns.has(p.name) && !st.forward_returns.get(p.name).eq(p.ret) ? Str{} : p.ret;
+    if (!st.forward_returns.set(ctx.a, p.name, ret)) return false;
+  }
+
+  // A visible macro definition cancels any declaration-based ordinary
+  // call witness for the same spelling, regardless of definition order.
+  for (uint32_t i=0u;i<prelude.len;++i) {
+    Str t=prelude[i].code.trim();
+    if (!t.starts_with_c("#")) continue;
+    t=t.slice(1u,t.n).trim();
+    if (!starts_with_word_c(t,"define")) continue;
+    t=t.slice(6u,t.n).trim();
+    uint32_t end=0u;
+    if (t.n && is_ident_start(t.p[0])) while(end<t.n && is_word(t.p[end])) ++end;
+    if(end) st.forward_returns.remove(t.slice(0u,end));
+  }
+
+  // No flat integer-type proof is valid across declarations in nested
+  // scopes (including a for initializer). Normal decompiler loops without
+  // declarations keep all existing forwarding opportunities.
+  for (uint32_t i = 0u; i < body.len; ++i) {
+    const auto& r = body[i];
+    if (r.removed() || r.blank()) continue;
+    const Str t = r.code.trim();
+    if (r.indent > ctx.body_indent && is_decl_rec(r)) {
+      st.guarded_forward_scope = true;
+      break;
+    }
+    if (starts_with_word_c(t,"for")) {
+      const int32_t lp = t.find_char('('), semi = t.find_char(';');
+      if (lp >= 0 && semi > lp+1) {
+        const Str init = t.slice(static_cast<uint32_t>(lp)+1u, static_cast<uint32_t>(semi)+1u).trim();
+        if (parse_decl(init).valid) { st.guarded_forward_scope = true; break; }
+      }
+    }
+  }
+
+  // Arrays are not scalar parse_decl entries. Only top-level, one-dimensional
+  // fixed integer arrays can establish the element's effective type here.
+  for (uint32_t i = 0u; i < body.len; ++i) {
+    const auto& r = body[i];
+    if (r.removed() || r.indent != ctx.body_indent) continue;
+    const Str t = r.code.trim();
+    const int32_t lb = t.find_char('[');
+    if (lb < 1 || !t.ends_with_c(";")) continue;
+    const int32_t rb = t.find_char(']', static_cast<uint32_t>(lb)+1u);
+    if (rb <= lb+1) continue;
+    bool decimal = true;
+    for (int32_t j=lb+1; j<rb; ++j) decimal &= is_digit(t.p[j]);
+    if (!decimal) continue;
+    const Str suffix = t.slice(static_cast<uint32_t>(rb)+1u,t.n).trim();
+    if (!suffix.eq_c(";") && !suffix.starts_with_c("=")) continue;
+    const Str head = t.slice(0u,static_cast<uint32_t>(lb)).trim();
+    uint32_t start = head.n;
+    while (start > 0u && is_word(head.p[start-1u])) --start;
+    if (start == 0u || start >= head.n || !is_ident_start(head.p[start]) || !is_ws(head.p[start-1u])) continue;
+    const Str ty = head.slice(0u,start).trim(), name = head.slice(start,head.n);
+    if (c_is_type_name(ty) && !st.forward_arrays.set(ctx.a,name,ty)) return false;
+  }
 
   // Build declarations table (JS L2538-2543)
   for (uint32_t bi = 0u; bi < body.len; ++bi) {

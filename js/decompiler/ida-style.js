@@ -34,7 +34,7 @@ import { cStringLiteral } from './string-literals.js';
 import { structureStateMachine } from './ida-structure.js';
 import { rewriteUniformGlobalBuffers } from '../core/hex-engine-bridge.js';
 import { tagStdSimplifyNegate } from './ida-structure-wasm-bridge.js';
-import { tidyExpressions } from './ida-expr.js';
+import { tidyExpressions, provenForwardIntegerType, provenEvaluatedForwardUse } from './ida-expr.js';
 import {
   HEX_IDA_EXPR_IS_FUNC_PTR_TYPE,
   HEX_IDA_EXPR_HAS_INDIRECT_CALL,
@@ -5308,8 +5308,39 @@ function idaStyleCore(lines, options, plan = null) {
   // A quoted assignment can move with its note, but not onto an unrelated note.
   const hasDistinctLiteralNotes = (r, use) => !reexecutable && r.lits?.length && r.cmt && use.cmt && r.cmt !== use.cmt;
 
+  // Explicit declarations in the emitted C, not guessed libc names, determine
+  // call expression types. Conflicting declarations provide no evidence.
+  const forwardArrays = new Map();
+  for (const r of body) {
+    if (r.indent !== bodyIndent || r.removed) continue;
+    const m = /^([A-Za-z_][\w ]*)\s+([A-Za-z_]\w*)\s*\[[0-9]+\]\s*(?:=.+)?;$/.exec(r.code);
+    if (m && isTypeName(m[1])) forwardArrays.set(m[2], normType(m[1]));
+  }
+  const forwardReturns = new Map([[sig.name, sig.ret]]);
+  for (const r of prelude) {
+    if (!r.code.startsWith('extern ') || !r.code.endsWith(';')) continue;
+    const p = parseSignature(r.code.slice(0,-1));
+    if (p) forwardReturns.set(p.name, forwardReturns.has(p.name) && forwardReturns.get(p.name) !== p.ret ? '' : p.ret);
+  }
+
+  // A macro may replace a declared spelling with unevaluated text. A
+  // visible definition therefore cancels that name's ordinary-call witness.
+  for (const r of prelude) {
+    const m = /^#\s*define\s+([A-Za-z_]\w*)/.exec(r.code);
+    if (m) forwardReturns.delete(m[1]);
+  }
+
   // forward substitution inside straight-line runs: `v = e; ...; use(v);`
   const forwardSubstitute = () => {
+    // REG-IDA-FORWARD-SCOPE (#10314): a block-local uint32_t a1 can
+    // shadow an outer uint64_t a1; x = a1 + 1; return x + 1 must keep
+    // x's widening. The flat type table does not prove scoped bindings.
+    // Decline this entire pass for such scopes, including for-init decls.
+    if (reexecutable && (hasNestedBodyDecl || shadowedDeclNames.size || body.some(r => {
+      if (r.removed || r.blank || !/^for\s*\(/.test(r.code)) return false;
+      const init = r.code.slice(r.code.indexOf('(')+1).split(';',1)[0].trim();
+      return init && looksLikeBodyDeclLine(init+';');
+    }))) return false;
     let changed = false;
     const rs = stmtRecs();
     for (let i = 0; i < rs.length; i++) {
@@ -5322,7 +5353,11 @@ function idaStyleCore(lines, options, plan = null) {
       const v = a.lhs;
       const vType = types.get(v);
       const vInfo = vType ? intInfo(vType) : null;
-      if (vInfo && (vInfo.w < 64 || reexecutable)) {
+      let typeProof = 2;
+      if (vInfo && reexecutable) {
+        typeProof = provenForwardIntegerType(a.rhs, vType, types, forwardArrays, forwardReturns);
+        if (!typeProof) continue;
+      } else if (vInfo && vInfo.w < 64) {
         // REG-IDA-FORWARD-CONVERSION: widening a uint32_t expression to
         // uint64_t before a left shift changes definedness, not just value.
         // In re-executable mode require the expression itself to have the
@@ -5387,6 +5422,36 @@ function idaStyleCore(lines, options, plan = null) {
       }
       if (blocked || j >= rs.length) continue;
       const use = rs[j];
+      // REG-IDA-FORWARD-ADJACENT (#10314): a call mutate(&a), or a
+      // store through a pointer alias, can change a dependency of a+b
+      // without a syntactic write to a. Never cross any live record
+      // (including declaration initializers) for a newly proved value.
+      if (reexecutable && (vInfo || !pure || readsMemory(a.rhs))) {
+        const ri=body.indexOf(r), ui=body.indexOf(use);
+        if (ri<0 || ui<=ri || body.slice(ri+1,ui).some(q=>!q.removed&&!q.blank)) continue;
+        if ([...deps].some(dep=>(types.has(dep)||forwardArrays.has(dep))&&addrTaken(dep))) continue;
+      }
+      // A same-width/sign value from a distinct C rank family may move
+      // only into a plain same-domain integer assignment. That recipient
+      // re-establishes its own C type before any computation/observation.
+      // REG-IDA-OWN-PROTOTYPE-VOID-PTR: uintptr_t -> uint64_t -> uint64_t.
+      if (typeProof === 1) {
+        const copy = parseAssign(use.code);
+        const dst = copy && intInfo(types.get(copy.lhs));
+        if (!copy || copy.rhs !== v || !dst || dst.w !== vInfo.w || dst.s !== vInfo.s) continue;
+      }
+      // Type observers and short-circuit reads are not transparent value
+      // contexts. Never suppress a previously evaluated memory operand.
+      if (reexecutable && (/\b(?:_Generic|sizeof|typeof|__typeof__|__typeof|_Alignof|__alignof__)\b/.test(use.code) ||
+          (readsMemory(a.rhs) && /\?|&&|\|\|/.test(use.code)))) continue;
+      // All newly admitted integer forwarding and moved reads/calls
+      // require a proven read-only, ordered consumer. Returning x++ or
+      // assigning x as an lvalue cannot consume the RHS as a value.
+      if (reexecutable && (writesAnywhere(use.code,v) || vInfo || !pure || readsMemory(a.rhs))) {
+        const expr = use.code.replace(/^return\s+/,'').replace(/;$/,'').trim();
+        const order = !pure ? 'call' : readsMemory(a.rhs) ? 'read' : 'pure';
+        if (!provenEvaluatedForwardUse(expr,v,types,forwardReturns,order,addrTaken)) continue;
+      }
       if (hasDistinctLiteralNotes(r, use)) continue;
       if (/^(?:if|switch)\s*\(.*\)\s*\{$/.test(use.code)) {
         // `v = e; if (v == 0) {` / `switch (v) {`: v is read once, in the test, and nowhere after it

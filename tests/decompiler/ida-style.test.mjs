@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { idaStyleLines, idaStyleText, liftReexecutableLines, liftReexecutableText } from '../../js/decompiler/ida-style.js';
 import { formatCleanViewLines } from '../../js/decompiler/clean-view.js';
 import { rewritePointers } from '../../js/decompiler/ida-pointers.js';
+import { idaStyleCoreWasm } from '../../js/decompiler/ida-style-wasm-bridge.js';
 
 const body = (text) => idaStyleText(text).code;
 
@@ -1106,8 +1107,44 @@ test('liftReexecutableText preserves qsort size and comparator arguments when em
     return x0;
 }`;
   const { code: out } = liftReexecutableText(src);
-  assert.match(out, /qsort\(.*36.*&sub_814/, `qsort must preserve size 36 and comparator &sub_814, got:
-${out}`);
+  // Conserving the exact uintptr_t assignment is valid when its rank
+  // family differs from uint64. Check comparator provenance and actually
+  // sort 36-byte records instead of requiring unsafe cross-type inlining.
+  const call = out.match(/^\s*qsort\([^;]+;/m)?.[0];
+  assert.ok(call && /36/.test(call),out);
+  if (!call.includes('&sub_814')) {
+    const saved = /\buint64\s+(\w+)\s*=\s*\(uintptr_t\)&sub_814;/.exec(out);
+    assert.ok(saved && new RegExp('\\b'+saved[1]+'\\b').test(call),out);
+    assert.doesNotMatch(out.slice(saved.index+saved[0].length,out.indexOf(call)),new RegExp('\\b'+saved[1]+'\\s*='),out);
+  }
+  const cc=['clang','gcc'].find(bin=>spawnSync(bin,['--version'],{timeout:3000}).status===0);
+  assert.ok(cc);
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-qsort-provenance-'));
+  try {
+    const exe=path.join(dir,'check');
+    const source=`#include <stdint.h>
+#include <stdlib.h>
+typedef __UINT64_TYPE__ uint64;
+struct rec36 { uint32_t key; unsigned char padding[32]; };
+_Static_assert(sizeof(struct rec36)==36,"record stride");
+static int sub_814(const void *a,const void *b) {
+    const struct rec36 *l=a,*r=b;
+    return (l->key>r->key)-(l->key<r->key);
+}
+${out}
+int main(void) {
+    struct rec36 v[4]={{.key=42},{.key=UINT32_MAX},{.key=0},{.key=3}};
+    if(func0((uintptr_t)v,4)!=(uintptr_t)v) return 1;
+    if(v[0].key!=0 || v[1].key!=3 || v[2].key!=42 || v[3].key!=UINT32_MAX) return 2;
+    return 0;
+}`;
+    for(const opt of ['-O0','-O2']) {
+      const built=spawnSync(cc,['-std=gnu11',opt,'-x','c','-','-o',exe],{input:source,encoding:'utf8'});
+      assert.equal(built.status,0,built.stderr+'\n'+out);
+      const run=spawnSync(exe,[],{encoding:'utf8'});
+      assert.equal(run.status,0,run.stderr+'\n'+out);
+    }
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
 
 test('eliminateDeadAndNops keeps braces balanced when removing unreachable blocks after return', () => {
@@ -1790,6 +1827,12 @@ test('REG-IDA-FORWARD-CONVERSION: preserve integer assignment types across forwa
     ['cast', 'uint64_t', 'uint64_t', 'uint32_t', '(uint32_t)a1', 'x + 1'],
     ['u32', 'uint64_t', 'uint64_t', 'uint32_t', 'a1 + 1', 'x'],
     ['same', 'uint32_t', 'uint32_t', 'uint32_t', 'a1', 'x + 1'],
+    ['same_add', 'uint32_t', 'uint32_t', 'uint32_t', 'a1 + 1', 'x + 1'],
+    ['same_sadd', 'int64_t', 'int32_t', 'int32_t', 'a1 / 2 + 1', 'x'],
+    ['same_u64', 'uint64_t', 'uint64_t', 'uint64_t', 'a1 + 4294967296ULL', 'x << 34'],
+    ['mixed_literal', 'uint64_t', 'uint32_t', 'uint64_t', 'a1 + 2147483648', 'x << 34'],
+    ['signed_boolean', 'int64_t', 'uint64_t', 'int32_t', 'a1 > 0x80000000ULL', 'x'],
+    ['narrow_call_arg', 'uint64_t', 'uint32_t', 'uint64_t', '(uint32_t)(a1 + 1)', 'x << 34'],
   ];
   const cc = ['clang', 'gcc'].find(bin => spawnSync(bin, ['--version'], {timeout:3000}).status === 0);
   assert.ok(cc, 'a C compiler is required to verify actual results');
@@ -1808,6 +1851,37 @@ test('REG-IDA-FORWARD-CONVERSION: preserve integer assignment types across forwa
         sources.push(raw, styled);
         checks.push(`if (raw_${name}((${src})n) != styled_${name}((${src})n)) { fprintf(stderr, "${name}: %llu\\n", (unsigned long long)n); return 1; }`);
       }
+      // Exact load and direct declared call types restore safe folding,
+      // including widening only *after* the uint32_t arithmetic evaluates.
+      const rawLoad = `uint32_t raw_load(uint32_t *a1)
+{
+    uint32_t v1;
+    v1 = *a1;
+    return v1 + 1;
+}`;
+      const rawCall = `extern uint32_t forward_supply(uint32_t);
+uint32_t raw_call(uint32_t a1)
+{
+    uint32_t x;
+    x = forward_supply(a1);
+    return x;
+}`;
+      const rawWide = `extern uint32_t forward_supply(uint32_t);
+uint64_t raw_call_wide(uint32_t a1)
+{
+    uint64_t x;
+    x = forward_supply(a1);
+    return x << 34;
+}`;
+      const styledLoad=liftReexecutableText(rawLoad.replace('raw_','styled_'),options).code;
+      const styledCall=liftReexecutableText(rawCall.replace('raw_','styled_'),options).code;
+      const styledWide=liftReexecutableText(rawWide.replace('raw_','styled_'),options).code;
+      assert.match(styledLoad,/return [^;]*(?:\*a1|a1\[0\])[^;]*;/,mode+": "+styledLoad);
+      assert.match(styledCall,/return forward_supply\(a1\);/,mode+": "+styledCall);
+      sources.push('uint32_t forward_supply(uint32_t a) { return a ^ UINT32_C(0x12345678); }',rawLoad,styledLoad,rawCall,styledCall,rawWide,styledWide);
+      checks.push('uint32_t loaded = (uint32_t)n; if (raw_load(&loaded) != styled_load(&loaded)) return 2;',
+        'if (raw_call((uint32_t)n) != styled_call((uint32_t)n)) return 3;',
+        'if (raw_call_wide((uint32_t)n) != styled_call_wide((uint32_t)n)) return 4;');
       const source = `#include <stdint.h>
 #include <stdio.h>
 ${sources.join('\n')}
@@ -1830,4 +1904,315 @@ int main(void) {
       }
     }
   } finally { fs.rmSync(dir, {recursive:true, force:true}); }
+});
+
+// REG-IDA-FORWARD-SCOPE (#10314): outer uint64_t a1 is shadowed by
+// uint32_t a1. At a2=UINT32_MAX-1, inlining a1+1 into the return before
+// converting to x's uint64_t changes 4294967296 to 0. A sign shadow is
+// independent: the uint32_t conversion before right shift must stay.
+test('REG-IDA-FORWARD-SCOPE: keep conversions with nested shadowed bindings', () => {
+  const wide = `uint64_t orig_wide(uint64_t a1, uint32_t a2)
+{
+    uint64_t x;
+    {
+        uint32_t a1;
+        a1 = a2;
+        x = a1 + 1;
+        return x + 1;
+    }
+}`;
+  const sign = `uint32_t orig_sign(uint32_t a1, int32_t a2)
+{
+    uint32_t x;
+    {
+        int32_t a1;
+        a1 = a2;
+        x = a1 | 1;
+        return x >> 1;
+    }
+}`;
+  const inFor = `uint64_t orig_for(uint64_t a1, uint32_t a2)
+{
+    uint64_t x;
+    for (uint32_t a1 = a2; a1 == a2; ++a1) {
+        x = a1 + 1;
+        return x + 1;
+    }
+    return 0;
+}`;
+  const cc = ['clang','gcc'].find(bin=>spawnSync(bin,['--version'],{timeout:3000}).status===0);
+  assert.ok(cc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'hex-forward-scope-'));
+  try {
+    for (const [mode,render] of [
+      ['js',raw=>liftReexecutableText(raw,{_engine:'js',useWasm:false}).code],
+      // Direct native style core exercises the scoped map; the ordinary
+      // product may decline this specialized shape before reaching WASM.
+      ['native',raw=>idaStyleCoreWasm(raw.split('\n'),{_engine:'wasm',reexecutable:true})?.join('\n')],
+    ]) {
+      const outputs = [wide,sign,inFor].map(raw=>render(raw.replace('orig_','styled_')));
+      assert.ok(outputs.every(x=>typeof x==='string'&&x.length>0),mode);
+      const src = '#include <stdint.h>\n'+[wide,sign,inFor,...outputs].join('\n')+`
+int main(void) {
+    const uint32_t a[] = {0,1,2,0x7fffffffu,0x80000000u,0xfffffffdu,0xfffffffeu,0xffffffffu};
+    if (styled_wide(0,0xfffffffeu) != UINT64_C(4294967296)) return 1;
+    for (unsigned i=0;i<sizeof(a)/sizeof(a[0]);++i) {
+        if (orig_wide(0,a[i]) != styled_wide(0,a[i])) return 2;
+        if (orig_sign(0,(int32_t)a[i]) != styled_sign(0,(int32_t)a[i])) return 3;
+        if (orig_for(0,a[i]) != styled_for(0,a[i])) return 4;
+    }
+    return 0;
+}`;
+      for (const opt of ['-O0','-O2']) {
+        const exe = path.join(dir,mode+opt);
+        const built = spawnSync(cc,['-std=c11',opt,'-fsanitize=undefined','-fno-sanitize-recover=undefined','-x','c','-','-o',exe],{input:src,encoding:'utf8'});
+        assert.equal(built.status,0,built.stderr+'\n'+src);
+        const run = spawnSync(exe,[],{encoding:'utf8'});
+        assert.equal(run.status,0,mode+opt+': '+run.stderr+'\n'+outputs.join('\n'));
+      }
+    }
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
+// REG-IDA-FORWARD-TYPE-OBSERVABLE (#10314): an equal bit width does not
+// imply C type identity. Mandatory volatile evaluation must not move into
+// the skipped arm of &&, even when the expression has type int.
+test('REG-IDA-FORWARD-TYPE-OBSERVABLE: preserve rank identity and mandatory loads', () => {
+  const raw = [
+    `int raw_not(volatile unsigned int *p, int gate)
+{
+    int x;
+    x = !*p;
+    return gate && x;
+}`,
+    `int raw_compare(volatile unsigned int *p, int gate)
+{
+    int x;
+    x = *p != 0;
+    return gate && x;
+}`,
+    `int raw_rank(long long a)
+{
+    long x;
+    x = a + 1;
+    return _Generic(x, long:1, long long:2);
+}`,
+    `extern int forward_effect(void);
+unsigned long raw_size(void)
+{
+    int x;
+    x = forward_effect();
+    return sizeof(x);
+}`,
+    `extern int forward_effect(void);
+int raw_constant(void)
+{
+    int x;
+    x = forward_effect();
+    return __builtin_constant_p(x);
+}`,
+    `extern int forward_effect(void);
+int raw_choose(void)
+{
+    int x;
+    x = forward_effect();
+    return __builtin_choose_expr(0,x,0);
+}`,
+    `extern int forward_opaque(int);
+#define forward_opaque(x) (0)
+extern int forward_effect(void);
+int raw_macro(void)
+{
+    int x;
+    x = forward_effect();
+    return forward_opaque(x);
+}
+#undef forward_opaque`,
+    `extern int forward_sink(int);
+extern int forward_effect(void);
+int raw_declared(void)
+{
+    int x;
+    x = forward_effect();
+    return forward_sink(x);
+}`,
+  ];
+  const cc = ['clang','gcc'].find(bin=>spawnSync(bin,['--version'],{timeout:3000}).status===0);
+  assert.ok(cc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'hex-forward-observable-'));
+  try {
+    for (const [mode,options] of [['js',{_engine:'js',useWasm:false}],['native',{autoWasm:true}]]) {
+      const styled = raw.map(code=>liftReexecutableText(code.replace('raw_','styled_'),options).code);
+      for (const i of [4,5,6]) assert.match(styled[i],/= forward_effect\(\);/,mode+": "+styled[i]);
+      assert.match(styled[7],/return forward_sink\(forward_effect\(\)\);/,mode+": "+styled[7]);
+      // Positive numeric controls use accessible memory. Only separate POSIX
+      // subprocess fault probes use mapped, then protected memory to observe
+      // whether a mandatory load really executed even when gate is zero.
+      const src = `#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+static int effects;
+int forward_effect(void) { ++effects; return 5; }
+int forward_sink(int x) { return x+2; }
+` + [...raw,...styled].join('\n') + `
+int main(int argc,char **argv) {
+    volatile unsigned int u=0;
+    if(argc<2) {
+        for(unsigned n=0;n<2;n++) {
+            u=n;
+            for(int gate=0;gate<2;gate++) {
+                if(raw_not(&u,gate)!=styled_not(&u,gate)) return 1;
+                if(raw_compare(&u,gate)!=styled_compare(&u,gate)) return 2;
+            }
+        }
+        if(raw_rank(10)!=1 || styled_rank(10)!=1) return 3;
+        effects=0; if(raw_size()!=sizeof(int) || effects!=1) return 4;
+        effects=0; if(styled_size()!=sizeof(int) || effects!=1) return 5;
+        effects=0; int expected=raw_constant(); if(effects!=1) return 7;
+        effects=0; if(styled_constant()!=expected || effects!=1) return 8;
+        effects=0; if(raw_choose()!=0 || effects!=1) return 9;
+        effects=0; if(styled_choose()!=0 || effects!=1) return 10;
+        effects=0; if(raw_macro()!=0 || effects!=1) return 11;
+        effects=0; if(styled_macro()!=0 || effects!=1) return 12;
+        effects=0; if(raw_declared()!=7 || effects!=1) return 13;
+        effects=0; if(styled_declared()!=7 || effects!=1) return 14;
+        return 0;
+    }
+    const struct rlimit no_core={0,0};
+    if(setrlimit(RLIMIT_CORE,&no_core)!=0) return 6;
+    long page=sysconf(_SC_PAGESIZE);
+    void *v=mmap(0,(size_t)page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if(v==MAP_FAILED || mprotect(v,(size_t)page,PROT_NONE)!=0) return 6;
+    volatile unsigned int *p=v;
+    if(argv[1][0]=='0') return raw_not(p,0);
+    if(argv[1][0]=='1') return styled_not(p,0);
+    if(argv[1][0]=='2') return raw_compare(p,0);
+    return styled_compare(p,0);
+}`;
+      for(const opt of ['-O0','-O2']) {
+        const exe=path.join(dir,mode+opt);
+        const built=spawnSync(cc,['-std=gnu11',opt,'-x','c','-','-o',exe], {input:src,encoding:'utf8'});
+        assert.equal(built.status,0,built.stderr+'\n'+src);
+        const positive=spawnSync(exe,[],{encoding:'utf8'});
+        assert.equal(positive.status,0,mode+opt+': '+positive.stderr+'\n'+styled.join('\n'));
+        for(const [original,generated] of [['0','1'],['2','3']]) {
+          const baseline=spawnSync(exe,[original],{encoding:'utf8'});
+          const lifted=spawnSync(exe,[generated],{encoding:'utf8'});
+          assert.ok(['SIGSEGV','SIGBUS'].includes(baseline.signal),mode+opt+': mandatory original load did not fault');
+          assert.equal(lifted.signal,baseline.signal,mode+opt+': lost mandatory lifted load');
+        }
+      }
+    }
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
+// REG-IDA-FORWARD-READ-ORDER (#10314): a locally assigned value is not an
+// lvalue expression, and a call's effects must precede a sibling global
+// read. The old relaxed proof emitted `(a+b)++` and `consume(effect(),g)`.
+test('REG-IDA-FORWARD-READ-ORDER: preserve lvalues and sequencing before observing globals', () => {
+  const assignments=['t++','++t','t += 1','(t = 7)','t-- + 1','t*2'];
+  const raw=assignments.map((use,i)=>`int raw_lv${i}(int a,int b)
+{
+    int t;
+    t = a + b;
+    return ${use};
+}`);
+  raw.push(`extern int order_effect(void);
+extern int order_consume(int,int);
+extern int order_global;
+int raw_order(void)
+{
+    int x;
+    x = order_effect();
+    return order_consume(x,order_global);
+}`,
+  `extern int order_effect(void);
+extern int order_consume(int,int);
+int raw_literal_order(void)
+{
+    int x;
+    x = order_effect();
+    return order_consume(x,3);
+}`);
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-forward-order-'));
+  try {
+    for(const [mode,opts] of [['js',{_engine:'js',useWasm:false}],['native',{autoWasm:true}]]) {
+      const styled=raw.map(code=>liftReexecutableText(code.replace('raw_','styled_'),opts).code);
+      for(let i=0;i<5;++i) assert.match(styled[i],/int\s+\w+\s*=\s*a\s*\+\s*b;/,mode+': '+styled[i]);
+      assert.match(styled[5],/return \(a \+ b\) \* 2;/,mode+': '+styled[5]);
+      // Expected actual read after the effect, not compiler argument order.
+      assert.match(styled[6],/= order_effect\(\);/,mode+': '+styled[6]);
+      assert.match(styled[7],/return order_consume\(order_effect\(\), 3\);/,mode+': '+styled[7]);
+      const checks=assignments.map((_,i)=>`if(raw_lv${i}(a,b)!=styled_lv${i}(a,b)) return ${i+1};`).join('\n');
+      const src=`#include <stdint.h>
+int order_global=1;
+static int calls=0;
+int order_effect(void) { ++calls; order_global=9; return 3; }
+int order_consume(int a,int b) { return 100*a+b; }
+${raw.join('\n')}
+${styled.join('\n')}
+int main(void) {
+  for(int a=-4;a<=4;++a) for(int b=-4;b<=4;++b) { ${checks} }
+  calls=0; order_global=1; if(raw_order()!=309 || calls!=1 || order_global!=9) return 7;
+  calls=0; order_global=1; if(styled_order()!=309 || calls!=1 || order_global!=9) return 8;
+  calls=0; order_global=1; if(raw_literal_order()!=303 || calls!=1 || order_global!=9) return 9;
+  calls=0; order_global=1; if(styled_literal_order()!=303 || calls!=1 || order_global!=9) return 10;
+  return 0;
+}`;
+      for(const opt of ['-O0','-O2']) {
+        const exe=path.join(dir,mode+opt);
+        // GCC's right-to-left argument evaluation reproduces the old 301
+        // observation at both optimization levels, so require GCC here.
+        const built=spawnSync('gcc',['-std=c11',opt,'-fsanitize=undefined','-fno-sanitize-recover=undefined','-x','c','-','-o',exe],{input:src,encoding:'utf8'});
+        assert.equal(built.status,0,built.stderr+'\n'+src);
+        const run=spawnSync(exe,[],{encoding:'utf8'});
+        assert.equal(run.status,0,mode+opt+': '+run.stderr+'\n'+styled.join('\n'));
+      }
+    }
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
+// REG-IDA-FORWARD-ADJACENT (#10314): mutate(&a), pointer stores and even
+// intervening declaration initializers can alter a dependency of a+b
+// without a direct syntactic write to a. Reproduce the actual 7 vs 23.
+test('REG-IDA-FORWARD-ADJACENT: keep value before intervening alias effects', () => {
+  const fragments=[
+    'int t;\n    t = a + b;\n    mutate(&a);\n    return t;',
+    'int *p = &a;\n    int t;\n    t = a + b;\n    *p = 19;\n    return t;',
+    'int t;\n    t = a + b;\n    int z = mutate(&a);\n    return t + z;',
+    'int t;\n    t = a + b;\n    return t * 2;',
+  ];
+  const raw=fragments.map((text,i)=>`extern int mutate(int *);
+int raw_adj${i}(int a,int b)
+{
+    ${text}
+}`);
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-forward-adjacent-'));
+  try {
+    for (const [mode,options] of [['js',{_engine:'js',useWasm:false}],['native',{autoWasm:true}]]) {
+      const styled=raw.map(src=>liftReexecutableText(src.replace('raw_','styled_'),options).code);
+      for(const out of styled.slice(0,3)) assert.match(out,/\b\w+\s*=\s*a\s*\+\s*b;/,out);
+      assert.match(styled[3],/return \(a \+ b\) \* 2;/,styled[3]);
+      const checks=raw.map((_,i)=>`if(raw_adj${i}(a,b)!=styled_adj${i}(a,b)) return ${i+1};`).join('\n');
+      const src=`#include <stdint.h>
+int mutate(int *p) { *p=19; return 2; }
+${raw.join('\n')}
+${styled.join('\n')}
+int main(void) {
+  if(styled_adj0(3,4)!=7 || styled_adj1(3,4)!=7 || styled_adj2(3,4)!=9) return 5;
+  for(int a=-4;a<=4;++a) for(int b=-4;b<=4;++b) { ${checks} }
+  return 0;
+}`;
+      for(const opt of ['-O0','-O2']) {
+        const exe=path.join(dir,mode+opt);
+        const built=spawnSync('gcc',['-std=c11',opt,'-fsanitize=undefined','-fno-sanitize-recover=undefined','-x','c','-','-o',exe],{input:src,encoding:'utf8'});
+        assert.equal(built.status,0,built.stderr+'\n'+src);
+        const run=spawnSync(exe,[],{encoding:'utf8'});
+        assert.equal(run.status,0,mode+opt+': '+run.stderr+'\n'+styled.join('\n'));
+      }
+    }
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
