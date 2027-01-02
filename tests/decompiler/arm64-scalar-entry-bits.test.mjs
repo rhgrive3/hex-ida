@@ -776,10 +776,13 @@ test('#10308 packed FMOV keeps the original GP result after overwriting the vect
   }
 });
 
-test('#10308 malformed manual instruction entries are removed before every packed-FMOV scan', () => {
+test('#10308 malformed manual instruction entries are removed before every packed-FMOV scan', async () => {
+  const {decompile: publicDecompile} = await import('../../js/decompile.js');
   for (const instructions of [[null], [42, null, 'invalid']]) {
     const result = decompile({instructions, basicBlocks:[]}, {forceLegacyDecompiler:true});
     assert.deepEqual(result.warnings,['命令なし']);
+    assert.deepEqual(publicDecompile({instructions,basicBlocks:[]},{forceLegacyDecompiler:true}).warnings,['命令なし']);
+    assert.equal(packedFmovRegisters({instructions,basicBlocks:[]}).size,0);
   }
   const entries = [['ldr','q1, [x0]',0x3dc00001],['fmov','w0, s1',0x1e260020],['ret','',0xd65f03c0]];
   const model = fmovModel(entries);
@@ -787,5 +790,6 @@ test('#10308 malformed manual instruction entries are removed before every packe
   const mixed = Object.freeze({...model,instructions:Object.freeze([null,...model.instructions,17])});
   const actual = decompile(mixed,{forceLegacyDecompiler:true});
   assert.equal(actual.pseudocode,expected.pseudocode);
+  assert.deepEqual([...packedFmovRegisters(mixed)], [...packedFmovRegisters(model)]);
   assert.equal(mixed.instructions.length,entries.length+2);
 });

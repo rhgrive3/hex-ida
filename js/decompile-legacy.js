@@ -345,7 +345,7 @@ function buildContext(model, o) {
    *
    * どの値を変数として残し、どの値を式に埋め込むかは decideMaterial が決める。
    */
-  const plan = packedFmovPlan(model, o);
+  const plan = packedFmovPlanNormalized(model, o);
   const packedFmov = plan?.registers ?? new Set();
   let values = null;
   try { values = buildValues(model, { symbolFor: o.symbolFor, knownCallSignature, mutableMemoryBases: true, packedFmov }); } catch { values = null; }
@@ -1449,8 +1449,14 @@ function projectedGpBits(model, registers, copies, lastX0) {
 }
 
 export function packedFmovPlan(model, opts = {}) {
-  const insns = model.instructions;
-  if (!insns?.some(i => i.mnemonic === 'fmov') || model.basicBlocks?.length > 1) return null;
+  // #10308: the exported plan is also called directly by embedders. Do not
+  // require a caller to pass through the rendering facade to normalize it.
+  return packedFmovPlanNormalized(normalizeManualInstructions(model), opts);
+}
+
+function packedFmovPlanNormalized(model, opts) {
+  const insns = model?.instructions;
+  if (!Array.isArray(insns) || !insns.some(i => i.mnemonic === 'fmov') || model.basicBlocks?.length > 1) return null;
   const widths = new Map(), moved = new Set(), packed = new Set();
   const copies = [];
   let lastV0 = null, storedV0 = false, lastX0 = null;
