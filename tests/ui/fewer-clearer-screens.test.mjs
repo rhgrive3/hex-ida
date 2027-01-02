@@ -400,6 +400,67 @@ test('route overrides are installed before the router renders its first route', 
   assert.match(ux, /installProductUI\(window\.__app, \{\s*beforeStart: \(installed\) => installCanonicalProductEvidence\(window\.__app, installed\),/);
 });
 
+test('REG-X64-CALLS (#10315): only decoded direct calls in proven ranges contribute partial edges', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { createCapstoneX86Session } = await import('../phase5/helpers/capstone-session.mjs');
+  const { X86_64_ARCHITECTURE } = await import('../../js/targets/architecture/index.js');
+  const { SymbolIndex } = await import('../../js/symbols.js');
+  const { callGraph } = await import('../../js/graphview-base.js');
+  const { h, card, uiButton, loadingState, emptyState, listRow } = await import('../../js/ui/primitives.js');
+  const base = read('js/ui/product-base.js');
+  const body = base.slice(base.indexOf('let callDepth = 1;'), base.indexOf('const renderEvidence = (res) => {'));
+  const decoder = await createCapstoneX86Session();
+  const dom = setupMockDom();
+  try {
+    const addr = 0x4000n, bytes = new Uint8Array(96);
+    bytes.set([0xe8, 0xfb, 0x0f, 0, 0, 0xc3]); // call 0x5000
+    bytes.set([0x48, 0xb8, 0xe8, 0xe9, 0xff, 0xff, 0xff, 0, 0, 0, 0xc3], 16); // movabs, fake call at 0x4012
+    bytes.set([0xe8, 0xdb, 0xff, 0xff, 0xff, 0xc3], 32); // call 0x4000
+    bytes.set([0xe8, 0xcb, 0xff, 0xff, 0xff, 0xc3], 48); // no proven extent
+    bytes.set([0xc3, 0xe8, 0xaa, 0xff, 0xff, 0xff], 80); // data after ret
+    const regions = [{ id:'text', vmAddr:addr, size:BigInt(bytes.length), exec:true }];
+    for (const scenario of ['manual', 'unknown-end', 'abort', 'automatic']) {
+      const funcs = [addr, 0x4010n, 0x4020n, 0x4030n, 0x4040n, 0x4050n];
+      const funcEnds = [scenario === 'unknown-end' ? null : addr + 6n, 0x401bn, 0x4026n, null, 0x4041n, 0x4056n];
+      const symbols = new SymbolIndex({ funcs, funcEnds, regions });
+      const tab = new AbortController(), content = new MockElement(), requests = [];
+      const app = { symbols, ensureProgram:async () => ({ unsupported:true }), store:{ get:() => regions },
+        backend:{
+          readAt:async () => ({ found:true, bytes }),
+          disassembleAt:async (start, { length, signal }) => {
+            requests.push([start, length, signal]);
+            if (scenario === 'abort') tab.abort();
+            if (start === 0x4040n) throw new Error('unreadable neighbour');
+            const offset = Number(start - addr);
+            return { instructions:decoder.decode(bytes.slice(offset, offset + length), start) };
+          },
+        } };
+      const render = runInNewContext(body + '\nrenderCalls', {
+        app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, emptyState, listRow, callGraph,
+        tabRenderScope:{ spawn:() => tab.signal }, viewCurrent:() => true, routeSignal:tab.signal,
+        findEntryPaths, ja:() => false, functionName:(_app, a) => a.toString(16),
+        safeBigInt:a => a == null ? null : BigInt(a), addressText:String, callSubtitle:(_app, a) => String(a),
+        disposeGraphWraps() {}, trackGraphWrap:node => node, graphViewKey:() => 'calls', graphLegend:() => new MockElement(),
+        recordFallback() {}, architectureOf:() => 'x86_64', X86_64_ARCHITECTURE,
+        programAutoWasm:() => scenario === 'automatic', renderGraph:(_nodes, edges) => h('div', 'graph', 'edges=' + edges.length),
+      });
+      await render();
+      if (scenario === 'automatic') {
+        assert.equal(requests.length, 0);
+        assert.match(content.textContent, /Call graph unsupported/);
+      } else if (scenario === 'abort') {
+        assert.deepEqual(requests, [[addr, 6, tab.signal]]);
+        assert.doesNotMatch(content.textContent, /Callers|Callees/);
+      } else {
+        assert.match(content.textContent, /Callers \(1\).*4020/);
+        assert.match(content.textContent, /call index is incomplete/i);
+        assert.match(content.textContent, scenario === 'manual' ? /Callees \(1\).*5000.*edges=2/ : /Callees \(0\).*function end is unknown.*edges=1/);
+        assert.ok(requests.every(([start, length, signal]) => start + BigInt(length) === funcEnds[funcs.indexOf(start)] && signal === tab.signal));
+      }
+    }
+  } finally { dom.restore(); decoder.close(); }
+});
+
 test('REG-CALLS-END: use a proven last function end for both Calls views without delaying preview or claiming padding', async () => {
   const { runInNewContext } = await import('node:vm');
   const { setImmediate:tick } = await import('node:timers/promises');

@@ -2781,7 +2781,89 @@ export function createAppAnalysisQueryAdapter(app) {
       }
       const result = await loadFunction(id, options);
       const value = semanticCFG(result?.value);
-      return value == null ? unsupported(id, result?.value ? 'cfg-unavailable' : 'function-producer-unavailable') : wrap(value, result.status?.completeness);
+      if (value != null) return wrap(value, result.status?.completeness);
+      if (!options.autoWasm && architectureOf(app) === 'x86_64') {
+        const range = rangeFor(app, id);
+        if (range.ok && range.end > range.start && (range.end - range.start) <= BigInt(X86_64_DECOMPILE_MAX_BYTES)) {
+          const backend = patchedBackendFor(app.backend, app.patches, storeValue(app, 'regions') ?? [range.region]);
+          const decoded = await backend?.disassembleAt?.(range.start, {
+            architecture:'x86_64', length:Number(range.end - range.start), signal:options.signal,
+          });
+          throwIfAborted(options.signal);
+          const insts = Array.isArray(decoded?.instructions) ? decoded.instructions : [];
+          if (decoded?.supported === true && decoded.found === true && insts.length > 0) {
+            const addrToIdx = new Map();
+            for (let i = 0; i < insts.length; i += 1) {
+              if (typeof insts[i]?.address === 'bigint') addrToIdx.set(insts[i].address, i);
+            }
+            const parseTarget = (ins) => {
+              if (typeof ins?.branchTarget === 'bigint') return ins.branchTarget;
+              if (typeof ins?.target === 'bigint') return ins.target;
+              const ops = String(ins?.operands || ins?.opStr || '').trim();
+              const m = /^(?:0x)?([0-9a-f]+)$/i.exec(ops);
+              if (m) { try { return BigInt('0x' + m[1]); } catch { recordFallback('app-adapter:x86_64_cfg_target_parse'); return null; } }
+              return null;
+            };
+            const isJcc = (mn) => /^(?:j(?!mp$)[a-z]+|loop(?:ne|nz|e|z)?)$/i.test(mn);
+            const isJmp = (mn) => /^jmp$/i.test(mn);
+            const isTerm = (mn) => /^(ret|retn|retq|iret|iretq|ud2|hlt)$/i.test(mn);
+            const leaders = new Set([0]);
+            for (let i = 0; i < insts.length; i += 1) {
+              const mn = String(insts[i]?.mnemonic || '').trim().toLowerCase();
+              if (isJcc(mn) || isJmp(mn)) {
+                const t = parseTarget(insts[i]);
+                if (t != null && addrToIdx.has(t)) leaders.add(addrToIdx.get(t));
+                if (i + 1 < insts.length) leaders.add(i + 1);
+              } else if (isTerm(mn)) {
+                if (i + 1 < insts.length) leaders.add(i + 1);
+              }
+            }
+            const sortedLeaders = Array.from(leaders).sort((a, b) => a - b);
+            const blocks = [];
+            const idxToBlockId = new Map();
+            for (let bi = 0; bi < sortedLeaders.length; bi += 1) {
+              const startIdx = sortedLeaders[bi];
+              const endIdx = (bi + 1 < sortedLeaders.length) ? sortedLeaders[bi + 1] : insts.length;
+              const startAddr = typeof insts[startIdx]?.address === 'bigint' ? insts[startIdx].address : BigInt(startIdx);
+              const bid = `bb_${startAddr.toString(16)}`;
+              idxToBlockId.set(startIdx, bid);
+              blocks.push({
+                id: bid,
+                startAddress: startAddr,
+                address: startAddr,
+                insts: insts.slice(startIdx, endIdx),
+              });
+            }
+            const edges = [];
+            for (let bi = 0; bi < sortedLeaders.length; bi += 1) {
+              const startIdx = sortedLeaders[bi];
+              const endIdx = (bi + 1 < sortedLeaders.length) ? sortedLeaders[bi + 1] : insts.length;
+              const fromId = idxToBlockId.get(startIdx);
+              const lastIns = insts[endIdx - 1];
+              const mn = String(lastIns?.mnemonic || '').trim().toLowerCase();
+              const fallId = (endIdx < insts.length) ? idxToBlockId.get(endIdx) : null;
+              if (isJcc(mn)) {
+                const t = parseTarget(lastIns);
+                const tIdx = t != null ? addrToIdx.get(t) : undefined;
+                if (tIdx != null && idxToBlockId.has(tIdx)) {
+                  edges.push({ from: fromId, to: idxToBlockId.get(tIdx), kind: tIdx <= startIdx ? 'back' : 'conditional-true' });
+                }
+                if (fallId) edges.push({ from: fromId, to: fallId, kind: 'conditional-false' });
+              } else if (isJmp(mn)) {
+                const t = parseTarget(lastIns);
+                const tIdx = t != null ? addrToIdx.get(t) : undefined;
+                if (tIdx != null && idxToBlockId.has(tIdx)) {
+                  edges.push({ from: fromId, to: idxToBlockId.get(tIdx), kind: tIdx <= startIdx ? 'back' : 'jump' });
+                }
+              } else if (!isTerm(mn) && fallId) {
+                edges.push({ from: fromId, to: fallId, kind: 'fallthrough' });
+              }
+            }
+            return wrap({ entryBlockId: blocks[0].id, blocks, edges, architecture: 'x86_64' }, 'partial');
+          }
+        }
+      }
+      return unsupported(id, result?.value ? 'cfg-unavailable' : 'function-producer-unavailable');
     },
 
     async callers(_snapshot, id, page = {}, options = {}) {
@@ -3096,10 +3178,22 @@ export function createAppAnalysisQueryAdapter(app) {
             typeof last.address !== 'bigint' || last.address + BigInt(last.rawBytes.length) !== range.end) {
           return unsupported(id, 'x86-display-decode');
         }
+        const cachedFileBytes = await ensureFileBytesForApp(app, options);
+        throwIfAborted(options.signal);
+        const imageOptions = imageDecompilerOptions(
+          app,
+          null,
+          cachedFileBytes ? { ...options, fileBytes:options.fileBytes ?? cachedFileBytes } : options,
+        );
         try {
           const output = await decompileOffThread({ arch:'x86_64', instructions }, {
-            addr:range.start, name:app.symbols?.nameAt?.(range.start) || '', abiId:abi.abiId,
-            _engine:options._engine, autoWasm:true,
+            ...imageOptions,
+            addr:range.start,
+            name:app.symbols?.nameAt?.(range.start) || '',
+            symbolFor:(a) => app?.symbols?.nameAt?.(a) ?? null,
+            abiId:abi.abiId,
+            _engine:options._engine,
+            autoWasm:true,
           }, { signal:options.signal });
           return publish(output, 'partial', { reason:'x86-display-experimental' });
         } catch (error) {
