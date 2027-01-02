@@ -6,7 +6,6 @@
  * それに panels.js のシート群をつなぐ。
  */
 import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
-import { offerCachedFile } from './ui/screen-restore.js';
 import { Store, loadPrefs, persistPrefFields, fileIntegrityDiagnostics } from './state.js';
 import { initHexEngineWasmAsync, getHexEngineStatus, requestUsesEngine } from './core/hex-engine-bridge.js';
 // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): decoding
@@ -4244,6 +4243,9 @@ export class App {
       if (!saved?.file || blocked()) return false;
       // REG-RESUME-CHOICE: the file may change while the banner is visible.
       if (typeof document !== 'undefined' && document.body && this._lifecycleController) {
+        // #8712: keep the resume UI out of the startup graph.
+        const { offerCachedFile } = await import('./ui/screen-restore.js');
+        if (blocked()) return false;
         const resume = await offerCachedFile(this, saved.file.name, pick);
         if (blocked()) return false;
         if (!resume) { this.startupRestoreSkipped = true; return false; }
