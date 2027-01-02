@@ -125,13 +125,16 @@
 .rs-code-head > strong { font-weight: 600; white-space: normal; overflow-wrap: anywhere; }
 .rs-code-head > .mono:not(strong) { flex: none; color: var(--nt-label-2); }
 .rs-code-head > .ui-chevron { flex: none; margin-left: auto; color: var(--nt-label-3); }
-.ui-finding-excerpt { display: block; }
+/* REG-ONE-INSN (results-screens): scroll the excerpt as a unit so the
+   address, mnemonic and operands stay on the same line and remain aligned. */
+.ui-finding-excerpt { display: block; max-width: 100%; overflow-x: auto; overscroll-behavior-inline: contain; }
 .ui-finding-excerpt.is-waiting { min-height: calc(var(--lines, 1) * 24px); }
 .ui-finding-insn {
   display: grid; grid-template-columns: 11ch 7ch minmax(0, 1fr); align-items: center; gap: 1ch; min-height: 24px; padding: 0 14px;
   font: 13px/20px var(--ui-mono);
 }
-.ui-finding-insn > * { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ui-finding-insn > * { min-width: 0; white-space: pre; overflow-wrap: normal; }
+.ui-finding-insn > :last-child { width: max-content; padding-right: 14px; }
 .ui-finding-insn .asm-addr { color: var(--nt-label-3); }
 .ui-finding-insn .asm-mn { color: var(--syntax-op); }
 .ui-finding-insn .asm-reg { color: var(--syntax-reg); }

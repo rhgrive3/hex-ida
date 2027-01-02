@@ -617,13 +617,15 @@ export function createApi(app, out, options = {}) {
       return investigationServiceFor(app).collectStrings({ signal });
     },
 
-    /** 文字列を検索する。既定で最大10,000件を走査し、256件ごとにyieldする。 */
+    /** Script queries share the collected index. Standalone index scans remain bounded. */
     async findStrings(...rawArgs) {
-      // REG-LATE-STRING (tests/sandbox.mjs): a filtered strings() query can
-      // match past the first scan window. Keep findStrings' budget intact.
-      const full = rawArgs[0] === searchCollectedIndex;
-      if (full) rawArgs.shift();
+      // REG-STRING-RPC-PARITY (tests/sandbox.mjs): a script's findStrings
+      // missed matches beyond row 10,000. Keep the direct host budget (#5900)
+      // and respect smaller explicit scan limits on either RPC.
+      const collected = rawArgs[0] === searchCollectedIndex;
+      if (collected) rawArgs.shift();
       const { args, context: trailingContext, hasHostContext } = resolveExecution(rawArgs, 2);
+      const full = collected || hasHostContext || typeof app.ensureStrings === 'function';
       let [query, limit = 200, userContext = null] = args;
       let userOptions = userContext;
       if (limit && typeof limit === 'object' && !Array.isArray(limit)) {
@@ -637,7 +639,7 @@ export function createApi(app, out, options = {}) {
       const q = String(query ?? '').toLowerCase();
       const max = Math.max(1, Math.min(5000, Number(limit) || 200));
       let source = app.stringIndex ?? app.strings?.items;
-      if (full && (!source || source.complete === false) && typeof app.ensureStrings === 'function') {
+      if (full && (!source || source.complete === false || (!source.length && source.complete !== true)) && typeof app.ensureStrings === 'function') {
         source = await app.ensureStrings({signal, completeScan:true});
         throwIfAborted(signal);
       }

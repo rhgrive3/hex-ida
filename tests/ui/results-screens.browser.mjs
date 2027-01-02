@@ -111,6 +111,17 @@ for (const [at, width, height] of [['ipad', 1180, 820], ['phone', 393, 852]]) {
     for (const part of ['.rs-conclusion', '.rs-code', '.rs-actions', '.rs-why']) tops.push((await box(detail.locator(part).first())).top);
     assert.deepEqual(tops, [...tops].sort((a, b) => a - b));
     assert.equal(await detail.locator('.ui-finding-insn.is-target').count(), 1);
+    const singleLine = await detail.locator('.ui-finding-insn.is-target').evaluate(row => {
+      const cell = row.lastElementChild, before = row.offsetHeight;
+      const fixture = document.createTextNode(' long_operand'.repeat(30));
+      cell.append(fixture);
+      const scroller = row.closest('.ui-finding-excerpt');
+      const ok = row.offsetHeight === before && scroller.scrollWidth > scroller.clientWidth &&
+        getComputedStyle(scroller).overflowX === 'auto';
+      fixture.remove();
+      return ok;
+    });
+    assert.ok(singleLine, 'REG-ONE-INSN: a long operand scrolls inside the code excerpt');
     // The conclusion and the button that opens the code need no scrolling.
     assert.ok((await box(detail.locator('.rs-actions .ui-primary-action'))).bottom <= height);
     // The wall is gone: at most six reasons at once, the specialist part folded.

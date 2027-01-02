@@ -687,12 +687,28 @@ test('instruction search accepts display spacing, preserves token boundaries and
   const before = calls();
   assert.equal((await search('add w8 , w8 ,#1')).results.length,1000);
   assert.equal(calls(),before);
+  // REG-ASM-COPY: pasted address, bytes, decimal/hex immediates and annotations.
+  assert.equal((await search('0x00000000  08 05 00 11  ADD W8, W8, #0x1 ; test')).results.length,1000);
+  assert.equal((await search('add w8,w8,#0x1 (1)')).results.length,1000);
+  assert.equal((await search('add w8,w8,#0x2')).results.length,0);
   assert.equal((await search('addw8')).results.length,0);
   assert.equal((await search('add w8, w8, #1', 5996)).results[0].addr,5996n);
   await load(2);
   const reopened = calls();
   await search('add w8, w8, #1',5996,2);
   assert.ok(calls() > reopened, 'a file replacement invalidates identical text');
+});
+
+test('REG-MOV-ALIAS: the numeric MOVZ row and displayed MOV find the same instruction', async () => {
+  const engine = await import('../js/core/scan-worker-bridge.js');
+  const {ctx, request} = worker({__HEX_ENGINE_BRIDGE__:engine});
+  await request(open(1,1,new Uint8Array([0x21,0,0x80,0x52, 0xe1,3,2,0x2a])));
+  vm.runInContext("cs = { M:{}, handle:1 }; disasm = () => ({mn:['mov','mov'],ops:['w1, #1','w1, w2']});",ctx);
+  for (const [i,query] of ['MOVZ W1, #0x1 (1)', 'mov w1,#1', 'movz', 'movn w1,#1'].entries()) {
+    const r = await request({ t:'search', id:2+i, requestId:2+i, epoch:1, regionId:'raw', kind:'asm', query, from:0 });
+    assert.equal(r.t,'ok',r.error);
+    assert.deepEqual([...r.result.results].map(row=>row.addr), i === 3 ? [] : [0n]);
+  }
 });
 
 test('#10273: a thousand excluded data rows do not exhaust the instruction hit limit', async () => {

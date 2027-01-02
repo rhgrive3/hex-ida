@@ -4168,6 +4168,17 @@ function instructionSearchText(text) {
   return text.trim().toLowerCase().replace(/\s+/g, ' ').replace(/ ?([,\[\]]) ?/g, '$1');
 }
 
+// REG-ASM-COPY (audit-9993-legacy-worker): copied rows can include
+// address and byte columns and the inspector's decimal annotation.
+function copiedInstruction(text) {
+  return text.trim().replace(/^(?:0x[\da-f]{1,16}|[\da-f]{8,16}):?\s+(?:(?:[\da-f]{2}\s+){4})?(?=[a-z])/i, '')
+    .replace(/\s*;.*$/s, '').replace(/(#-?0x[\da-f]+)\s*\(-?\d+\)/gi, '$1');
+}
+
+function decimalImmediates(text) {
+  return text.replace(/#(-?)(0x[\da-f]{1,16})\b/gi, (_, sign, value) => '#' + sign + BigInt(value).toString());
+}
+
 // A search of millions of rows should not have to format them all over
 // again to display the same page. Keep just one bounded page per worker.
 // The key is the actual region object, replaced on registration/open.
@@ -4297,7 +4308,12 @@ async function runSearch({ regionId, kind, query, hex, number, from, requestId, 
       await yieldToQueue();
     }
   } else {
-    const needle = instructionSearchText(String(query || ''));
+    const needle = instructionSearchText(copiedInstruction(String(query || '')));
+    const immediate = needle.includes('#') ? decimalImmediates(needle) : null;
+    // REG-MOV-ALIAS: use the actual word to distinguish MOVZ from MOVN
+    // and from ordinary MOV register copies. Never change the decoded row.
+    const moveWide = /^mov[zkn](?: |$)/.test(needle)
+      ? (globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.())?.moveWideText : null;
     if (!needle) throw new Error('Enter text to search for.');
     const stopped = () => cancelled(requestId, epoch) || regions.get(regionId) !== region;
     if (stopped()) return { cancelled:true, results, scanned };
@@ -4322,11 +4338,16 @@ async function runSearch({ regionId, kind, query, hex, number, from, requestId, 
       if (!blk.length) break;
       const addr = region.vmAddr + BigInt(pos);
       const { mn, ops } = disasm(blk, addr);
+      const words = moveWide && new DataView(blk.buffer, blk.byteOffset, blk.byteLength);
       for (let i = 0; i < mn.length; i++) {
         const operands = ops[i];
-        if (hasSpacing) {
-          if (!operands || !instructionSearchText(mn[i] + ' ' + operands).includes(needle)) continue;
-        } else if (!mn[i].toLowerCase().includes(needle) && !operands?.toLowerCase().includes(needle)) continue;
+        const alias = words && mn[i] === 'mov' && 4 * i + 4 <= blk.length
+          ? moveWide(words.getUint32(4 * i, true)) : '';
+        if (hasSpacing || immediate) {
+          if (!operands) continue;
+          const printed = instructionSearchText(alias || mn[i] + ' ' + operands);
+          if (!printed.includes(needle) && !(immediate && printed.includes('#') && decimalImmediates(printed).includes(immediate))) continue;
+        } else if (!mn[i].toLowerCase().includes(needle) && !alias.toLowerCase().includes(needle) && !operands?.toLowerCase().includes(needle)) continue;
         const byteOff = pos + i * INSN_SIZE;
         const at = region.vmAddr + BigInt(byteOff);
         // #10273: filtering only in runSearchDataInCode lost the first

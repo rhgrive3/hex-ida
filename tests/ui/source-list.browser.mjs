@@ -453,6 +453,11 @@ for (const [engine, browser] of engines) {
       assert.equal(await drawerWidth(), before - 32);
       await edge.press('ArrowRight');
       assert.equal(await drawerWidth(), before - 16);
+      await edge.dispatchEvent('keydown', { key:'ArrowRight', repeat:true });
+      assert.equal(await drawerWidth(), before - 16, 'REG-DRAWER-WIDTH: ignore auto-repeat');
+      for (let i = 0; i < 5; i++) await edge.press('ArrowRight');
+      assert.ok(await drawerWidth() <= Math.floor(page.viewportSize().width * .75));
+      assert.equal(Number(await edge.getAttribute('aria-valuenow')), await drawerWidth());
       const lefts = await page.evaluate(async () => {
         const node = document.querySelector('.nt-source');
         const seen = [];

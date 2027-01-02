@@ -439,6 +439,31 @@ function refreshNames(index, symbols) {
   return true;
 }
 
+// REG-DEMANGLED-JUMP (issue-bainary-L3-omnibox): use all indexed aliases,
+// including the full demangler spelling. Ignore spacing around punctuation,
+// preserving distinct words like "unsigned int" and "unsignedint".
+export function matchesDisplayName(name, query) {
+  const key = value => value.trim().toLowerCase().replace(/\s*(::|[(),<>*&])\s*/g, '$1').replace(/\s+/g, ' ');
+  const wanted = key(query);
+  if (!wanted || typeof name !== 'string') return false;
+  return foldedAlias(name).split('\0').some(label => {
+    const normalized = key(label);
+    if (normalized === wanted) return true;
+    // REG-QUALIFIED-JUMP (issue-bainary-L3-omnibox): permit omitting
+    // just the parameter list, never a partial method or template name.
+    // Callers still require a unique address across all overloads.
+    if (!wanted.includes('::') || !normalized.startsWith(wanted + '(')) return false;
+    let depth = 0;
+    for (let i = wanted.length; i < normalized.length; i++) {
+      if (normalized[i] === '(') depth++;
+      else if (normalized[i] === ')' && --depth === 0) {
+        return /^(?:const|volatile|&| )*$/.test(normalized.slice(i + 1));
+      }
+    }
+    return false;
+  });
+}
+
 function foldedAlias(name) {
   if (!name || (!isMangled(name) && !/^_?_R/.test(name))) return '';
   // PR #10307 (tests/ui/issue-bainary-L3-omnibox.test.mjs): Widget<int>::tick

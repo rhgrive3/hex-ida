@@ -65,9 +65,11 @@
   .app .mode-asm .rows > .row .c-hex, :root:not(.with-notes) .app .mode-asm .rows > .row .c-hex { display: none; }
   .app .mode-asm .rows > .row .c-note.c-note { display: none; }
   /* What someone wrote about a line is worth more than the end of it. */
-  :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row.has-comment { grid-template-columns: var(--addr-w) var(--mn-w) fit-content(60%) minmax(0, 1fr); }
+  :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row.has-comment { grid-template-columns: var(--addr-w) var(--mn-w) minmax(0, 3fr) minmax(4ch, 2fr); }
   .app .mode-asm .rows > .row.has-comment .c-note.c-note { display: block; grid-column: 4; font-size: 12px; }
-  .app .mode-asm .rows > .row :is(.c-ops, .c-note.c-note) {
+  /* REG-ASM-NOTE (workbench-boundaries): reserve room for a visible
+     ellipsis. The selection inspector and title keep the complete note. */
+  .app .mode-asm .rows > .row .c-ops {
     overflow-x: auto; scrollbar-width: none; text-overflow: clip; touch-action: pan-x pan-y;
   }
 }

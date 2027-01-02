@@ -1216,7 +1216,7 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
           finish({ error: 'BigInt と通常の数値を直接混ぜて計算できません。整数同士の計算では 1n や BigInt(値) を使って型を揃えてください。' });
           return;
         }
-        if (ja && /(?:cannot convert .* to (?:a |an )?bigint|invalid bigint syntax|failed to parse .*bigint)/i.test(m.error)) {
+        if (ja && /(?:cannot convert .* to (?:a |an )?bigint|cannot be converted to (?:a |an )?bigint|invalid bigint syntax|failed to parse .*bigint|bigint.*(?:not an integer|must be an integer|non-integer)|(?:non-integer|non-integral).*bigint)/i.test(m.error)) {
           finish({ error: 'この値は BigInt に変換できません。整数か、整数を表す文字列を指定してください。' });
           return;
         }

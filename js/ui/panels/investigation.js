@@ -1205,17 +1205,41 @@ export function showCandidates(app, goal, previousCount = null) {
     }
     // Show the actual literal independently of the best function. The
     // saved key in a reason is not itself proof of a string address.
-    const literals = new Map();
+    // REG-LITERAL-PRIORITY (investigation-candidate-presentation): broad
+    // money synonyms filled the first three slots before the literal coin.
+    // Keep the real address. A substring is not a standalone literal.
+    const requested = String(goal.text || '').trim().toLowerCase();
+    const direct = new Map(), exact = new Map(), related = new Map();
+    const words = (goal.extraTerms || []).map(term => String(term.word ?? '').toLowerCase());
+    const order = label => {
+      const i = words.indexOf(label.toLowerCase());
+      return i < 0 ? Infinity : i;
+    };
     for (const match of result.ranked?.matchedStrings || []) {
-      if (typeof match?.text !== 'string' || !match.term || match.text.toLowerCase() !== String(match.term).toLowerCase()) continue;
+      if (typeof match?.text !== 'string' || !match.text) continue;
       const at = navigableAddress(match.addr);
-      if (at != null && !literals.has(match.text)) literals.set(match.text, at);
-      if (literals.size >= 3) break;
+      if (at == null) continue;
+      const value = match.text.toLowerCase();
+      const term = String(match.term || '').toLowerCase();
+      if (value === requested) { direct.set(match.text, at); break; }
+      if (term && value === term) {
+        if (!exact.has(match.text)) {
+          exact.set(match.text, at);
+          if (exact.size > 3) {
+            const last = [...exact.keys()].sort((a,b) => order(a) - order(b)).pop();
+            exact.delete(last);
+          }
+        }
+      } else if (related.size < 3 && term && value.includes(term) && !referencedType(match.text)) {
+        const label = evidenceExcerpt(match.text, 72, term);
+        if (label && !related.has(label)) related.set(label, at);
+      }
     }
+    const literals = direct.size ? direct : exact.size ? exact : related;
     if (literals.size) {
       const rows = list();
-      rows.append(groupRow(pick('一致した文字列', 'Matching strings')));
-      for (const [literal, addr] of literals) {
+      rows.append(groupRow(literals === related ? pick('関連語を含む文字列', 'Strings containing related terms') : pick('一致した文字列', 'Matching strings')));
+      for (const [literal, addr] of [...literals].sort(([a],[b]) => order(a) - order(b))) {
         rows.append(tapRow(literal, {mono:true, sub:addrHex(addr),
           onTap:() => openAddress(app, sheet, addr, isCurrentBinary)}));
       }

@@ -85,6 +85,11 @@ try {
   // Reload before any delayed save can run.
   await go('/explorer/strings?q=score');
   await page.reload({ waitUntil:'domcontentloaded' });
+  const offer = page.locator('.ui-cache-resume');
+  await offer.waitFor();
+  assert.match(await offer.innerText(), /reload\.bin[\s\S]*キャッシュ/);
+  assert.ok(await page.evaluate(() => !window.__app.store.get('fileInfo')));
+  await offer.getByRole('button', {name:'今すぐ再開'}).click();
   await settled();
   assert.deepEqual(await visited(), ['#/explorer/strings?q=score'], 'the reload must not pass through another screen');
   await onScreen('explorer');
@@ -141,6 +146,12 @@ try {
     hash:location.hash,
   }));
   assert.deepEqual(updated, { fromStorage:false, stages:false, hash:'#/results' });
+  // REG-RESUME-CHOICE: declining must not look like a missing file.
+  await page.reload({waitUntil:'domcontentloaded'});
+  await offer.getByRole('button', {name:'開かない'}).click();
+  assert.equal(await page.evaluate(() => window.__app.startupRestoreReady), false);
+  assert.equal(await page.evaluate(() => !!window.__app.store.get('fileInfo')), false);
+  assert.equal(await page.locator('.ui-resume-note:not([hidden]), .ui-cache-resume').count(), 0);
   console.log('reload-resume.browser: ok');
 } finally {
   await browser.close();
