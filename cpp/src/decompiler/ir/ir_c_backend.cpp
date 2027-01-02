@@ -532,6 +532,7 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       // Keep the explicit low-bit test on the Swift i1 return.
       {"_swift_task_isCurrentExecutor", {CType::u(8u), executor, 2}},
       {"_swift_task_reportUnexpectedExecutor", {CType::void_t(), report_executor, 6}},
+      {"_swift_task_dealloc", {CType::void_t(), objects, 1}},
       {"__Unwind_GetIP", {u64, objects, 1}},
       {"_strerror_r", {i32, error_text, 3}},
       {"_CC_SHA1", {ubytes, digest, 3}},

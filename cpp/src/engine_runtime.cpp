@@ -1054,12 +1054,13 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           using namespace hex_known_sigs;
           const auto instance = rows[i].instance_argc;
           const auto argc = instance ? instance : rows[i].class_argc;
-          uint8_t default_kinds[] = {PK_PTR, PK_PTR, rows[i].class_argc == 3 ? PK_SIZE : PK_PTR, PK_PTR, PK_PTR};
+          uint8_t default_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS] = {
+              PK_PTR, PK_PTR, rows[i].class_argc == 3 ? PK_SIZE : PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR};
           const uint8_t* kinds = (!instance && rows[i].objc_ret_kind) ? rows[i].objc_arg_kinds : default_kinds;
           const uint8_t ret_kind = instance ? RET_VOID : (rows[i].objc_ret_kind ? rows[i].objc_ret_kind : RET_PTR);
           const uint8_t pflags = instance ? 0u : rows[i].objc_proto_flags;
           const auto* entry = ctx.lookup_name_entry(va);
-          if (!entry || argc < 2 || argc > sizeof(default_kinds)) continue;
+          if (!entry || argc < 2 || argc > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) continue;
           indices[changed] = uint32_t(proto - ctx.call_protos);
           saved[changed++] = *proto;
           if (ctx.add_call_proto(va, argc, ret_kind, pflags, kinds, argc) != HEX_OK) continue;
@@ -1126,11 +1127,12 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             using namespace hex_known_sigs;
             const auto instance = rows[i].instance_argc;
             const auto argc = instance ? instance : rows[i].class_argc;
-            uint8_t default_kinds[] = {PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR};
+            uint8_t default_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS] = {
+                PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR};
             const uint8_t* kinds = (!instance && rows[i].objc_ret_kind) ? rows[i].objc_arg_kinds : default_kinds;
             const uint8_t ret_kind = instance ? RET_VOID : rows[i].objc_ret_kind;
             const uint8_t pflags = instance ? 0u : rows[i].objc_proto_flags;
-            if (argc >= 3 && argc <= sizeof(default_kinds)) {
+            if (argc >= 3 && argc <= HEX_USER_CTX_MAX_CALL_PROTO_ARGS) {
               if (ctx.add_call_proto(va, argc, ret_kind, pflags, kinds, argc) != HEX_OK)
                 installed = false;
             }
@@ -1332,7 +1334,8 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             }
             else if (rn != "void") wmask = 1ULL;
           } else if (arg_only_lib && !is_nr && !proto.ret.indirect_result) {
-            if (sym == "_swift_getSingletonMetadata" || sym == "_swift_getGenericMetadata" || sym == "_$sSaMa") {
+            if (sym == "_swift_getSingletonMetadata" || sym == "_swift_getGenericMetadata" || sym == "_$sSaMa" ||
+                sym == "_swift_allocError" || sym == "_swift_getAssociatedTypeWitness") {
               wmask = 3ULL;
             } else if (sym == "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") {
               wmask = 1ULL;

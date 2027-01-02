@@ -1455,6 +1455,7 @@ bool resolve_known_library_call_proto(
         fixed("_swift_task_isCurrentExecutor", RET_UINT, PK_PTR, PK_UINT64),
         fixed("_swift_task_reportUnexpectedExecutor", RET_VOID,
               PK_PTR, PK_SIZE, PK_UINT, PK_SIZE, PK_PTR, PK_UINT64),
+        fixed("_swift_task_dealloc", RET_VOID, PK_PTR),
         fixed("_swift_initStaticObject", RET_PTR, PK_PTR, PK_PTR),
         fixed("_swift_retain_n", RET_PTR, PK_PTR, PK_UINT),
         fixed("_swift_conformsToProtocol", RET_PTR, PK_PTR, PK_PTR),
@@ -1556,6 +1557,67 @@ bool resolve_known_library_call_proto(
       arg_buf[2] = make_param_type_desc(hex_known_sigs::PK_PTR);
       out->args = arg_buf;
       return true;
+    }
+    if (sv == hex::StringView("_swift_allocError", 17u) && max_args >= 4u && arg_buf) {
+      *out = hex::abi::CallPrototype{};
+      out->library_proto = true;
+      out->has_args = true;
+      out->arg_count = 4u;
+      out->fixed_param_count = -1;
+      arg_buf[0] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[1] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[2] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[3] = make_param_type_desc(hex_known_sigs::PK_UINT);
+      out->args = arg_buf;
+      return true;
+    }
+    if (sv == hex::StringView("_swift_getAssociatedTypeWitness", 31u) && max_args >= 5u && arg_buf) {
+      *out = hex::abi::CallPrototype{};
+      out->library_proto = true;
+      out->has_args = true;
+      out->arg_count = 5u;
+      out->fixed_param_count = -1;
+      arg_buf[0] = make_param_type_desc(hex_known_sigs::PK_UINT64);
+      arg_buf[1] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[2] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[3] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[4] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      out->args = arg_buf;
+      return true;
+    }
+    const bool is_cgrect_2 = (sv == hex::StringView("_CGRectIntersection", 19u) ||
+                              sv == hex::StringView("_CGRectUnion", 12u));
+    const bool is_cgrect_inset = (sv == hex::StringView("_CGRectInset", 12u));
+    if ((is_cgrect_2 || is_cgrect_inset) && arg_buf) {
+      const uint32_t argc = is_cgrect_2 ? 8u : 6u;
+      if (max_args >= argc) {
+        static const hex::abi::MemberDesc kCGRectMembers[4] = {
+            {"double", 64u, 8u, 0u, 8u, nullptr, 0u, 0u, 0u, false},
+            {"double", 64u, 8u, 8u, 8u, nullptr, 0u, 0u, 0u, false},
+            {"double", 64u, 8u, 16u, 8u, nullptr, 0u, 0u, 0u, false},
+            {"double", 64u, 8u, 24u, 8u, nullptr, 0u, 0u, 0u, false},
+        };
+        *out = hex::abi::CallPrototype{};
+        out->library_proto = true;
+        out->has_args = true;
+        out->arg_count = argc;
+        out->fixed_param_count = -1;
+        for (uint32_t ai = 0u; ai < argc; ++ai) {
+          arg_buf[ai] = make_param_type_desc(hex_known_sigs::PK_DOUBLE);
+        }
+        out->args = arg_buf;
+        out->has_return = true;
+        out->ret.type_name = "CGRect";
+        out->ret.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+        out->ret.is_hfa = hex::abi::TriBool::TRUE_VAL;
+        out->ret.bits = 256u;
+        out->ret.bytes = 32u;
+        out->ret.alignment = 8u;
+        out->ret.has_layout = true;
+        out->ret.members = kCGRectMembers;
+        out->ret.member_count = 4u;
+        return true;
+      }
     }
     if ((is_f32 || is_f64) && max_args >= 1u && arg_buf) {
       const uint32_t eb = is_f32 ? 32u : 64u;
