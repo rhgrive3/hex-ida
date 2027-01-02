@@ -355,6 +355,9 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType thread_value[] = {u64, cptr};
   static constexpr CType executor[] = {ptr, u64};
   static constexpr CType report_executor[] = {cbytes, size, CType::bool_t(), size, ptr, u64};
+  static constexpr CType assoc_conf_args[] = {cptr, cptr, cptr, cptr, cptr};
+  static constexpr CType unexpected_error_args[] = {ptr, cptr, size, CType::bool_t(), size};
+  static constexpr auto bool_ty = CType::bool_t();
   static constexpr CType gl_delete[] = {i32, gl_names};
   static constexpr CType error_text[] = {i32, str, size};
   static constexpr CType digest[] = {cptr, u32, ubytes};
@@ -367,12 +370,43 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType string_append[] = {u64, u64, ptr};
   static constexpr CType string_grow[] = {i64, ptr};
   static constexpr CType hasher_combine[] = {u64, ptr};
+  static constexpr CType f64_one[] = {CType::f(64u)};
+  static constexpr CType f64_four[] = {CType::f(64u), CType::f(64u), CType::f(64u), CType::f(64u)};
+  static constexpr CType f64_eight[] = {CType::f(64u), CType::f(64u), CType::f(64u), CType::f(64u),
+                                        CType::f(64u), CType::f(64u), CType::f(64u), CType::f(64u)};
+  static constexpr CType cf_array_get_values[] = {cptr, i64, i64, ptr};
+  static constexpr CType f64_i32[] = {CType::f(64u), i32};
+  static constexpr CType f32_one[] = {CType::f(32u)};
+  static constexpr CType f32_two[] = {CType::f(32u), CType::f(32u)};
+  static constexpr CType cxa_throw_args[] = {ptr, cptr, ptr};
+  static constexpr CType signal_args[] = {i32, ptr};
+  static constexpr CType ptr_size_args[] = {ptr, size};
+  static constexpr CType ptr_cstr_args[] = {ptr, cstr};
+  static constexpr CType ptr_ptr_args[] = {ptr, ptr};
+  static constexpr CType mangled_type_args[] = {cstr, size, cptr, cptr};
+  static constexpr CType avail_ver_args[] = {u32, cptr};
+  static constexpr CType vsnprintf_args[] = {str, size, cstr, ptr};
+  static constexpr CType ptr_char_args[] = {ptr, CType::i(8u)};
+  static constexpr CType f32_four[] = {CType::f(32u), CType::f(32u), CType::f(32u), CType::f(32u)};
+  static constexpr CType u32_ptr_args[] = {u32, ptr};
+  static constexpr CType u32_two[] = {u32, u32};
+  static constexpr CType frexp_args[] = {CType::f(64u), CType::ptr_to(i32)};
   if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF")
     name = "__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
   // Forwarded-return validation sees the loader spelling. Expression
   // lowering sees the C identifier. Both require the verified prototype.
   if (name == "_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF")
     name = "__sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF";
+  if (name == "_$sSo13os_log_type_ta0A0E5debugABvgZ")
+    name = "__sSo13os_log_type_ta0A0E5debugABvgZ";
+  if (name == "_$sSo13os_log_type_ta0A0E5errorABvgZ")
+    name = "__sSo13os_log_type_ta0A0E5errorABvgZ";
+  if (name == "_$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ")
+    name = "__sSo17OS_dispatch_queueC8DispatchE4mainABvgZ";
+  if (name == "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF")
+    name = "__sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
+  if (name == "_$sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF")
+    name = "__sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
   static constexpr CType assertion[] = {cstr, cstr, i32, cstr};
   static constexpr CType witness[] = {cptr, cptr, CType::custom("const void* const", 64u, 1u)};
   static constexpr struct { hex::StringView name; CFuncSig sig; } signatures[] = {
@@ -381,6 +415,7 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"free", {CType::void_t(), resize, 1}},
       {"strlen", {size, text, 1}}, {"puts", {i32, text, 1}},
       {"printf", {i32, text, 1, true}}, {"_printf", {i32, text, 1, true}},
+      {"_NSLog", {CType::void_t(), resize, 1, true}},
       {"strcmp", {i32, text, 2}}, {"strncmp", {i32, text, 3}},
       {"memcmp", {i32, compare, 3}}, {"memcpy", {ptr, copy, 3}},
       {"memmove", {ptr, copy, 3}}, {"memset", {ptr, fill, 3}},
@@ -389,7 +424,7 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       // B __Znwm returns a pointer. Keep the object and metadata types
       // opaque, preserving the extra indirection of weak/strong slots.
       {"__ZdlPv", {CType::void_t(), resize, 1}}, {"__ZdaPv", {CType::void_t(), resize, 1}},
-      {"__Znwm", {ptr, sizes, 1}}, {"__Znam", {ptr, sizes, 1}},
+      {"__Znwm", {ptr, sizes, 1}}, {"__ZnwmSt11align_val_t", {ptr, sizes, 2}}, {"__Znam", {ptr, sizes, 1}},
       {"_objc_storeStrong", {CType::void_t(), object_slot, 2}},
       {"_objc_loadWeakRetained", {ptr, object_slot, 1}},
       {"_objc_release", {CType::void_t(), resize, 1}},
@@ -497,6 +532,7 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       // Keep the explicit low-bit test on the Swift i1 return.
       {"_swift_task_isCurrentExecutor", {CType::u(8u), executor, 2}},
       {"_swift_task_reportUnexpectedExecutor", {CType::void_t(), report_executor, 6}},
+      {"_swift_task_dealloc", {CType::void_t(), objects, 1}},
       {"__Unwind_GetIP", {u64, objects, 1}},
       {"_strerror_r", {i32, error_text, 3}},
       {"_CC_SHA1", {ubytes, digest, 3}},
@@ -508,7 +544,68 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"__ZNSt3__119__thread_local_dataEv", {ptr, nullptr, 0}},
       {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", {i32, str_compare, 5}},
       {"__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", {i32, str_to_int, 3}},
+      // REG-DARWIN-MATH-CXX-IMPORTS: exact LP64/AAPCS64 prototypes for
+      // standard libm, POSIX exit, Itanium C++ ABI, and non-sret libc++ calls.
+      {"_log10", {CType::f(64u), f64_one, 1}},
+      {"_CFArrayGetValues", {CType::void_t(), cf_array_get_values, 4}},
+      {"_CGRectGetMinX", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetMinY", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetMaxX", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetMaxY", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetMidX", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetMidY", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetWidth", {CType::f(64u), f64_four, 4}},
+      {"_CGRectGetHeight", {CType::f(64u), f64_four, 4}},
+      {"_CGRectIsEmpty", {CType::bool_t(), f64_four, 4}},
+      {"_CGRectIsNull", {CType::bool_t(), f64_four, 4}},
+      {"_CGRectEqualToRect", {CType::bool_t(), f64_eight, 8}},
+      {"_ldexp", {CType::f(64u), f64_i32, 2}},
+      {"_expf", {CType::f(32u), f32_one, 1}},
+      {"_powf", {CType::f(32u), f32_two, 2}},
+      {"_atan2f", {CType::f(32u), f32_two, 2}},
+      {"__exit", {CType::void_t(), &i32, 1}},
+      {"_exit", {CType::void_t(), &i32, 1}},
+      {"___cxa_throw", {CType::void_t(), cxa_throw_args, 3}},
+      {"___cxa_bad_typeid", {CType::void_t(), nullptr, 0}},
+      {"__ZNSt9bad_allocC1Ev", {CType::void_t(), objects, 1}},
+      {"__ZNSt13runtime_errorC2EPKc", {CType::void_t(), symbol, 2}},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev", {CType::void_t(), objects, 1}},
+      {"__ZNSt3__16localeD1Ev", {CType::void_t(), objects, 1}},
+      {"__ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev", {CType::void_t(), objects, 1}},
+      {"__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev", {CType::void_t(), objects, 1}},
+      {"__ZNSt3__115__thread_structD1Ev", {CType::void_t(), objects, 1}},
+      {"__ZNKSt3__120__vector_base_commonILb1EE20__throw_length_errorEv", {CType::void_t(), compare, 1}},
+      {"__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv", {CType::void_t(), compare, 1}},
+      {"__ZNSt3__16chrono12steady_clock3nowEv", {i64, nullptr, 0}},
+      {"__ZNSt3__16chrono12system_clock11from_time_tEl", {i64, &i64, 1}},
+      {"__ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE", {i64, compare, 1}},
+      {"_signal", {ptr, signal_args, 2}},
+      {"_arc4random", {u32, nullptr, 0}},
+      {"_arc4random_uniform", {u32, &u32, 1}},
+      {"_arc4random_buf", {CType::void_t(), ptr_size_args, 2}},
+      {"_pthread_mutex_lock", {i32, &ptr, 1}},
+      {"_pthread_mutex_unlock", {i32, &ptr, 1}},
+      {"_os_unfair_lock_lock", {CType::void_t(), &ptr, 1}},
+      {"_os_unfair_lock_unlock", {CType::void_t(), &ptr, 1}},
+      {"___cxa_free_exception", {CType::void_t(), &ptr, 1}},
+      {"___cxa_begin_catch", {ptr, &ptr, 1}},
+      {"___cxa_end_catch", {CType::void_t(), nullptr, 0}},
+      {"__ZSt9terminatev", {CType::void_t(), nullptr, 0}},
+      {"__ZNSt11logic_errorC2EPKc", {CType::void_t(), ptr_cstr_args, 2}},
+      {"_memset_pattern16", {CType::void_t(), copy, 3}},
+      {"__ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED2Ev", {CType::void_t(), objects, 2}},
+      {"__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev", {CType::void_t(), objects, 2}},
+      {"__ZNSt3__119__shared_weak_countD2Ev", {CType::void_t(), objects, 1}},
+      {"_objc_moveWeak", {CType::void_t(), ptr_ptr_args, 2}},
+      {"_objc_terminate", {CType::void_t(), nullptr, 0}},
       {"_swift_getObjectType", {cptr, objects, 1}},
+      {"_swift_getAssociatedConformanceWitness", {cptr, assoc_conf_args, 5}},
+      {"_swift_unexpectedError", {CType::void_t(), unexpected_error_args, 5}},
+      {"__sSo13os_log_type_ta0A0E5debugABvgZ", {CType::u(8u), nullptr, 0}},
+      {"__sSo13os_log_type_ta0A0E5errorABvgZ", {CType::u(8u), nullptr, 0}},
+      {"__sSo17OS_dispatch_queueC8DispatchE4mainABvgZ", {ptr, nullptr, 0}},
+      {"__sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", {ptr, &i64, 1}},
+      {"__sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", {ptr, &bool_ty, 1}},
       {"__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", {ptr, string_append, 2}},
       {"__sSS6appendyySSF",
        {.ret_type = CType::void_t(), .param_types = string_append, .param_count = 3, .swift_context_last = true}},
@@ -538,7 +635,24 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"_strncmp", {i32, text, 3}}, {"_strncpy", {str, string_copy, 3}},
       {"_strchr", {str, open_lib, 2}}, {"___error", {CType::ptr_to(i32), nullptr, 0}},
       {"_malloc_size", {size, compare, 1}}, {"_memchr", {ptr, find_byte, 3}},
-      {"_realloc", {ptr, resize, 2}}, {"_munmap", {i32, resize, 2}},
+      {"_realloc", {ptr, resize, 2}}, {"_reallocf", {ptr, resize, 2}},
+      {"_munmap", {i32, resize, 2}}, {"_sched_yield", {i32, nullptr, 0}},
+      {"_strpbrk", {str, text, 2}}, {"_frexp", {CType::f(64u), frexp_args, 2}},
+      {"_CCRandomGenerateBytes", {i32, resize, 2}},
+      {"_puts", {i32, &cstr, 1}},
+      {"_vsnprintf", {i32, vsnprintf_args, 4}},
+      {"_pthread_cond_init", {i32, ptr_ptr_args, 2}},
+      {"_localtime", {ptr, &time_ptr, 1}},
+      {"__ZNSt13runtime_errorC1EPKc", {CType::void_t(), symbol, 2}},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc", {CType::void_t(), ptr_char_args, 2}},
+      {"_glClearColor", {CType::void_t(), f32_four, 4}},
+      {"_glClear", {CType::void_t(), &u32, 1}},
+      {"_glGetIntegerv", {CType::void_t(), u32_ptr_args, 2}},
+      {"_glBindFramebuffer", {CType::void_t(), u32_two, 2}},
+      {"_glGetFloatv", {CType::void_t(), u32_ptr_args, 2}},
+      {"_glDisable", {CType::void_t(), &u32, 1}},
+      {"__availability_version_check", {CType::bool_t(), avail_ver_args, 2}},
+      {"_swift_getTypeByMangledNameInContext", {cptr, mangled_type_args, 4}},
       {"_time", {i64, &time_ptr, 1}}, {"_read", {i64, read_args, 3}},
       {"_close", {i32, &i32, 1}}, {"_rand", {i32, nullptr, 0}},
       {"_dispatch_get_global_queue", {ptr, queue_priority, 2}},
@@ -621,8 +735,12 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       if (context && (arg.reg_count != 1u || arg.regs[0].bank != hex::abi::RegBank::GP ||
                       arg.regs[0].index != 20u || arg.swift_role != hex::abi::SwiftParamRole::SWIFT_SELF))
         return nullptr;
+      const auto expected_class = context ? Class::SWIFT_SELF
+          : type.ptr_depth ? Class::POINTER
+          : type.kind == CTYPE_FLOAT ? Class::FP
+          : Class::INTEGER;
       if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate || arg.is_variadic_anonymous ||
-          arg.abi_class != (context ? Class::SWIFT_SELF : type.ptr_depth ? Class::POINTER : Class::INTEGER) ||
+          arg.abi_class != expected_class ||
           arg.bits != (type.ptr_depth ? 64u : type.width_bits)) return nullptr;
     }
     if (sig.ret_type.equals(CType::void_t()))
@@ -3209,6 +3327,74 @@ struct LoweringCtx {
                     bool objc_args_unknown,
                     bool* out_narrowed_wide_simd = nullptr) const {
     const IrInst& ins = insts[idx];
+    // REG-MACHO-GOT-CHKSTK-BLR (arm64-args/06):
+    // Verified non-weak __DATA_CONST.__got chained bind to libSystem's
+    // ___chkstk_darwin. It reads only X9 (probe size), returns void, and
+    // preserves X0..X15, X19..X28, V0..V31, and SP.
+    if (display_abi_gaps && ins.op == OP_ICALL && ins.subop == BLR_CHKSTK_DARWIN &&
+        ins.src0 != kNoVal && ins.src0 < inst_count) {
+      CExpr* arg = build_val_expr(ins.src0, depth + 1u);
+      return builder->make_call(hex::StringView("___chkstk_darwin"), &arg, 1u,
+                                CType::void_t(), ins.pc, ins.block);
+    }
+    if (display_abi_gaps && ins.op == OP_ICALL && ins.subop == BLR_TLV_BOOTSTRAP &&
+        ins.src0 != kNoVal && ins.src0 < inst_count) {
+      CExpr* arg = build_val_expr(ins.src0, depth + 1u);
+      return builder->make_call(hex::StringView("__tlv_get_addr"), &arg, 1u,
+                                CType::ptr_to(CType::void_t()), ins.pc, ins.block);
+    }
+    // Swift 5+ Value Witness Table indirect call (verified self == xMeta):
+    // lower to a clean typed vwt_<name>(...) call with no unresolved stack args.
+    if (display_abi_gaps && ins.op == OP_ICALL && ins.subop == BLR_SWIFT_VWT) {
+      const char* vwt_name = nullptr;
+      uint32_t vwt_argc = 0u;
+      bool vwt_void = false;
+      bool vwt_ret_u32 = false;
+      switch (ins.imm) {
+        case 0x00ULL: vwt_name = "vwt_initializeBufferWithCopyOfBuffer"; vwt_argc = 3u; break;
+        case 0x08ULL: vwt_name = "vwt_destroy"; vwt_argc = 2u; vwt_void = true; break;
+        case 0x10ULL: vwt_name = "vwt_initializeWithCopy"; vwt_argc = 3u; break;
+        case 0x18ULL: vwt_name = "vwt_assignWithCopy"; vwt_argc = 3u; break;
+        case 0x20ULL: vwt_name = "vwt_initializeWithTake"; vwt_argc = 3u; break;
+        case 0x28ULL: vwt_name = "vwt_assignWithTake"; vwt_argc = 3u; break;
+        case 0x30ULL: vwt_name = "vwt_getEnumTagSinglePayload"; vwt_argc = 3u; vwt_ret_u32 = true; break;
+        case 0x38ULL: vwt_name = "vwt_storeEnumTagSinglePayload"; vwt_argc = 4u; vwt_void = true; break;
+        case 0x68ULL: vwt_name = "vwt_destructiveInjectEnumTag"; vwt_argc = 3u; vwt_void = true; break;
+        default: break;
+      }
+      if (vwt_name != nullptr && vwt_argc > 0u) {
+        CExpr* vargs[4] = {nullptr, nullptr, nullptr, nullptr};
+        uint32_t acnt = 0u;
+        const bool have_call_args =
+            call_args != nullptr && ins.call_arg_cnt == vwt_argc &&
+            ins.call_arg_off <= call_arg_count &&
+            ins.call_arg_cnt <= call_arg_count - ins.call_arg_off;
+        for (uint32_t a = 0u; a < vwt_argc; ++a) {
+          uint32_t vid = kNoVal;
+          if (have_call_args) {
+            vid = call_args[ins.call_arg_off + a];
+          } else if (a == 0u) {
+            vid = ins.src0;
+          } else if (a == 1u) {
+            vid = ins.src1;
+          } else if (a == 2u) {
+            vid = ins.src2;
+          }
+          if (vid == kNoVal || vid >= inst_count) {
+            acnt = 0u;
+            break;
+          }
+          vargs[acnt++] = build_val_expr(vid, depth + 1u);
+        }
+        if (acnt == vwt_argc) {
+          const CType vret = vwt_void
+              ? CType::void_t()
+              : (vwt_ret_u32 ? CType::u(32u) : CType::ptr_to(CType::void_t()));
+          return builder->make_call(hex::StringView(vwt_name), vargs, acnt,
+                                    vret, ins.pc, ins.block);
+        }
+      }
+    }
     const bool self_call = self_addr_known &&
         (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) &&
         ins.imm == self_addr;
@@ -3478,13 +3664,30 @@ struct LoweringCtx {
       const bool ret_handled_by_plan =
           (call_ret_plans && call_ret_plans->get(idx).kind != kRetPlanNone);
       const bool sret_lowered =
-          (ins.op == OP_CALL || ins.op == OP_ICALL) &&
+          (ins.op == OP_CALL || ins.op == OP_ICALL ||
+           (ins.op == OP_TAILCALL && site->proven_sret_x8 && display_abi_gaps)) &&
           site->abi.uses_x8_sret && site->sret_value_id != kNoVal &&
           site->sret_value_id < inst_count;
       if (((site->abi.uses_x8_sret || site->abi.ret.kind == RetKind::SRET_X8) && !sret_lowered) ||
-          (!ret_handled_by_plan &&
+          (!ret_handled_by_plan && !(sret_lowered && (site->library_proto || site->proven_sret_x8) && display_abi_gaps) &&
            (site->abi.ret.kind == RetKind::HFA_HVA || site->abi.ret.is_aggregate))) {
         if (unhandled_op_count) ++*unhandled_op_count;
+      }
+    }
+    bool skip_stub_x1 = false;
+    if (site && site->has_arg_proto() && user_ctx && display_abi_gaps &&
+        site->arg_count >= 3u && !site->is_variadic &&
+        !site->proto_inferred && !site->callee_inferred &&
+        !site->partial && !site->abi.partial &&
+        !site->abi.uses_x8_sret && site->abi.stack_arg_bytes == 0u) {
+      const auto* entry = user_ctx->lookup_name_entry(site->target);
+      const auto& b1 = site->abi.args[1];
+      if (entry && entry->supplies_x1 && !entry->nullary_selector &&
+          b1.kind == hex::decomp::ir::CallArgBindingKind::REG &&
+          b1.reg_count == 1u &&
+          b1.regs[0].bank == hex::abi::RegBank::GP && b1.regs[0].index == 1u &&
+          !b1.is_aggregate && !b1.is_variadic_anonymous) {
+        skip_stub_x1 = true;
       }
     }
     if (site && site->has_arg_proto()) {
@@ -3492,6 +3695,10 @@ struct LoweringCtx {
       if (saw_partial && unknown_arg_count) ++*unknown_arg_count;
       uint32_t bound_pieces = 0u;
       if (site->abi.uses_x8_sret && site->sret_value_id != kNoVal && site->sret_value_id < inst_count) {
+        if ((site->library_proto || site->proven_sret_x8) && display_abi_gaps && argc < kMaxCArgBuf) {
+          arg_src[argc] = site->sret_value_id;
+          arg_buf[argc++] = build_val_expr(site->sret_value_id, depth + 1u);
+        }
         ++bound_pieces;
       }
       const uint32_t max_args = (site->arg_count < hex::abi::kMaxClassifierArgs)
@@ -3516,9 +3723,21 @@ struct LoweringCtx {
             if (site->arg_piece_value_ids[a][p] != kNoVal) ++bound_pieces;
           }
         }
+        // REG-OBJC-STUB-X1 (non-nullary): the selector stub loads X1 itself
+        // before tail-branching to _objc_msgSend. Omit the dead/clobbered X1
+        // slot from the plain C call expression so callers do not evaluate a
+        // post-call OP_CALL_CLOBBER(X1) and fail validation.
+        if (skip_stub_x1 && a == 1u) {
+          continue;
+        }
         if (is_stack || b.reg_count <= 1u) {
           const uint32_t val_id = site->arg_value_ids[a];
-          if (val_id == kNoVal || val_id >= inst_count) {
+          if ((val_id == kNoVal || val_id >= inst_count) &&
+              site->proven_sparse_gp_mask != 0u && !is_stack && b.reg_count == 1u &&
+              b.regs[0].bank == hex::abi::RegBank::GP && b.regs[0].index < 8u &&
+              ((site->proven_sparse_gp_mask >> b.regs[0].index) & 1u) == 0u) {
+            arg_buf[argc++] = builder->make_const_int(0ULL, CType::u(64u), false, false, ins.pc, ins.block);
+          } else if (val_id == kNoVal || val_id >= inst_count) {
             arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
             if (unknown_arg_count) ++*unknown_arg_count;
             saw_partial = true;
@@ -3617,6 +3836,16 @@ struct LoweringCtx {
             arg_src[argc] = aid;
             arg_buf[argc++] = build_val_expr(aid, depth + 1u);
           }
+        }
+      }
+      // When a direct self-recursive call has a proven_gp_contract with fewer
+      // GP inputs than the enclosing function's emitted GP parameter prefix
+      // (trailing unused GP params), pad the provably-unread trailing GP slots
+      // with 0 so the C call matches the enclosing signature without retrying.
+      if (display_abi_gaps && self_call && site->proven_gp_contract &&
+          !site->abi.uses_x8_sret && self_fp == 0u && argc < self_gp && self_gp <= 8u) {
+        while (argc < self_gp && argc < kMaxCArgBuf) {
+          arg_buf[argc++] = builder->make_const_int(0ULL, CType::u(64u), false, false, ins.pc, ins.block);
         }
       }
       if (saw_partial && partial_call_count) {
@@ -3762,6 +3991,47 @@ struct LoweringCtx {
             }
             continue;
           } else {
+            // REG-CALLEE-READS-TRAILING-GP (test_trailing_unread_gp_dropped):
+            // When analyze_arm64_callee_reads proves a direct callee never reads
+            // this GP register, any later GP register in call_args, or the
+            // caller's stack, do not emit dead trailing GP operands (e.g.
+            // corpus idx 766 tail-call B 0x1011b2eec). Keep the call
+            // unprototyped and HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS set.
+            const uint32_t res_aid = follow_copies(insts, inst_count, aid);
+            if (ins.op == OP_TAILCALL && ins.subop == 0u &&
+                site && site->callee_unread_stack && site->callee_unread_gp != 0u &&
+                res_aid < inst_count && insts[res_aid].reg_class == REG_CLASS_GP) {
+              uint32_t gp_slot = 0u;
+              bool slots_clean = true;
+              for (uint32_t m = 0u; m < k; ++m) {
+                const uint32_t maid = call_args[ins.call_arg_off + m];
+                const uint32_t mres = (maid != kNoVal && maid < inst_count)
+                                          ? follow_copies(insts, inst_count, maid)
+                                          : kNoVal;
+                if (mres == kNoVal || mres >= inst_count) { slots_clean = false; break; }
+                if (insts[mres].reg_class == REG_CLASS_GP) {
+                  ++gp_slot;
+                }
+              }
+              bool all_trailing_gp_unread = slots_clean && (gp_slot < 8u) && (((site->callee_unread_gp >> gp_slot) & 1u) != 0u);
+              uint32_t next_gp = gp_slot + 1u;
+              for (uint32_t m = k + 1u; all_trailing_gp_unread && m < ins.call_arg_cnt; ++m) {
+                const uint32_t maid = call_args[ins.call_arg_off + m];
+                const uint32_t mres = (maid != kNoVal && maid < inst_count)
+                                          ? follow_copies(insts, inst_count, maid)
+                                          : kNoVal;
+                if (mres == kNoVal || mres >= inst_count) { all_trailing_gp_unread = false; break; }
+                if (insts[mres].reg_class == REG_CLASS_GP) {
+                  if (next_gp >= 8u || ((site->callee_unread_gp >> next_gp) & 1u) == 0u) {
+                    all_trailing_gp_unread = false;
+                  }
+                  ++next_gp;
+                }
+              }
+              if (all_trailing_gp_unread) {
+                continue;
+              }
+            }
             arg_src[argc] = aid;
             arg_buf[argc++] = guessed_arg(aid);
           }
@@ -3863,18 +4133,19 @@ struct LoweringCtx {
                                    ? CType::custom(hex::StringView("uintptr_t", 9u), 64u)
                                    : CType::u(64u);
       for (uint32_t i = 0u; i < sig_param_count; ++i) {
+        const uint32_t abi_idx = (skip_stub_x1 && i >= 1u) ? (i + 1u) : i;
         CExpr* value = arg_buf[i];
         CType target = CType::unknown();
-        if (i < site->arg_count && i < hex::abi::kMaxClassifierArgs && value) {
-          const auto& binding = site->abi.args[i];
-          const bool exact_pos = binding.param_index == static_cast<int32_t>(i) &&
+        if (abi_idx < site->arg_count && abi_idx < hex::abi::kMaxClassifierArgs && value) {
+          const auto& binding = site->abi.args[abi_idx];
+          const bool exact_pos = binding.param_index == static_cast<int32_t>(abi_idx) &&
                                  !binding.is_variadic_anonymous && !binding.is_aggregate;
           const bool scalar_fp = value->type.kind == CTYPE_FLOAT && value->type.ptr_depth == 0u;
           const bool ptr = value->type.ptr_depth > 0u || value->type.kind == CTYPE_PTR;
           const bool gp = !ptr && (value->type.kind == CTYPE_INT || value->type.kind == CTYPE_UINT);
           // W-register definitions clear the upper X bits. A narrow C type
           // alone (especially a parameter, PHI or call result) cannot prove this.
-          const uint32_t raw = site->arg_value_ids[i];
+          const uint32_t raw = site->arg_value_ids[abi_idx];
           const uint32_t root = follow_copies(insts, inst_count, raw);
           const bool narrow_zext = root < inst_count && insts[root].op == OP_ZEXT &&
               value->type.kind == CTYPE_UINT &&
@@ -4109,8 +4380,12 @@ struct LoweringCtx {
         bool canonical = argc == self_gp + self_fp;
         if (site && site->has_arg_proto()) {
           using Kind = hex::decomp::ir::CallArgBindingKind;
-          canonical = canonical && site->arg_count == argc;
-          for (uint32_t k = 0u; canonical && k < argc; ++k) {
+          const bool padded_self_gp =
+              display_abi_gaps && site->proven_gp_contract && !site->abi.uses_x8_sret &&
+              self_fp == 0u && site->arg_count < self_gp && self_gp <= 8u && argc == self_gp;
+          const uint32_t check_n = padded_self_gp ? site->arg_count : argc;
+          canonical = canonical && (padded_self_gp || site->arg_count == argc);
+          for (uint32_t k = 0u; canonical && k < check_n; ++k) {
             const auto& b = site->abi.args[k];
             const auto bank = k < self_gp ? hex::abi::RegBank::GP : hex::abi::RegBank::FP;
             const uint32_t reg = k < self_gp ? k : k - self_gp;
@@ -4385,6 +4660,69 @@ struct LoweringCtx {
           if (arg && (arg->type.ptr_depth || arg->type.kind == CTYPE_PTR)) {
             arg = required_cast(word, arg, ins.pc, ins.block);
             if (!arg) return nullptr;
+          }
+        }
+        // REG-ARM64-GP-CONTRACT: expose verified GP + FP/vector prefix arity
+        // and return kind on direct calls/tailcalls without inventing source
+        // pointer types.
+        const bool is_sret_contract = site->proven_sret_x8 && display_abi_gaps;
+        const uint32_t sret_prefix = is_sret_contract ? 1u : 0u;
+        if (!sig && (site->proven_gp_contract || is_sret_contract) && !site->partial && !site->abi.partial &&
+            argc == site->arg_count + sret_prefix && argc <= 16u) {
+          static constexpr auto word = CType::u(64u);
+          static constexpr auto f32 = CType::f(32u);
+          static constexpr auto f64 = CType::f(64u);
+          const auto v128 = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
+          auto* param_types = builder->alloc_zero<CType>(argc > 0u ? argc : 1u);
+          auto* built_sig = builder->alloc_zero<CFuncSig>(1u);
+          if (param_types && built_sig) {
+            if (is_sret_contract) {
+              param_types[0] = word;
+              auto*& arg0 = call_e->args[0];
+              if (arg0 && (arg0->type.ptr_depth || arg0->type.kind == CTYPE_PTR)) {
+                arg0 = required_cast(word, arg0, ins.pc, ins.block);
+                if (!arg0) return nullptr;
+              }
+            }
+            for (uint32_t a = 0u; a < site->arg_count; ++a) {
+              const auto& ab = site->abi.args[a];
+              const uint32_t ca = a + sret_prefix;
+              if (ab.is_fp) {
+                if (ab.bits == 32u) param_types[ca] = f32;
+                else if (ab.bits == 64u) param_types[ca] = f64;
+                else param_types[ca] = v128;
+              } else {
+                param_types[ca] = word;
+                auto*& arg = call_e->args[ca];
+                // #10312 test_signed_load_contract: LDRSB W0 of 0xff
+                // yields X0=0xffffffff. The implicit uint64_t conversion
+                // of a signed byte would instead set the high 32 bits.
+                const auto id = site->arg_value_ids[a];
+                if (arg && !arg->type.ptr_depth && arg->type.kind == CTYPE_INT &&
+                    id < inst_count && insts[id].reg_class == REG_CLASS_GP &&
+                    insts[id].width == 32u && insts[id].op != OP_PARAM &&
+                    insts[id].op != OP_PHI && insts[id].op != OP_CALL &&
+                    insts[id].op != OP_ICALL && insts[id].op != OP_CALL_CLOBBER &&
+                    insts[id].op != OP_CALLEE_SAVED) {
+                  arg = required_cast(CType::u(32u), arg, ins.pc, ins.block);
+                  if (!arg) return nullptr;
+                }
+                if (arg && (arg->type.ptr_depth || arg->type.kind == CTYPE_PTR)) {
+                  arg = required_cast(word, arg, ins.pc, ins.block);
+                  if (!arg) return nullptr;
+                }
+              }
+            }
+            CType ret_t = is_sret_contract ? CType::void_t() : word;
+            if (site->abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID) {
+              ret_t = CType::void_t();
+            } else if (site->abi.ret.kind == hex::decomp::ir::CallReturnKind::GPR2) {
+              ret_t = CType::custom(hex::StringView("hex_ret_gp2_t", 13u), 128u);
+            } else if (site->abi.ret.is_fp) {
+              ret_t = site->abi.ret.bits == 32u ? f32 : f64;
+            }
+            *built_sig = CFuncSig{ret_t, argc > 0u ? param_types : nullptr, argc};
+            sig = built_sig;
           }
         }
         // REG-OBJC-ARRAY-CLASS (sdk_class_methods): a verified compact
@@ -11458,8 +11796,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if ((bytes != 4u && bytes != 8u) || d.width != bytes * 8u) return 0u;
       return d.width;
     }
-    if (!config.display_abi_gaps) return 0u;
-    if (d.width != 32u && d.width != 64u) return 0u;
+    if (!config.display_abi_gaps || (d.width != 32u && d.width != 64u)) return 0u;
     // #10016 (Display-only): on AArch64, scalar S/D FP computations
     // architecturally zero-extend bits [32..127] / [64..127] of Vn.
     switch (d.op) {
@@ -12372,18 +12709,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
       } else if (call_site && call_site->has_proto && call_site->abi.uses_x8_sret &&
           call_site->sret_value_id != kNoVal && call_site->sret_value_id < inst_count) {
-        const CType sret_val_ty = resolve_inst_ctype(
-            builder, input.insts, inst_count, i, effective_types, input.call_abi, true);
-        // PR #10194 D4-R6-001. A void SRET_X8 call cannot be assigned to
-        // *x8. Keep diagnostic output, but reject it even for zero arguments
-        // (test_ir_c_abi_restoration_native.cpp).
-        const bool unknown_sret = sret_val_ty.kind == CTYPE_VOID && sret_val_ty.ptr_depth == 0u;
-        if (unknown_sret) ++res.unhandled_op_count;
-        const CType pointee_ty = unknown_sret ? CType::u(64u) : sret_val_ty;
-        CExpr* sret_ptr = builder.make_cast(
-            CType::ptr_to(pointee_ty), lctx.build_val_expr(call_site->sret_value_id, 0u), ins.pc, b);
-        CExpr* lhs = builder.make_deref(sret_ptr, pointee_ty, ins.pc, b);
-        stmt = builder.make_assign(lhs, call_e, CASSIGN_EQ, ins.pc, b);
+        if ((call_site->library_proto || call_site->proven_sret_x8) && config.display_abi_gaps) {
+          stmt = builder.make_expr_stmt(call_e, ins.pc, b);
+        } else {
+          const CType sret_val_ty = resolve_inst_ctype(
+              builder, input.insts, inst_count, i, effective_types, input.call_abi, true);
+          // PR #10194 D4-R6-001. A void SRET_X8 call cannot be assigned to
+          // *x8. Keep diagnostic output, but reject it even for zero arguments
+          // (test_ir_c_abi_restoration_native.cpp).
+          const bool unknown_sret = sret_val_ty.kind == CTYPE_VOID && sret_val_ty.ptr_depth == 0u;
+          if (unknown_sret) ++res.unhandled_op_count;
+          const CType pointee_ty = unknown_sret ? CType::u(64u) : sret_val_ty;
+          CExpr* sret_ptr = builder.make_cast(
+              CType::ptr_to(pointee_ty), lctx.build_val_expr(call_site->sret_value_id, 0u), ins.pc, b);
+          CExpr* lhs = builder.make_deref(sret_ptr, pointee_ty, ins.pc, b);
+          stmt = builder.make_assign(lhs, call_e, CASSIGN_EQ, ins.pc, b);
+        }
       } else if (rp.kind == kRetPlanSingleFp || rp.kind == kRetPlanVec128) {
         CExpr* lhs = lctx.make_var_for_inst(rp.piece_ids[0], ins.pc, b);
         CExpr* rhs = (rp.kind == kRetPlanVec128) ? builder.make_bit_cast(rp.elem_type, call_e, ins.pc, b) : call_e;
@@ -14499,6 +14840,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // The named helpers have no C declaration, so an annotated operation alone
   // must not change how the remaining calls are declared.
   func_ast.diagnostic_unsupported_calls = res.unhandled_op_count != res.annotated_op_count;
+  func_ast.display_abi_gaps = lctx.display_abi_gaps;
   func_ast.arm64_unmodeled_notes = lctx.unmodeled_notes;
 
   if (builder.oom()) {

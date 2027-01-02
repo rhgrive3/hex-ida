@@ -238,6 +238,18 @@ inline HexStatus ensure_table_capacity(
 
 void UserDecompileContext::reset() {
   selref_count = objc_slot_count = 0u;
+  chkstk_blr_pcs = nullptr;
+  chkstk_blr_count = 0u;
+  tlv_vars_va = 0ULL;
+  tlv_vars_size = 0ULL;
+  macho_image_base = 0ULL;
+  disable_outlined_reg_shuffle = false;
+  objc_callsite_protos = nullptr;
+  objc_callsite_proto_count = 0u;
+  extra_known_callees = nullptr;
+  extra_known_callee_count = 0u;
+  callee_rodata = nullptr;
+  callee_rodata_count = 0u;
   func_name_len = 0u;
   ret_type_len = 0u;
   integer_formal_count = 0u;

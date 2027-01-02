@@ -9754,33 +9754,45 @@ function arm64DisplayText(file, sections, base, words) {
 
 // REG-CALLEE-DISPLAY-RANGES (wasm-first-migration): a CBZ beyond the
 // 64-word leaf probe left the X1 read on entry unverified. Supply one
-// 256-word chunk per target, then one batch requested by the native CFG
-// analysis. Both batches borrow at most 64 KiB together until decompile.
+// 1024-word chunk per target, then batches requested by the native CFG
+// analysis (up to 128 chunks / 512 KiB out of the 8 MiB scratch arena).
 function mapArm64DisplayCode(ex, file, text, targets, leafBodies, wordsPtr, count, base) {
   if (!text || file.buffer === ex.memory.buffer) return;
+  const mapped = new Set();
+  const maxMapped = 128;
   const map = target => {
+    if (mapped.has(target)) return true;
+    if (mapped.size >= maxMapped) return false;
     if (target < text.start || target + 8n > text.end || (target & 3n)) return true;
-    const size = Math.min(1024, Number(text.end - target)) & ~3;
+    const size = Math.min(4096, Number(text.end - target)) & ~3;
     const ptr = allocEngineScratch(ex, size);
     if (!ptr) return false;
     const offset = file.byteOffset + Number(text.foff + target - text.start);
     new Uint8Array(ex.memory.buffer, ptr, size).set(new Uint8Array(file.buffer, offset, size));
-    return ex.hex_engine_callee_code_map(Number(target & 0xffffffffn), Number(target >> 32n),
-      ptr, size / 4) === HEX_OK;
+    if (ex.hex_engine_callee_code_map(Number(target & 0xffffffffn), Number(target >> 32n),
+      ptr, size / 4) !== HEX_OK) return false;
+    mapped.add(target);
+    return true;
   };
   for (const target of targets) if (!map(target)) return;
   if (typeof ex.hex_engine_callee_code_missing !== 'function') return;
   const capacity = 32;
   const out = allocEngineScratch(ex, capacity * 8);
   if (!out) return;
-  const n = ex.hex_engine_callee_code_missing(wordsPtr, count,
-    Number(base & 0xffffffffn), Number(base >> 32n), out, capacity);
-  if (!n || n > capacity) return;
-  const requested = new DataView(ex.memory.buffer, out, n * 8);
-  const addresses = Array.from({ length: n }, (_, i) => requested.getBigUint64(i * 8, true));
-  for (const target of addresses) {
-    // Respect exclusions and prototypes already handled by the leaf probe.
-    if (!leafBodies.has(target) && !map(target)) return;
+  for (let round = 0; round < 3 && mapped.size < maxMapped; ++round) {
+    const n = ex.hex_engine_callee_code_missing(wordsPtr, count,
+      Number(base & 0xffffffffn), Number(base >> 32n), out, capacity);
+    if (!n || n > capacity) break;
+    const requested = new DataView(ex.memory.buffer, out, n * 8);
+    const addresses = Array.from({ length: n }, (_, i) => requested.getBigUint64(i * 8, true));
+    let added = 0;
+    for (const target of addresses) {
+      // Respect exclusions and prototypes already handled by the leaf probe.
+      if (leafBodies.has(target) || mapped.has(target)) continue;
+      if (!map(target)) return;
+      ++added;
+    }
+    if (!added) break;
   }
 }
 

@@ -12,6 +12,7 @@
 #include "decompiler/ir/ir_decompile.hpp"
 #include "decompiler/decomp_session.hpp"
 #include "decompiler/passes/arm64_ir_pipeline.hpp"
+#include "decompiler/known_call_sigs_table.hpp"
 
 using namespace hex::decompiler::ir;
 using hex::abi::Arm64AbiVariant;
@@ -1185,7 +1186,51 @@ static void test_verified_macho_imports() {
       {"__ZNSt3__119__thread_local_dataEv", "void*", "void"},
       {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", "int32_t", "const void*, __SIZE_TYPE__, __SIZE_TYPE__, const char*, __SIZE_TYPE__"},
       {"__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", "int32_t", "const void*, __SIZE_TYPE__*, int32_t"},
+      // REG-DARWIN-MATH-CXX-IMPORTS: standard libm, POSIX exit, Itanium C++ ABI,
+      // and non-sret libc++ imports.
+      {"_log10", "double", "double"},
+      {"_ldexp", "double", "double, int32_t"},
+      {"_expf", "float", "float"},
+      {"_powf", "float", "float, float"},
+      {"_atan2f", "float", "float, float"},
+      {"__exit", "void", "int32_t"},
+      {"_exit", "void", "int32_t"},
+      {"___cxa_throw", "void", "void*, const void*, void*"},
+      {"___cxa_bad_typeid", "void", "void"},
+      {"__ZNSt9bad_allocC1Ev", "void", "void*"},
+      {"__ZNSt13runtime_errorC2EPKc", "void", "void*, const char*"},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev", "void", "void*"},
+      {"__ZNSt3__16localeD1Ev", "void", "void*"},
+      {"__ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev", "void", "void*"},
+      {"__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev", "void", "void*"},
+      {"__ZNSt3__115__thread_structD1Ev", "void", "void*"},
+      {"__ZNKSt3__120__vector_base_commonILb1EE20__throw_length_errorEv", "void", "const void*"},
+      {"__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv", "void", "const void*"},
+      {"__ZNSt3__16chrono12steady_clock3nowEv", "int64_t", "void"},
+      {"__ZNSt3__16chrono12system_clock11from_time_tEl", "int64_t", "int64_t"},
+      {"__ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE", "int64_t", "const void*"},
+      {"_signal", "void*", "int32_t, void*"},
+      {"_arc4random", "uint32_t", "void"},
+      {"_arc4random_uniform", "uint32_t", "uint32_t"},
+      {"_arc4random_buf", "void", "void*, __SIZE_TYPE__"},
+      {"_pthread_mutex_lock", "int32_t", "void*"},
+      {"_pthread_mutex_unlock", "int32_t", "void*"},
+      {"_os_unfair_lock_lock", "void", "void*"},
+      {"_os_unfair_lock_unlock", "void", "void*"},
+      {"___cxa_free_exception", "void", "void*"},
+      {"___cxa_begin_catch", "void*", "void*"},
+      {"___cxa_end_catch", "void", "void"},
+      {"__ZSt9terminatev", "void", "void"},
+      {"__ZNSt11logic_errorC2EPKc", "void", "void*, const char*"},
+      {"_memset_pattern16", "void", "void*, const void*, __SIZE_TYPE__"},
+      {"__ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED2Ev", "void", "void*, void*"},
+      {"__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev", "void", "void*, void*"},
+      {"__ZNSt3__119__shared_weak_countD2Ev", "void", "void*"},
+      {"_objc_moveWeak", "void", "void*, void*"},
+      {"_objc_terminate", "void", "void"},
       {"_swift_getObjectType", "const void*", "void*"},
+      {"_swift_getAssociatedConformanceWitness", "const void*", "const void*, const void*, const void*, const void*, const void*"},
+      {"_swift_unexpectedError", "void", "void*, const void*, __SIZE_TYPE__, bool, __SIZE_TYPE__"},
       {"_swift_initStaticObject", "void*", "const void*, void*"},
       {"_swift_retain_n", "void*", "void*, uint32_t"},
       {"_swift_conformsToProtocol", "const void*", "const void*, const void*"},
@@ -1338,6 +1383,34 @@ static void test_verified_macho_imports() {
         CHECK(!!std::strstr(body, "return ") == !!std::strcmp(c.result, "void"));
       }
     }
+  }
+  const struct { const char* name; const char* rendered; const char* result; const char* params; } swift_cases[] = {
+      {"_$sSo13os_log_type_ta0A0E5debugABvgZ", "__sSo13os_log_type_ta0A0E5debugABvgZ", "uint8_t", "void"},
+      {"_$sSo13os_log_type_ta0A0E5errorABvgZ", "__sSo13os_log_type_ta0A0E5errorABvgZ", "uint8_t", "void"},
+      {"_$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ", "__sSo17OS_dispatch_queueC8DispatchE4mainABvgZ", "void*", "void"},
+      {"_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", "__sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", "void*", "int64_t"},
+      {"_$sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", "__sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", "void*", "bool"},
+  };
+  for (const auto& c : swift_cases) {
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    CHECK(user->add_name(kBase + 0x100u, c.name, std::strlen(c.name)) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, verified, nullptr, 0u) == HEX_OK);
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, tail, 1u, kBase, "wrapper", 7u) == HEX_OK);
+    const auto& result = session.result;
+    const auto* body = body_text(result.text);
+    CHECK(body && std::strstr(body, c.rendered));
+    CHECK(result.loss_flags == HEX_DECOMP_LOSS_NONE);
+    const auto decl = std::string("extern ") + c.result + " " + c.rendered + "(" + c.params + ");";
+    CHECK(str_contains(result.text, result.text_len, decl.c_str()));
   }
 }
 
@@ -11342,7 +11415,107 @@ static void test_default_name_is_upper_case() {
   CHECK(str_contains(text, text_len, "sub_101AA6418("));
 }
 
+static void test_scalar_fp_mem_getter_proven_leaf() {
+  constexpr uint64_t kCallee = 0x10090de18ULL;
+  constexpr uint64_t kCaller = 0x10090de00ULL;
+  // Positive 1: ldr s0, [x0, #4]; ret -> float(uint64_t), proven_leaf
+  const uint32_t ldr_s0[] = {0xbd400400u, 0xd65f03c0u};
+  // Positive 2: ldr d0, [x0, #8]; ret -> double(uint64_t), proven_leaf
+  const uint32_t ldr_d0[] = {0xfd400400u, 0xd65f03c0u};
+  // Negative controls: 128-bit load, post-index, writes S1, reads X1
+  const uint32_t ldr_q0[] = {0x3dc00000u, 0xd65f03c0u};
+  const uint32_t ldr_s0_post[] = {0xbc404400u, 0xd65f03c0u};
+  const uint32_t ldr_s1[] = {0xbd400401u, 0xd65f03c0u};
+  const uint32_t ldr_s0_x1[] = {0xbd400420u, 0xd65f03c0u};
+
+  hex::Arena scratch, emit;
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+
+  hex::decompiler::UserDecompileContext uctx{};
+  uctx.reset();
+  CHECK(hex::decompiler::passes::infer_arm64_leaf_proto(scratch, uctx, kCallee, ldr_s0, 2u) == HEX_OK);
+  const auto* entry = uctx.lookup_call_proto(kCallee);
+  CHECK(entry != nullptr);
+  CHECK(entry->proven_leaf);
+  CHECK(entry->arg_count == 1u);
+  CHECK(entry->arg_kinds[0] == hex_known_sigs::PK_UINT64);
+  CHECK(entry->ret_kind == hex_known_sigs::RET_FLOAT);
+
+  // Caller calling kCallee with BL must have no UNKNOWN_CALL_ARGS loss.
+  // stp x29, x30, [sp, #-16]!; bl kCallee; ldp x29, x30, [sp], #16; ret
+  const uint32_t caller[] = {0xa9bf7bfdu, enc_bl(5), 0xa8c17bfdu, 0xd65f03c0u};
+  hex::decompiler::DecompSession session{};
+  session.emit = &emit;
+  session.scratch = &scratch;
+  session.uctx = &uctx;
+  session.emit_flags = HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS;
+  CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+            session, caller, 4u, kCaller, "fp_getter_caller", 16u) == HEX_OK);
+  CHECK((session.result.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) == 0u);
+  CHECK(str_contains(session.result.text, session.result.text_len, "return "));
+
+  uctx.reset();
+  scratch.reset();
+  CHECK(hex::decompiler::passes::infer_arm64_leaf_proto(scratch, uctx, kCallee, ldr_d0, 2u) == HEX_OK);
+  entry = uctx.lookup_call_proto(kCallee);
+  CHECK(entry != nullptr && entry->proven_leaf && entry->arg_count == 1u);
+  CHECK(entry->arg_kinds[0] == hex_known_sigs::PK_UINT64);
+  CHECK(entry->ret_kind == hex_known_sigs::RET_DOUBLE);
+
+  for (const uint32_t* neg : {ldr_q0, ldr_s0_post, ldr_s1, ldr_s0_x1}) {
+    uctx.reset();
+    scratch.reset();
+    CHECK(hex::decompiler::passes::infer_arm64_leaf_proto(scratch, uctx, kCallee, neg, 2u) == HEX_ERR_UNSUPPORTED);
+    CHECK(uctx.lookup_call_proto(kCallee) == nullptr);
+  }
+}
+
+static void test_verified_sret_x8_library_imports() {
+  using namespace hex::decompiler::passes;
+  using namespace hex::decomp::ir;
+  using namespace hex::abi;
+
+  struct Case {
+    const char* sym;
+    uint32_t expected_gp_args;
+    uint32_t expected_gp_mask;
+  };
+  const Case cases[] = {
+      {"__ZNSt3__19to_stringEi", 1u, (1u << 0) | (1u << 8)},
+      {"__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_",
+       2u, (1u << 0) | (1u << 1) | (1u << 8)},
+      {"__ZNSt3__19to_stringEj", 1u, (1u << 0) | (1u << 8)},
+      {"__ZNSt3__19to_stringEl", 1u, (1u << 0) | (1u << 8)},
+      {"_$s8Dispatch0A3QoSV11unspecifiedACvgZ", 0u, (1u << 8)},
+  };
+
+  for (const auto& c : cases) {
+    CallPrototype proto{};
+    TypeDesc args[8]{};
+    // Without verified_import proof, must fail closed.
+    CHECK(!resolve_known_library_call_proto(c.sym, &proto, args, 8u, false));
+
+    // With verified_import proof, must resolve as sret_x8 library_proto.
+    proto = CallPrototype{};
+    CHECK(resolve_known_library_call_proto(c.sym, &proto, args, 8u, true));
+    CHECK(proto.library_proto);
+    CHECK(proto.arg_count == c.expected_gp_args);
+    CHECK(proto.has_return);
+    CHECK(proto.ret.indirect_result);
+
+    IrCallSiteMaterialization mat{};
+    materialize_call_abi(Arm64AbiVariant::DARWIN_ARM64, 0x2000u, proto, mat);
+    CHECK(mat.uses_x8_sret);
+    CHECK(mat.ret.kind == CallReturnKind::SRET_X8);
+    CHECK(mat.ret.sret_reg == 8u);
+    CHECK(!mat.partial);
+    CHECK(mat.gp_arg_mask == c.expected_gp_mask);
+  }
+}
+
 int main() {
+  test_scalar_fp_mem_getter_proven_leaf();
   test_default_name_is_upper_case();
   test_vec128_return_inference();
   test_x0_writeback_return_inference();
@@ -11487,6 +11660,7 @@ int main() {
   test_joined_call_results_r17_l_param_base_entry();
   test_joined_call_results_r17_m();
   test_joined_call_results_r17_h_alu_div();
+  test_verified_sret_x8_library_imports();
   std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   return 0;
 }
