@@ -95,6 +95,9 @@ void run(IrV2OutputIntent mode) {
         {"__hex_neon_ld1r", "__hex_neon_ld_lane", "__hex_neon_st_lane"});
   check("duplicate", {load, 0x0e040400, store, ret}, {"__hex_a64_neon_dup", "__hex_a64_neon_lane_get"},
         {"__hex_a64_neon_lane_set"});
+  // REG-NEON-GUARD-NAME. A guard emitted for duplicate above must
+  // leave a function with that name callable, even in the next unit.
+  check("HEX_A64_NEON_DUP", {0x52800000, ret}, {"HEX_A64_NEON_DUP("}, {});
   check("insert", {load, 0x6e0c0400, store, ret}, {"__hex_a64_neon_lane_set", "__hex_a64_neon_lane_get"},
         {"__hex_a64_neon_dup"});
   check("widen", {load, 0x2f08a400, store, ret}, {"__hex_a64_neon_widen"}, {"__hex_a64_neon_xtn"});
@@ -103,10 +106,12 @@ void run(IrV2OutputIntent mode) {
   check("tbl2", {load, load1, 0x4e002000, store, ret}, {"__hex_a64_neon_tbl_step"}, {"__hex_a64_neon_tbl1"});
 
   const auto elem = {load, load1, 0x0f809020u, store, ret};
-  for (auto name : {"__hex_neon_fp_binop", "HEX_A64_NEON_FP_BINOP", "HEX_A64_NEON_FP_ELEM"})
-    emit(mode, name, elem, true);
+  emit(mode, "__hex_neon_fp_binop", elem, true);
+  for (auto name : {"HEX_A64_NEON_FP_BINOP", "HEX_A64_NEON_FP_ELEM"})
+    check(name, elem, {"__hex_neon_fp_binop", "__hex_neon_fp_elem"}, {});
   emit(mode, "__hex_mask_u64", {load, 0x2e30a800, store, ret}, true);
-  emit(mode, "HEX_A64_FP_TO_INT_VALUE", {load, 0x4ea1b800, store, ret}, true);
+  emit(mode, "__hex_a64_fp_to_int", {load, 0x4ea1b800, store, ret}, true);
+  check("HEX_A64_FP_TO_INT_VALUE", {load, 0x4ea1b800, store, ret}, {"__hex_a64_fp_to_int"}, {});
   emit(mode, "HEX_A64_NEON_FP_UNOP", elem); // unused guard does not hide a symbol
 
   namespace fs = std::filesystem;
@@ -118,8 +123,20 @@ void run(IrV2OutputIntent mode) {
   for (bool reverse : {false, true}) {
     std::ofstream source("checks.c");
     source << chain << live << indirect;
-    for (size_t i = 0; i < units.size(); ++i) source << units[reverse ? units.size() - i - 1 : i];
+    for (size_t i = 0; i < units.size(); ++i) {
+      if (reverse) {
+        const auto name = "unit" + std::to_string(i) + ".h";
+        std::ofstream header(name);
+        header << units[units.size() - i - 1];
+        source << "#include \"" << name << "\"\n";
+      } else {
+        source << units[i];
+      }
+    }
     source << R"(
+#if !defined(HEX_A64_NEON_DUP) || !defined(HEX_A64_NEON_FP_ELEM) || !defined(HEX_A64_FP_TO_INT_VALUE)
+#error missing helper definition guard
+#endif
 #include <assert.h>
 #include <string.h>
 static unsigned calls;
@@ -133,12 +150,16 @@ int main(void) {
   assert(chain(1, 2, 3) == 0 && calls == 2);
   calls = 0;
   assert(live(1, 2, 3) == 8 && calls == 2);
+  assert(HEX_A64_NEON_DUP() == 0);
   float f[4] = {2, -3, 4, -5}, out[4] = {0};
   add_vec(f, out);
   for (int i = 0; i < 4; ++i) assert(out[i] == f[i] * 2);
+  HEX_A64_NEON_FP_BINOP(f, out);
+  HEX_A64_NEON_FP_ELEM(f, out);
   mul_elem(f, out);
   assert(out[0] == 4 && out[1] == -6 && !out[2] && !out[3]);
   int32_t ints[4];
+  HEX_A64_FP_TO_INT_VALUE(f, ints);
   convert(f, ints);
   for (int i = 0; i < 4; ++i) assert(ints[i] == (int32_t)f[i]);
   uint8_t bytes[32], result[32] = {0};

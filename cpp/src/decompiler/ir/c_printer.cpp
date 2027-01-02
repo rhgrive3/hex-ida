@@ -1884,7 +1884,11 @@ class CPrinter {
       // separately so overlapping subsets compose in either order.
       auto neon_definition = [&](const NeonHelper& h, const char* body) {
         if (!(func.arm64_neon_helper_mask & h.bit)) return;
-        emit_c("#ifndef "); emit_sv(h.guard); emit_c("\n#define "); emit_sv(h.guard); emit_ch('\n');
+        // REG-NEON-GUARD-NAME (test_ir_emit_dependencies_native):
+        // #ifndef only needs a definition. A self-reference preserves
+        // the identifier in unrelated declarations later in this unit.
+        emit_c("#ifndef "); emit_sv(h.guard); emit_c("\n#define "); emit_sv(h.guard);
+        emit_ch(' '); emit_sv(h.guard); emit_ch('\n');
         emit_c(body);
         emit_c("#endif\n");
       };
@@ -2437,7 +2441,7 @@ class CPrinter {
         // represented by this C backend. Never execute an out-of-range cast.
         emit_c(
             "#ifndef HEX_A64_FP_TO_INT_VALUE\n"
-            "#define HEX_A64_FP_TO_INT_VALUE\n"
+            "#define HEX_A64_FP_TO_INT_VALUE HEX_A64_FP_TO_INT_VALUE\n"
             "static inline uint64_t __hex_a64_fp_to_int(double x, unsigned bits, unsigned sign, unsigned mode)\n"
             "{\n"
             "    if (x != x) return 0;\n"

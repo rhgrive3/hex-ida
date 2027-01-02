@@ -15439,8 +15439,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   for (const auto& h : helpers)
     if ((neon_helper_mask & h.bit) && helper_conflict(h.name))
       ++res.unhandled_op_count;
-  // A generated #define must not erase a function identifier such as
-  // HEX_A64_NEON_FP_ELEM or hide an external call with the same name.
+  // Reject actual function collisions. The split helper guards expand
+  // to themselves, so they need no reservation (REG-NEON-GUARD-NAME).
   static constexpr NeonHelper split_helpers[] = {
       kNeonDup, kNeonLaneGet, kNeonLaneSet,
       kNeonFpBinop, kNeonFpElem, kNeonFpUnop,
@@ -15451,12 +15451,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   };
   if (neon_helper_mask) {
     for (const auto& h : split_helpers)
-      if ((neon_helper_mask & h.bit) && (helper_conflict(h.symbol) || helper_conflict(h.guard)))
+      if ((neon_helper_mask & h.bit) && helper_conflict(h.symbol))
         ++res.unhandled_op_count;
     if ((neon_helper_mask & kNeonTailBits.bit) && helper_conflict("__hex_mask_u64"))
       ++res.unhandled_op_count;
-    if ((neon_helper_mask & kNeonFpUnop.bit) &&
-        (helper_conflict("__hex_a64_fp_to_int") || helper_conflict("HEX_A64_FP_TO_INT_VALUE")))
+    if ((neon_helper_mask & kNeonFpUnop.bit) && helper_conflict("__hex_a64_fp_to_int"))
       ++res.unhandled_op_count;
   }
   if (lctx.reads_tpidr_el0) {
