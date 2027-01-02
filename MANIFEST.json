@@ -1,20 +1,20 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2027-01-02T10:10:27.000Z",
-  "baseCommit": "a42d955de7fb",
+  "generatedAt": "2027-01-02T11:01:18.000Z",
+  "baseCommit": "9b7680da1136",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "99e17871fa7165bbae61a615a47848cb13645389a501de25d2c43191b3312b32",
+    "sourceFingerprint": "55821ea5973167952edfeb482b9c875d4e27988830eee292fdeae1a40a0f9b06",
     "artifactBlobs": {
       "wasm/hex_engine.wasm": "68139d23a224f32a06086667f2200025db557f2b",
       "js/core/hex-engine-wasm.js": "8e0c5f0891a16d2acf7a7dadf2db0f1973be0b83",
-      "userscript/hex.user.template.js": "339c813db24c5f6d9c0f8b79e54dc6ac475c312a",
-      "userscript/release-version.json": "2569e2e86e480c9e48a7b7b0d7b3c8fc6f0e4446"
+      "userscript/hex.user.template.js": "89c7eebafd778918dcd4dcf717de23620f84e804",
+      "userscript/release-version.json": "16593f4b47995792d9dfa2b0e4351eb421c16197"
     }
   },
   "summary": {
     "totalFiles": 1413,
-    "totalLines": 665001,
+    "totalLines": 665046,
     "totalFunctions": 17369,
     "totalClasses": 328,
     "totalConstants": 8444,
@@ -36,7 +36,7 @@
       },
       "root": {
         "files": 117,
-        "lines": 111045,
+        "lines": 111051,
         "functions": 2424,
         "classes": 25
       },
@@ -246,13 +246,13 @@
       },
       "ui": {
         "files": 108,
-        "lines": 55105,
+        "lines": 55140,
         "functions": 1152,
         "classes": 5
       },
       "userscript": {
         "files": 41,
-        "lines": 11351,
+        "lines": 11355,
         "functions": 518,
         "classes": 15
       },
@@ -47747,7 +47747,7 @@
       "path": "js/sandbox.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1248,
+      "lines": 1254,
       "dependencies": [],
       "functions": [
         "binaryTransportBytes",
@@ -61559,7 +61559,7 @@
       "path": "js/ui/omnibox-dispatch.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 864,
+      "lines": 879,
       "dependencies": [
         "js/ai/interaction/omnibox.js",
         "js/binary/region-lookup.js",
@@ -62515,7 +62515,7 @@
       "path": "js/ui/product-base.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 10386,
+      "lines": 10406,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/ai/interaction/omnibox.js",
@@ -65361,7 +65361,7 @@
       "path": "js/userscript/loader.js",
       "group": "userscript",
       "sourceType": "module",
-      "lines": 341,
+      "lines": 345,
       "dependencies": [
         "js/userscript/array-buffer.js",
         "js/userscript/decompress.js",
