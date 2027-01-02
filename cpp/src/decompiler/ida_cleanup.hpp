@@ -1287,6 +1287,7 @@ bool retained(Arena& a,Row* rows,U n,Pass pass) {
 #include "ida_display_plan.hpp"
 #include "ida_unk_globals.hpp"
 #include "ida_unk_extents.hpp"
+#include "ir/elf_relocation_spans.hpp"
 extern "C" HEX_WASM_EXPORT("hex_ida_cleanup")
 int32_t hex_ida_cleanup(uint32_t* buffer,uint32_t bytes,uint32_t n,uint32_t length,uint32_t op) {
   using namespace ida_cleanup;
@@ -1299,6 +1300,7 @@ int32_t hex_ida_cleanup(uint32_t* buffer,uint32_t bytes,uint32_t n,uint32_t leng
   if (op==24) return display::plan(buffer,bytes,n,length);
   if (op==25) return unk_globals::run(buffer,bytes,n,length);
   if (op==26) return unk_extents::run(buffer,bytes,n,length);
+  if (op==27) return hex::decompiler::ir::elf_relocations::scan(buffer,bytes,n,length);
   if (n>65536 || length>bytes || 12*n+length>bytes) return -1;
   U pos=12*n,end=pos+length;
   Arena a{reinterpret_cast<char*>(buffer),end,bytes};

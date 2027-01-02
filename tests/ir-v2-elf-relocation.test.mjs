@@ -1434,3 +1434,47 @@ for (const [name,offset,stride] of [
   assert.equal(out.unresolvedRelocations,true);
   assert.equal(out.addedLines,0);
 });
+
+test('#10321: streamed RELR carries its cursor across WASM batches and never retries in JS', async t => {
+  const {getHexEngineExports, resetHexEngineForTest} = await import('../js/core/hex-engine-wasm.js');
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const Native = WebAssembly.Instance;
+  const batches = [], sizes = [];
+  let unavailable = false;
+  try {
+    WebAssembly.Instance = function(module, imports) {
+      const ex = new Native(module, imports).exports;
+      return {exports:{...ex, hex_ida_cleanup(ptr, bytes, n, machine, op) {
+        if (op === 27) {
+          batches.push(n);
+          sizes.push(bytes);
+          if (unavailable) return -1;
+        }
+        return ex.hex_ida_cleanup(ptr, bytes, n, machine, op);
+      }}};
+    };
+    assert.ok(getHexEngineExports());
+  } finally { WebAssembly.Instance = Native; }
+  const fileBytes = new Uint8Array(0x500 + 1025 * 8);
+  fileBytes.set(makeElf());
+  const d = new DataView(fileBytes.buffer);
+  d.setUint32(0x1c4, 19, true);
+  d.setBigUint64(0x1d8, 0x500n, true);
+  d.setBigUint64(0x1e0, 1025n * 8n, true);
+  d.setBigUint64(0x1f8, 8n, true);
+  for (let i = 0; i < 1024; ++i) d.setBigUint64(0x500 + 8*i, 0xff8n, true);
+  d.setBigUint64(0x500 + 8*1024, 3n, true); // first bit covers 0x1000
+  const run = autoWasm => materializeIrV2UnkGlobals(pointerOnly, {fileBytes, autoWasm});
+  assert.equal(run(true).unresolvedRelocations, true);
+  assert.deepEqual(batches, [1024, 1]);
+  d.setBigUint64(0x500 + 8*1024, 1n, true);
+  assert.ok(run(true).addedLines > 0);
+  const padded = new Uint8Array(0x500 + 50000 * 24);
+  padded.set(makeElf(true));
+  assert.ok(materializeIrV2UnkGlobals(pointerOnly, {fileBytes:padded, autoWasm:true}).addedLines > 0);
+  assert.equal(sizes.at(-1), 72, 'one RELA uses 72 bytes irrespective of the image size');
+  unavailable = true;
+  assert.equal(run(false).text, pointerOnly);
+  assert.throws(() => run(true), {code:'AUTO_WASM_REQUIRED', domain:'elf_relocation_spans'});
+});

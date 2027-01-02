@@ -570,6 +570,38 @@ Interactive tools keep the original unresolved spellings if the engine
 is unavailable or rejects either phase. The host performs each name
 lookup at most once. No JS rewriting pass is retried.
 
+### ELF64 relocation write spans
+
+For #10321, `hex_ida_cleanup(packet, bytes, count, machine, 27)` takes
+a chunk of one little-endian ELF64 table. The bridge reads current
+section and program headers, maps PT_DYNAMIC pointers to file offsets,
+checks table and symbol bounds, and gathers only referenced records.
+The shared C++ engine validates REL(A)COUNT prefixes, classifies entries,
+expands RELR bitmaps and calculates write ranges for browser and worker
+calls. This keeps address mapping in the file reader and avoids copying
+the editable image into the engine's 8 MiB scratch lease. In the #10321
+streaming regression, one RELA in a 1,201,280-byte image uses a 72-byte
+packet. A 1,025-entry RELR table takes two calls with one reusable lease.
+
+The six u32 header words hold table type (4 RELA, 9 REL, 19 RELR),
+the remaining relative prefix within this chunk, a RELR cursor-valid bit,
+a reserved zero and the low/high cursor words. Start each table with
+a cleared cursor and retain the returned cursor for subsequent chunks.
+Each 32-byte row holds the u64 offset or RELR word, u64 r_info and
+referenced u64 st_size (zero if unknown), a u32 skip flag for unrelated
+x86-64 targets and a u32 result. Results are 0 for no binding, 1 for
+a RELATIVE constructor and 2 for a potential symbol binding. The bridge
+reads names and explicit addends from the indexed file records.
+
+The operation returns the number of u64 start/end pairs directly after
+the rows. Ends are exclusive, with zero denoting 2^64. A RELR row may
+produce up to 32 disjoint pairs. The host sends at most 1,024 rows per
+call. Invalid relocation evidence returns -2. A malformed packet or
+insufficient capacity returns -1. Both discard all prior chunks. An
+unavailable operation leaves manual requests unresolved and raises
+`AUTO_WASM_REQUIRED` for automatic materialization. See
+`tests/ir-v2-elf-relocation.test.mjs` and `cpp/tests/test_wasm_batch_native.cpp`.
+
 ### IR v2 global materialization extents
 
 `hex_ida_cleanup` operation 26 takes modes 1, 3, 5 or 6 for text, with the

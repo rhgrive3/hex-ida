@@ -106,7 +106,59 @@ static void check_auth_tlsdesc_guard() {
   assert(!accepts(0x378));
 }
 
+// #10321 (REG-ELF-LOADER-TABLES): the same packet drives browser and worker
+// scans. A bitmap after a chunk boundary starts at the prior cursor.
+static void check_relocation_spans() {
+  alignas(8) uint32_t packet[128]{};
+  auto run = [&](uint32_t count, uint32_t machine = 183) {
+    return hex_ida_cleanup(packet, sizeof(packet), count, machine, 27);
+  };
+  auto* row = packet+6;
+  packet[0] = 19; // SHT_RELR
+  row[0] = 0x1000;
+  row[8] = 0xb; // words 0 and 2 after the direct entry
+  assert(run(2) == 2);
+  auto* spans = row+16;
+  assert(spans[0] == 0x1000 && spans[2] == 0x1010);
+  assert(spans[4] == 0x1018 && spans[6] == 0x1020);
+  assert(packet[2] == 1 && packet[4] == 0x1200);
+  row[0] = 3;
+  assert(run(1) == 1 && row[8] == 0x1200 && row[10] == 0x1208);
+  packet[2] = 0;
+  assert(run(1) == -2); // orphan bitmap
+  row[0] = 0xfffffff8;
+  row[1] = UINT32_MAX;
+  assert(run(1) == 1 && row[10] == 0 && row[11] == 0);
+  row[0] = 3;
+  row[1] = 0;
+  assert(run(1) == -2); // bitmap after last addressable word
+  std::memset(packet, 0, sizeof(packet));
+  packet[0] = 4;
+  row[0] = 0x1000;
+  row[2] = 1024; // COPY
+  row[3] = 1;
+  row[4] = 64;
+  assert(run(1) == 1 && row[10] == 0x1040);
+  row[4] = 0;
+  assert(run(1) == 1 && row[10] == 0 && row[11] == 0);
+  row[2] = 1043; // AUTH_TLSDESC
+  assert(run(1) == 1 && row[10] == 0x1010);
+  row[2] = 36;
+  assert(run(1,62) == 1 && row[10] == 0x1010);
+  assert(run(1,243) == -2);
+  packet[1] = 1;
+  assert(run(1,62) == -2); // non-relative in optimized prefix
+  row[2] = 8;
+  row[3] = 0;
+  assert(run(1,62) == 0 && row[7] == 1);
+  packet[0] = 9; // REL cannot supply a constructor addend
+  assert(run(1,62) == 1 && row[7] == 0);
+  assert(hex_ida_cleanup(packet, 56, 1, 62, 27) == -1);
+  assert(run(UINT32_MAX) == -1);
+}
+
 int main() {
+  check_relocation_spans();
   check_auth_tlsdesc_guard();
   check_branch_runs();
   // REG-EXTENT-ADDRESS / REG-EXTENT-DEFINITION: the wire range describes

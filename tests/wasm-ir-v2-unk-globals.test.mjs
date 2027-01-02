@@ -2990,3 +2990,22 @@ test('REG-ELF-LOADER-TABLES reject invalid PT_DYNAMIC mapping, truncated section
   const counted = loaderTableImage({tags:[...relaTags,0x6ffffff9,1],stripped:true,entries:[0x420000,0,0]});
   assert.equal(counted.read().unresolvedRelocations,true);
 });
+
+test('#10321: worker verifies dynamic RELR writes against the current image', async t => {
+  const {createEngineClient} = await import('../js/platform/engine-worker-client.js');
+  const {decompileOffThread} = await import('../js/platform/decompile-rpc.js');
+  const client = createEngineClient({maxWorkers:1});
+  t.after(() => client.dispose());
+  const instructions = [0x90000108,0xb9400100,0xd65f03c0].map((word,row) =>
+    ({word,row,address:0x400300n + BigInt(row*4)}));
+  const run = bitmap => {
+    const {buf} = loaderTableImage({tags:relrTags, stripped:true, entries:[0x41fff8,bitmap,1]});
+    return decompileOffThread({arch:'arm64', instructions}, {
+      autoWasm:true, engineOnly:true, fileBytes:buf, addr:0x400300n, name:'read_word',
+    }, {client});
+  };
+  const clear = await run(1);
+  assert.equal(clear.engine, 'wasm');
+  assert.match(clear.pseudocode,/0x2a, 0x00, 0x00, 0x00/);
+  await assert.rejects(run(3), {code:'AUTO_WASM_REQUIRED', domain:'decompile', operation:'wasm_rejected'});
+});

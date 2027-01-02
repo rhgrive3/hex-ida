@@ -1762,12 +1762,10 @@ function elf64DynamicRelocations(fileBytes, dv) {
 // REG-ELF-WRITE-SPAN / REG-ELF-FOREIGN-RELOC (ir-v2-elf-relocation.test.mjs).
 // Even a relocation without a usable name has a loader write footprint.
 // Only the original section-only fixture format lacks an ELF machine ID.
-function readElf64Relocations(fileBytes, dv, secs, readElfStr, x86Filter = null) {
-  const relativeRelocs = [], symbolRelocs = new Map(), relocationConflicts = [];
+function readElf64Relocations(fileBytes, dv, secs, readElfStr, x86Filter, options) {
   const type = dv.getUint16(16, true), machine = dv.getUint16(18, true);
   const linked = type === 2 || type === 3;
-  const arm = machine === 183 || (!type && !machine && !dv.getUint16(56, true));
-  const x86 = machine === 62;
+  const targetMachine = !type && !machine && !dv.getUint16(56, true) ? 183 : machine;
   const dynamic = elf64DynamicRelocations(fileBytes, dv);
   const fileSize = BigInt(fileBytes.length);
   const shoff = dv.getBigUint64(40, true), shentsize = dv.getUint16(58, true), shnum = dv.getUint16(60, true);
@@ -1819,75 +1817,103 @@ function readElf64Relocations(fileBytes, dv, secs, readElfStr, x86Filter = null)
     tables.push({...sec, symbolAt, strOff:strings ? Number(str.offset) : 0, strSize:strings ? Number(str.size) : 0});
   }
 
-  const limit = 1n << 64n;
-  const conflict = (start, end) => {
-    const last = relocationConflicts.at(-1);
-    if (last && last.end === start) last.end = end;
-    else relocationConflicts.push({start, end});
-  };
-  for (const table of tables) {
-    const {type, offset, size, entsize, symbolAt, strOff, strSize} = table;
-    let cursor = null;
-    const relativeEnd = Number(offset) + (table.relativeCount ?? 0) * entsize;
-    for (let p = Number(offset), end = Number(offset + size); p < end; p += entsize) {
-      const start = dv.getBigUint64(p, true);
-      if (type === 19) {
-        // REG-ELF-LOADER-TABLES. A direct RELR advances one word. Each
-        // bitmap describes the next 63 words, including any trailing gaps.
-        if (!(start & 1n)) {
-          if (start + 8n > limit) return null;
-          conflict(start, start + 8n);
-          cursor = start + 8n;
-        } else {
-          if (cursor === null || cursor + 504n > limit) return null;
-          for (let bits = start >> 1n, addr = cursor; bits; bits >>= 1n, addr += 8n) {
-            if (bits & 1n) conflict(addr, addr + 8n);
-          }
-          cursor += 504n;
+  return scanElf64Relocations(dv, tables, targetMachine, readElfStr, x86Filter, options);
+}
+
+function scanElf64Relocations(dv, tables, targetMachine, readElfStr, x86Filter, options) {
+  const relativeRelocs = [], symbolRelocs = new Map(), relocationConflicts = [];
+  if (!tables.some(t => t.size)) return {relativeRelocs, symbolRelocs, relocationConflicts};
+  // #10321: gathering only referenced records keeps a 50k-entry .symtab
+  // outside scratch (REG-ELF-RELOC-REFRESH). The engine owns all relocation
+  // decisions, including RELR expansion, prefix validation and COPY widths.
+  // REG-ELF-GOT-LOADER: explicit JS mode has disabled the entire extent
+  // request. Leave it to irV2UnkExtents to report that public failure.
+  if (getEngineMode(options) === 'js') return null;
+  const domain = 'elf_relocation_spans';
+  const ex = getHexEngineExportsSafe();
+  const chunkSize = 1024;
+  let bytes = 0;
+  for (const t of tables) {
+    // An alternating 63-bit RELR bitmap yields at most 32 disjoint runs.
+    const capacity = Math.min(chunkSize, Number(t.size) / t.entsize);
+    bytes = Math.max(bytes, 24 + capacity * (32 + 16 * (t.type === 19 ? 32 : 1)));
+  }
+  function scan(ptr) {
+    if (!ptr) return null;
+    const packet = new DataView(ex.memory.buffer, ptr, bytes);
+    for (const table of tables) {
+      const {type, offset, size, entsize, symbolAt, strOff, strSize} = table;
+      const total = Number(size) / entsize;
+      packet.setUint32(0, type, true);
+      packet.setUint32(8, 0, true);
+      packet.setUint32(12, 0, true);
+      packet.setBigUint64(16, 0n, true);
+      for (let first = 0; first < total; first += chunkSize) {
+        const n = Math.min(chunkSize, total - first);
+        const prefix = Math.min(n, Math.max(0, (table.relativeCount ?? 0) - first));
+        packet.setUint32(4, prefix, true);
+        const base = Number(offset) + first * entsize;
+        for (let i = 0; i < n; ++i) {
+          const p = base + i * entsize, row = 24 + i * 32;
+          const start = dv.getBigUint64(p, true);
+          const skip = type !== 19 && x86Filter && !x86Filter.ripTargets.has(start);
+          const info = type === 19 ? 0n : dv.getBigUint64(p + 8, true);
+          const entry = skip || info < 0x100000000n ? null : symbolAt(Number(info >> 32n));
+          packet.setBigUint64(row, start, true);
+          packet.setBigUint64(row + 8, info, true);
+          packet.setBigUint64(row + 16, entry === null ? 0n : dv.getBigUint64(entry + 16, true), true);
+          packet.setUint32(row + 24, skip ? 1 : 0, true);
+          packet.setUint32(row + 28, 0xffffffff, true);
         }
-        continue;
-      }
-      const kind = dv.getUint32(p + 8, true), index = dv.getUint32(p + 12, true);
-      const relative = !index && ((arm && kind === 1027) || (x86 && kind === 8));
-      // REG-ELF-LOADER-TABLES. An optimized REL(A)COUNT prefix may be
-      // relocated without inspecting r_type, even for a spurious NONE.
-      if (p < relativeEnd && !relative) return null;
-      if (x86Filter && !x86Filter.ripTargets.has(start)) continue;
-      if (!kind) continue;
-      // REG-ELF-FOREIGN-RELOC: unsupported e_machine relocation widths
-      // (e.g. R_RISCV_COPY overwriting +16 bytes) are unknown; fail closed.
-      if (!arm && !x86) return null;
-      if (start + 8n > limit) return null;
-      const rela = type === 4;
-      if (rela && relative) {
-        relativeRelocs.push({offset:start, addend:dv.getBigInt64(p + 16, true)});
-        continue;
-      }
-      const copy = (arm && kind === 1024) || (x86 && kind === 5);
-      const tlsdesc = (arm && (kind === 1031 || kind === 1043)) || (x86 && kind === 36);
-      const named = (arm && [1025,1026,257].includes(kind)) || (x86 && [6,7,1].includes(kind));
-      const entry = copy || named ? symbolAt(index) : null;
-      if (copy) {
-        // COPY may overwrite +16 in a 64-byte object. With no proven
-        // st_size there is no safe upper bound for the copied range.
-        const bytes = entry === null ? 0n : dv.getBigUint64(entry + 16, true);
-        if (start + bytes > limit) return null;
-        conflict(start, bytes ? start + bytes : limit);
-      } else {
-        if (tlsdesc && start + 16n > limit) return null;
-        conflict(start, start + (tlsdesc ? 16n : 8n));
-      }
-      // SHT_REL has no explicit addend. Its slot is a conflict, never a
-      // zero-addend guard candidate or a resolved relative constructor.
-      if (rela && named && entry !== null && strSize) {
-        const name = readElfStr(strOff, strSize, dv.getUint32(entry, true)).split('@')[0];
-        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-          symbolRelocs.set(start, {name, type:kind, addend:dv.getBigInt64(p + 16, true)});
+        const count = ex.hex_ida_cleanup(ptr, bytes, n, targetMachine, 27);
+        if (count === -2) return false; // invalid or unbounded relocation evidence
+        const spans = 24 + 32 * n;
+        if (!Number.isInteger(count) || count < 0 || spans + count * 16 > bytes) return null;
+        for (let i = 0; i < count; ++i) {
+          const start = packet.getBigUint64(spans + 16 * i, true);
+          const end = packet.getBigUint64(spans + 16 * i + 8, true) || (1n << 64n);
+          if (start >= end) return null;
+          relocationConflicts.push({start, end});
+        }
+        for (let i = 0; i < n; ++i) {
+          const row = 24 + i * 32, verdict = packet.getUint32(row + 28, true);
+          if (verdict === 0) continue;
+          if (type !== 4 || verdict > 2) return null;
+          const start = packet.getBigUint64(row, true);
+          const addend = dv.getBigInt64(base + i * entsize + 16, true);
+          if (verdict === 1) {
+            relativeRelocs.push({offset:start, addend});
+            continue;
+          }
+          const entry = symbolAt(packet.getUint32(row + 12, true));
+          if (entry !== null && strSize) {
+            const name = readElfStr(strOff, strSize, dv.getUint32(entry, true)).split('@')[0];
+            if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+              symbolRelocs.set(start, {name, type:packet.getUint32(row + 8, true), addend});
+            }
+          }
         }
       }
     }
+    return true;
   }
-  return {relativeRelocs, symbolRelocs, relocationConflicts};
+  let result = null;
+  if (typeof ex?.hex_ida_cleanup === 'function' && resetScratchSafe(ex, domain)) {
+    try {
+      result = scan(allocEngineScratch(ex, bytes));
+    } catch (error) {
+      noteWasmFailure(domain, ex, error);
+    } finally {
+      if (!resetScratchSafe(ex, domain)) result = null;
+    }
+  }
+  if (result === null) {
+    recordFallback(domain + ':unavailable');
+    if (options.autoWasm || options.engineOnly) autoWasmRequired(domain, 'hex_ida_cleanup');
+    return null;
+  }
+  recordWasmCall(domain);
+  return result ? {relativeRelocs, symbolRelocs, relocationConflicts} : null;
 }
 
 // REG-ELF-RELOC-REFRESH (ir-v2-elf-relocation.test.mjs). In-place edits
@@ -1906,7 +1932,7 @@ function parseElf64SectionsAndSyms(fileBytes, refresh = false) {
 // REG-ELF-GUARD-READER (ir-v2-elf-relocation.test.mjs). Checking one GOT
 // slot in an editable image must not index 50,000 unrelated functions.
 // Share the ELF framing and indexed string lookups with the full reader.
-function parseElf64SectionsAndRelocs(fileBytes, { allSymbols = false, x86 = null } = {}) {
+function parseElf64SectionsAndRelocs(fileBytes, { allSymbols = false, x86 = null, options = {} } = {}) {
   const guardOnly = !allSymbols && !x86;
   if (!(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
   if (fileBytes[0] !== 0x7f || fileBytes[1] !== 0x45 || fileBytes[2] !== 0x4c || fileBytes[3] !== 0x46) return null;
@@ -2020,7 +2046,7 @@ function parseElf64SectionsAndRelocs(fileBytes, { allSymbols = false, x86 = null
       }
     }
   }
-  const relocs = readElf64Relocations(fileBytes, dv, secs, readElfStr, x86);
+  const relocs = readElf64Relocations(fileBytes, dv, secs, readElfStr, x86, options);
   return {secs, syms, globalFuncSyms, localFuncSyms, dataSyms, dynsymExportedAddrs, dynsymAddrToName,
     invalidRelocations: !relocs, relativeRelocs: relocs?.relativeRelocs ?? [],
     symbolRelocs: relocs?.symbolRelocs ?? new Map(), relocationConflicts: relocs?.relocationConflicts ?? []};
@@ -5188,19 +5214,19 @@ function rodataObjectEnd(fileBytes, elf, base, lo) {
     load.offset + va - load.vaddr === sec.offset + va - sec.addr ? end : null;
 }
 
-function irV2GuardElf(inputText, fileBytes) {
+function irV2GuardElf(inputText, fileBytes, options) {
   if (!fileBytes || typeof inputText !== 'string' || !mayLoadIrV2StackGuard(inputText) || !inputText.includes('unk_')) return null;
   // REG-ELF-GUARD-REFRESH. The caller may have patched the image in place.
   // A cached symbol or section table would then describe the old bytes.
   ELF64_SYMBOL_CACHE.delete(fileBytes);
-  const elf = parseElf64SectionsAndRelocs(fileBytes);
+  const elf = parseElf64SectionsAndRelocs(fileBytes, {options});
   // REG-ELF-GUARD-READER: reuse even a rejected slot's current metadata.
   // Above the loader's 1 MiB cap we must still avoid indexing 50k symbols.
   // Only static images without relocations need the named-object index.
   return elf?.secs.some(s => s.type === 4 || s.type === 9) ? elf : null;
 }
 
-function rewriteIrV2StackGuardGotLoads(inputText, fileBytes, options = {}, elf = irV2GuardElf(inputText, fileBytes)) {
+function rewriteIrV2StackGuardGotLoads(inputText, fileBytes, options = {}, elf = irV2GuardElf(inputText, fileBytes, options)) {
   const typed = inputText.includes(IR_V2_TYPED_GUARD_LOAD);
   const foldedTyped = inputText.includes(IR_V2_TYPED_GUARD_LOAD + 'unk_');
   const relocs = elf?.symbolRelocs;
@@ -5434,7 +5460,7 @@ function rebaseIrV2ScalarAdrpPage(text, fileBytes, dwarfGlobals) {
 
 export function materializeIrV2UnkGlobals(inputText, opts = {}) {
   opts.signal?.throwIfAborted();
-  const elf = irV2GuardElf(inputText, opts?.fileBytes);
+  const elf = irV2GuardElf(inputText, opts?.fileBytes, opts);
   const guard = elf && rewriteIrV2StackGuardGotLoads(inputText, opts.fileBytes, opts, elf);
   const mat = materializeIrV2UnkGlobalsCore(guard?.text ?? inputText, opts, guard?.returnExtents, elf);
   // REG-ELF-GUARD-ROLLBACK. TLS templates cannot be represented as
@@ -6018,7 +6044,7 @@ function materializeIrV2UnkGlobalsCore(inputText, options, returnExtents, guardE
   const externs = irV2UnkExterns(inputLines, maskedLines, blockLines);
   const text = inputLines.map((line, i) => externs.has(i) ? '' : line).join('\n');
 
-  const elfInfo = guardElf ?? parseElf64SectionsAndRelocs(fileBytes);
+  const elfInfo = guardElf ?? parseElf64SectionsAndRelocs(fileBytes, {options});
   const relroSections = options.linkedImageStorage && elfInfo?.secs.filter(s => /^\.data\.rel\.ro(?:\.|$)/.test(s.name));
   const unkMap = irV2UnkExtents(text, options, !!relroSections?.length);
   if (!unkMap) return null;
@@ -11330,6 +11356,7 @@ function cleanX86_64SymbolName(raw) {
 }
 
 function collectX86_64ExternalContext(ex, {
+  autoWasm,
   bytes,
   baseAddrBig,
   funcName = '',
@@ -11372,7 +11399,7 @@ function collectX86_64ExternalContext(ex, {
   // REG-X86-EDIT: the same editable byte view may now contain a different
   // RELA addend, symbol or section layout. Read the current call's dynamic
   // records and RIP slots without building the static function index.
-  const elfInfo = parseElf64SectionsAndRelocs(fileBytes, { x86:{ base:baseAddrBig, ripTargets } });
+  const elfInfo = parseElf64SectionsAndRelocs(fileBytes, { x86:{ base:baseAddrBig, ripTargets }, options:{autoWasm} });
   const binCtx = { readBytes, fileBytes, sections, elfInfo };
   const symbols = [];
   const seenSym = new Set();
@@ -11645,6 +11672,7 @@ export function wasmDecompileX86_64Function({
   try {
     const baseAddrBig = BigInt(baseAddr);
     const extCtx = collectX86_64ExternalContext(ex, {
+      autoWasm,
       bytes,
       baseAddrBig,
       funcName,

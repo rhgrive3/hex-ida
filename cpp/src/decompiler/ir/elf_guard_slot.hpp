@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "elf_relocation_spans.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -132,8 +133,8 @@ class ElfGuardSlot {
       if (!start || n%24 || n/24 > 65536 || (table && tags[20] != 7)) return false;
       for (V p = start; p < start+n; p += 24) {
         const V addr = get(p), kind = get(p+8,4);
-        if (kind == 1024 && addr < slot+8) return false; // COPY
-        if (addr >= slot+8 || (addr < slot && slot-addr >= (kind == 1031 || kind == 1043 ? 16u : 8u))) continue;
+        if (elf_relocations::is_copy(183,U(kind)) && addr < slot+8) return false; // COPY
+        if (addr >= slot+8 || (addr < slot && slot-addr >= elf_relocations::fixed_width(183,U(kind)))) continue;
         if (table || found || p != relocation || p < start+24*relative ||
             addr != slot || kind != 1025 || get(p+16)) return false;
         found = true;
