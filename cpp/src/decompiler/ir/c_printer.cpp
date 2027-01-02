@@ -3072,23 +3072,36 @@ class CPrinter {
            "(void)0; })\n#endif\n");
   }
 
-  bool emit_word_access_cast(const CExpr* e, const CExpr* base) {
-    if (word_alias_.empty() || !raw_word_access(e, var_decl_index_)) return false;
+  CType word_access_pointer(const CExpr* e, const CExpr* base) const {
+    if (word_alias_.empty() || !raw_word_access(e, var_decl_index_)) return {};
     // A foreign struct member or external declaration can have qualifiers
     // absent from the inferred CType. Only known local declarations qualify.
     CType p{};
     if (base && base->kind == CEXPR_VAR) {
-      if (!var_decl_index_ || !var_decl_index_->find(base->text, &p)) return false;
+      if (!var_decl_index_ || !var_decl_index_->find(base->text, &p)) return {};
     } else if (base && ((base->kind == CEXPR_FIELD && (base->flags & kCExprFlagFrameMember)) ||
                         base->kind == CEXPR_CAST)) {
       p = base->type;
-    } else return false;
-    if (p.kind != CTYPE_UINT || p.width_bits != 64u || p.ptr_depth != 1u || !p.custom_name.empty()) return false;
+    } else return {};
+    if (p.kind != CTYPE_UINT || p.width_bits != 64u || p.ptr_depth != 1u || !p.custom_name.empty()) return {};
+    return p;
+  }
+
+  // A mutation yields the same word value but must still operate on the
+  // original storage. Recognize only the alias path used for that lvalue.
+  bool alias_word_lvalue(const CExpr* e, uint32_t depth) const {
+    if (!e || byte_frame_address(e)) return false;
+    const auto* base = e->kind == CEXPR_INDEX ? unwrap_base_cast(e->lhs, depth + 1u) :
+                       e->kind == CEXPR_DEREF ? unwrap_cast(e->lhs, depth + 1u) : nullptr;
+    return base && word_access_pointer(e, base).is_known();
+  }
+
+  void emit_word_access_cast(const CExpr* e, const CType& p) {
+    if (!p.is_known()) return;
     if (e->kind == CEXPR_INDEX) emit_c("(*");
     emit_c(p.is_const ? "(const " : "(");
     emit_sv(word_alias_); emit_c("*)");
     if (e->kind == CEXPR_INDEX) emit_ch('&');
-    return true;
   }
 
   void emit_uintptr_cast_prefix() {
@@ -8674,6 +8687,10 @@ typedef struct {
           }
         }
 
+        const bool mutates = postfix || uop == CUN_PRE_INC || uop == CUN_PRE_DEC;
+        const bool snapshot = in_call_argument_ && !lvalue && mutates &&
+            e->type.equals(CType::u(64)) && alias_word_lvalue(inner, depth);
+        if (snapshot) emit_c("((uint64_t){");
         if (postfix) {
           emit_child_expr(inner, need_p, depth, true);
           emit_c(uop == CUN_POST_INC ? "++" : "--");
@@ -8688,6 +8705,7 @@ typedef struct {
           }
           emit_child_expr(inner, need_p, depth, uop == CUN_PRE_INC || uop == CUN_PRE_DEC);
         }
+        if (snapshot) emit_c("})");
         break;
       }
 
@@ -8695,9 +8713,18 @@ typedef struct {
         const CExpr* inner = unwrap_cast(e->lhs, depth + 1u);
         const uint8_t iprec = expr_precedence(inner);
         const bool need_p = opts_.minimal_parens ? (iprec < 14u) : (iprec < 15u);
+        const CType alias = word_access_pointer(e, inner);
+        // PR #10308 / REG-ALIAS-ARG-ABI: GCC 14 AArch64 -O0 rejects
+        // a function argument carrying the aligned(1) typedef itself
+        // (aarch64_function_arg_alignment ICE). An ordinary uint64_t
+        // compound literal snapshots the 64-bit value exactly once;
+        // preserve the unaligned alias lvalue and all address evaluation.
+        const bool snapshot = in_call_argument_ && !lvalue && alias.is_known();
+        if (snapshot) emit_c("((uint64_t){");
         emit_ch('*');
-        emit_word_access_cast(e, inner);
+        emit_word_access_cast(e, alias);
         emit_child_expr(inner, need_p, depth);
+        if (snapshot) emit_c("})");
         if (!e->text.empty()) {
           emit_c(" /* at "); emit_sv(e->text); emit_c(" */");
         }
@@ -8925,7 +8952,10 @@ typedef struct {
         for (uint32_t i = 0u; i < e->arg_count; ++i) {
           if (i > 0u) emit_c(", ");
           const CExpr* arg = unwrap_cast(e->args[i], depth + 1u);
+          const bool outer_argument = in_call_argument_;
+          in_call_argument_ = true;
           emit_call_arg(e, i, arg, depth);
+          in_call_argument_ = outer_argument;
         }
         if (e->printf_inputs_unproven) emit_c(" /* variadic arguments not fully verified */");
         if (e->flags & kCExprFlagUnknownIndirectResult) emit_c(" /* unresolved X8 indirect result */");
@@ -8941,12 +8971,16 @@ typedef struct {
       case CEXPR_INDEX: {
         const CExpr* base = unwrap_base_cast(e->lhs, depth + 1u);
         const bool need_p = expr_precedence(base) < 15u;
-        const bool cast = emit_word_access_cast(e, base);
+        const CType alias = word_access_pointer(e, base);
+        const bool snapshot = in_call_argument_ && !lvalue && alias.is_known();
+        if (snapshot) emit_c("((uint64_t){");
+        emit_word_access_cast(e, alias);
         emit_child_expr(base, need_p, depth);
         emit_ch('[');
         emit_expr(e->rhs, depth + 1u);
         emit_ch(']');
-        if (cast) emit_ch(')');
+        if (alias.is_known()) emit_ch(')');
+        if (snapshot) emit_c("})");
         break;
       }
 
@@ -9551,6 +9585,7 @@ typedef struct {
   const CExpr** resume_remat_expr_ = nullptr;
   hex::StringView word_alias_{};
   bool compact_words_ = false;
+  bool in_call_argument_ = false;
   hex::StringView body_name_{};
   hex::StringView step_base_name_{};
   hex::StringView epilogue_name_{};

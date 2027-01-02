@@ -5337,6 +5337,58 @@ static void test_grouped_display_locals() {
   assert(linemap_has(r.linemap, r.linemap_count, row, 0x4004, 1u));
 }
 
+// REG-ALIAS-ARG-ABI (#10308). On GCC14 AArch64 -O0 the alignment(1)
+// typedef's value type ICEs in aarch64_function_arg_alignment. Test
+// ordinary 64-bit snapshots while retaining address/lvalue identity.
+static void test_word_alias_call_arguments() {
+  static uint8_t storage[1024 * 1024];
+  std::string source;
+  for (unsigned mode=0; mode<8; ++mode) {
+    hex::Arena a; init_arena(storage,sizeof(storage),a);
+    CAstBuilder b(&a); const auto word=CType::u(64), ptr=CType::ptr_to(word);
+    CDecl p=b.make_decl("p",ptr);
+    auto* base=b.make_var("p",ptr);
+    auto* v=mode&1 ? b.make_index(base,b.make_const_int(1,word),word) : b.make_deref(base);
+    CExpr* arg=v;
+    if (mode==2 || mode==3) arg=b.make_binary(CBIN_BIT_XOR,v,b.make_const_int(85,word),word);
+    if (mode==4 || mode==5) arg=b.make_addr_of(v);
+    if (mode==6) arg=b.make_unary(CUN_POST_INC,v,word);
+    if (mode==7) arg=b.make_assign_expr(CASSIGN_EQ,v,b.make_const_int(19,word));
+    const auto argType=mode==4 || mode==5 ? ptr : word;
+    CExpr* args[]={arg}; auto* call=b.make_call(mode==4 || mode==5 ? "remember" : "called",args,1,word);
+    call->call_sig=b.make_func_sig(word,&argType,1);
+    CStmt* body[]={b.make_return(call)};
+    CFuncAst f{};
+    const char* names[]={"direct","indexword","xor_direct","xor_index","addr_direct","addr_index","inc","assignword"};
+    f.name=names[mode]; f.params=&p; f.param_count=1; f.ret_type=word; f.body=b.make_block(body,1);
+    CPrinterOptions opts{}; opts.emit_stdint_header=true;
+    const auto out=print_c_function(a,f,opts); assert(out.ok);
+    assert(contains(out.text,"may_alias"));
+    // Snapshot mutation results after updating original storage; never
+    // replace an address argument by the address of a fresh object.
+    assert(contains(out.text,"((uint64_t){")==(mode<4 || mode==6));
+    source+=out.text;
+  }
+  source+=R"(
+static uint64_t seen, calls;
+static uint64_t *where;
+uint64_t called(uint64_t x) { seen=x; ++calls; return x+9; }
+uint64_t remember(uint64_t *q) { where=q; ++calls; return 1; }
+int main(void) {
+  uint64_t p[2]={UINT64_MAX, UINT64_C(0x1020304050607080)};
+  if (direct(p)!=8 || seen!=p[0] || calls!=1) return 1;
+  if (indexword(p)!=p[1]+9 || seen!=p[1] || calls!=2) return 2;
+  if (xor_direct(p)!=(p[0]^85)+9 || xor_index(p)!=(p[1]^85)+9 || calls!=4) return 3;
+  if (addr_direct(p)!=1 || where!=p || addr_index(p)!=1 || where!=p+1 || calls!=6) return 4;
+  if (inc(p)!=8 || p[0]!=0 || seen!=UINT64_MAX || calls!=7) return 5;
+  if (assignword(p)!=28 || p[1]!=19 || seen!=19 || calls!=8) return 6;
+  return 0;
+}
+)";
+  for (const char* cc : {"gcc","clang"}) for (const char* opt : {"-O0","-O2"})
+    assert(compile_and_run_c_cc(cc,source,opt,true));
+}
+
 // REG-WORD-ALIAS. A recovered machine word can hold a pointer or be one
 // element of a long long array even on LP64 where uint64_t is unsigned long.
 static void test_word_alias_access() {
@@ -6392,6 +6444,7 @@ int main() {
   test_overlapping_spill_bytes();
   test_indexed_pointer_alias();
   test_word_alias_access();
+  test_word_alias_call_arguments();
   test_grouped_display_locals();
   if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
     std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
