@@ -101,19 +101,20 @@ def run_formal_proofs():
                                   (z3.Extract(w-1, w-1, dst) ^ z3.Extract(w-1, w-1, ref)))
             check(f"SH{'LD' if left else 'RD'}{w}_nonzero", z3.And(*checks))
         for leading in (False, True):
-            # Select the first set bit, then compare its position with
-            # the count of all-zero prefixes/suffixes, including zero input.
+            # REG-X86-COUNT-F3: partition by the first set bit (or zero).
+            # Proving each prefix separately avoids a 64-term symbolic sum
+            # timing out on TZCNT64. Higher/lower unexamined bits stay free.
             position = z3.BitVecVal(w, 8)
-            count = z3.BitVecVal(0, 8)
+            partitions = []
             for i in reversed(range(w)):
-                bit = w-1-i if leading else i
-                mask = ((1 << (i+1))-1) << (bit if leading else 0)
-                count += z3.If(src & mask == 0, z3.BitVecVal(1, 8), z3.BitVecVal(0, 8))
-                value = (63-bit) - (64-w) if leading else bit
+                bit = w - 1 - i if leading else i
+                value = (63 - bit) - (64 - w) if leading else bit
                 position = z3.If(z3.Extract(bit, bit, src) == 1, value, position)
-            check(f"{'LZ' if leading else 'TZ'}CNT{w}", z3.And(
-                count == position, (count == w) == (src == 0),
-                (count == 0) == (z3.Extract(w-1 if leading else 0, w-1 if leading else 0, src) == 1)))
+                mask = ((1 << (i + 1)) - 1) << (bit if leading else 0)
+                partitions.append((src & mask) == (1 << bit))
+            checks = [(position == i) == match for i, match in enumerate(reversed(partitions))]
+            checks.extend([(position == w) == (src == 0), z3.ULE(position, w)])
+            check(f"{'LZ' if leading else 'TZ'}CNT{w}", z3.And(*checks))
     return results
 
 
