@@ -1,31 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { closeFunctionOutput } from '../../js/decompiler/c-output-closure.js';
 import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.js';
 
-function findCCompiler() {
-  for (const cc of ['clang', 'gcc']) {
-    try {
-      execFileSync(cc, ['--version'], { stdio: ['ignore', 'ignore', 'ignore'] });
-      return cc;
-    } catch { /* try next */ }
-  }
-  return null;
-}
+import { requireCCompilers } from '../../tools/ci/c-compilers.mjs';
 
-const CC = findCCompiler();
+const C_COMPILERS = requireCCompilers();
+const [CC] = C_COMPILERS;
 
 function c11StrictCompileOk(code) {
-  if (!CC) return { skipped: true, ok: true, stderr: '' };
   try {
     execFileSync(CC, ['-x', 'c', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsyntax-only', '-'], {
       input: code,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    return { skipped: false, ok: true, stderr: '' };
+    return { ok: true, stderr: '' };
   } catch (err) {
-    return { skipped: false, ok: false, stderr: String(err?.stderr ?? err?.message ?? err) };
+    return { ok: false, stderr: String(err?.stderr ?? err?.message ?? err) };
   }
 }
 
@@ -145,17 +140,8 @@ test('applyLabelHygiene inserts empty statement for same-line labels before } an
   assert.ok(res.pseudocode.includes('int t = a ? b : 0;'));
   assert.ok(res.pseudocode.includes('loc_expr: t += 1;'));
 
-  const syntax = CC
-    ? (() => {
-      try {
-        execFileSync(CC, ['-x', 'c', '-std=c11', '-fsyntax-only', '-'], { input: res.pseudocode, stdio: ['pipe', 'pipe', 'pipe'] });
-        return { ok: true, stderr: '' };
-      } catch (err) {
-        return { ok: false, stderr: String(err?.stderr ?? err?.message ?? err) };
-      }
-    })()
-    : { ok: true, stderr: '' };
-  assert.equal(syntax.ok, true, syntax.stderr);
+  assert.doesNotThrow(() => execFileSync(CC, ['-x', 'c', '-std=c11', '-fsyntax-only', '-'],
+    { input:res.pseudocode, stdio:['pipe', 'pipe', 'pipe'] }));
 
   // Strictly idempotent on second call
   const once = res.pseudocode;
@@ -380,7 +366,7 @@ test('sanitizeFloatPointerCasts inserts (uintptr_t) when a float/double expressi
   ]);
   assert.equal(tu.functions[0].syntaxOnly, false);
   const cCheck = c11StrictCompileOk(tu.source);
-  if (!cCheck.skipped) assert.equal(cCheck.ok, true, cCheck.stderr);
+  assert.equal(cCheck.ok, true, cCheck.stderr);
 });
 
 test('REG-TU-ALIGNAS-LOCAL: aligned stack storage is a declaration, never a callee', () => {
@@ -483,7 +469,7 @@ test('REG-TU-WORD-ALIAS keeps direct and indexed word access bodies and one exac
   assert.ok(tu.source.includes('return ' + direct + ';'));
   assert.ok(tu.source.includes('return ' + index + ';'));
   assert.doesNotMatch(tu.source, /__builtin_trap|aligned\(__HEX_ANY_ARGS/);
-  for (const cc of ['gcc', 'clang']) {
+  for (const cc of C_COMPILERS) {
     execFileSync(cc, ['-x', 'c', '-std=gnu11', '-Werror', '-fsyntax-only', '-'], { input: tu.source });
   }
   for (const malformed of [decl.replace('uint64_t', 'uint32_t'), decl.replace('may_alias', 'unused'),
@@ -512,11 +498,57 @@ test('REG-TU-WORD-ENTRY preserves verified entry values alongside word loads', (
   assert.equal(unit.completeness, 'partial');
   assert.ok(unit.source.includes('return *(__hex_alias_u64*)p + in_x29;'));
   assert.equal(unit.source.split('extern uint64_t __hex_entry_register(uint32_t);').length, 2);
-  for (const cc of ['gcc', 'clang']) {
+  for (const cc of C_COMPILERS) {
     execFileSync(cc, ['-x', 'c', '-std=gnu11', '-Werror', '-fsyntax-only', '-'], { input: unit.source });
   }
   for (const bad of [make(30), make(29, 'int unrelated;\n')]) {
     assert.equal(buildCTranslationUnit([bad]).functions[0].syntaxOnly, true);
+  }
+});
+
+test('PR #10308: compose exact call declarations, word access, and ordered FP with no supplied signature', t => {
+  const alias = 'typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;';
+  const call = 'extern void __stack_chk_fail(void);';
+  const add = `static inline float hex_ordered_fadd_sample(float a, float b) {
+#if defined(__aarch64__)
+    float r;
+    __asm__ volatile("fadd %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+#else
+    volatile float x = a, y = b, r = x + y;
+    return r; /* Host NaN priority is target-specific. */
+#endif
+}`;
+  const pack = (prefix, op) => buildCTranslationUnit([{ pseudocode:
+    `#include <stdint.h>\n${prefix}\nfloat sample(const uint64_t* p, float y)\n{\n    return ${op};\n}\n` }]);
+  const word = '*(const __hex_alias_u64*)p';
+  const sum = `hex_ordered_fadd_sample((float)${word}, y)`;
+  const dir = mkdtempSync(join(tmpdir(), 'hex-word-fp-'));
+  t.after(() => rmSync(dir, { recursive:true, force:true }));
+  for (const [prefix, op] of [[call + '\n' + alias, `(float)${word} + y`],
+    [alias + '\n' + add, sum], [[call, alias, add].join('\n'), sum]]) {
+    const unit = pack(prefix, op);
+    assert.equal(unit.functions[0].name, 'sample', unit.source);
+    assert.equal(unit.functions[0].syntaxOnly, false, unit.source);
+    assert.equal(unit.completeness, 'complete', unit.source);
+    assert.ok(unit.source.includes('return ' + op + ';'));
+    assert.equal(unit.source.split(alias).length, 2);
+    assert.equal(unit.source.includes(add), op === sum);
+    const driver = 'int main(void) { uint64_t p[] = {0, 7, 64}; return sample(p,-0.5f) != -0.5f || sample(p+1,0.25f) != 7.25f || sample(p+2,-2.0f) != 62.0f; }';
+    const exe = join(dir, 'sample');
+    execFileSync(CC, ['-x', 'c', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-', '-o', exe], { input:unit.source + driver });
+    execFileSync(exe);
+  }
+  // Retaining a body must not certify an unrelated external helper when
+  // its binding is unknown.
+  const unknownCall = pack([call, alias].join('\n'), `(__stack_chk_fail(), (float)${word} + y)`);
+  assert.equal(unknownCall.completeness, 'partial');
+  assert.ok(unknownCall.unresolved.some(row => row.subject === '__stack_chk_fail'));
+  for (const changed of [add.replace('x + y', 'y - x'), 'extern int other(void);\n' + add,
+    add + '\n' + alias]) {
+    const bad = pack([call, alias, changed].join('\n'), sum);
+    assert.equal(bad.functions[0].syntaxOnly, true, bad.source);
+    assert.doesNotMatch(bad.source, /return hex_ordered_fadd_sample/);
   }
 });
 

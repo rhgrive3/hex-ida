@@ -1650,6 +1650,13 @@ ${TPIDR_PROVIDER}
 #endif
 #endif`;
 
+// PR #10308 / 5120583494: the printer puts verified extern call prototypes
+// before its word typedef and FP definitions. Preserve the declarations for
+// ordinary eligibility; do not treat preprocessor fragments as declarations.
+function isPrinterCallDeclaration(line) {
+  return /^extern\s/.test(line.trim()) && isHelperPreludeLine(line);
+}
+
 // REG-TU-ORDERED-FP (practical-faithful-tu.test.mjs). The C printer's
 // typed FADD prelude used to be parsed as a second function body and
 // "defined" as a callee. Account for the exact definitions, including
@@ -1658,7 +1665,11 @@ function orderedFpSource(source) {
   if (!source.includes(' hex_ordered_')) return null;
   const lines = source.split(/\r?\n/);
   let i = 0;
-  while (i < lines.length && (!lines[i].trim() || isStandardHeaderInclude(lines[i]))) ++i;
+  // PR #10308 / 5120583500: the exact word typedef (if present) remains
+  // in adapted text for wordAliasSource to verify and remove *after* these
+  // FP definitions; the alias must never bind an unrelated declaration.
+  while (i < lines.length && (!lines[i].trim() || isStandardHeaderInclude(lines[i]) ||
+    isPrinterCallDeclaration(lines[i]) || lines[i] === MAY_ALIAS_TYPEDEFS.get('__hex_alias_u64'))) ++i;
   const helper = /^static inline (float|double) (hex_ordered_(scvtf|fadd|fsub|fmul|fdiv)_\w+)\(/;
   // A guarded printer prelude (e.g. NEON) can precede this block.
   // Preserve the entire prefix for the usual eligibility checks. Only
@@ -1724,7 +1735,7 @@ function wordAliasSource(source) {
   const adapted = prefix + rest;
   // REG-TU-WORD-ENTRY. Leave validation of entry declarations and
   // matching register initializers to the normal entry-context parser.
-  if (!headers.split('\n').every(row => !row.trim() || isStandardHeaderInclude(row)) &&
+  if (!headers.split('\n').every(row => !row.trim() || isStandardHeaderInclude(row) || isPrinterCallDeclaration(row)) &&
       !arm64EntryContext(adapted)) return null;
   return adapted;
 }
@@ -2804,14 +2815,14 @@ export function buildCTranslationUnit(functions, options = {}) {
   const standaloneReturnViews = new Set();
   const normalizedFunctions = functions.map((fn, index) => {
     const originalPseudocode = String(fn?.pseudocode ?? fn?.source ?? '');
-    wordAliasSources[index] = wordAliasSource(originalPseudocode);
     const ordered = orderedFpSources[index] = orderedFpSource(originalPseudocode);
+    wordAliasSources[index] = wordAliasSource(ordered?.adapted ?? originalPseudocode);
     for (const [name, block] of ordered?.blocks ?? []) {
       if (orderedFpDefinitions.has(name) && orderedFpDefinitions.get(name) !== block.text)
         orderedFpDefinitions.set(name, null);
       else orderedFpDefinitions.set(name, block.text);
     }
-    const input = ordered?.adapted ?? wordAliasSources[index] ?? originalPseudocode;
+    const input = wordAliasSources[index] ?? ordered?.adapted ?? originalPseudocode;
     irStorage[index] = irStoragePrelude(input);
     threadPointerSources[index] = arm64ThreadPointerSource(input);
     const functionText = irStorage[index]?.adapted ?? threadPointerSources[index] ?? input;
@@ -3814,7 +3825,7 @@ export function buildCTranslationUnit(functions, options = {}) {
       context = { ...context, knownArityBounds,
         hoistedHelperNames:new Set([...hoistedHelperNames, ...names]) };
     }
-    const adapted = storage?.adapted ?? threadSource ?? ordered?.adapted ?? wordAliasSources[fn.index];
+    const adapted = storage?.adapted ?? threadSource ?? wordAliasSources[fn.index] ?? ordered?.adapted;
     let verdict = faithfulBodyEligibility(adapted ? { ...fn, pseudocode:adapted } : fn, context);
     if (verdict.reason === 'body-prefix-unaccounted') {
       const entry = arm64EntryContext(wordAliasSources[fn.index] ?? fn.originalPseudocode);

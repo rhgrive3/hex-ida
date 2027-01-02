@@ -1514,7 +1514,10 @@
     {
       "path": "tests/decompiler/practical-faithful-tu.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "needs": [
+        "c-compiler"
+      ]
     },
     {
       "path": "tests/decompiler/pr9993-stack-join-controller-rowless.test.mjs",

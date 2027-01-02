@@ -11,6 +11,7 @@
 // `unk_<hex>` used as an address and starting exactly at a symbol takes the
 // symbol's name; scalars, collisions and non-identifiers keep `unk_`.
 import test from 'node:test';
+import { requireCCompilers } from '../tools/ci/c-compilers.mjs';
 import assert from 'node:assert/strict';
 import {
   applyIrV2UnkSymbolNames,
@@ -18,6 +19,8 @@ import {
   nameIrV2UnkGlobals,
   wasmDecompileArm64Function,
 } from '../js/core/hex-engine-bridge.js';
+
+const [CC] = requireCCompilers();
 
 // Minimal ELF64 with one writable PT_LOAD so the IR v2 globals materialize.
 function elfWithData(vaddr, bytes) {
@@ -260,7 +263,7 @@ int main(void) {
     ${update}
     return second_read() != ${writable ? 87 : 42};
 }`;
-    execFileSync(process.env.CC || 'cc', ['-x', 'c', '-std=gnu11', '-Wall', '-Werror', '-o', exe, '-'],
+    execFileSync(CC, ['-x', 'c', '-std=gnu11', '-Wall', '-Werror', '-o', exe, '-'],
       { input:unit.source + driver });
     execFileSync(exe);
     const forged = { ...first, pseudocode:first.pseudocode.replace(/ \+ \d+\)/, ' + 1000)') };
@@ -345,7 +348,7 @@ test('REG-TU-IR-ACCESS: named aliases, helper preludes, uppercase labels and mis
     assert.equal(unit.functions[0].syntaxOnly, false, unit.source);
     assert.match(unit.source, /aligned\(1\), may_alias/);
     const exe = join(dir, label);
-    execFileSync(process.env.CC || 'cc', ['-x', 'c', '-std=gnu11', '-O2', '-fstrict-aliasing',
+    execFileSync(CC, ['-x', 'c', '-std=gnu11', '-O2', '-fstrict-aliasing',
       '-fsanitize=alignment', '-fno-sanitize-recover=alignment', '-Wall', '-Werror', '-o', exe, '-'],
       {input:unit.source + driver});
     execFileSync(exe);

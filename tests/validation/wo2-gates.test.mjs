@@ -1833,6 +1833,32 @@ function checkMacroCredits(cases) {
   }
 }
 
+test('PR #10308: C-tool registry and compilations agree on a single available compiler', async t => {
+  const { availableCCompilers, requireCCompilers } = await import('../../tools/ci/c-compilers.mjs');
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-cc-tools-'));
+  t.after(() => fs.rmSync(bin, { recursive:true, force:true }));
+  const env = { ...process.env, PATH:bin, CC:'' };
+  for (const [name, want] of [[null, []], ['cc', ['cc']], ['gcc', ['gcc']], ['clang', ['clang', 'gcc']]]) {
+    if (name) fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n[ "$1" = --version ]\n', { mode:0o700 });
+    assert.deepEqual(availableCCompilers(env), want);
+  }
+  const command = ['--input-type=module', '-e', `import {checkNeeds} from ${JSON.stringify(new URL('../../tools/validation/run-registry.mjs', import.meta.url))}; console.log(JSON.stringify(checkNeeds(['c-compiler'])));`];
+  const check = ({ PATH, CC }) => spawnSync(process.execPath, command, { env:{ ...env, PATH, CC }, encoding:'utf8' });
+  const missing = check({ PATH:path.join(bin, 'empty'), CC:'' });
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.deepEqual(JSON.parse(missing.stdout), { ok:false, reason:'SKIP[needs:c-compiler]' });
+  const invalid = check({ PATH:bin, CC:'missing' });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /Configured C compiler unavailable: missing/);
+  assert.deepEqual(requireCCompilers({ ...env, CC:'cc' }), ['cc']);
+  assert.throws(() => requireCCompilers({ ...env, CC:'missing' }), /C compiler required: missing/);
+  for (const [reg, name] of [['wo1', 'tests/decompiler/practical-faithful-tu.test.mjs'],
+    ['common', 'tests/reg-ir-v2-unk-symbol-name.test.mjs']]) {
+    const registry = JSON.parse(fs.readFileSync(new URL('../registry/' + reg + '.json', import.meta.url), 'utf8'));
+    assert.ok(registry.tests.find(row => row.path === name)?.needs?.includes('c-compiler'), name);
+  }
+});
+
 test('REG-REGISTRY-NEEDS: malformed prerequisites cannot turn into a passing or skipped test', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-needs-contract-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

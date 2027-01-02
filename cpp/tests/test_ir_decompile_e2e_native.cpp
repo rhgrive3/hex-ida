@@ -12,6 +12,7 @@
 #include "decompiler/ir/ir_ssa.hpp"
 #include "decompiler/user_context.hpp"
 #include "golden_ir_vectors.inc"
+#include "native_exec_workspace.hpp"
 
 using namespace hex::decompiler::ir;
 
@@ -22,16 +23,31 @@ alignas(16) uint8_t g_e2e_out2[1024 * 1024];
 alignas(16) uint8_t g_e2e_scr1[4 * 1024 * 1024];
 alignas(16) uint8_t g_e2e_scr2[4 * 1024 * 1024];
 
-static int run_argv(const std::vector<const char*>& argv) {
+static int run_argv(const std::vector<const char*>& argv, bool quiet = false) {
   const pid_t pid = fork();
   if (pid < 0) return -1;
   if (pid == 0) {
+    if (quiet && !std::freopen("/dev/null", "w", stderr)) _exit(127);
     execvp(argv[0], const_cast<char* const*>(argv.data()));
     _exit(127);
   }
   int status = 0;
   if (waitpid(pid, &status, 0) < 0) return -1;
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// PR #10308 / 5120583485: both generated-C executions use the same
+// configured compiler, or any host compiler when cc is not an alias.
+static const char* c_compiler() {
+  static const char* const cc = []() -> const char* {
+    if (const char* configured = std::getenv("CC"); configured && *configured)
+      return run_argv({configured, "--version", nullptr}) == 0 ? configured : nullptr;
+    for (const char* candidate : {"clang", "gcc", "cc"})
+      if (run_argv({candidate, "--version", nullptr}) == 0) return candidate;
+    return nullptr;
+  }();
+  assert(cc && "generated-C tests require a C compiler (CC, clang, gcc or cc)");
+  return cc;
 }
 
 static bool is_caller_saved_gp(uint8_t reg) {
@@ -495,20 +511,9 @@ static void test_pr2_review_regressions() {
   }
 
   // Compile and execute all 29 decompiled functions under C compiler with strict error flags.
-  const char* cc_bin = nullptr;
-  for (const char* cand : {"clang", "gcc", "cc"}) {
-    if (run_argv({cand, "--version", nullptr}) == 0) { cc_bin = cand; break; }
-  }
-  assert(cc_bin != nullptr);
-
-  const char* tmp_env = std::getenv("TMPDIR");
-  std::string dir_tmpl = (tmp_env && tmp_env[0] != '\0') ? std::string(tmp_env) : std::string("/tmp");
-  while (!dir_tmpl.empty() && dir_tmpl.back() == '/') dir_tmpl.pop_back();
-  dir_tmpl += "/hex_pr10061_reg_XXXXXX";
-  std::vector<char> tmpl_buf(dir_tmpl.begin(), dir_tmpl.end());
-  tmpl_buf.push_back('\0');
-  char* created_dir = mkdtemp(tmpl_buf.data());
-  assert(created_dir != nullptr);
+  const char* cc_bin = c_compiler();
+  const auto created_dir = native_exec::make_workspace("hex_pr10061_reg_");
+  assert(!created_dir.empty());
   struct Guard {
     std::string dir, c_path, bin_path;
     void cleanup() const {
@@ -517,8 +522,7 @@ static void test_pr2_review_regressions() {
       if (!dir.empty()) rmdir(dir.c_str());
     }
     ~Guard() { cleanup(); }
-  } g{std::string(created_dir), std::string(created_dir) + "/reg.c",
-      std::string(created_dir) + "/reg.bin"};
+  } g{created_dir.string(), (created_dir / "reg.c").string(), (created_dir / "reg.bin").string()};
 
   std::FILE* fp = std::fopen(g.c_path.c_str(), "w");
   assert(fp != nullptr);
@@ -608,14 +612,18 @@ static void test_pr2_review_regressions() {
                load_hp.c_str(), load_pair.c_str(), store.c_str());
   const int close_rc = std::fclose(fp);
   assert(close_rc == 0);
+  // CC may be an absolute path, an alias, or a wrapper. Probe the
+  // diagnostic flag instead of inferring the compiler family from its name.
+  const bool clang_diagnostics = run_argv({cc_bin, "-Werror", "-Werror=incompatible-pointer-types-discards-qualifiers",
+                                          "-x", "c", "-fsyntax-only", "/dev/null", nullptr}, true) == 0;
   const char* const_err_flag =
-      (std::strcmp(cc_bin, "clang") == 0)
+      clang_diagnostics
           ? "-Werror=incompatible-pointer-types-discards-qualifiers"
           : "-Werror=discarded-qualifiers";
   // -O2 enables strict-aliasing based reordering (PR #10061 review 4905965074).
   // Pointer-overflow checks trap without a sanitizer runtime
   // (PR #10061 review 4905999832: wrapped register offsets).
-  const char* trap_flag = (std::strcmp(cc_bin, "clang") == 0)
+  const char* trap_flag = clang_diagnostics
                               ? "-fsanitize-trap=pointer-overflow,signed-integer-overflow"
                               : "-fsanitize-undefined-trap-on-error";
   const int cc_rc = run_argv({cc_bin, "-x", "c", "-std=gnu11", "-O2",
@@ -1072,11 +1080,10 @@ static void test_fp_reduction_views() {
   // Compile both interfaces from unedited output. Four elements keep
   // the entry pointer, six advance it by the four-element vector chunk.
   const auto cursor = run(mixed, "cursor_bits", true, false);
-  char path[] = "/tmp/hex_reduction_XXXXXX";
-  const auto* dir = mkdtemp(path);
-  assert(dir);
-  const std::string src = std::string(dir) + "/views.c";
-  const std::string exe = std::string(dir) + "/views";
+  const auto dir = native_exec::make_workspace("hex_reduction_");
+  assert(!dir.empty());
+  const std::string src = (dir / "views.c").string();
+  const std::string exe = (dir / "views").string();
   auto* file = std::fopen(src.c_str(), "w");
   assert(file);
   std::fprintf(file, "%s\n", converted.c_str());
@@ -1102,13 +1109,13 @@ static void test_fp_reduction_views() {
                      "}\n", text.c_str(), cursor.c_str());
   const int closed = std::fclose(file);
   assert(closed == 0);
-  const int compiled = run_argv({"cc", "-std=gnu11", "-O2", "-Werror=int-conversion",
+  const int compiled = run_argv({c_compiler(), "-std=gnu11", "-O2", "-Werror=int-conversion",
                                  "-Werror=return-type", src.c_str(), "-lm", "-o", exe.c_str(), nullptr});
   assert(compiled == 0);
   const int ran = run_argv({exe.c_str(), nullptr});
   std::remove(src.c_str());
   std::remove(exe.c_str());
-  rmdir(dir);
+  rmdir(dir.c_str());
   assert(ran == 0);
 
   // A second precision or vector FDIV can independently raise

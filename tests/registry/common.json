@@ -88,7 +88,10 @@
     {
       "path": "tests/reg-ir-v2-unk-symbol-name.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "needs": [
+        "c-compiler"
+      ]
     },
     {
       "path": "tests/reg-elf-data-globals.test.mjs",
