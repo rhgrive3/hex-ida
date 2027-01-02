@@ -60,3 +60,11 @@ test('growth of 50 KiB or more is reported, smaller changes and shrinkage are no
 test('size alone is never reported: there is no limit', () => {
   assert.deepEqual(build.wasmSizeWarnings({ rawBytes: 9_000_000, baselineBytes: 9_000_000 }), []);
 });
+
+test('REG-WASM-DEMANGLE-SIZE: all freestanding demanglers use the size policy', () => {
+  for (const abi of ['llvm', 'swift', 'msvc']) {
+    const rel = `cpp/src/analysis/${abi}_demangle_wasm.cpp`;
+    assert.ok(fs.existsSync(path.join(ROOT, rel)), rel);
+    assert.equal(level(rel), '-Oz', rel);
+  }
+});
