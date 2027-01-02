@@ -1,9 +1,11 @@
 #include <cassert>
+#include <initializer_list>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 
 #include "../src/engine_runtime.hpp"
+#include "../src/decompiler/known_call_sigs_table.hpp"
 #include "../src/decompiler/decomp_session.hpp"
 #include "../src/decompiler/passes/arm64_ir_pipeline.hpp"
 
@@ -251,7 +253,68 @@ static void test_session_uctx_and_budget_forwarding() {
   assert(scratch_arena.used() == 0u);
 }
 
+// #10312: when global and session declarations disagree, only the
+// selected context can supply transitive evidence about the wrapper.
+static void test_session_wrapper_contract() {
+  using namespace hex_known_sigs;
+  alignas(16) static uint8_t emit[2u << 20], scratch[4u << 20];
+  const uint32_t caller[] = {0xa9bf7bfdu, 0xd2800020u, 0xd2800041u, 0x940000fdu, 0xa8c17bfdu, 0xd65f03c0u};
+  const uint32_t wrapper[] = {0xa9bf7bfdu, 0x940000ffu, 0xa8c17bfdu, 0xd65f03c0u};
+  hex::decompiler::UserDecompileContext local{};
+  auto& global = hex::decompiler::get_user_decompile_context();
+  const uint8_t kinds[] = {PK_UINT64, PK_UINT64};
+  for (unsigned n : {1u, 2u}) {
+    global.reset();
+    local.reset();
+    assert(global.add_call_proto(0x1800, 3 - n, RET_UINT64, 0, kinds, 3 - n) == HEX_OK);
+    assert(local.add_call_proto(0x1800, n, RET_UINT64, 0, kinds, n) == HEX_OK);
+    hex::Arena arena, work;
+    arena.init_fixed(emit, sizeof(emit));
+    work.init_fixed(scratch, sizeof(scratch));
+    hex::decompiler::DecompSession s{};
+    s.emit = &arena;
+    s.scratch = &work;
+    s.uctx = &local;
+    s.emit_flags = HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS;
+    s.callee_code.count = 1;
+    s.callee_code.regions[0] = {0x1400, wrapper, 4};
+    assert(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        s, caller, 6, 0x1000, "f", 1) == HEX_OK);
+    assert(std::strstr(s.result.text, n == 1 ? "sub_1400(1)" : "sub_1400(1, 2)"));
+  }
+  global.reset();
+
+  // #10312: to_string(int) forwards X8. Its wrapper must not become a
+  // one-GP scalar contract. strlen has no indirect result and can do so.
+  for (const char* name : {"__ZNSt3__19to_stringEi", "_strlen"}) {
+    local.reset();
+    assert(local.add_name(0x1800, name, std::strlen(name)) == HEX_OK);
+    assert(local.add_call_proto(0x1800, 0, RET_UINT64, 2u | 4u, nullptr, 0) == HEX_OK);
+    hex::Arena arena, work;
+    arena.init_fixed(emit, sizeof(emit));
+    work.init_fixed(scratch, sizeof(scratch));
+    hex::decompiler::DecompSession s{};
+    s.emit = &arena;
+    s.scratch = &work;
+    s.uctx = &local;
+    s.emit_flags = HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS;
+    s.callee_code.count = 1;
+    s.callee_code.regions[0] = {0x1400, wrapper, 4};
+    assert(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        s, caller, 6, 0x1000, "f", 1) == HEX_OK);
+    assert((std::strstr(s.result.text, "sub_1400(uint64_t)") != nullptr) == (std::strcmp(name, "_strlen") == 0));
+  }
+  for (const char* name : {"_CGRectIsEmpty", "_CGRectIsNull", "_CGRectEqualToRect"}) {
+    hex::abi::CallPrototype proto{};
+    hex::abi::TypeDesc args[8]{};
+    assert(hex::decompiler::passes::resolve_known_library_call_proto(name, &proto, args, 8, true));
+    assert(proto.ret.bits == 8 && proto.ret.is_signed == hex::abi::TriBool::FALSE_VAL);
+    assert(std::strcmp(proto.ret.type_name, "bool") == 0);
+  }
+}
+
 int main() {
+  test_session_wrapper_contract();
   test_session_direct_ir_pipeline();
   test_session_callee_code();
   test_session_null_emit_fail_closed();

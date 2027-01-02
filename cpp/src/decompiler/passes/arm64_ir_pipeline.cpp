@@ -627,13 +627,13 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
       const auto n = targets ? hex::decompiler::ir::collect_arm64_direct_targets(
           words, word_count, base_addr, targets, cap) : 0u;
       auto* reads = n ? scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(n) : nullptr;
-      const auto& ctx = hex::decompiler::get_user_decompile_context();
       hex::decompiler::ir::Arm64KnownCallee* known = nullptr;
       uint32_t known_count = 0u;
-      const uint32_t extra_cnt = (ctx.extra_known_callees && ctx.extra_known_callee_count)
-                                     ? ctx.extra_known_callee_count
-                                     : 0u;
-      if (reads && (ctx.call_proto_count > 0u || extra_cnt > 0u || ctx.name_count > 0u)) {
+      // #10312: a global prototype must never mask a session's own mapped body.
+      const uint32_t extra_cnt = (uctx_ptr && uctx_ptr->extra_known_callees)
+                                     ? uctx_ptr->extra_known_callee_count : 0u;
+      if (reads && uctx_ptr && (uctx_ptr->call_proto_count || extra_cnt || uctx_ptr->name_count)) {
+        const auto& ctx = *uctx_ptr;
         known = scratch_arena->alloc<hex::decompiler::ir::Arm64KnownCallee>(
             ctx.call_proto_count + extra_cnt + ctx.name_count);
         if (known) {
@@ -646,6 +646,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
               continue;
             }
             uint64_t rmask = 0u;
+            uint16_t widths = 0u;
             uint32_t gp_i = 0u, fp_i = 0u;
             bool ok = true;
             for (uint32_t a = 0u; a < pe.arg_count; ++a) {
@@ -653,6 +654,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
               if (ak == hex_known_sigs::PK_NONE) { ok = false; break; }
               if (ak == hex_known_sigs::PK_DOUBLE || ak == hex_known_sigs::PK_FLOAT) {
                 if (fp_i >= 8u) { ok = false; break; }
+                widths |= static_cast<uint16_t>((ak == hex_known_sigs::PK_FLOAT ? 1u : 2u) << (fp_i * 2u));
                 rmask |= 1ULL << (32u + fp_i++);
               } else {
                 if (gp_i >= 8u) { ok = false; break; }
@@ -660,7 +662,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
               }
             }
             if (!ok) continue;
-            const char* sym_name = ctx.lookup_name(pe.addr);
+            const char* sym_name = (pe.proto_flags & kCallProtoVerifiedImport) ? ctx.lookup_name(pe.addr) : nullptr;
             const bool is_nr = sym_name && hex::decompiler::ir::is_known_noreturn_symbol(sym_name, 0u);
             uint64_t wmask = 0u;
             uint8_t v0_bits = 0u;
@@ -675,7 +677,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
                 wmask = 1ULL;
               }
             }
-            known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask, is_nr, v0_bits};
+            known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask, is_nr, v0_bits, false, false, widths};
           }
           if (extra_cnt > 0u) {
             const auto* extras = static_cast<const hex::decompiler::ir::Arm64KnownCallee*>(ctx.extra_known_callees);
@@ -693,6 +695,10 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
           // signature so cold failure paths do not poison caller reads with V0..V7.
           for (uint32_t ni = 0u; ni < ctx.name_count; ++ni) {
             const auto& ne = ctx.names[ni];
+            // #10312 test_round1_hardening_negative_controls: a user label
+            // such as "_printf" alone cannot override the mapped instructions.
+            const auto* evidence = ctx.lookup_call_proto(ne.addr);
+            if (!evidence || !(evidence->proto_flags & kCallProtoVerifiedImport)) continue;
             if (!ne.addr || ne.name_len == 0u) continue;
             bool dup = false;
             for (uint32_t ki = 0u; ki < known_count; ++ki) {
@@ -797,6 +803,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
                   lp.has_args && lp.has_return && lp.fixed_param_count < 0 &&
                   lp.arg_count <= 8u && !lp.variadic) {
                 uint64_t rmask = 0u;
+                uint16_t widths = 0u;
                 uint32_t gp_i = 0u, fp_i = 0u;
                 bool ok = true;
                 for (uint32_t a = 0u; a < lp.arg_count; ++a) {
@@ -807,6 +814,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
                   if (tn == "double" || tn == "float" ||
                       at.is_vector == hex::abi::TriBool::TRUE_VAL) {
                     if (fp_i >= 8u) { ok = false; break; }
+                    widths |= static_cast<uint16_t>((tn == "float" ? 1u : tn == "double" ? 2u : 3u) << (fp_i * 2u));
                     rmask |= 1ULL << (32u + fp_i++);
                   } else {
                     if (gp_i >= 8u) { ok = false; break; }
@@ -814,6 +822,8 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
                   }
                 }
                 if (ok) {
+                  // #10312: to_string(int) writes through the X8 result buffer.
+                  if (lp.ret.indirect_result) rmask |= 1ULL << 8u;
                   uint64_t wmask = 0u;
                   uint8_t v0_bits = 0u;
                   if (!is_nr && !lp.ret.indirect_result && lp.ret.type_name) {
@@ -837,7 +847,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
                   const bool wx0 = (nsv == "_memcpy" || nsv == "memcpy" || nsv == "_memmove" || nsv == "memmove" ||
                                     nsv == "_memset" || nsv == "memset" || nsv == "_bzero" || nsv == "bzero");
                   known[known_count++] =
-                      hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, wmask, is_nr, v0_bits, false, wx0};
+                      hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, wmask, is_nr, v0_bits, false, wx0, widths};
                 }
               }
               continue;
@@ -849,6 +859,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
             }
             if (is_nr && ks->ret != hex_known_sigs::RET_VOID) continue;
             uint64_t rmask = 0u;
+            uint16_t widths = 0u;
             uint32_t gp_i = 0u, fp_i = 0u;
             bool ok = true;
             for (uint32_t a = 0u; a < ks->param_count; ++a) {
@@ -856,6 +867,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
               if (ak == hex_known_sigs::PK_NONE) { ok = false; break; }
               if (ak == hex_known_sigs::PK_DOUBLE || ak == hex_known_sigs::PK_FLOAT) {
                 if (fp_i >= 8u) { ok = false; break; }
+                widths |= static_cast<uint16_t>((ak == hex_known_sigs::PK_FLOAT ? 1u : 2u) << (fp_i * 2u));
                 rmask |= 1ULL << (32u + fp_i++);
               } else {
                 if (gp_i >= 8u) { ok = false; break; }
@@ -880,7 +892,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
             const bool wx0 = (nsv == "_memcpy" || nsv == "memcpy" || nsv == "_memmove" || nsv == "memmove" ||
                               nsv == "_memset" || nsv == "memset" || nsv == "_bzero" || nsv == "bzero");
             known[known_count++] =
-                hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, wmask, is_nr, v0_bits, false, wx0};
+                hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, wmask, is_nr, v0_bits, false, wx0, widths};
           }
         }
       }

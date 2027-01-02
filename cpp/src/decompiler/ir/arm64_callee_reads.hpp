@@ -61,7 +61,7 @@ struct Arm64CalleeReads {
 };
 
 // Externally proven fixed-ABI callee summary (non-variadic, non-inferred,
-// no x8 sret, no stack arguments, preserves callee-saved regs and SP).
+// X8 included for indirect results, no stack arguments, preserves callee-saved regs and SP).
 struct Arm64KnownCallee {
   uint64_t target = 0u;
   uint64_t reads = 0u;
@@ -70,6 +70,7 @@ struct Arm64KnownCallee {
   uint8_t v0_ret_bits = 0u;  // 0=unknown/128/poison, 1=float(32), 2=double(64)
   bool darwin_variadic = false;  // Darwin ARM64 variadic: fixed args in regs, varargs strictly on [sp+0..].
   bool writes_x0_buf = false;    // Known memory-writing buffer routine (e.g. memcpy/memmove/memset) writing [X0].
+  uint16_t vec_arg_widths = 0u;  // Two bits per V0..7: 0=unknown, 1=float, 2=double, 3=vector.
 };
 
 // Architectural register effects of one decoded instruction. `reads` is a

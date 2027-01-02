@@ -1262,6 +1262,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             if (!ks || (ks->flags & 1u) != 0u || (ks->flags & 2u) == 0u ||
                 ks->ret == hex_known_sigs::RET_NONE || ks->param_count > 8u) continue;
             uint64_t rmask = 0u;
+            uint16_t widths = 0u;
             uint32_t gp_i = 0u, fp_i = 0u;
             bool ok = true;
             for (uint32_t a = 0u; a < ks->param_count; ++a) {
@@ -1269,6 +1270,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
               if (pk == hex_known_sigs::PK_NONE) { ok = false; break; }
               if (pk == hex_known_sigs::PK_DOUBLE || pk == hex_known_sigs::PK_FLOAT) {
                 if (fp_i >= 8u) { ok = false; break; }
+                widths |= static_cast<uint16_t>((pk == hex_known_sigs::PK_FLOAT ? 1u : 2u) << (fp_i * 2u));
                 rmask |= 1ULL << (32u + fp_i++);
               } else {
                 if (gp_i >= 8u) { ok = false; break; }
@@ -1288,7 +1290,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             const bool wx0 = (sym == "_memcpy" || sym == "memcpy" || sym == "_memmove" || sym == "memmove" ||
                               sym == "_memset" || sym == "memset" || sym == "_bzero" || sym == "bzero");
             extra_known[extra_known_count++] =
-                hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits, false, wx0};
+                hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits, false, wx0, widths};
             continue;
           }
           const bool is_nr = hex::decompiler::ir::is_known_noreturn_symbol(
@@ -1300,6 +1302,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
               (!proto.has_return && !is_nr && !ret_is_void && !proto.ret.indirect_result && !arg_only_lib) ||
               proto.arg_count > 8u) continue;
           uint64_t rmask = 0u;
+          uint16_t widths = 0u;
           uint32_t gp_i = 0u, fp_i = 0u;
           bool ok = true;
           for (uint32_t a = 0u; a < proto.arg_count; ++a) {
@@ -1309,6 +1312,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             const hex::StringView tn(ad.type_name);
             if (ad.is_vector == hex::abi::TriBool::TRUE_VAL || tn == "double" || tn == "float") {
               if (fp_i >= 8u) { ok = false; break; }
+              widths |= static_cast<uint16_t>((tn == "float" ? 1u : tn == "double" ? 2u : 3u) << (fp_i * 2u));
               rmask |= 1ULL << (32u + fp_i++);
             } else {
               if (gp_i >= 8u) { ok = false; break; }
@@ -1360,7 +1364,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           }
           const bool wx0 = (sym == "_memcpy" || sym == "memcpy" || sym == "_memmove" || sym == "memmove" ||
                             sym == "_memset" || sym == "memset" || sym == "_bzero" || sym == "bzero");
-          extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits, false, wx0};
+          extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits, false, wx0, widths};
         }
       }
     }
@@ -1727,6 +1731,7 @@ uint32_t hex_engine_callee_code_missing(
           continue;
         }
         uint64_t rmask = 0u;
+        uint16_t widths = 0u;
         uint32_t gp_i = 0u, fp_i = 0u;
         bool ok = true;
         for (uint32_t a = 0u; a < pe.arg_count; ++a) {
@@ -1734,6 +1739,7 @@ uint32_t hex_engine_callee_code_missing(
           if (ak == hex_known_sigs::PK_NONE) { ok = false; break; }
           if (ak == hex_known_sigs::PK_DOUBLE || ak == hex_known_sigs::PK_FLOAT) {
             if (fp_i >= 8u) { ok = false; break; }
+            widths |= static_cast<uint16_t>((ak == hex_known_sigs::PK_FLOAT ? 1u : 2u) << (fp_i * 2u));
             rmask |= 1ULL << (32u + fp_i++);
           } else {
             if (gp_i >= 8u) { ok = false; break; }
@@ -1741,7 +1747,7 @@ uint32_t hex_engine_callee_code_missing(
           }
         }
         if (!ok) continue;
-        const char* sym_name = ctx.lookup_name(pe.addr);
+        const char* sym_name = (pe.proto_flags & 4u) ? ctx.lookup_name(pe.addr) : nullptr;
         const bool is_nr = sym_name && hex::decompiler::ir::is_known_noreturn_symbol(sym_name, 0u);
         uint64_t wmask = 0u;
         uint8_t v0_bits = 0u;
@@ -1756,7 +1762,7 @@ uint32_t hex_engine_callee_code_missing(
             wmask = 1ULL;
           }
         }
-        known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask, is_nr, v0_bits};
+        known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask, is_nr, v0_bits, false, false, widths};
       }
       if (extra_cnt > 0u) {
         const auto* extras = static_cast<const hex::decompiler::ir::Arm64KnownCallee*>(ctx.extra_known_callees);
@@ -1771,6 +1777,10 @@ uint32_t hex_engine_callee_code_missing(
       }
       for (uint32_t ni = 0u; ni < ctx.name_count; ++ni) {
         const auto& ne = ctx.names[ni];
+        // #10312 test_round1_hardening_negative_controls: a user label
+        // such as "_printf" alone cannot override the mapped instructions.
+        const auto* evidence = ctx.lookup_call_proto(ne.addr);
+        if (!evidence || !(evidence->proto_flags & 4u)) continue;
         if (!ne.addr || !ne.name[0]) continue;
         if (!hex::decompiler::ir::is_known_noreturn_symbol(ne.name, 0u)) continue;
         bool dup = false;
@@ -1783,6 +1793,7 @@ uint32_t hex_engine_callee_code_missing(
         if (!hex::decompiler::passes::resolve_known_library_call_proto(ne.name, &np, nargs, 8u, true)) continue;
         if (np.variadic || np.ret.indirect_result || (!np.has_args && np.arg_count > 0u) || np.arg_count > 8u) continue;
         uint64_t rmask = 0u;
+        uint16_t widths = 0u;
         uint32_t gp_i = 0u, fp_i = 0u;
         bool ok = true;
         for (uint32_t a = 0u; a < np.arg_count; ++a) {
@@ -1791,6 +1802,7 @@ uint32_t hex_engine_callee_code_missing(
           const hex::StringView tn(ad.type_name);
           if (ad.is_vector == hex::abi::TriBool::TRUE_VAL || tn == "double" || tn == "float") {
             if (fp_i >= 8u) { ok = false; break; }
+            widths |= static_cast<uint16_t>((tn == "float" ? 1u : tn == "double" ? 2u : 3u) << (fp_i * 2u));
             rmask |= 1ULL << (32u + fp_i++);
           } else {
             if (gp_i >= 8u) { ok = false; break; }
@@ -1798,7 +1810,7 @@ uint32_t hex_engine_callee_code_missing(
           }
         }
         if (!ok) continue;
-        known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, 0u, true, 0u};
+        known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, 0u, true, 0u, false, false, widths};
       }
     }
   }

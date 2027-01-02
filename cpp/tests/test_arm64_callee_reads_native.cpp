@@ -1417,6 +1417,7 @@ static void test_post_index_writeback_and_named_noreturn() {
     auto& uctx = hex::decompiler::get_user_decompile_context();
     uctx.reset();
     uctx.add_name(stub_va, "___stack_chk_fail", 17u);
+    CHECK(uctx.add_call_proto(stub_va, 0, hex_known_sigs::RET_UINT64, 2u | 4u, nullptr, 0) == HEX_OK);
     const auto st = hex_engine_decompile_arm64(caller_words, 5u, caller_va, "f", 1u, 0u);
     CHECK(st == HEX_OK);
     const std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
@@ -2118,16 +2119,17 @@ static void test_w28_bounded_up_local_guards() {
   {
     const uint32_t code[] = {
       0xd10083ffu,  // sub sp, sp, #32
+      0x910003ebu,  // mov x11, sp (#10312: shifted ADD reads XZR for rn=31)
       0xd2800009u,  // mov x9, #0
-      0x8b0903eau,  // add x10, sp, x9   (loop target: kBase + 8)
+      0x8b09016au,  // add x10, x11, x9   (loop target: kBase + 12)
       0xf9000140u,  // str x0, [x10]
       0x91002129u,  // add x9, x9, #8
       0xf100413fu,  // cmp x9, #16
-      0x54ffff83u,  // b.lo -16          (-> kBase + 8)
+      0x54ffff83u,  // b.lo -16          (-> kBase + 12)
       0x910083ffu,  // add sp, sp, #32
       kRet,
     };
-    const Arm64CodeRegion regions[] = {{kBase, code, 9u}};
+    const Arm64CodeRegion regions[] = {{kBase, code, 10u}};
     const uint64_t targets[] = {kBase};
     hex::Arena arena;
     arena.init_external(buf, sizeof(buf));
@@ -2142,8 +2144,9 @@ static void test_w28_bounded_up_local_guards() {
   {
     const uint32_t code[] = {
       0xd10083ffu,  // sub sp, sp, #32
+      0x910003ebu,  // mov x11, sp (#10312: shifted ADD reads XZR for rn=31)
       0xd2800009u,  // mov x9, #0
-      0x8b0903eau,  // add x10, sp, x9
+      0x8b09016au,  // add x10, x11, x9
       0xf9000140u,  // str x0, [x10]
       0x91004129u,  // add x9, x9, #16
       0xf100213fu,  // cmp x9, #8
@@ -2151,7 +2154,7 @@ static void test_w28_bounded_up_local_guards() {
       0x910083ffu,  // add sp, sp, #32
       kRet,
     };
-    const Arm64CodeRegion regions[] = {{kBase, code, 9u}};
+    const Arm64CodeRegion regions[] = {{kBase, code, 10u}};
     const uint64_t targets[] = {kBase};
     hex::Arena arena;
     arena.init_external(buf, sizeof(buf));
@@ -2165,8 +2168,9 @@ static void test_w28_bounded_up_local_guards() {
   {
     const uint32_t code[] = {
       0xd10083ffu,  // sub sp, sp, #32
+      0x910003ebu,  // mov x11, sp (#10312: shifted ADD reads XZR for rn=31)
       0xd2800009u,  // mov x9, #0
-      0x8b0903eau,  // add x10, sp, x9
+      0x8b09016au,  // add x10, x11, x9
       0xd63f0020u,  // blr x1
       0xf9000140u,  // str x0, [x10]
       0x91002129u,  // add x9, x9, #8
@@ -2175,7 +2179,7 @@ static void test_w28_bounded_up_local_guards() {
       0x910083ffu,  // add sp, sp, #32
       kRet,
     };
-    const Arm64CodeRegion regions[] = {{kBase, code, 10u}};
+    const Arm64CodeRegion regions[] = {{kBase, code, 11u}};
     const uint64_t targets[] = {kBase};
     hex::Arena arena;
     arena.init_external(buf, sizeof(buf));
@@ -2295,11 +2299,15 @@ static void test_round1_hardening_negative_controls() {
         ret,
     };
     CHECK(hex_engine_init() == HEX_OK);
-    auto run_prof = [&](uint32_t prof) {
+    auto run_prof = [&](uint32_t prof, bool verified = true) {
       hex_engine_scratch_reset();
       hex_engine_user_ctx_reset();
       CHECK(hex_engine_decompile_set_abi_profile(prof) == HEX_OK);
       CHECK(hex_engine_user_ctx_add_name(kVa + 0x800u, "_printf", 7u) == HEX_OK);
+      if (verified) {
+        auto& ctx = hex::decompiler::get_user_decompile_context();
+        CHECK(ctx.add_call_proto(kVa + 0x800u, 0, hex_known_sigs::RET_UINT64, 2u | 4u, nullptr, 0) == HEX_OK);
+      }
       auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(callee.size() * 4u));
       CHECK(p != nullptr);
       std::memcpy(p, callee.data(), callee.size() * 4u);
@@ -2314,13 +2322,69 @@ static void test_round1_hardening_negative_controls() {
     };
     const std::string out_darwin = run_prof(1u);
     const std::string out_aapcs = run_prof(0u);
+    CHECK(run_prof(1u, false).find("sub_100400(1)") == std::string::npos);
     CHECK(out_darwin != out_aapcs);
     CHECK(out_darwin.find("sub_100400(1)") != std::string::npos);
     CHECK(out_aapcs.find("sub_100400(1)") == std::string::npos);
   }
 }
 
+// #10312: the incoming values and flags of a wrapper are independent
+// of the entry state of the function it calls.
+static void test_wrapper_entry_contracts() {
+  constexpr uint32_t ret = 0xd65f03c0u;
+  for (uint32_t use : {0x9a010000u, 0x1e610c00u}) { // adc x0,x0,x1 / fcsel d0,d0,d1,eq
+    CHECK(!prove({use, ret}).proven_gp_contract);
+    CHECK(prove({0xf100001fu, use, ret}).proven_gp_contract); // cmp x0,#0
+  }
+  // Save X19 on only one arm, then reload on both.
+  CHECK(nothing_proven(prove({0xd10043ffu, 0xb4000040u, 0xf90003f3u, 0xf94003f3u, 0x910043ffu, ret})));
+  // The indexed STR can overwrite the X19 spill at X9=SP, X1=0.
+  CHECK(nothing_proven(prove({0xf81f0ff3u, 0x910003e9u, 0xf8216920u, 0xf84107f3u, ret})));
+  // A jump to the header can bypass the only zero initializer.
+  CHECK(prove({0xd10083ffu, 0x910003ebu, 0xb4000040u, 0xd2800009u, 0x8b09016au, 0xf9000140u,
+               0x91002129u, 0xf100413fu, 0x54ffff83u, 0x910083ffu, ret}).stack);
+  const auto wrapper = prove({0xa9bf7bfdu, 0x91000400u, bl(2, 5), 0xa8c17bfdu, ret, ret});
+  CHECK(wrapper.proven_gp_returns_x0 && !wrapper.proven_gp_passthrough_x0);
+  const auto fp_wrapper = prove({0xa9bf7bfdu, 0x1e612800u, bl(2, 5), 0xa8c17bfdu, ret, ret});
+  CHECK(fp_wrapper.proven_vec_ret == 64u);
+  const uint32_t code[] = {0xa9bf7bfdu, bl(1, 8), 0xa8c17bfdu, ret};
+  const Arm64CodeRegion region{kVa, code, 4u};
+  const Arm64KnownCallee known{kVa + 32u, 3ULL << 32u, 1u, false, 0u, false, false, 1u | (2u << 2u)};
+  alignas(8) static uint8_t buf[1u << 21];
+  hex::Arena arena;
+  arena.init_external(buf, sizeof(buf));
+  Arm64CalleeReads summary{};
+  CHECK(analyze_arm64_callee_reads(arena, &region, 1, &kVa, 1, &summary, nullptr, 0, nullptr, &known, 1) == HEX_OK);
+  CHECK(summary.proven_gp_contract && summary.proven_vec_argc == 2);
+  CHECK(summary.proven_vec_arg_bits[0] == 32 && summary.proven_vec_arg_bits[1] == 64);
+}
+
+static void test_signed_load_contract() {
+  CHECK(hex_engine_init() == HEX_OK);
+  for (uint32_t load : {0x39c00000u, 0x39800000u}) { // ldrsb w0 / x0, [x0]
+    hex_engine_scratch_reset();
+    hex_engine_user_ctx_reset();
+    hex_engine_callee_code_clear();
+    const uint32_t body[] = {0x91000400u, 0xd65f03c0u}; // add x0,x0,#1; ret
+    auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(sizeof(body)));
+    CHECK(p != nullptr);
+    std::memcpy(p, body, sizeof(body));
+    CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0, p, 2) == HEX_OK);
+    const uint32_t caller[] = {0xa9bf7bfdu, load, bl(2, 0x100), 0xa8c17bfdu, 0xd65f03c0u};
+    CHECK(hex_engine_decompile_arm64(caller, 5, kVa, "f", 1,
+                                     HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_OK);
+    const std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    CHECK(out.find("sub_100400(uint64_t)") != std::string::npos);
+    CHECK((out.find("sub_100400((uint32_t)") != std::string::npos) == (load == 0x39c00000u));
+  }
+  hex_engine_callee_code_clear();
+  hex_engine_scratch_reset();
+}
+
 int main() {
+  test_signed_load_contract();
+  test_wrapper_entry_contracts();
   test_register_reads();
   test_stack_reads();
   test_interprocedural();

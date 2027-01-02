@@ -86,6 +86,7 @@ struct Leader {
   uint32_t succ[2];
   uint64_t unpassed;  // Entry registers outside kPassed read in this block.
   uint16_t branch_in_count;
+  uint64_t first_branch_pc;
 };
 
 struct Ctx {
@@ -394,6 +395,14 @@ struct BodyWalk {
       t.in.clobbers |= s.clobbers;
       changed = true;
     }
+    // #10312 test_wrapper_entry_contracts: CBZ skipping STR X19 leaves
+    // no valid reload on that path. Keep may-saves for alias checks, but
+    // mark a one-sided save unusable until both paths save again.
+    const uint64_t missing_save = s.active_saved ^ t.in.active_saved;
+    if (missing_save & ~t.in.clobbered_slot) {
+      t.in.clobbered_slot |= missing_save;
+      changed = true;
+    }
     if ((s.active_saved & ~t.in.active_saved) != 0u) {
       t.in.active_saved |= s.active_saved;
       changed = true;
@@ -547,10 +556,15 @@ struct BodyWalk {
       if (((n.reads >> r) & 1ULL) && s.off[r] != kNotStack) stack_unbounded();
     s.written |= n.written;
     s.clobbers |= n.clobbers;
-    s.x0_state = n.x0_ret;
-    s.x1_state = n.x1_ret;
-    s.v0_state = n.v0_ret;
-    s.v0_bits = n.v0_ret_bits;
+    // #10312 test_wrapper_entry_contracts: ADD X0 followed by a
+    // passthrough callee still returns the wrapper's newly defined value.
+    auto compose = [](uint8_t before, uint8_t after) -> uint8_t {
+      return (after & ~1u) | ((after & 1u) ? before : 0u);
+    };
+    s.x0_state = compose(s.x0_state, n.x0_ret);
+    s.x1_state = compose(s.x1_state, n.x1_ret);
+    s.v0_state = compose(s.v0_state, n.v0_ret);
+    s.v0_bits = n.v0_ret_bits | ((n.v0_ret & 1u) ? s.v0_bits : 0u);
     if (n.uses_incoming_flags) uses_incoming_flags = true;
     s.flags_defined = false;
     if (n.verified_noreturn) {
@@ -591,8 +605,13 @@ struct BodyWalk {
     const uint32_t new_vec_reads = static_cast<uint32_t>((new_reads >> 32u) & 0xFFu);
     if (new_vec_reads != 0u) {
       uint16_t masked = 0u;
-      for (uint32_t j = 0u; j < 8u; ++j)
-        if ((new_vec_reads & (1u << j)) != 0u) masked |= static_cast<uint16_t>(3u << (j * 2u));
+      // #10312 test_wrapper_entry_contracts: forwarding float and
+      // double inputs does not read the unused high lanes of V0/V1.
+      for (uint32_t j = 0u; j < 8u; ++j) {
+        if (!(new_vec_reads & (1u << j))) continue;
+        const uint32_t width = (k.vec_arg_widths >> (j * 2u)) & 3u;
+        masked |= static_cast<uint16_t>((width ? width : 3u) << (j * 2u));
+      }
       vec_arg_widths = merge_vec_widths(vec_arg_widths, masked);
     }
     s.written |= k.written;
@@ -1176,6 +1195,10 @@ void step(const Ctx& c, uint64_t pc, BodyWalk& bw, State& s, uint32_t w, const D
       const bool post = d.addr_mode == ADDR_POST_INDEX;
       const bool pre = d.addr_mode == ADDR_PRE_INDEX;
       if (d.addr_mode == ADDR_REG_OFFSET) {
+        // #10312 test_wrapper_entry_contracts: STR [X9,X1] can alias
+        // an active spill even when X9 points into the local frame.
+        if (d.kind == DEC_MEM_STORE && (base != kNotStack || (rm < 31u && s.off[rm] != kNotStack)))
+          bw.stored_inexact(s, kUnknownStack, bytes);
         const bool local_obj_base =
             rn != 31u && rn != 29u &&
             base != kNotStack && base != kUnknownStack && base < 0;
@@ -1747,7 +1770,16 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       if (jump && find_known(c, d.target_addr)) break;
       const uint32_t ti = bw.find(d.target_addr, true);
       if (ti == UINT32_MAX) return false;
-      if (bw.leaders[ti].branch_in_count < 0xFFFFu) ++bw.leaders[ti].branch_in_count;
+      // #10312 test_w28_bounded_up_local_guards: the first walk may
+      // rediscover the same back edge after splitting the loop header.
+      // Count distinct branch PCs, rejecting a second entry bypassing MOVZ.
+      auto& target = bw.leaders[ti];
+      if (target.branch_in_count == 0u) {
+        target.first_branch_pc = pc;
+        target.branch_in_count = 1u;
+      } else if (target.first_branch_pc != pc) {
+        target.branch_in_count = 2u;
+      }
       if (!jump && bw.find(pc + 4u, true) == UINT32_MAX) return false;
       break;
     }
@@ -1929,7 +1961,9 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         break;
       }
       if ((d.kind == DEC_B_COND || d.kind == DEC_COND_SEL || d.kind == DEC_CCMP_IMM ||
-           d.kind == DEC_CCMP_REG || d.kind == DEC_FP_CCMP) && !s.flags_defined) {
+           d.kind == DEC_CCMP_REG || d.kind == DEC_FP_CCMP ||
+           // #10312 test_wrapper_entry_contracts: ADC/SBC and FCSEL read NZCV too.
+           d.kind == DEC_ADD_CARRY || d.kind == DEC_FP_CSEL) && !s.flags_defined) {
         bw.uses_incoming_flags = true;
       }
       const Arm64RegEffects eff = arm64_reg_effects(w, d);
