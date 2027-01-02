@@ -900,21 +900,28 @@ static void test_hoisted_chained_jump_table() {
 
   // Negative 3: hoisted base x26 clobbered in a reachable non-epilogue block -> fail closed.
   {
-    uint32_t bad_code[16];
-    std::memcpy(bad_code, code, sizeof(code));
-    bad_code[3] = enc_movz32(26u, 0x1234u);  // clobber x26 before LDR!
+    // #10312: preserve the AND bound. Only X26 should invalidate the table.
+    uint32_t bad_code[17];
+    std::memcpy(bad_code, code, 4u * sizeof(*code));
+    bad_code[2] = enc_cbz32(0u, 13);
+    bad_code[4] = enc_movz32(26u, 0x1234u);
+    std::memcpy(bad_code + 5, code + 4, 12u * sizeof(*code));
     TableCtx ctx{
         kTblAddr,
         {
-            make_chained(kFnBase + 6u * 4u, 2u),
-            make_chained(kFnBase + 8u * 4u, 2u),
-            make_chained(kFnBase + 10u * 4u, 2u),
-            make_chained(kFnBase + 12u * 4u, 0u),
+            make_chained(kFnBase + 7u * 4u, 2u),
+            make_chained(kFnBase + 9u * 4u, 2u),
+            make_chained(kFnBase + 11u * 4u, 2u),
+            make_chained(kFnBase + 13u * 4u, 0u),
         },
     };
     SsaFunction fn{};
-    run_ssa(bad_code, 16u, ctx, &fn);
-    CHECK(find_br_term_op(fn, 5u) == static_cast<int>(TERM_TAILCALL));
+    run_ssa(bad_code, 17u, ctx, &fn);
+    CHECK(find_br_term_op(fn, 6u) == static_cast<int>(TERM_TAILCALL));
+    bad_code[4] = 0xd503201fu; // nop
+    SsaFunction restored{};
+    run_ssa(bad_code, 17u, ctx, &restored);
+    CHECK(find_br_term_op(restored, 6u) == static_cast<int>(TERM_SWITCH));
   }
 }
 
@@ -1227,6 +1234,23 @@ static void test_outlined_epilogues_and_trampolines() {
       if (!fn.insts[i].dead && fn.insts[i].op == OP_TAILCALL) tc_imm = fn.insts[i].imm;
     }
     CHECK(tc_imm == kFinalTgt);
+    CHECK(fn.num_call_snaps == 1u);
+    const auto& sp = fn.insts[fn.call_snaps[0].sp];
+    CHECK(sp.op == OP_ADD && sp.reg_class == REG_CLASS_SP);
+    CHECK(sp.src1 < fn.num_insts && fn.insts[sp.src1].imm == 16u);
+  }
+
+  // #10312: ADD SP, SP, #32 before B makes the old [SP,#32] slot
+  // the target's first stack argument.
+  {
+    MemCtx ctx{kStubBase, {0x910083ffu, enc_b_rel(kStubBase + 4ULL, kFinalTgt)}, 2u};
+    hex::Arena arena;
+    SsaFunction fn{};
+    run(caller, 1u, ctx, &fn, arena);
+    CHECK(fn.num_call_snaps == 1);
+    const auto& sp = fn.insts[fn.call_snaps[0].sp];
+    CHECK(sp.op == OP_ADD && sp.reg_class == REG_CLASS_SP);
+    CHECK(sp.src1 < fn.num_insts && fn.insts[sp.src1].imm == 32u);
   }
 
   // Positive 3: TRAMPOLINE_B chain of depth 2 (kStubBase -> kStubBase+8 -> kFinalTgt).
@@ -1354,6 +1378,20 @@ static void test_tlv_bootstrap_blr() {
       }
     }
     CHECK(n == 1u);
+
+    // #10312: moving STR after LDR leaves X9 unrelated to the descriptor.
+    uint32_t late_store[7];
+    std::memcpy(late_store, code, sizeof(code));
+    late_store[3] = code[4];
+    late_store[4] = code[3];
+    uctx.tlv_vars_va = kTlvBase;
+    uctx.tlv_vars_size = 0x60ULL;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaFunction late{};
+    CHECK(build_arm64_ssa(arena, late_store, 7u, kPc, &opts, &late) == HEX_OK);
+    CHECK(late.num_call_snaps == 1);
+    CHECK(late.insts[late.call_snaps[0].call_inst].subop != BLR_TLV_BOOTSTRAP);
+    uctx.reset();
   }
 }
 
@@ -1404,7 +1442,17 @@ static void test_outlined_reg_shuffle_tail_thunk() {
     uctx.reset();
     CHECK(rc == HEX_OK);
     for (uint32_t i = 0u; i < fn.num_insts; ++i) {
-      if (!fn.insts[i].dead && fn.insts[i].op == OP_CALL) return fn.insts[i].imm;
+      if (!fn.insts[i].dead && fn.insts[i].op == OP_CALL) {
+        if (fn.insts[i].imm == kFinalTgt) {
+          CHECK(fn.num_call_snaps == 1 && fn.call_snaps[0].call_inst == i);
+          for (unsigned v = 0; v < 4; ++v) {
+            const auto& mov = fn.insts[fn.call_snaps[0].vec[v]];
+            CHECK(mov.op == OP_FP_MOV && mov.width == 64 && mov.src0 < fn.num_insts);
+            CHECK(fn.insts[mov.src0].op == OP_CALLEE_SAVED && fn.insts[mov.src0].imm == v + 8);
+          }
+        }
+        return fn.insts[i].imm;
+      }
     }
     return 0ULL;
   };
@@ -1416,6 +1464,31 @@ static void test_outlined_reg_shuffle_tail_thunk() {
   // a different register-changing thunk. Explicit typed control above.
   CHECK(run_case(true, false, 2u) == kThunkBase);
   CHECK(run_case(true, false, 6u) == kThunkBase);
+  // #10312: MOV W0,W0 truncates the incoming X0 for both BL and B.
+  for (bool tail : {false, true}) {
+    const uint32_t thunk_w[] = {0x2a0003e0u, enc_b(kThunkBase + 4, kFinalTgt)};
+    const Arm64CodeRegion w_region{kThunkBase, thunk_w, 2u};
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    const uint8_t kind = 1u;
+    CHECK(uctx.add_call_proto(kFinalTgt, 1, 1, 0, &kind, 1) == HEX_OK);
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.darwin_abi = true;
+    opts.run_optimize = false;
+    opts.callee_code_regions = &w_region;
+    opts.callee_code_count = 1u;
+    const uint32_t jump = enc_b(kFnBase, kThunkBase);
+    CHECK(build_arm64_ssa(arena, tail ? &jump : caller, tail ? 1 : 2, kFnBase, &opts, &fn) == HEX_OK);
+    CHECK(fn.num_call_snaps == 1);
+    const auto& snap = fn.call_snaps[0];
+    CHECK(fn.insts[snap.call_inst].imm == kFinalTgt && fn.insts[snap.call_inst].src0 == snap.gp[0]);
+    const auto& value = fn.insts[snap.gp[0]];
+    CHECK(value.op == OP_ZEXT && value.imm == 32 && value.width == 64);
+    uctx.reset();
+  }
 }
 
 static void test_round1_hardening_negative_controls() {
@@ -1455,8 +1528,10 @@ static void test_round1_hardening_negative_controls() {
     CHECK(fn.num_call_snaps >= 1u);
     const uint32_t snap_v0 = fn.call_snaps[0].vec[0];
     CHECK(snap_v0 != kNoVal && snap_v0 < fn.num_insts);
-    CHECK(fn.insts[snap_v0].op == OP_CALLEE_SAVED && fn.insts[snap_v0].reg_class == REG_CLASS_VEC &&
-          fn.insts[snap_v0].imm == 8ULL);
+    CHECK(fn.insts[snap_v0].op == OP_FP_MOV && fn.insts[snap_v0].width == 64u);
+    const auto src = fn.insts[snap_v0].src0;
+    CHECK(src < fn.num_insts && fn.insts[src].op == OP_CALLEE_SAVED &&
+          fn.insts[src].reg_class == REG_CLASS_VEC && fn.insts[src].imm == 8ULL);
 
     // Recompile mode: thunk must NOT be rewritten.
     arena.init_fixed(arena_buf, sizeof(arena_buf));
@@ -1591,6 +1666,26 @@ static void test_round1_hardening_negative_controls() {
       }
     }
     CHECK(!found_chkstk_rec);
+    // #10312: both special BLRs replace the caller's X30.
+    opts.check_executable_return_abi = false;
+    for (bool tlv : {false, true}) {
+      const uint32_t code[] = {0xb0000000u, 0xf9400008u, 0xd63f0100u, 0xaa1e03e0u, 0xd65f03c0u};
+      const uint64_t pc = kBase + 8u;
+      uctx.chkstk_blr_pcs = &pc;
+      uctx.chkstk_blr_count = tlv ? 0 : 1;
+      arena.init_fixed(arena_buf, sizeof(arena_buf));
+      SsaFunction f{};
+      CHECK(build_arm64_ssa(arena, code, 5, kBase, &opts, &f) == HEX_OK);
+      CHECK(f.num_call_snaps == 1);
+      CHECK(f.insts[f.call_snaps[0].call_inst].subop == (tlv ? BLR_TLV_BOOTSTRAP : BLR_CHKSTK_DARWIN));
+      bool observed = false;
+      for (uint32_t i = 0; i < f.num_insts; ++i) {
+        const auto& v = f.insts[i];
+        if (v.op == OP_COPY && v.pc == pc + 4 && v.src0 < f.num_insts)
+          observed = f.insts[v.src0].op == OP_CONST && f.insts[v.src0].imm == pc + 4;
+      }
+      CHECK(observed);
+    }
     uctx.reset();
   }
 

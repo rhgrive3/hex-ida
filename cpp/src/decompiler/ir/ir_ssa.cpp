@@ -512,7 +512,8 @@ static OutlinedTailKind resolve_outlined_tailcall(const uint32_t* words,
                                                   const SsaBuildOptions& opts,
                                                   uint64_t caller_pc,
                                                   uint64_t initial_target,
-                                                  uint64_t* out_target) {
+                                                  uint64_t* out_target, int64_t* out_sp_delta) {
+  *out_sp_delta = 0;
   if (out_target) *out_target = initial_target;
   uint64_t seen[4] = {caller_pc, initial_target, 0ULL, 0ULL};
   uint32_t seen_cnt = 2u;
@@ -545,6 +546,13 @@ static OutlinedTailKind resolve_outlined_tailcall(const uint32_t* words,
     if (!is_outlined_epilogue_prefix_insn(d0)) {
       return result;
     }
+    // #10312 test_outlined_epilogues_and_trampolines: the target after
+    // LDP [SP],#16 sees SP+16. Offset loads alone do not move SP.
+    auto sp_change = [](const DecInsn& d) -> int64_t {
+      if (d.kind == DEC_LDP && d.addr_mode != ADDR_POST_INDEX && d.addr_mode != ADDR_PRE_INDEX) return 0;
+      return d.imm_s;
+    };
+    int64_t delta = sp_change(d0);
     // Scan up to 6 prefix instructions (k = 1..6) followed by RET or B.
     for (uint32_t k = 1u; k <= 6u; ++k) {
       uint32_t wk = 0u;
@@ -562,11 +570,13 @@ static OutlinedTailKind resolve_outlined_tailcall(const uint32_t* words,
       if (dk.kind == DEC_B || dk.kind == DEC_B_TAIL) {
         if (already_seen(dk.target_addr)) return OutlinedTailKind::NONE;
         if (out_target) *out_target = dk.target_addr;
+        *out_sp_delta = delta;
         return OutlinedTailKind::EPILOGUE_TAIL;
       }
       if (k == 6u || !is_outlined_epilogue_prefix_insn(dk)) {
         return result;
       }
+      delta += sp_change(dk);
     }
     return result;
   }
@@ -4389,6 +4399,32 @@ static HexStatus build_arm64_ssa_sized(
             }
             pending_snap->sp = (kSlotSP < nslots) ? cur_val[kSlotSP] : kNoVal;
           }
+          // #10312 test_outlined_reg_shuffle_tail_thunk: MOV W0,W0
+          // truncates X0 before binding the final target. Preserve move
+          // widths and update the snapshot in machine execution order.
+          auto apply_shuffle = [&](const OutlinedRegShuffleMove* moves, uint32_t count) {
+            for (uint32_t mi = 0u; mi < count; ++mi) {
+              const auto& mv = moves[mi];
+              if (mv.is_fp) {
+                IrInst mov = make_base_inst(OP_FP_MOV, mv.width, b, d.pc);
+                mov.reg_class = REG_CLASS_VEC;
+                mov.vec_subview = mv.vec_subview;
+                mov.subop = FP_MOV_REG;
+                mov.src0 = read_vec(mv.rs, mv.width);
+                if (mov.src0 == kNoVal) return false;
+                const auto res = add_inst(*out, mov);
+                if (res == kNoVal || !set_slot(reg_slot_vec(mv.rd), res)) return false;
+                if (pending_snap) pending_snap->vec[mv.rd] = res;
+              } else {
+                const auto src = read_gp(b, mv.rs, mv.width, d.pc, false);
+                const auto res = mv.width == 32u ? emit_un(b, OP_ZEXT, 64u, src, 32u, d.pc) : src;
+                if (res == kNoVal || !set_slot(reg_slot_gp(mv.rd), res)) return false;
+                if (pending_snap) pending_snap->gp[mv.rd] = res;
+                if (mv.rd == 0u) any_x0_written = true;
+              }
+            }
+            return true;
+          };
           switch (d.kind) {
             case DEC_NOP:
             case DEC_B:
@@ -5199,29 +5235,7 @@ static HexStatus build_arm64_ssa_sized(
               if (resolve_outlined_reg_shuffle_tailcall(
                       words, base_addr, word_count, eff_opts, d.pc, d.target_addr,
                       smoves, &smove_cnt, &bl_target)) {
-                for (uint32_t mi = 0u; mi < smove_cnt; ++mi) {
-                  const auto& mv = smoves[mi];
-                  if (mv.is_fp) {
-                    const uint32_t res = read_vec(mv.rs, mv.width ? mv.width : 64u);
-                    if (res == kNoVal) return HEX_ERR_OOM;
-                    if (!set_slot(reg_slot_vec(mv.rd), res)) return HEX_ERR_OOM;
-                  } else {
-                    const uint32_t res = read_gp(b, mv.rs, mv.width, d.pc, false);
-                    if (res == kNoVal) return HEX_ERR_OOM;
-                    if (!set_slot(reg_slot_gp(mv.rd), res)) return HEX_ERR_OOM;
-                    if (mv.rd == 0u) any_x0_written = true;
-                  }
-                }
-                if (pending_snap) {
-                  for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) {
-                    const uint32_t s = reg_slot_gp(static_cast<uint8_t>(r));
-                    pending_snap->gp[r] = (s < nslots) ? cur_val[s] : kNoVal;
-                  }
-                  for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
-                    const uint32_t s = reg_slot_vec(static_cast<uint8_t>(v));
-                    pending_snap->vec[v] = (s < nslots) ? cur_val[s] : kNoVal;
-                  }
-                }
+                if (!apply_shuffle(smoves, smove_cnt)) return HEX_ERR_OOM;
               }
               IrInst call = make_base_inst(OP_CALL, 64u, b, d.pc);
               call.reg_class = REG_CLASS_GP;
@@ -5257,6 +5271,9 @@ static HexStatus build_arm64_ssa_sized(
                 call.mem_token = cur_val[kSlotMemToken];
                 const uint32_t cid = add_inst(*out, call);
                 if (cid == kNoVal) return HEX_ERR_OOM;
+                // #10312: BLR writes X30 even for register-preserving helpers.
+                const auto link = make_const(b, 64u, d.pc + 4u, d.pc);
+                if (link == kNoVal || !set_slot(reg_slot_gp(30u), link)) return HEX_ERR_OOM;
                 break;
               }
               // Verified Darwin Mach-O S_THREAD_LOCAL_VARIABLES (__DATA,__thread_vars)
@@ -5428,6 +5445,9 @@ static HexStatus build_arm64_ssa_sized(
                   }
                   const uint32_t cid = add_inst(*out, call);
                   if (cid == kNoVal) return HEX_ERR_OOM;
+                  // #10312: BLR writes X30 even for register-preserving helpers.
+                  const auto link = make_const(b, 64u, d.pc + 4u, d.pc);
+                  if (link == kNoVal || !set_slot(reg_slot_gp(30u), link)) return HEX_ERR_OOM;
                   if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
                   if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
                   any_x0_written = true;
@@ -5465,8 +5485,16 @@ static HexStatus build_arm64_ssa_sized(
 
             case DEC_B_TAIL: {
               uint64_t tc_target = d.target_addr;
+              int64_t sp_delta = 0;
               const OutlinedTailKind ot_kind = resolve_outlined_tailcall(
-                  words, base_addr, word_count, eff_opts, d.pc, d.target_addr, &tc_target);
+                  words, base_addr, word_count, eff_opts, d.pc, d.target_addr, &tc_target, &sp_delta);
+              if (sp_delta) {
+                const auto rhs = make_const(b, 64u, static_cast<uint64_t>(sp_delta), d.pc);
+                const auto sp = emit_bin(b, OP_ADD, 64u, cur_val[kSlotSP], rhs, d.pc);
+                if (sp == kNoVal || !set_slot(kSlotSP, sp)) return HEX_ERR_OOM;
+                out->insts[sp].reg_class = REG_CLASS_SP;
+                if (pending_snap) pending_snap->sp = sp;
+              }
               if (ot_kind == OutlinedTailKind::EPILOGUE_RET) {
                 tail_is_outlined_ret = true;
                 break;
@@ -5478,29 +5506,7 @@ static HexStatus build_arm64_ssa_sized(
                 if (resolve_outlined_reg_shuffle_tailcall(
                         words, base_addr, word_count, eff_opts, d.pc, d.target_addr,
                         smoves, &smove_cnt, &shuf_target)) {
-                  for (uint32_t mi = 0u; mi < smove_cnt; ++mi) {
-                    const auto& mv = smoves[mi];
-                    if (mv.is_fp) {
-                      const uint32_t res = read_vec(mv.rs, mv.width ? mv.width : 64u);
-                      if (res == kNoVal) return HEX_ERR_OOM;
-                      if (!set_slot(reg_slot_vec(mv.rd), res)) return HEX_ERR_OOM;
-                    } else {
-                      const uint32_t res = read_gp(b, mv.rs, mv.width, d.pc, false);
-                      if (res == kNoVal) return HEX_ERR_OOM;
-                      if (!set_slot(reg_slot_gp(mv.rd), res)) return HEX_ERR_OOM;
-                      if (mv.rd == 0u) any_x0_written = true;
-                    }
-                  }
-                  if (pending_snap) {
-                    for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) {
-                      const uint32_t s = reg_slot_gp(static_cast<uint8_t>(r));
-                      pending_snap->gp[r] = (s < nslots) ? cur_val[s] : kNoVal;
-                    }
-                    for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
-                      const uint32_t s = reg_slot_vec(static_cast<uint8_t>(v));
-                      pending_snap->vec[v] = (s < nslots) ? cur_val[s] : kNoVal;
-                    }
-                  }
+                  if (!apply_shuffle(smoves, smove_cnt)) return HEX_ERR_OOM;
                   tc_target = shuf_target;
                 }
               }
