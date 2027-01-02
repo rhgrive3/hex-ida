@@ -1861,6 +1861,31 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (!r32Progressed) break;
   }
 
+  // REG-SIGN-PROMOTE-WRAP (#10314, arm64-signature-recovery.test.mjs):
+  // the addition in y += x uses both operands' arithmetic conversions.
+  // typeOf(assignment) only gives y's storage type. Check every operation
+  // before the result is converted, for scalar and array element accesses.
+  const signPromotionSafe = (path, env, proposed) => {
+    if (!reexecutable) return true;
+    for (let j = 0; j + 1 < path.length; ++j) {
+      const node = path[j];
+      const compound = node.k === 'asg' && ['+=', '-=', '*='].includes(node.op);
+      if (j + 2 === path.length && (
+        (node.k === 'asg' && node.l === path[j + 1] && (compound || node.op === '<<=')) ||
+        ((node.k === 'un' || node.k === 'post') && ['++', '--'].includes(node.op))
+      )) return false;
+      const risky = compound || (node.k === 'bin' && ['+', '-', '*', '<<'].includes(node.op)) ||
+        (node.k === 'un' && node.op === '-');
+      if (!risky) continue;
+      const operationType = e => compound ? arith(typeOf(node.l, e), typeOf(node.r, e)) : typeOf(node, e);
+      const before = operationType(env);
+      const after = operationType(proposed);
+      if (compound && (!isInt(before) || !isInt(after))) return false;
+      if (isInt(before) && !before.s && (!isInt(after) || after.s)) return false;
+    }
+    return true;
+  };
+
   /* 1b. 32/64-bit locals and parameters read as signed become `int` / `__int64` when no unsigned-dependent use exists */
   {
     const uses = allUses;
@@ -1879,22 +1904,8 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         let ok = list.length > 0;
         for (const { path, it } of list) {
           const parent0 = path[path.length - 2];
-          // Keep modulo register arithmetic unsigned when sign promotion would
-          // change its evaluation type. A later equality, cast or narrow sink
-          // cannot undo signed-overflow UB.
-          if (reexecutable && path.slice(0, -1).some(node => {
-            const risky = (node.k === 'bin' && ['+', '-', '*', '<<'].includes(node.op)) ||
-              (node.k === 'un' && node.op === '-');
-            if (!risky) return false;
-            const before = typeOf(node, env0);
-            const after = typeOf(node, promotedEnv);
-            return isInt(before) && !before.s && (!isInt(after) || after.s);
-          })) { ok = false; break; }
+          if (!signPromotionSafe(path, env0, promotedEnv)) { ok = false; break; }
           if (isLhs(path)) {
-            if (reexecutable && ((parent0.k === 'asg' && ['+=', '-=', '*=', '<<='].includes(parent0.op)) ||
-                ((parent0.k === 'un' || parent0.k === 'post') && ['++', '--'].includes(parent0.op)))) {
-              ok = false; break;
-            }
             if (parent0.k === 'asg' && ['=', '+=', '-=', '*=', '&=', '|=', '^=', '<<='].includes(parent0.op)) continue;
             if ((parent0.k === 'un' || parent0.k === 'post') && (parent0.op === '++' || parent0.op === '--')) continue;
             ok = false;
@@ -2194,7 +2205,8 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         else walk(it.st.e);
       }
       const env0 = envWith([]);
-      const checkElemRead = (elemPath, it) => {
+      const checkElemRead = (elemPath, it, proposed) => {
+        if (!signPromotionSafe(elemPath, env0, proposed)) return { safe: false, signed: 0 };
         const parent0 = elemPath[elemPath.length - 2];
         if (isLhs(elemPath)) {
           if (parent0.k === 'asg' && ['=', '+=', '-=', '*=', '&=', '|=', '^=', '<<='].includes(parent0.op)) return { safe: true, signed: 0 };
@@ -2334,15 +2346,16 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         let ok = true;
         let signedReads = 0;
         let dwordCasts = 0;
+        const proposed = envWith([[arrName, { k: 'ptr', to: 'int' }]]);
         for (const { path, it } of list) {
           const node = path[path.length - 1];
           const parent = path[path.length - 2];
           if (parent?.k === 'idx' && parent.e === node) {
-            const res = checkElemRead(path.slice(0, -1), it);
+            const res = checkElemRead(path.slice(0, -1), it, proposed);
             if (!res.safe) { ok = false; break; }
             signedReads += res.signed;
           } else if (parent?.k === 'un' && parent.op === '*') {
-            const res = checkElemRead(path.slice(0, -1), it);
+            const res = checkElemRead(path.slice(0, -1), it, proposed);
             if (!res.safe) { ok = false; break; }
             signedReads += res.signed;
           } else if (parent?.k === 'cast' && parseType(parent.type).k === 'ptr' && parseType(parent.type).to === '_DWORD') {

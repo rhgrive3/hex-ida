@@ -496,3 +496,65 @@ int main(void) {
     }
   }
 });
+
+// REG-SIGN-PROMOTE-WRAP (#10314): y += x must wrap for signed y=INT_MAX,
+// unsigned x=1. An array element at INT_MAX must wrap on ++ as well.
+// Call the expression pass directly so earlier copy propagation cannot
+// remove the scalar candidate before its arithmetic type is checked.
+test('REG-SIGN-PROMOTE-WRAP: compound RHS and array updates retain unsigned evaluation', async (t) => {
+  const {tidyExpressions} = await import('../../js/decompiler/ida-expr.js');
+  const {tidyExpressionsWasm} = await import('../../js/decompiler/ida-expr-wasm-bridge.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-sign-updates-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+
+  const cases = [];
+  for (const [width, element] of [[32, false], [64, false], [32, true]]) {
+    const x = element ? 'x[0]' : 'x';
+    const decl = element ? ['uint32_t x[2];', 'x[0] = a;'] : [`uint${width}_t x = a;`];
+    for (const op of ['+=', '-=', '*=']) {
+      cases.push([width, [...decl, `int${width}_t y = b;`, `y ${op} ${x};`, `return (int${width}_t)${x} < 0 ? 0 : y;`]]);
+    }
+  }
+  for (const update of ['++x[0]', 'x[0]++', '--x[0]', 'x[0]--', '++*x', 'x[0] += 1',
+    'x[0] -= 1', 'x[0] *= 3', 'x[0] <<= 1', 'x[0] = x[0] + 1', 'x[0] = -x[0]']) {
+    cases.push([32, ['uint32_t x[2];', 'x[0] = a;', update + ';', 'return (int32_t)x[0];']]);
+  }
+  // A genuinely unsigned operation and a cast-only array remain promotable.
+  cases.push([32, ['uint32_t x = a;', 'uint32_t y = b;', 'y += x;', 'return (int32_t)x < 0 ? 0 : y;'], true]);
+  cases.push([32, ['uint32_t x[2];', 'x[0] = a;', 'return (int32_t)x[0];'], true]);
+
+  for (const [mode, tidy] of [['js', tidyExpressions], ['wasm', tidyExpressionsWasm]]) {
+    const functions = [], checks = [];
+    for (const [index, [width, lines, canPromote]] of cases.entries()) {
+      const ret = `int${width}_t`, arg = `uint${width}_t`;
+      const signature = name => `${ret} ${name}${index}(${arg} a, ${ret} b)`;
+      const recs = lines.map(code => ({code, indent:1, blank:false, removed:false, cmt:''}));
+      const declRecs = recs.filter(r => /^u?int\d+_t \w+ =/.test(r.code));
+      const result = tidy({recs, declRecs, ret, sigRec:{code:signature('styled')},
+        params:new Map([['a',arg],['b',ret]]), reexecutable:true, useWasm:false}, {_engine:mode});
+      assert.notEqual(result, null, mode + ': ' + lines.join(' '));
+      assert.match(recs[0].code, canPromote ? /^int x\b/ : /^uint(?:32|64)_t x\b/, mode + ': ' + lines.join(' '));
+      functions.push(signature('raw') + ' { ' + lines.join(' ') + ' }',
+        signature('styled') + ' { ' + recs.filter(r => !r.removed).map(r => r.code).join(' ') + ' }');
+      checks.push(`if (raw${index}(a, b) != styled${index}(a, b)) return ${index + 1};`);
+    }
+    const source = `#include <stdint.h>
+${functions.join('\n')}
+int main(void) {
+    int64_t edges[] = {INT64_MIN, INT32_MIN, -1, 0, 1, 2, INT32_MAX, UINT32_MAX, INT64_MAX};
+    for (unsigned i=0; i<sizeof(edges)/sizeof(*edges); ++i)
+      for (unsigned j=0; j<sizeof(edges)/sizeof(*edges); ++j) {
+        uint64_t a = (uint64_t)edges[i];
+        int64_t b = edges[j];
+        ${checks.join('\n')}
+      }
+    return 0;
+}`;
+    for (const opt of ['-O0', '-O2']) {
+      const exe = path.join(dir, mode + opt);
+      execFileSync(process.env.CC || 'cc', ['-std=c11', opt, '-fsanitize=undefined',
+        '-fno-sanitize-recover=undefined', '-x', 'c', '-', '-o', exe], {input:source});
+      execFileSync(exe, []);
+    }
+  }
+});

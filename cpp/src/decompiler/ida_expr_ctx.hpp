@@ -55,6 +55,7 @@ struct EnvOverride {
   Type            single_type = kUnknown;
   const uint8_t*  cand_mask = nullptr;
   Type            cand_type = kUnknown;
+  int32_t         signed_array = -1;
 };
 
 struct ForLoopEntry {
@@ -226,7 +227,10 @@ struct TidyCtx {
         int32_t vid = find_var(n.text);
         if (vid >= 0) return env_get(static_cast<uint32_t>(vid), ov, use_base);
         int32_t aid = find_array(n.text);
-        if (aid >= 0) return arrays[static_cast<uint32_t>(aid)].ptr_type;
+        if (aid >= 0) {
+          if (ov && ov->signed_array == aid) return make_ptr_c("int");
+          return arrays[static_cast<uint32_t>(aid)].ptr_type;
+        }
         Str gt = find_global_type_str(n.text);
         if (!gt.empty()) return parse_type_arena(arena, gt);
         return kUnknown;

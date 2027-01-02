@@ -1482,6 +1482,35 @@ void TidyCtx::run_narrowing_passes() {
   }
 
   // ── Pass 1b: 3-round sign promotion (L1156-1320) ──
+  // REG-SIGN-PROMOTE-WRAP (#10314, arm64-signature-recovery.test.mjs):
+  // a later cast or width cut cannot undo signed overflow. Check both
+  // scalar and element uses. In y += x, the assignment has y's type but
+  // the addition uses the usual arithmetic conversions of y and x.
+  auto sign_promotion_safe = [&](const uint32_t* p, uint32_t plen, const EnvOverride& proposed) {
+    if (!reexecutable) return true;
+    for (uint32_t j = 0u; j + 1u < plen; ++j) {
+      const ExprNode& node = pool.nodes[p[j]];
+      const bool compound = node.kind == NK_ASG && (node.text.eq_c("+=") ||
+          node.text.eq_c("-=") || node.text.eq_c("*="));
+      if (j + 2u == plen && node.a == p[j + 1u] &&
+          (compound || (node.kind == NK_ASG && node.text.eq_c("<<=")) ||
+           ((node.kind == NK_UN || node.kind == NK_POST) &&
+            (node.text.eq_c("++") || node.text.eq_c("--"))))) return false;
+      const bool risky = compound || (node.kind == NK_BIN && (node.text.eq_c("+") ||
+          node.text.eq_c("-") || node.text.eq_c("*") || node.text.eq_c("<<"))) ||
+          (node.kind == NK_UN && node.text.eq_c("-"));
+      if (!risky) continue;
+      const auto operation_type = [&](const EnvOverride* env) {
+        return compound ? arith_type(type_of(node.a, env), type_of(node.b, env)) : type_of(p[j], env);
+      };
+      const Type before = operation_type(nullptr);
+      const Type after = operation_type(&proposed);
+      if (compound && (!is_int(before) || !is_int(after))) return false;
+      if (is_int(before) && !before.s && (!is_int(after) || after.s)) return false;
+    }
+    return true;
+  };
+
   auto check_sign_read = [&](const uint32_t* p, uint32_t plen, uint32_t item_idx,
                              uint8_t W, bool allow_bit_extract_and_w64, uint32_t& signed_reads) -> bool {
     bool safe = false;
@@ -1686,34 +1715,9 @@ void TidyCtx::run_narrowing_passes() {
       for (uint32_t ui = use_head[vid]; ui != kNoNode && ok; ui = use_next[ui]) {
         const UseEntry& u = all_uses[ui];
         const uint32_t* p = path_nodes.data + u.path_off;
-        // REG-SIGN-PROMOTE-WRAP: a later equality or width cut cannot
-        // legitimize signed overflow in an unsigned-origin operation.
-        // E.g. uint32_t x = a; if (x + 1 == 0) ...; (int32_t)x / b
-        // must remain unsigned at the addition for a == INT32_MAX.
-        // Check actual expression types under the proposed sign change.
-        for (uint32_t j = 0u; reexecutable && j + 1u < u.path_len; ++j) {
-          const ExprNode& node = pool.nodes[p[j]];
-          const bool risky = (node.kind == NK_BIN && (node.text.eq_c("+") ||
-              node.text.eq_c("-") || node.text.eq_c("*") || node.text.eq_c("<<"))) ||
-              (node.kind == NK_UN && node.text.eq_c("-"));
-          if (!risky) continue;
-          const Type before = type_of(p[j], nullptr);
-          const Type after = type_of(p[j], &promoted_env);
-          if (is_int(before) && !before.s && (!is_int(after) || after.s)) {
-            ok = false;
-            break;
-          }
-        }
-        if (!ok) break;
+        if (!sign_promotion_safe(p, u.path_len, promoted_env)) { ok = false; break; }
         if (is_lhs(p, u.path_len)) {
           const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
-          if (reexecutable && ((parent.kind == NK_ASG && (parent.text.eq_c("+=") ||
-                parent.text.eq_c("-=") || parent.text.eq_c("*=") || parent.text.eq_c("<<="))) ||
-              ((parent.kind == NK_UN || parent.kind == NK_POST) &&
-                (parent.text.eq_c("++") || parent.text.eq_c("--"))))) {
-            ok = false;
-            break;
-          }
           if (parent.kind == NK_ASG) {
             if (!can_narrow_assignment(parent)) ok = false;
           } else if (!((parent.kind == NK_UN || parent.kind == NK_POST) &&
@@ -1873,6 +1877,8 @@ void TidyCtx::run_narrowing_passes() {
         if (!u32_mask[ai]) continue;
         bool ok = true;
         uint32_t signed_reads = 0u, dword_casts = 0u;
+        EnvOverride promoted_env{};
+        promoted_env.signed_array = static_cast<int32_t>(ai);
         for (uint32_t k = 0u; k < auses.len && ok; ++k) {
           if (auses[k].aid != ai) continue;
           const uint32_t* p = apaths.data + auses[k].path_off;
@@ -1887,6 +1893,7 @@ void TidyCtx::run_narrowing_passes() {
               (parent.kind == NK_UN && parent.text.eq_c("*"))) {
             // elem path = p[0 .. plen-1)
             uint32_t eplen = plen - 1u;
+            if (!sign_promotion_safe(p, eplen, promoted_env)) { ok = false; break; }
             if (is_lhs(p, eplen)) {
               const ExprNode& ep = pool.nodes[p[eplen - 2u]];
               if (ep.kind == NK_ASG) {
