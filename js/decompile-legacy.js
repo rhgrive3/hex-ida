@@ -23,6 +23,7 @@
  *   B. 式の復元       — 命令 1 つ 1 つを式に直し、使い捨ての一時変数をたたむ
  */
 
+import { autoWasmRequired } from './core/wasm-telemetry.js';
 import { typeFromAccess, inferTypes, signatureOf, arm64FmovTransfer } from './types.js';
 import { integerSumReduction, lowerAddvCExpr } from './decompiler/arm64-extra-semantics.js';
 import { shortName } from './rtti.js';
@@ -104,6 +105,10 @@ export function normalizeManualInstructions(model) {
  * @returns {{lines:Array, signature:string, types:object, warnings:Array, labels:Set}}
  */
 export function decompile(model, opts) {
+  // REG-ARM64-RENDERER-BOUNDARY (wasm-first-migration.test.mjs):
+  // even ADD W0,W0,#1; RET must never satisfy a strict request via a
+  // direct compatibility import. Use decompile.js for engine requests.
+  if (opts?.autoWasm || opts?.engineOnly) autoWasmRequired('decompile', 'js_fallback');
   const o = opts || {};
   model = normalizeManualInstructions(model);
   const insns = Array.isArray(model?.instructions) ? model.instructions : [];

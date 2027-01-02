@@ -1,5 +1,6 @@
 export * from './semantic-core.js';
 
+import { autoWasmRequired } from '../core/wasm-telemetry.js';
 import { irFor, getSemanticMigrationMode, OP } from '../ir.js';
 import { exactViewTrace, projectSemanticViews } from './semantic-views.js';
 import {
@@ -110,6 +111,10 @@ export function recoverInductionVariables(ir, ctx = null) {
  * enabled only for the explicit semantic-v2-to-v1 route.
  */
 export function decompileSemantic(model, opts = {}) {
+  // REG-ARM64-RENDERER-BOUNDARY (wasm-first-migration.test.mjs):
+  // even ADD W0,W0,#1; RET must never satisfy a strict request via a
+  // direct compatibility import. Use decompile.js for engine requests.
+  if (opts?.autoWasm || opts?.engineOnly) autoWasmRequired('decompile', 'js_fallback');
   const semanticOpts = canonicalRuntimeOptions(opts);
   const v2Requested = getSemanticMigrationMode() === 'semantic-v2-compat';
   let ir = semanticOpts.ir != null

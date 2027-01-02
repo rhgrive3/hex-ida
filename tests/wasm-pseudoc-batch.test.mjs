@@ -321,6 +321,7 @@ test('REG-IDA-LIFT-DECISION: automatic and compatibility admission run in wasm',
 
 test('REG-UNSHOWN-LANDING-PAD: preserve full-width addresses, fallthrough, terminal calls and coverage',async()=>{
   const {unshownEntryBlocks}=await import('../js/decompile.js');
+  const {blocksWithoutDirectEntry}=await import('../js/expr.js');
   const base=0xfffffff000000000n;
   const basicBlocks=[{startRow:7,rows:[7]},{startRow:20,rows:[20,21,22]}];
   const run=(first,body,addresses=[])=>{
@@ -328,7 +329,16 @@ test('REG-UNSHOWN-LANDING-PAD: preserve full-width addresses, fallthrough, termi
       ...body.map((entry,i)=>({row:20+i,address:base+4n*BigInt(i+1),...entry}))]};
     const map=[{source:{addresses}}];
     const count=unshownEntryBlocks(model,map,{autoWasm:true});
-    assert.equal(count,unshownEntryBlocks(model,map,{_engine:'js'}));
+    // REG-ARM64-RENDERER-BOUNDARY. Keep the independent JS check
+    // alongside the hand-counted answers. For this two-block fixture,
+    // only a call before the last hidden instruction counts.
+    const hidden = model.instructions.slice(1).filter(i=>!i.data);
+    const visible = hidden.findIndex(i=>addresses.includes(i.address));
+    const prefix = visible < 0 ? hidden : hidden.slice(0,visible);
+    const detached = blocksWithoutDirectEntry(model).includes(20);
+    assert.equal(count, Number(detached && prefix.slice(0,-1).some(i=>i.isCall)));
+    assert.throws(()=>unshownEntryBlocks(model,map,{_engine:'js'}),
+      {code:'AUTO_WASM_REQUIRED',domain:'unshown_entries',operation:'hex_auto_structure'});
     return count;
   };
   const before=getWasmCallCount('unshown_entries');
@@ -341,6 +351,12 @@ test('REG-UNSHOWN-LANDING-PAD: preserve full-width addresses, fallthrough, termi
   assert.equal(run({isBranch:true,isConditional:true},pad),0);
   assert.equal(run({isReturn:true},[{isCall:true},{data:true}]),0);
   assert.equal(getWasmCallCount('unshown_entries'),before+7);
+  assert.equal(run({isTailCall:true},pad,[base+12n]),1);
+  assert.equal(run({isCall:true,isBranch:true},pad),0);
+  assert.equal(run({isReturn:true},[{isCall:true},{data:true},{}]),1);
+  assert.throws(() => unshownEntryBlocks({basicBlocks,instructions:new Array(210000)},[]),
+    {code:'AUTO_WASM_REQUIRED',domain:'unshown_entries'});
+  assert.equal(getWasmCallCount('unshown_entries'),before+10);
 });
 
 test('REG-IDA-COUNTDOWN-HINT: native layouts also report loop headers without a second pass',async()=>{

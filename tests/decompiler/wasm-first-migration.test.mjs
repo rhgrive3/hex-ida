@@ -1975,3 +1975,83 @@ for (const operation of ['hex_engine_macho_display_ranges', 'hex_engine_decompil
     assert.throws(run, {code:'AUTO_WASM_REQUIRED', operation});
   });
 }
+
+// REG-ARM64-RENDERER-BOUNDARY. Bypassing decompile() through the older
+// modules used to silently authorize a JS result even for a strict request.
+for (const [entry, load] of [
+  ['base', async () => (await import('../../js/decompile-base.js')).decompile],
+  ['legacy', async () => (await import('../../js/decompile-legacy.js')).decompile],
+  ['semantic', async () => (await import('../../js/decompile.js')).decompileSemantic],
+]) {
+  test('REG-ARM64-RENDERER-BOUNDARY: ' + entry + ' is manual only', async () => {
+    const manual = await load();
+    const { model, opts } = makeArm64Fixture([
+      { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+    ]);
+    for (const mode of [{engineOnly:true}, {autoWasm:true}]) {
+      for (const selector of [{}, {forceLegacyDecompiler:true}, {semanticIR:false}, {_engine:'js'}]) {
+        assert.throws(() => manual(model, {...opts, ...mode, ...selector}),
+          {code:'AUTO_WASM_REQUIRED', domain:'decompile', operation:'js_fallback'});
+      }
+    }
+    assert.match(manual(model, {...opts, forceLegacyDecompiler:true}).lines.map(l=>l.text).join('\n'), /return/);
+  });
+}
+
+test('REG-ARM64-RENDERER-BOUNDARY: interactive RET attribution uses the shared classifier', () => {
+  const {model, opts} = makeArm64Fixture([{mn:'ret', word:0xd65f03c0}]);
+  resetAllTelemetry();
+  assert.equal(decompile(model, {...opts, engineOnly:true}).returnsImmediately, true);
+  assert.equal(getWasmCallCounts().auto_tiny, 1);
+  assert.equal(getFallbackCounts()['decompile_result:js'] ?? 0, 0);
+});
+
+for (const [op, domain] of [[17,'ida_lift'],[1,'ida_aliases'],[7,'ida_layouts'],[12,'ida_types']]) {
+  test('REG-ARM64-RENDERER-BOUNDARY: interactive ' + domain + ' cannot retry in JS', async t => {
+    const {model, opts} = makeArm64Fixture([
+      { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+    ]);
+    let declined = 0;
+    await wrapNativeEngine(t, ex => ({
+      hex_ida_cleanup(...args) {
+        // Combined cleanup may retry as separate native passes on a small arena.
+        if (args[4] === op || (op === 12 && args[4] === 21)) { declined++; return -1; }
+        return ex.hex_ida_cleanup(...args);
+      },
+    }));
+    resetAllTelemetry();
+    assert.throws(() => decompile(model, {...opts, engineOnly:true}),
+      {code:'AUTO_WASM_REQUIRED', domain, operation:'hex_ida_cleanup'});
+    assert.ok(declined > 0);
+    assert.equal(getFallbackCounts()['decompile_result:js'] ?? 0, 0);
+    assert.equal(getWasmCallCounts().decompile_result_wasm ?? 0, 0);
+  });
+}
+
+test('REG-ARM64-RENDERER-BOUNDARY: missing landing-pad operation never reports zero missing calls', async t => {
+  const {model, opts} = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+  ]);
+  model.basicBlocks = [{startRow:0, rows:[0]}, {startRow:1, rows:[1]}];
+  await wrapNativeEngine(t, ex => ({
+    hex_auto_structure(...args) { return args[2] === 23 ? -1 : ex.hex_auto_structure(...args); },
+  }));
+  resetAllTelemetry();
+  assert.throws(() => decompile(model, {...opts, engineOnly:true}),
+    {code:'AUTO_WASM_REQUIRED',domain:'unshown_entries',operation:'hex_auto_structure'});
+  assert.equal(getFallbackCounts()['decompile_result:js'] ?? 0, 0);
+});
+
+test('REG-ARM64-RENDERER-BOUNDARY: disabling the engine cannot authorize JS on the ARM64 screen', async () => {
+  const { idaStyleLines } = await import('../../js/decompiler/ida-style.js');
+  const rows = ['int increment(int a1)', '{', '    return a1 + 1;', '}'];
+  const prior = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(() => idaStyleLines(rows, {engineOnly:true}), {code:'AUTO_WASM_REQUIRED'});
+    assert.ok(idaStyleLines(rows, {_engine:'js'}).lines.some(line => line.includes('return')));
+  } finally {
+    if (prior === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = prior;
+  }
+});
