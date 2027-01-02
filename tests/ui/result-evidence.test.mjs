@@ -101,3 +101,16 @@ test('REG-SCORE-EXCERPT: preserve the matched word beyond the first record', () 
     assert.doesNotMatch(row.text, /unrelated|noise/);
   }
 });
+
+test('PR #10307: the answer panel and evidence list quote the same matched line', () => {
+  for (const locale of ['ja', 'en']) {
+    setLang(locale);
+    for (const heading of ['Menu', 'Main menu and configuration options']) {
+      const row = {code:'fn-string-exclusive', lr:4, detail:{text:heading + '\nTotal score', term:'score', users:1, of:100}};
+      for (const text of [proofText(row), evidenceItem(row).text]) {
+        assert.match(text, /Total score/);
+        assert.doesNotMatch(text, /menu/i);
+      }
+    }
+  }
+});
