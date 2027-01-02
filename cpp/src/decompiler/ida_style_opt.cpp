@@ -6614,7 +6614,11 @@ bool run_pre_tidy_optimization(
     depth += line_brace_delta(t);
     const int32_t open = t.find_char('{');
     // A declaration inside an inline block need not start a record.
-    if (depth < 0 || (open >= 0 && t.slice(static_cast<uint32_t>(open)+1u, t.n).find_char(';') >= 0)) {
+    // In "stack_buf[8] = {0};" the semicolon is outside the braces
+    // (r2/c5 loop-carried pointer induction, c2-c3-c5-c6-regressions).
+    const Str inner = open >= 0 ? t.slice(static_cast<uint32_t>(open)+1u, t.n) : Str{};
+    const int32_t semi = inner.find_char(';'), close = inner.find_char('}');
+    if (depth < 0 || (semi >= 0 && (close < 0 || semi < close))) {
       st.guarded_forward_scope = true;
       break;
     }
