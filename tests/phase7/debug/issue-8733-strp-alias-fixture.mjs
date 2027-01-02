@@ -6,49 +6,37 @@
  * without depending on the parser under test.
  */
 
-function uleb(value) {
-  const out = [];
-  do {
-    let byte = value & 0x7f;
-    value >>>= 7;
-    if (value) byte |= 0x80;
-    out.push(byte);
-  } while (value);
-  return out;
-}
-
-function u32(value) {
-  return [value & 0xff, (value >>> 8) & 0xff, (value >>> 16) & 0xff, (value >>> 24) & 0xff];
-}
-
 /**
  * One DWARF4 compile unit whose children each carry `DW_AT_name` as
  * `DW_FORM_strp` pointing at one of the supplied `.debug_str` offsets.
  */
 export function strpAliasSections({ offsets, stringBytes }) {
-  const debugAbbrev = Uint8Array.from([
-    ...uleb(1), 0x11, 0x01, 0x00, 0x00,
-    ...uleb(2), 0x34, 0x00, 0x03, 0x0e, 0x00, 0x00,
+  const debugAbbrev = Uint8Array.of(
+    1, 0x11, 0x01, 0x00, 0x00,
+    2, 0x34, 0x00, 0x03, 0x0e, 0x00, 0x00,
     0x00,
-  ]);
-  const body = [
-    ...u16(4),
-    ...u32(0),
-    0x08,
-    ...uleb(1),
-  ];
-  for (const offset of offsets) body.push(...uleb(2), ...u32(offset));
-  body.push(0x00);
-  const debugInfo = Uint8Array.from([...u32(body.length), ...body]);
+  );
+  // #8733: the heap probe includes fixture construction. Write directly
+  // into the DWARF32 section so temporary per-DIE arrays do not count as
+  // provider allocations on Node 22. Both abbreviation codes fit one byte.
+  const debugInfo = new Uint8Array(12 + 5 * offsets.length + 1);
+  const view = new DataView(debugInfo.buffer);
+  view.setUint32(0, debugInfo.length - 4, true);
+  view.setUint16(4, 4, true); // version 4, abbreviation offset zero
+  debugInfo[10] = 8; // address size
+  debugInfo[11] = 1; // compile unit
+  let at = 12;
+  for (const offset of offsets) {
+    debugInfo[at++] = 2;
+    view.setUint32(at, offset, true);
+    at += 4;
+  }
+  // The final zero byte terminates the unit's children.
   return {
     debug_info: debugInfo,
     debug_abbrev: debugAbbrev,
     debug_str: Uint8Array.from(stringBytes),
   };
-}
-
-function u16(value) {
-  return [value & 0xff, (value >>> 8) & 0xff];
 }
 
 /** A single long NUL-terminated string of `length` filler bytes. */
