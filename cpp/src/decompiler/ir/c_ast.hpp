@@ -451,12 +451,9 @@ struct CFuncAst {
   uint8_t arm64_stack_saved_fp = 0u;  // Low halves of V8..V15, after saved GP inputs.
   uint32_t arm64_stack_saved_gp = 0u;  // Private entry registers after the two HVA groups.
   bool arm64_q_helpers = false;
-  bool arm64_neon_tail_helpers = false;
   bool arm64_math_header = false;
   uint16_t arm64_ret_typedef_mask = 0u;
   uint32_t arm64_neon_helper_mask = 0u;
-  bool arm64_neon_fp_helpers = false;
-  bool arm64_neon_struct_helpers = false;
   bool unknown_gp_arg = false;
   uint8_t unknown_fp_arg_bits = 0u;
   bool mixed_fp_arg_holes = false;
@@ -520,12 +517,9 @@ static constexpr uint16_t kRetTypedefV128x4 = 1u << 11u;
 
 static constexpr uint32_t kNeonHelperArith  = 1u << 0u;
 static constexpr uint32_t kNeonHelperUnary  = 1u << 1u;
-static constexpr uint32_t kNeonHelperLane   = 1u << 2u;
 static constexpr uint32_t kNeonHelperPerm   = 1u << 3u;
 static constexpr uint32_t kNeonHelperExt    = 1u << 4u;
-static constexpr uint32_t kNeonHelperWiden  = 1u << 5u;
 static constexpr uint32_t kNeonHelperReduce = 1u << 6u;
-static constexpr uint32_t kNeonHelperTbl    = 1u << 7u;
 static constexpr uint32_t kNeonLoadS        = 1u << 8u;
 static constexpr uint32_t kNeonLoadD        = 1u << 9u;
 static constexpr uint32_t kNeonStoreS       = 1u << 10u;
@@ -533,6 +527,33 @@ static constexpr uint32_t kNeonStoreD       = 1u << 11u;
 static constexpr uint32_t kNeonHelperFabd   = 1u << 12u;
 static constexpr uint32_t kNeonFrintS       = 1u << 13u;
 static constexpr uint32_t kNeonFrintD       = 1u << 14u;
+
+// Each independently emitted definition has a matching C guard. The same
+// descriptor drives call construction, name collision checks and printing.
+struct NeonHelper {
+  uint32_t bit;
+  hex::StringView symbol;
+  hex::StringView guard;
+};
+inline constexpr NeonHelper kNeonDup{1u << 2u, "__hex_a64_neon_dup", "HEX_A64_NEON_DUP"};
+inline constexpr NeonHelper kNeonLaneGet{1u << 15u, "__hex_a64_neon_lane_get", "HEX_A64_NEON_LANE_GET"};
+inline constexpr NeonHelper kNeonLaneSet{1u << 16u, "__hex_a64_neon_lane_set", "HEX_A64_NEON_LANE_SET"};
+inline constexpr NeonHelper kNeonFpBinop{1u << 17u, "__hex_neon_fp_binop", "HEX_A64_NEON_FP_BINOP"};
+inline constexpr NeonHelper kNeonFpElem{1u << 18u, "__hex_neon_fp_elem", "HEX_A64_NEON_FP_ELEM"};
+inline constexpr NeonHelper kNeonFpUnop{1u << 19u, "__hex_neon_fp_unop", "HEX_A64_NEON_FP_UNOP"};
+inline constexpr NeonHelper kNeonWiden{1u << 5u, "__hex_a64_neon_widen", "HEX_A64_NEON_WIDEN_LANES"};
+inline constexpr NeonHelper kNeonXtn{1u << 20u, "__hex_a64_neon_xtn", "HEX_A64_NEON_XTN"};
+inline constexpr NeonHelper kNeonTbl{1u << 7u, "__hex_a64_neon_tbl1", "HEX_A64_NEON_TBL1"};
+inline constexpr NeonHelper kNeonTblStep{1u << 21u, "__hex_a64_neon_tbl_step", "HEX_A64_NEON_TBL_STEP"};
+inline constexpr NeonHelper kNeonLd1r{1u << 22u, "__hex_neon_ld1r", "HEX_A64_NEON_LD1R"};
+inline constexpr NeonHelper kNeonLdLane{1u << 23u, "__hex_neon_ld_lane", "HEX_A64_NEON_LD_LANE"};
+inline constexpr NeonHelper kNeonStLane{1u << 24u, "__hex_neon_st_lane", "HEX_A64_NEON_ST_LANE"};
+inline constexpr NeonHelper kNeonLdStruct{1u << 25u, "__hex_neon_ld_struct_reg", "HEX_A64_NEON_LD_STRUCT"};
+inline constexpr NeonHelper kNeonStStruct{1u << 26u, "__hex_neon_st_struct_reg", "HEX_A64_NEON_ST_STRUCT"};
+inline constexpr NeonHelper kNeonTailBits{1u << 27u, "__hex_sext_u64", "HEX_A64_NEON_TAIL_BITS"};
+inline constexpr NeonHelper kNeonTailBinop{1u << 28u, "__hex_neon_tail_binop", "HEX_A64_NEON_TAIL_BINOP"};
+inline constexpr NeonHelper kNeonTailUnop{1u << 29u, "__hex_neon_tail_unop", "HEX_A64_NEON_TAIL_UNOP"};
+inline constexpr NeonHelper kNeonTailShift{1u << 30u, "__hex_neon_tail_shift", "HEX_A64_NEON_TAIL_SHIFT"};
 
 // -----------------------------------------------------------------------------
 // Arena-Backed AST Builder (zero heap, freestanding C++20)

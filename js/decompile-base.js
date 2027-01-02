@@ -1,4 +1,5 @@
 /* IR-first compatibility facade. Legacy decompilation is used only when Semantic IR cannot faithfully cover a function/instruction. */
+import { autoWasmRequired } from './core/wasm-telemetry.js';
 import { decompile as legacyDecompile, normalizeManualInstructions, packedFmovPlan } from './decompile-legacy.js';
 import { decompileSemantic } from './decompiler/semantic.js';
 import { arm64FmovTransfer } from './types-legacy.js';
@@ -646,7 +647,7 @@ function graftDetachedExceptionRegions(model, semanticModel, opts, semantic, cla
   if (!classification.components.length || !classification.allException) return null;
   const closeCheck = semantic.lines?.findLastIndex?.((l) => l.kind === 'ctrl' && l.text === '}') ?? -1;
   if (closeCheck < 0) return null;
-  const legacy = getLegacy ? getLegacy({ readOnly: true }) : legacyDecompile(model, opts);
+  const legacy = getLegacy({ readOnly: true });
   const detachedBlocks = new Set(classification.components.flatMap((c) => c.blocks));
   const regionLines = [];
 
@@ -733,12 +734,12 @@ function graftDetachedExceptionRegions(model, semanticModel, opts, semantic, cla
  * old false-loop bug without replacing an otherwise translatable function with
  * raw assembly.
  */
-function legacyWithIrCleanupEdges(model, semanticModel, opts, semantic, edges, getLegacy) {
+function legacyWithIrCleanupEdges(semanticModel, opts, semantic, edges, getLegacy) {
   if (!edges.every((edge) => (edge.from.succ || []).length === 1 && edge.from.insts?.at(-1) && edge.to.insts?.[0])) {
     return null;
   }
   const fallback = augmentLegacy(
-    getLegacy ? getLegacy() : legacyDecompile(model, opts),
+    getLegacy(),
     'A backward control-flow edge is not a proven natural loop; Semantic IR supplies the shared-cleanup goto/label edge while legacy rendering handles statements.',
     semantic,
   );
@@ -754,13 +755,13 @@ function legacyWithIrCleanupEdges(model, semanticModel, opts, semantic, edges, g
   return fallback;
 }
 
-function preferLegacyForUnsupported(model, opts, semantic, getLegacy) {
+function preferLegacyForUnsupported(semantic, getLegacy) {
   const unsupported = semantic?.ctx?.unknownInstructions || 0;
   if (!unsupported) return semantic;
   const semanticAsm = asmCount(semantic);
   if (semanticAsm === 0) return semantic;
   const legacy = augmentLegacy(
-    getLegacy ? getLegacy() : legacyDecompile(model, opts),
+    getLegacy(),
     `Semantic IR has ${unsupported} unsupported instruction(s); only this unsupported function uses the isolated legacy expression fallback.`,
     semantic,
   );
@@ -809,6 +810,10 @@ function unmodeledBitTransfer(model) {
 }
 
 export function decompile(model, opts = {}) {
+  // REG-ARM64-RENDERER-BOUNDARY (wasm-first-migration.test.mjs):
+  // even ADD W0,W0,#1; RET must never satisfy a strict request via a
+  // direct compatibility import. Use decompile.js for engine requests.
+  if (opts?.autoWasm || opts?.engineOnly) autoWasmRequired('decompile', 'js_fallback');
   // REG-FMOV-PACKED-BITS (arm64-scalar-entry-bits.test.mjs). Explicit
   // manual JS cannot publish a semantic temporary for a dropped UADDLV.
   // Use the proven bit renderer only for this manual mode. If a reaching
@@ -816,7 +821,7 @@ export function decompile(model, opts = {}) {
   // REG-FMOV-JS-SELECTOR: HEX_ENGINE=js must use the same projection
   // as _engine:'js' or a chained UADDLV reads a missing temporary.
   // Automatic requests remain WASM-only (arm64-scalar-entry-bits.test.mjs).
-  if (!opts.autoWasm && Array.isArray(model?.instructions) &&
+  if (Array.isArray(model?.instructions) &&
       (getEngineMode(opts) === 'js' || opts.forceLegacyDecompiler === true ||
        (opts._engine == null && opts.engine === 'js'))) {
     model = normalizeManualInstructions(model);
@@ -889,11 +894,11 @@ export function decompile(model, opts = {}) {
 
       const cleanupEdges = nonNaturalBackwardEdges(result);
       if (cleanupEdges.length) {
-        const mixed = legacyWithIrCleanupEdges(model, semanticModel, semanticOpts, result, cleanupEdges, getLegacy);
+        const mixed = legacyWithIrCleanupEdges(semanticModel, semanticOpts, result, cleanupEdges, getLegacy);
         if (mixed) return finalize(mixed, semanticModel, semanticOpts);
       }
 
-      result = preferLegacyForUnsupported(model, semanticOpts, result, getLegacy);
+      result = preferLegacyForUnsupported(result, getLegacy);
       if (!result.semantic) return finalize(result, semanticModel, semanticOpts);
 
       result = repairCanonicalPostTestLoop(result, (bi) => blockAddress(result, semanticModel, semanticOpts, bi));

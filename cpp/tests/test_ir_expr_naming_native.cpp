@@ -469,6 +469,71 @@ static void test_mba_verifier_bounds() {
   CHECK(hex_mba_verify_equiv(wide, 1, 0, wide, 1, 0, 0xffffffffu, &proof) == HEX_ERR_INVALID_ARG);
 }
 
+// REG-MBA-BLOCK-SCRATCH. At 32769 instructions, three blocks used
+// to occupy 24 arena bytes while the packed use buffer was idle.
+static void test_mba_block_scratch() {
+  enum class Site { Entry, Local, Vacant, InvalidBlock, AllDead, TightArena };
+  static IrInst insts[32832];
+  // Three words fit after 32720 use counts but no longer fit at 32721.
+  for (uint32_t n : {33u, 32720u, 32721u, 32768u, 32769u}) {
+    for (Site site : {Site::Entry, Site::Local, Site::Vacant, Site::InvalidBlock, Site::AllDead, Site::TightArena}) {
+      IrBuilder b;
+      // An unsigned divide with no dead slot forces lazy use-count
+      // initialization before the following MBA search.
+      const uint32_t w = b.param(reg_slot_gp(1u), 32u);
+      const uint32_t ext = b.add(OP_ZEXT, 64u, w);
+      const uint32_t m = b.konst(0xcccccccdULL);
+      const uint32_t prod = b.add(OP_MUL, 64u, ext, m);
+      const uint32_t q = b.add(OP_LSR, 64u, prod, b.konst(35u));
+      const uint32_t x = b.param(reg_slot_gp(0u));
+      // (x + 1) + 3 needs a 4. Pick the first legal constant or
+      // reuse the first dead slot in its own block. Ignore block 2.
+      const uint32_t foreign = b.konst(4u);
+      const uint32_t entry = b.konst(4u);
+      const uint32_t hole = b.konst(99u);
+      const uint32_t own = b.konst(4u);
+      const uint32_t a = b.konst(1u);
+      const uint32_t c = b.konst(3u);
+      const uint32_t sum = b.add(OP_ADD, 64u, x, a);
+      const uint32_t root = b.add(OP_ADD, 64u, sum, c);
+      b.insts[foreign].block = site == Site::InvalidBlock ? 99u : 2u;  // invalid metadata falls back
+      b.insts[entry].block = site == Site::Entry ? 0u : 2u;
+      for (uint32_t i = hole; i < b.count; ++i) b.insts[i].block = 1u;
+      b.insts[hole].dead = 1u;
+      if (site != Site::Entry && site != Site::Local) b.insts[own].block = 2u;
+      for (uint32_t i = 0; i < b.count; ++i) insts[i] = b.insts[i];
+      for (uint32_t i = b.count; i < n; ++i) { insts[i] = IrInst{}; insts[i].dead = 1u; }
+      if (site == Site::AllDead) {
+        for (uint32_t i = 0u; i < b.count; ++i) insts[i].dead = 1u;
+      }
+      hex::Arena arena;
+      alignas(8) uint8_t mem[128];
+      arena.init_fixed(mem, sizeof(mem));
+      ExprSimplifyOutputs outputs{};
+      outputs.sparse_arena = &arena;
+      ExprSimplifyStats stats{};
+      uint32_t count = n;
+      // 2049 blocks exceed the inline table and the small arena.
+      const uint32_t blocks = site == Site::TightArena ? 2049u : 3u;
+      simplify_ir_expressions(insts, &count, 32832u, nullptr, blocks, nullptr, &outputs, &stats);
+      if (site == Site::AllDead) {
+        CHECK(count == n && stats.mba_simplifications == 0u && insts[root].dead);
+        CHECK(arena.used() == 0u);
+        continue;
+      }
+      CHECK(insts[q].op == (n <= 32768u ? OP_UDIV : OP_LSR));
+      const uint32_t selected = site == Site::Entry ? entry : site == Site::Local ? own : hole;
+      CHECK(count == n && stats.mba_simplifications == 1u);
+      CHECK(insts[root].op == OP_ADD);
+      CHECK((insts[root].src0 == selected && insts[root].src1 == x) ||
+            (insts[root].src1 == selected && insts[root].src0 == x));
+      CHECK(insts[selected].op == OP_CONST && insts[selected].imm == 4u && !insts[selected].dead);
+      CHECK(insts[hole].dead == (site == Site::Entry || site == Site::Local));
+      CHECK(arena.used() == 0u);
+    }
+  }
+}
+
 static void test_mba_simplifier_integration() {
   // (x ^ y) + ((x & y) << 1)  ==>  x + y
   {
@@ -1551,6 +1616,7 @@ int main() {
   test_unproven_zero_test_is_unchanged();
   test_mba_verifier_bounds();
   test_mba_simplifier_integration();
+  test_mba_block_scratch();
   test_declaration_and_selector_names();
   test_empty_and_long_label_display();
   test_sanitized_symbol_collisions();

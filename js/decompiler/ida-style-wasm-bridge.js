@@ -706,14 +706,22 @@ function invokeStyleCoreOnce(ex, params) {
 // its own reason and stays in the telemetry.
 export function engineOnlyStyle(options) {
   if (options?.engineOnly !== true) return false;
-  const mode = options._engine !== undefined ? options._engine : getEngineMode();
-  return typeof mode !== 'string' || mode.trim().toLowerCase() !== 'js';
+  // REG-ARM64-RENDERER-BOUNDARY: HEX_ENGINE=js may disable the
+  // engine, but cannot opt the screen into the standalone JS style API.
+  return typeof options._engine !== 'string' || options._engine.trim().toLowerCase() !== 'js';
+}
+
+// REG-ARM64-RENDERER-BOUNDARY (wasm-first-migration.test.mjs).
+// A refused layout or cleanup of ADD W0,W0,#1; RET previously ran a
+// JS pass under engineOnly. Apply the style core's policy to its batches.
+export function requiresNativeStyle(options) {
+  return options?.autoWasm || engineOnlyStyle(options);
 }
 
 /** The answer when the engine did not style the function: declined, or `undefined` for the JavaScript pass. */
 function unstyled(options, reason) {
   const noRoom = reason === 'ida_style_full:rc_-2' || reason === 'ida_style_full:scratch_budget';
-  if (noRoom && (options?.autoWasm || engineOnlyStyle(options))) throw new NativeStyleDeclined('arena-limit');
+  if (noRoom && requiresNativeStyle(options)) throw new NativeStyleDeclined('arena-limit');
   if (reason) recordFallback(reason);
   if (engineOnlyStyle(options)) throw new NativeStyleDeclined('engine-error');
   return undefined;
@@ -797,7 +805,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
       .map((ln) => formatFinalLine(null, 0, ln, '', 'decl', ln.trim() === '', usesObjects));
     // Insert right before the function signature (after #include/typedef compile prelude) so stdint types are in scope.
     const native=typedefIndexWasm(finalLines,options);
-    if (native==null && options?.autoWasm) autoWasmRequired('ida_typedefs','hex_ida_cleanup');
+    if (native==null && requiresNativeStyle(options)) autoWasmRequired('ida_typedefs','hex_ida_cleanup');
     let insertAt = native ?? 0;
     const CTRL_HEAD_RE = /^(?:if|else\s+if|while|for|switch)\s*\(/;
     if (native==null) for (let i = 1; i < finalLines.length; i++) {

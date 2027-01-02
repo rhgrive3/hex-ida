@@ -111,6 +111,77 @@ int main(int argc,char **argv) {
 }`, 'golden word copy: pointer storage is not a uint64_t object');
 });
 
+// PR #10323. BL writes X0 but the following load restores the saved
+// result. Only the unreferenced local may disappear. Keep the loss flag
+// for calls with incomplete ABI information and check the observable calls.
+test('unused BL results preserve arguments, effects, order and the saved return value', () => {
+  const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+  const fixture = id => {
+    const f = manifest.functions.find(row => row.id === id);
+    assert.ok(f, id);
+    const r = wasmDecompileArm64Function({ words:f.words_hex.map(Number),
+      baseAddr:BigInt(f.base), funcName:f.name, emitFlags:f.emit_flags });
+    assert.equal(r?.emitterId, 1, id);
+    assert.equal(r.lossFlags, 2, id);
+    assert.equal(r.partial, true, id);
+    return r.pseudocode;
+  };
+  const damage = fixture('p07_frame_branch_bl_01_apply_damage');
+  const main = fixture('p08_frame_multicall_01_main');
+  assert.doesNotMatch(damage, /\buint64_t v19;/);
+  assert.doesNotMatch(main, /\buint64_t v(?:10|14);/);
+  assertFixtureC(damage, `
+unsigned char unk_100000000[1461];
+static unsigned calls, wrong;
+static uint32_t *hp, expected;
+uint64_t sub_10000053C(void *p) {
+  ++calls;
+  if (p != unk_100000000 + 1460 || *hp != expected) wrong = 1;
+  return UINT64_MAX;
+}
+int main(int argc, char **argv) {
+  (void)argv;
+  const uint32_t cases[][4] = {
+    {100, 3, 7, 79}, {21, 3, 7, 0}, {15, 3, 7, 0},
+    {0, 1, 0x80000000u, 0}, {1, 0xffffffffu, 2, 3}
+  };
+  for (unsigned i=0; i<5; ++i) {
+    uint32_t buf[12] = {0}, ref[12];
+    buf[8]=cases[i][0]; buf[9]=cases[i][1]; hp=&buf[8];
+    memcpy(ref,buf,sizeof ref);
+    expected=ref[8]=cases[i][3];
+    uint32_t got=apply_damage(buf,cases[i][2],0);
+    if (wrong || calls!=i+1 || memcmp(buf,ref,sizeof ref) ||
+        got!=(expected^(argc>1))) return 1;
+  }
+  return 0;
+}`, 'clamp and notification after the word store');
+  assertFixtureC(main, `
+static unsigned next, wrong;
+uint64_t __hex_entry_register(uint32_t reg) { return reg; }
+uint32_t sub_100000440(int a,int b) {
+  if (next++!=0 || a!=3 || b!=4) wrong=1;
+  return 0xfffffffbu;
+}
+uint32_t sub_100000450(int n) {
+  if (next++!=1 || n!=10) wrong=1;
+  return 12;
+}
+uint64_t sub_100000474(uint32_t sum,uint32_t saved) {
+  if (next++!=2 || sum!=7 || saved!=0xfffffffbu) wrong=1;
+  return 42;
+}
+uint64_t sub_100000490(uint8_t *buf,int n) {
+  if (next++!=3 || n!=7 || !buf) wrong=1;
+  return 99;
+}
+int main(int argc,char **argv) {
+  (void)argv;
+  uint32_t got=_main(0,0,0);
+  return wrong || next!=4 || got!=(7u^(argc>1));
+}`, 'four ordered calls and saved 32-bit sum');
+});
+
 test('HEX_EMIT_FLAG_IR_SHADOW equals 256 (1 << 8)', () => {
   assert.equal(HEX_EMIT_FLAG_IR_SHADOW, 256);
   assert.equal(HEX_EMIT_FLAG_IR_SHADOW, 1 << 8);

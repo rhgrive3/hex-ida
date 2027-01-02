@@ -1,6 +1,7 @@
 // @ts-check
 
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { requiresNativeStyle } from './ida-style-wasm-bridge.js';
 import { cleanupBatchWasm } from './ida-batch-wasm.js';
 import { countCodeBraces, countIdent, matchParen, splitTop } from './ida-style-lex.js';
 
@@ -1329,7 +1330,7 @@ function pruneUnusedStaticInlineHelpers(lines, options) {
   if (!Array.isArray(lines) || lines.length === 0) return lines;
   const pruned=cleanupBatchWasm(lines,15,options);
   if (pruned) return pruned;
-  if (options?.autoWasm) autoWasmRequired('ida_references','hex_ida_cleanup');
+  if (requiresNativeStyle(options)) autoWasmRequired('ida_references','hex_ida_cleanup');
   // Explicit JS mode and legacy engines retain the reference implementation.
   const texts = lines.map((x) => (typeof x === 'string' ? x : String(x?.text ?? '')));
   // Locate all `static inline ... __hex_<name>(...) { ... }` helper spans (single or multi-line)
@@ -1461,7 +1462,7 @@ function pruneUnusedGlobalDefines(lines, options) {
   if (!Array.isArray(lines) || lines.length === 0) return lines;
   const pruned=cleanupBatchWasm(lines,16,options);
   if (pruned) return pruned;
-  if (options?.autoWasm) autoWasmRequired('ida_references','hex_ida_cleanup');
+  if (requiresNativeStyle(options)) autoWasmRequired('ida_references','hex_ida_cleanup');
   // Explicit JS mode and legacy engines retain the reference implementation.
   const texts = lines.map((x) => (typeof x === 'string' ? x : String(x?.text ?? '')));
   const defineIdx = [];
@@ -1658,7 +1659,7 @@ function ensureStringHeaderForMemset(lines) {
 /** Clean up lifted C before the engine checks the complete translation unit. */
 export function cleanupReexecutableLines(lines, options = {}, bufferPass = null) {
   if (!lines.length) return lines;
-  if (options?.autoWasm) {
+  if (requiresNativeStyle(options)) {
     const batch=cleanupBatchWasm(lines,bufferPass?21:20,options);
     if (batch) {
       if (bufferPass) bufferPass.applied=true;
@@ -1668,7 +1669,7 @@ export function cleanupReexecutableLines(lines, options = {}, bufferPass = null)
     // the combined arena. The split path still requires every native pass.
   }
   const native=cleanupBatchWasm(lines,12,options);
-  if (!native && options?.autoWasm) autoWasmRequired('ida_types','hex_ida_cleanup');
+  if (!native && requiresNativeStyle(options)) autoWasmRequired('ida_types','hex_ida_cleanup');
   const cleaned=native ?? cleanupReexecutableCasts(
     foldDwarfPtrParamShadows(foldDeadParamAliasDecls(inlineRoStringGlobalDefines(lines))),
   );
@@ -1684,6 +1685,6 @@ export function cleanupReexecutableLines(lines, options = {}, bufferPass = null)
     if (bufferPass) bufferPass.applied=true;
     return finished;
   }
-  if (options?.autoWasm) autoWasmRequired('ida_types','hex_ida_cleanup');
+  if (requiresNativeStyle(options)) autoWasmRequired('ida_types','hex_ida_cleanup');
   return ensureStringHeaderForMemset(castOwnIntegerCallsIntoPointerLocals(finalLines));
 }

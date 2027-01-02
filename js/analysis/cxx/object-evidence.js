@@ -555,7 +555,6 @@ export function extractCppObjectEvidence(context = {}) {
     functionAddress = null,
     functionName = null,
     rawSymbol = null,
-    ir = null,
     vtables = [],
     vtableClassNames = [],
     metadata = {},
@@ -566,12 +565,18 @@ export function extractCppObjectEvidence(context = {}) {
     typedArgumentClassTypeProof = null,
   } = context;
 
-  if(isCanonicalCppTypedArgumentEvidence(typedArgumentProof)
+  // REG-CXX-DEMAND-IR (typed-argument-binding): a free function can
+  // still have a verified object argument. Resolve the IR once, on the
+  // first path that actually needs the canonical X0 value.
+  let ir;
+  const typedInput = isCanonicalCppTypedArgumentEvidence(typedArgumentProof)
     &&typedArgumentProof.architecture===architecture
     &&typedArgumentProof.symbol===(rawSymbol||functionName)
     &&typedArgumentProof.functionAddress===functionAddress
     &&metadata.isStatic!==true&&metadata.memberKind!=='static'&&metadata.isAdjustedThunk!==true
-    &&vtables.length===0) {
+    &&vtables.length===0;
+  if (typedInput) {
+    ir = context.ir;
     const argumentsAtX0=ir?.values?.filter(v=>v.kind==='arg'
       &&(v.reg==null||v.reg==='x0')&&(v.reg==='x0'||v.label==='x0'))??[];
     const arg0=argumentsAtX0.length===1?argumentsAtX0[0]:null;
@@ -698,6 +703,7 @@ export function extractCppObjectEvidence(context = {}) {
   }
 
   // 4. Resolve Canonical Receiver SSA Value in IR
+  if (!typedInput) ir = context.ir;
   let canonicalReceiverValueId = null;
   if (ir?.values?.length) {
     // Find entry argument 0 (in AAPCS64 x0, or registered as arg 0)

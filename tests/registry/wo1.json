@@ -548,6 +548,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_ir_emit_dependencies_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_ir_expr_materialization_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",

@@ -234,3 +234,133 @@ test('one abort callback that throws does not silence the others', async () => {
   for (const listener of own) process.on('uncaughtException', listener);
   assert.deepEqual([called, errors], [1, ['first']]);
 });
+
+test('REG-CXX-DEMAND-IR: a free function uses native IR without building a second receiver IR', async () => {
+  const { createAppAnalysisQueryAdapter } = await import('../js/analysis/query/app-adapter.js');
+  const { buildSemanticModel } = await import('../js/blocks.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const base = 0x10000n, free = '_Z13test_cpp_rttiv', member = '_ZNK6Player5getHPEv';
+  const raw = [
+    {row:0, address:base, mn:'ldr', ops:'w0, [x0, #8]', word:0xb9400800},
+    {row:1, address:base + 4n, mn:'ret', ops:'', word:0xd65f03c0},
+  ];
+  const model = buildSemanticModel(raw, {startRow:0, endRow:1, addr:base, arch:'arm64',
+    rowOfAddress:a => raw.find(r => r.address === BigInt(a))?.row ?? null,
+    addrOfRow:row => raw[row]?.address ?? null, symbolFor:() => null});
+  raw.forEach((r, i) => { model.instructions[i].word = r.word; });
+  let probes = 0;
+  // The public irFor facade reads this property on entry, even for a raw model.
+  Object.defineProperty(model, 'compat', { get() { probes++; return undefined; } });
+  const index = name => new SymbolIndex({addrs:BigUint64Array.of(base), names:[name]});
+  const app = { ...app0('arm64'), symbols:index(free),
+    backend:{gen:1, file:{size:0}, readAt:async () => null},
+    analyzeFunction:async () => ({model, startAddress:base, completeness:{complete:true}}) };
+  const adapter = createAppAnalysisQueryAdapter(app);
+  const show = signal => adapter.decompile(null, base, {globalDataDisplay:true, signal});
+  const first = await show();
+  assert.equal(first.value.wasmAccelerated, true);
+  assert.match(first.value.pseudocode, /return /);
+  assert.doesNotMatch(first.value.pseudocode, /this/);
+  assert.equal(probes, 0);
+  assert.deepEqual(await show(), first);
+  assert.equal(probes, 0);
+  app.symbols = index(member);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(show(controller.signal), {name:'AbortError'});
+  assert.equal(probes, 0);
+  const proven = await show();
+  assert.match(proven.value.pseudocode, /Player\s*\*\s*this\b/);
+  assert.match(proven.value.pseudocode, /this->field_0x8/);
+  assert.ok(probes > 0, 'a proven method still requires the actual IR');
+});
+
+test('REG-CXX-DEMAND-IR: only a proven receiver can select a compatibility TU producer', async () => {
+  const { createAppAnalysisQueryAdapter, cxxMemberIndexForApp } = await import('../js/analysis/query/app-adapter.js');
+  const { getFallbackCounts, getWasmCallCount } = await import('../js/core/wasm-telemetry.js');
+  const { buildSemanticModel } = await import('../js/blocks.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  // Free, unproven nested name, const member with unavailable IR, proven const member.
+  const names = ['_Z13test_cpp_rttiv', '_ZN6Player5getHPEv', '_ZNK6Player5emptyEv', '_ZNK6Player5getHPEv'];
+  const addrs = names.map((_, i) => 0x10000n + BigInt(i * 8));
+  const probes = [0, 0, 0, 0], factReads = [0, 0, 0, 0];
+  const models = addrs.map((addr, i) => {
+    const raw = [
+      i === 2 ? {row:0, address:addr, mn:'mov', ops:'w0, #1', word:0x52800020}
+        : {row:0, address:addr, mn:'ldr', ops:'w0, [x0, #8]', word:0xb9400800},
+      {row:1, address:addr + 4n, mn:'ret', ops:'', word:0xd65f03c0},
+    ];
+    const model = buildSemanticModel(raw, {startRow:0, endRow:1, addr, arch:'arm64',
+      rowOfAddress:a => raw.find(r => r.address === BigInt(a))?.row ?? null,
+      addrOfRow:row => raw[row]?.address ?? null, symbolFor:() => null});
+    raw.forEach((r, j) => { model.instructions[j].word = r.word; });
+    const facts = model.facts;
+    model.facts = { ...facts, get setsReturnValue() {
+      factReads[i]++;
+      return facts?.setsReturnValue;
+    } };
+    Object.defineProperty(model, 'compat', { get() {
+      probes[i]++;
+      if (i === 2) throw new Error('compatibility IR unavailable');
+      return undefined;
+    } });
+    return model;
+  });
+  const app = { ...app0('arm64'), symbols:new SymbolIndex({addrs:BigUint64Array.from(addrs), names}),
+    backend:{gen:1, file:{size:0}, readAt:async () => null},
+    analyzeFunction:async addr => ({model:models[addrs.indexOf(BigInt(addr))],
+      startAddress:BigInt(addr), completeness:{complete:true}}) };
+  const adapter = createAppAnalysisQueryAdapter(app);
+  const fallback = key => getFallbackCounts()[key] ?? 0;
+  for (const mode of ['compat', 'automatic', 'interactive']) {
+    app.engineOnly = mode === 'interactive';
+    probes.fill(0);
+    factReads.fill(0);
+    const native = getWasmCallCount('decompile_result_wasm');
+    const js = fallback('decompile_result:js'), explicit = fallback('decompile:explicit_js_ir');
+    const unit = await adapter.translationUnit(null, addrs, {autoWasm:mode === 'automatic'});
+    const compat = mode === 'compat';
+    assert.deepEqual(factReads, [1, 1, 1, 1], mode);
+    assert.deepEqual(probes, compat ? [0, 0, 1, 1] : [0, 0, 0, 0], mode);
+    assert.equal(getWasmCallCount('decompile_result_wasm') - native, compat ? 3 : 4);
+    assert.equal(fallback('decompile_result:js') - js, compat ? 1 : 0);
+    assert.equal(fallback('decompile:explicit_js_ir') - explicit, compat ? 1 : 0);
+    assert.equal(unit.status.completeness, 'complete');
+    assert.equal(unit.value.functions.length, 4);
+    for (const fn of unit.value.functions) assert.equal(fn.syntaxOnly, false);
+    const source = unit.value.source;
+    assert.doesNotMatch(source, /__builtin_trap/);
+    if (compat) {
+      assert.equal(cxxMemberIndexForApp(app).fieldCount, 1);
+      assert.match(source, /ZNK6Player5getHPEv\(Player\s*\*\s*this\)/);
+      assert.match(source, /this->field_0x8/);
+      assertFixtureC(source, `
+int main(int argc, char **argv) {
+  (void)argv;
+  uint32_t words[3] = {17, 23, UINT32_C(0xfedcba98)};
+  uint32_t expected = words[2] ^ (argc > 1);
+  if (Z13test_cpp_rttiv(words) != expected || ZN6Player5getHPEv(words) != expected) return 1;
+  return ZNK6Player5emptyEv() != 1;
+}`, 'mixed TU preserves a 32-bit load at offset 8 and a constant without X0');
+    } else {
+      assert.doesNotMatch(source, /Player\s*\*|\bthis\b/);
+    }
+  }
+});
+
+test('REG-CXX-DEMAND-IR: an empty C++ index needs no display name or receiver IR', async () => {
+  const { createAppAnalysisQueryAdapter } = await import('../js/analysis/query/app-adapter.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const addr = 0x10000n;
+  const symbols = new SymbolIndex({addrs:BigUint64Array.of(addr), names:['plain']});
+  let lookups = 0;
+  symbols.nameAt = () => { lookups++; throw new Error('display lookup unavailable'); };
+  const adapter = createAppAnalysisQueryAdapter({ ...app0('arm64'), symbols,
+    backend:{gen:1, file:{size:0}, readAt:async () => null},
+    analyzeFunction:async () => ({model:{instructions:[]}, startAddress:addr}) });
+  const result = await adapter.cxxMembers(null, addr);
+  assert.equal(result.value.projected, false);
+  assert.equal(result.value.memberCount, 0);
+  assert.equal(result.value.projectionStatus, 'unproven');
+  assert.equal(lookups, 0);
+});

@@ -4,6 +4,7 @@
  * the already-produced decompiler snapshot; never re-decompile that snapshot
  * through the legacy architecture path. */
 import { declarationBearingSource, namedGlobalAddressPreludeText } from './decompiler/c-output-closure.js';
+import { blocksWithoutDirectEntry } from './expr.js';
 import { decompile as baseDecompile } from './decompile-base.js';
 import { markUnprovenArm64WideReturn } from './analysis/arm64-wide-return-publication.js';
 import { withholdUnmodeledArm64SimdConversion } from './analysis/arm64-simd-conversion-publication.js';
@@ -28,8 +29,7 @@ import { autoWasmRequired } from './core/wasm-auto-batch.js';
 import { cleanupBatchWasm, mergeLayoutsWasm, liftHintWasm, unshownWasm } from './decompiler/ida-batch-wasm.js';
 import { liftReexecutableLines } from './decompiler/ida-style.js';
 import { extractInferredParamStructs, mergeInferredStructLayouts } from './decompiler/ida-pointers.js';
-import { displayAliases, applyWasmUserOverlay, hasOverlayWork, nativeOverlayOptions } from './decompiler/wasm-user-overlay.js';
-import { blocksWithoutDirectEntry } from './expr.js';
+import { displayAliases, scanLineCodeState, applyWasmUserOverlay, hasOverlayWork, nativeOverlayOptions } from './decompiler/wasm-user-overlay.js';
 import { knownCallSignature } from './decompiler/call-prototypes.js';
 import { liftArm64ControlEffects } from './targets/architecture/arm64/effects/control.js';
 import { DARWIN_SWIFT_ARM64_ABI } from './targets/abi/index.js';
@@ -57,7 +57,7 @@ function getBinaryInferredStructRegistry(fileBytes) {
 function mergeLayouts(left,right,opts) {
   const merged=mergeLayoutsWasm(left,right,opts);
   if (merged) return merged;
-  if (opts.autoWasm) autoWasmRequired('ida_merge','hex_ida_cleanup');
+  if (opts.autoWasm || opts.engineOnly) autoWasmRequired('ida_merge','hex_ida_cleanup');
   return mergeInferredStructLayouts(left,right);
 }
 
@@ -288,7 +288,9 @@ export function normalizeStackSlotAliases(inputLines, options = {}) {
   const getText = (line) => (typeof line === 'string' ? line : String(line?.text ?? ''));
   const native=cleanupBatchWasm(inputLines,1,options);
   if (native) return native;
-  if (options?.autoWasm) autoWasmRequired('ida_aliases','hex_ida_cleanup');
+  // REG-ARM64-RENDERER-BOUNDARY: the manual stack renderer still
+  // supports a disabled engine. A native product request cannot use it.
+  if (options?.autoWasm || options?.engineOnly) autoWasmRequired('ida_aliases','hex_ida_cleanup');
   const normHex = (hex) => hex.replace(/^0+(?=[0-9A-Fa-f])/, '').toUpperCase();
   const varByHex = new Map();
   const negLocalByHex = new Map();
@@ -299,96 +301,39 @@ export function normalizeStackSlotAliases(inputLines, options = {}) {
   const localIdentRe = /\b(local_(p?)([0-9A-Fa-f]+))\b/g;
   const simpleDeclRe = /^\s*(?:(?:const|volatile|register|static)\s+)*(?:(?:unsigned|signed|long|short|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*)*\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*(?:\/\/.*)?$/;
 
-  const transformCodeOutsideLiteralsAndComments = (text, fn, stateRef) => {
-    let outStr = '';
-    let codeStart = -1;
-    let i = 0;
-    const flushCode = (endIdx) => {
-      if (codeStart >= 0 && endIdx > codeStart) {
-        outStr += fn(text.slice(codeStart, endIdx));
-      }
-      codeStart = -1;
-    };
-    while (i < text.length) {
-      const ch = text[i];
-      const next = text[i + 1];
-      if (stateRef.inBlockComment) {
-        if (ch === '*' && next === '/') {
-          outStr += '*/';
-          stateRef.inBlockComment = false;
-          i += 2;
-          continue;
-        }
-        outStr += ch;
-        i += 1;
-        continue;
-      }
-      if (ch === '/' && next === '/') {
-        flushCode(i);
-        outStr += text.slice(i);
-        i = text.length;
-        break;
-      }
-      if (ch === '/' && next === '*') {
-        flushCode(i);
-        outStr += '/*';
-        stateRef.inBlockComment = true;
-        i += 2;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        flushCode(i);
-        const quote = ch;
-        let j = i + 1;
-        while (j < text.length) {
-          if (text[j] === '\\' && j + 1 < text.length) { j += 2; continue; }
-          if (text[j] === quote) { j += 1; break; }
-          j += 1;
-        }
-        outStr += text.slice(i, j);
-        i = j;
-        continue;
-      }
-      if (codeStart < 0) codeStart = i;
-      i += 1;
-    }
-    flushCode(text.length);
-    return outStr;
-  };
-
-  const scanState = { inBlockComment: false };
+  let inBlock = false;
   for (const line of inputLines) {
     const text = getText(line);
-    transformCodeOutsideLiteralsAndComments(text, (codeSeg) => {
-      let m;
-      varIdentRe.lastIndex = 0;
-      while ((m = varIdentRe.exec(codeSeg)) !== null) {
-        const hex = normHex(m[2]);
-        if (!varByHex.has(hex)) varByHex.set(hex, m[1]);
-      }
-      localIdentRe.lastIndex = 0;
-      while ((m = localIdentRe.exec(codeSeg)) !== null) {
-        const full = m[1];
-        const isPositivePrefix = m[2] === 'p';
-        const rawHex = m[3];
-        if (!isPositivePrefix) {
-          const hex = normHex(rawHex);
-          if (!negLocalByHex.has(hex)) negLocalByHex.set(hex, new Set());
-          negLocalByHex.get(hex).add(full);
-        } else if (rawHex.length === 16) {
-          try {
-            const val = BigInt(`0x${rawHex}`);
-            if (val >= 0x8000000000000000n && val <= 0xFFFFFFFFFFFFFFFFn) {
-              const magHex = normHex((0x10000000000000000n - val).toString(16));
-              twosCompNegLocals.set(full, magHex);
-            }
-          } catch {
-            // Ignore unparseable hex tokens.
+    const scan = scanLineCodeState(text, inBlock);
+    inBlock = scan.nextInBlockComment;
+    const codeSeg = scan.codeOnly;
+    let m;
+    varIdentRe.lastIndex = 0;
+    while ((m = varIdentRe.exec(codeSeg)) !== null) {
+      const hex = normHex(m[2]);
+      if (!varByHex.has(hex)) varByHex.set(hex, m[1]);
+    }
+    localIdentRe.lastIndex = 0;
+    while ((m = localIdentRe.exec(codeSeg)) !== null) {
+      const full = m[1];
+      const isPositivePrefix = m[2] === 'p';
+      const rawHex = m[3];
+      if (!isPositivePrefix) {
+        const hex = normHex(rawHex);
+        if (!negLocalByHex.has(hex)) negLocalByHex.set(hex, new Set());
+        negLocalByHex.get(hex).add(full);
+      } else if (rawHex.length === 16) {
+        try {
+          const val = BigInt(`0x${rawHex}`);
+          if (val >= 0x8000000000000000n && val <= 0xFFFFFFFFFFFFFFFFn) {
+            const magHex = normHex((0x10000000000000000n - val).toString(16));
+            twosCompNegLocals.set(full, magHex);
           }
+        } catch {
+          // Ignore unparseable hex tokens.
         }
       }
-      return codeSeg;
-    }, scanState);
+    }
     const dm = simpleDeclRe.exec(text);
     if (dm && /^var_[0-9A-Fa-f]+$/.test(dm[1])) {
       varDeclared.add(dm[1]);
@@ -411,7 +356,7 @@ export function normalizeStackSlotAliases(inputLines, options = {}) {
 
   const emittedVarDecls = new Set(varDeclared);
   const out = [];
-  const replaceState = { inBlockComment: false };
+  inBlock = false;
   for (const line of inputLines) {
     const text = getText(line);
     const dm = simpleDeclRe.exec(text);
@@ -422,11 +367,10 @@ export function normalizeStackSlotAliases(inputLines, options = {}) {
       }
       emittedVarDecls.add(targetVar);
     }
-    const replaced = transformCodeOutsideLiteralsAndComments(
-      text,
-      (codeSeg) => codeSeg.replace(/\blocal_p?[0-9A-Fa-f]+\b/g, (tok) => aliasMap.get(tok) ?? tok),
-      replaceState,
-    );
+    const scan = scanLineCodeState(text, inBlock);
+    inBlock = scan.nextInBlockComment;
+    const replaced = text.replace(/\blocal_p?[0-9A-Fa-f]+\b/g,
+      (tok, pos) => scan.mask[pos] ? aliasMap.get(tok) ?? tok : tok);
     if (typeof line === 'string') {
       out.push(replaced);
     } else if (line && typeof line === 'object') {
@@ -438,17 +382,14 @@ export function normalizeStackSlotAliases(inputLines, options = {}) {
   return out;
 }
 
-// REG-IDA-LIFT-DECISION: use the same bounded scanner for automatic output
-// and the stack-frame compatibility route. Forced JS remains a parity oracle.
-function liftDecision(text,options) {
-  const native=liftHintWasm([text],false,options);
-  if (native!=null) return native;
-  if (options?.autoWasm) autoWasmRequired('ida_lift','hex_ida_cleanup');
-  return (
-      /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m.test(text)
-      || /^[A-Za-z_][A-Za-z0-9_\s*]*?\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)\s*\{(?:\s*\/\/.*)?$/m.test(text)
-      || /\b(?:goto\s+\w+|stack_buf|local_sp_|phi_\d+|tmp_\d+|var_\w+)\b/.test(text)
-    );
+// REG-ARM64-RENDERER-BOUNDARY (wasm-first-migration.test.mjs):
+// a declined lift of ADD W0,W0,#1; RET used to be admitted by a regexp.
+// Only native C reaches this decision. Keep false and work-budget distinct.
+function liftDecision(text, options) {
+  const hint = liftHintWasm([text], false, options);
+  if (hint != null) return hint;
+  if (options.autoWasm || options.engineOnly) autoWasmRequired('ida_lift', 'hex_ida_cleanup');
+  return 'native-unavailable';
 }
 
 // REG-RET-ONLY-BODY (bainary-test 0x10056a320, applicationWillTerminate:):
@@ -460,7 +401,7 @@ const ARM64_PLAIN_RETURNS = new Set([0xd65f03c0, 0xd65f0bff, 0xd65f0fff]); // re
 function returnsImmediately(code, arch, opts) {
   if (arch === 'arm64' ? code.length !== 1 || !ARM64_PLAIN_RETURNS.has(code[0] >>> 0) : code.length > 2) return false;
   const bytes = arch === 'arm64' ? new Uint8Array(Uint32Array.of(code[0]).buffer) : Uint8Array.from(code);
-  return classifyTinyFunction({ bytes, size:bytes.length, arch, autoWasm:opts?.autoWasm === true })?.kind === 'ret-only';
+  return classifyTinyFunction({ bytes, size:bytes.length, arch, autoWasm:opts?.autoWasm === true || opts?.engineOnly === true })?.kind === 'ret-only';
 }
 
 function tryWasmDecompile(model, opts, pointerViewProofOnly = false) {
@@ -729,7 +670,7 @@ function tryWasmDecompile(model, opts, pointerViewProofOnly = false) {
     && opts?.preserveRegisterLevel !== true
     && typeof wasmRes.pseudocode === 'string'
     && liftDecision(wasmRes.pseudocode,opts);
-  if (lift === 'work-budget') skippedStyle = lift;
+  if (typeof lift === 'string') skippedStyle = lift;
   if (lift === true) {
     try {
       const inputLines = Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0
@@ -743,30 +684,9 @@ function tryWasmDecompile(model, opts, pointerViewProofOnly = false) {
       const normalizedLines = normalizeStackSlotAliases(inputLines,liftOpts);
       const lifted = liftReexecutableLines(normalizedLines, liftOpts);
       skippedStyle = lifted?.styleSkipped;
-      if (!pointerViewProofOnly && lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
-        try {
-          const extracted = liftOpts.autoWasm || liftOpts._nativeLayouts.native ? liftOpts._nativeLayouts : extractInferredParamStructs(lifted.lines, liftOpts._outInferredTypedefs);
-          for (const entry of extracted) {
-            if (addrHex) mergeIntoStructRegistry(structRegistry, `addr:${addrHex}`, entry.paramIdx, entry, liftOpts);
-            if (funcName) mergeIntoStructRegistry(structRegistry, `name:${funcName}`, entry.paramIdx, entry, liftOpts);
-          }
-          if (Array.isArray(extracted.calleeArgs)) {
-            for (const ca of extracted.calleeArgs) {
-              if (ca.calleeAddrHex) mergeIntoStructRegistry(structRegistry, `addr:${ca.calleeAddrHex}`, ca.argIdx, ca, liftOpts);
-              if (ca.calleeName) mergeIntoStructRegistry(structRegistry, `name:${ca.calleeName}`, ca.argIdx, ca, liftOpts);
-            }
-          }
-        } catch (error) {
-          if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
-          // Fail-closed: cross-function struct propagation is best-effort.
-        }
-      }
       if (lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
-        const rendered = lifted.lines.map((line) => {
-          if (typeof line === 'string') return line;
-          if (!line || line.kind === 'blank') return '';
-          return '    '.repeat(Math.max(0, line.indent || 0)) + String(line.text ?? '');
-        }).join('\n');
+        if (!pointerViewProofOnly) publishLiftedLayouts(lifted, liftOpts, structRegistry, addrHex, funcName);
+        const rendered = renderLiftedLines(lifted.lines);
         if (rendered.trim()) {
           finalPseudocode = rendered;
           finalLines = lifted.lines;
@@ -783,8 +703,15 @@ function tryWasmDecompile(model, opts, pointerViewProofOnly = false) {
   // instructions even a missing ADD/RET suffix can look like an empty body.
   const capped = isArm64 && model.truncated === true && !wholeWords;
   if (capped) lossReasons.unshift('truncated-input');
-  const partial = capped || Boolean(wasmRes.partial);
-  const completeness = capped ? 'partial' : wasmRes.completeness || (partial ? 'partial' : 'complete');
+  // REG-ARM64-RENDERER-BOUNDARY. Embedders may keep native C if the
+  // separate landing-pad scan fails, but coverage is then unverified.
+  const unshown = landingPadCount(model, wasmRes.sourceMap, opts);
+  if (unshown == null) {
+    if (opts.autoWasm || opts.engineOnly) autoWasmRequired('unshown_entries', 'hex_auto_structure');
+    lossReasons.push('unshown-entries-unavailable');
+  }
+  const partial = capped || unshown == null || Boolean(wasmRes.partial);
+  const completeness = capped || unshown == null ? 'partial' : wasmRes.completeness || (partial ? 'partial' : 'complete');
   const lossFlags = wasmRes.lossFlags ?? 0;
   const warnings = lossReasons.map(reason => reason === 'unknown-call-arguments' && wasmRes.uncertainCallPc != null
     ? reason + ':0x' + wasmRes.uncertainCallPc.toString(16).toUpperCase()
@@ -793,7 +720,6 @@ function tryWasmDecompile(model, opts, pointerViewProofOnly = false) {
   if (isArm64Ilp32 && !warnings.includes('arm64_32_ilp32_pointer_width:4')) {
     warnings.push('arm64_32_ilp32_pointer_width:4');
   }
-  const unshown = unshownEntryBlocks(model, wasmRes.sourceMap, opts);
   if (unshown) warnings.push(`unshown-exception-code:${unshown}`);
   const baseOut = {
     pseudocode: finalPseudocode,
@@ -866,11 +792,14 @@ export function arm64CodeBreaks(words, baseAddr, options = {}) {
  * Regression: tests/issue-bainary-call-conservation.test.mjs.
  */
 export function unshownEntryBlocks(model, sourceMap, options = {}) {
-  if (!Array.isArray(sourceMap) || !Array.isArray(model?.basicBlocks)) return 0;
-  if (model.basicBlocks.length<2) return 0;
-  const native=unshownWasm(model,sourceMap,options);
-  if (native!=null) return native;
-  if (options.autoWasm) autoWasmRequired('unshown_entries','hex_auto_structure');
+  const count = landingPadCount(model, sourceMap, options);
+  if (count != null) return count;
+  // REG-UNSHOWN-LANDING-PAD (wasm-pseudoc-batch.test.mjs). Preserve
+  // the explicit JS witness for standalone callers. Never run it as
+  // recovery from a failed native scan or on a strict request.
+  if (options.autoWasm || options.engineOnly || getEngineMode(options) !== 'js') {
+    autoWasmRequired('unshown_entries', 'hex_auto_structure');
+  }
   const starts = new Set(blocksWithoutDirectEntry(model));
   if (!starts.size) return 0;
   const shown = new Set();
@@ -887,6 +816,12 @@ export function unshownEntryBlocks(model, sourceMap, options = {}) {
     if (code.slice(i, end - 1).some((insn) => insn.isCall)) places++;
   }
   return places;
+}
+
+function landingPadCount(model, sourceMap, options) {
+  if (!Array.isArray(sourceMap) || !Array.isArray(model?.basicBlocks)) return 0;
+  if (model.basicBlocks.length<2) return 0;
+  return unshownWasm(model, sourceMap, options);
 }
 
 function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr = null, funcName = '' } = {}) {
@@ -913,6 +848,25 @@ function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr
   liftOpts._outInferredTypedefs = [];
   liftOpts._nativeLayouts = [];
   return { liftOpts, structRegistry, addrHex };
+}
+
+function publishLiftedLayouts(lifted, liftOpts, structRegistry, addrHex, funcName) {
+  try {
+    const extracted = liftOpts.autoWasm || liftOpts.engineOnly || liftOpts._nativeLayouts.native ? liftOpts._nativeLayouts : extractInferredParamStructs(lifted.lines, liftOpts._outInferredTypedefs);
+    for (const entry of extracted) {
+      if (addrHex) mergeIntoStructRegistry(structRegistry, `addr:${addrHex}`, entry.paramIdx, entry, liftOpts);
+      if (funcName) mergeIntoStructRegistry(structRegistry, `name:${funcName}`, entry.paramIdx, entry, liftOpts);
+    }
+    if (Array.isArray(extracted.calleeArgs)) {
+      for (const ca of extracted.calleeArgs) {
+        if (ca.calleeAddrHex) mergeIntoStructRegistry(structRegistry, `addr:${ca.calleeAddrHex}`, ca.argIdx, ca, liftOpts);
+        if (ca.calleeName) mergeIntoStructRegistry(structRegistry, `name:${ca.calleeName}`, ca.argIdx, ca, liftOpts);
+      }
+    }
+  } catch (error) {
+    if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
+    // Fail-closed: cross-function struct propagation is best-effort.
+  }
 }
 
 function renderLiftedLines(lines) {
@@ -1217,22 +1171,7 @@ function applyFallbackStackFrameLift(res, model, opts, fallbackReason = null) {
     if (!lifted?.applied || !Array.isArray(lifted.lines) || lifted.lines.length === 0) {
       return res;
     }
-    try {
-      const extracted = liftOpts.autoWasm || liftOpts._nativeLayouts.native ? liftOpts._nativeLayouts : extractInferredParamStructs(lifted.lines, liftOpts._outInferredTypedefs);
-      for (const entry of extracted) {
-        if (addrHex) mergeIntoStructRegistry(structRegistry, `addr:${addrHex}`, entry.paramIdx, entry, liftOpts);
-        if (funcName) mergeIntoStructRegistry(structRegistry, `name:${funcName}`, entry.paramIdx, entry, liftOpts);
-      }
-      if (Array.isArray(extracted.calleeArgs)) {
-        for (const ca of extracted.calleeArgs) {
-          if (ca.calleeAddrHex) mergeIntoStructRegistry(structRegistry, `addr:${ca.calleeAddrHex}`, ca.argIdx, ca, liftOpts);
-          if (ca.calleeName) mergeIntoStructRegistry(structRegistry, `name:${ca.calleeName}`, ca.argIdx, ca, liftOpts);
-        }
-      }
-    } catch (error) {
-      if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
-      // Fail-closed: cross-function struct propagation is best-effort.
-    }
+    publishLiftedLayouts(lifted, liftOpts, structRegistry, addrHex, funcName);
     const rendered = renderLiftedLines(lifted.lines);
     if (!rendered.trim()) return res;
     const rebuiltSourceMap = rebuildLiftedSourceMap(lifted.lines, res.sourceMap);

@@ -1915,13 +1915,13 @@ bool match_magic_div_mod(
   return false;
 }
 
-bool try_simplify_ir_mba(
+static bool try_simplify_ir_mba_indexed(
     IrInst* insts,
     uint32_t* io_inst_count,
     uint32_t inst_cap,
     uint32_t root_idx,
     uint32_t* out_new_root,
-    const IrBlockIdRange* block_ids) {
+    const IrBlockIdRange* block_ids, const uint32_t* first, uint32_t entry_end) {
   if (!insts || !io_inst_count || root_idx >= *io_inst_count) return false;
   const IrInst& root = insts[root_idx];
   if (root.dead) return false;
@@ -1988,7 +1988,9 @@ bool try_simplify_ir_mba(
       };
       // REG-LARGE-FUNCTION-LINEAR (test_ir_large_function_native): only ids of
       // the root's block (and of block 0 for constants) can match below.
-      const uint32_t own_first = block_ids ? block_ids[root.block].first : 0u;
+      const uint32_t own_first = block_ids ? block_ids[root.block].first : (first ? first[root.block] : 0u);
+      const uint32_t entry_first = block_ids ? block_ids[0].first : (first ? first[0] : 0u);
+      if (block_ids) entry_end = block_ids[0].end < root_idx ? block_ids[0].end : root_idx;
       uint32_t next_dead_scan = own_first;
       auto next_dead_slot = [&](uint32_t min_after) -> uint32_t {
         if (next_dead_scan < min_after) next_dead_scan = min_after;
@@ -2008,16 +2010,10 @@ bool try_simplify_ir_mba(
             }
             return kNoVal;
           };
-          uint32_t reused = kNoVal;
-          if (block_ids) {
-            const uint32_t entry_end = block_ids[0].end < root_idx ? block_ids[0].end : root_idx;
-            reused = first_const(block_ids[0].first, entry_end);
-            const uint32_t limit = reused < root_idx ? reused : root_idx;
-            const uint32_t own = first_const(own_first, limit);
-            if (own != kNoVal) reused = own;
-          } else {
-            reused = first_const(0u, root_idx);
-          }
+          // Search in ascending id order. Only the entry block can
+          // supply a constant before the first id in the current block.
+          uint32_t reused = first_const(entry_first, entry_end < own_first ? entry_end : own_first);
+          if (reused == kNoVal) reused = first_const(own_first, root_idx);
           if (reused != kNoVal) {
             remap[j] = reused;
           } else {
@@ -2083,6 +2079,13 @@ bool try_simplify_ir_mba(
     if (out_new_root) *out_new_root = (insts[root_idx].op == OP_ZEXT) ? root_idx : new_id;
   }
   return true;
+}
+
+bool try_simplify_ir_mba(
+    IrInst* insts, uint32_t* io_inst_count, uint32_t inst_cap,
+    uint32_t root_idx, uint32_t* out_new_root, const IrBlockIdRange* block_ids) {
+  return try_simplify_ir_mba_indexed(insts, io_inst_count, inst_cap, root_idx, out_new_root,
+      block_ids, nullptr, 0u);
 }
 
 void simplify_ir_expressions(
@@ -2171,28 +2174,35 @@ void simplify_ir_expressions(
     return kNoVal;
   };
 
-  // Every in-place rewrite below keeps the block of the slot it reuses, so the
-  // id range of a block stays valid for one iteration. Small functions keep the
-  // plain scan: it is as fast, and a tight arena needs no extra room.
-  IrBlockIdRange* block_ids =
-      (cfg.enable_mba && outputs && outputs->sparse_arena && *io_inst_count > kMaxUseTrackInsts)
-          ? outputs->sparse_arena->alloc<IrBlockIdRange>(block_count)
-          : nullptr;
+  // REG-MBA-BLOCK-SCRATCH (test_ir_expr_naming_native): 32769 instructions
+  // and three blocks used 24 bytes of arena despite the unused buffer.
+  // Smaller functions repeatedly searched the entire instruction prefix.
+  // Store first ids at the far end of the use-count buffer. Above the
+  // use-count limit the whole buffer is free. Keep the arena fallback
+  // only for large functions that previously allocated their ranges.
+  constexpr uint32_t kUseWords = kMaxUseTrackInsts / 16u;
+  uint32_t* arena_first = nullptr;
+  if (cfg.enable_mba && *io_inst_count > kMaxUseTrackInsts && block_count > kUseWords &&
+      outputs && outputs->sparse_arena) {
+    arena_first = outputs->sparse_arena->alloc<uint32_t>(block_count);
+  }
 
   // 1. Fixed-point algebraic, constant-folding, MBA, and magic-division passes.
   for (uint32_t iter = 0u; iter < max_iters; ++iter) {
     bool changed = false;
     const uint32_t n = *io_inst_count;
     for (uint32_t k = 0u; k < kConstCacheCap; ++k) const_cache[k].valid = 0u;
-    if (block_ids) {
-      for (uint32_t b = 0u; b < block_count; ++b) block_ids[b] = IrBlockIdRange{};
-      for (uint32_t k = 0u; k < n; ++k) {
-        if (insts[k].block >= block_count) { block_ids = nullptr; break; }
-        IrBlockIdRange& r = block_ids[insts[k].block];
-        if (r.first >= r.end) r.first = k;
-        r.end = k + 1u;
-      }
+    const uint32_t use_words = n <= kMaxUseTrackInsts ? (n + 15u) / 16u : 0u;
+    uint32_t* first = arena_first;
+    // Use counts are lazy. A table that overlaps them is valid until
+    // their first initialization, then the rest of this pass uses a scan.
+    const bool overlaps = block_count > kUseWords - use_words;
+    if (cfg.enable_mba && block_count > 1u && block_count <= kUseWords)
+      first = use_bits + (kUseWords - block_count);
+    if (first) {
+      for (uint32_t b = 0u; b < block_count; ++b) first[b] = kNoVal;
     }
+    uint32_t entry_end = 0u;
 
     // Monotonic dead-slot cursor for the active block (amortized O(N) total).
     uint32_t cur_dead_blk = kNoVal;
@@ -2202,8 +2212,10 @@ void simplify_ir_expressions(
     // Lazy 2-bit use-count state (computed at most once per pass if needed).
     bool use_bits_ready = false;
     bool has_phi = false;
+    // A disabled use table has no initialized words. A later copy
+    // rewrite may still call inc_use after seeing use_bits_ready.
     auto inc_use = [&](uint32_t id) {
-      if (id == kNoVal || id >= n || id >= kMaxUseTrackInsts) return;
+      if (n > kMaxUseTrackInsts || id >= n) return;
       const uint32_t word = id >> 4u;
       const uint32_t shift = (id & 15u) << 1u;
       const uint32_t cur = (use_bits[word] >> shift) & 3u;
@@ -2212,7 +2224,7 @@ void simplify_ir_expressions(
       }
     };
     auto get_use = [&](uint32_t id) -> uint32_t {
-      if (id == kNoVal || id >= n || id >= kMaxUseTrackInsts) return 3u;
+      if (n > kMaxUseTrackInsts || id >= n) return 3u;
       return (use_bits[id >> 4u] >> ((id & 15u) << 1u)) & 3u;
     };
     auto ensure_use_bits = [&]() {
@@ -2222,8 +2234,8 @@ void simplify_ir_expressions(
         has_phi = true;
         return;
       }
-      const uint32_t words = (n + 15u) >> 4u;
-      for (uint32_t w_i = 0u; w_i < words; ++w_i) use_bits[w_i] = 0u;
+      if (overlaps) first = nullptr;
+      for (uint32_t w_i = 0u; w_i < use_words; ++w_i) use_bits[w_i] = 0u;
       for (uint32_t k = 0u; k < n; ++k) {
         const IrInst& u = insts[k];
         if (u.dead) continue;
@@ -2241,6 +2253,16 @@ void simplify_ir_expressions(
 
     for (uint32_t i = 0u; i < n; ++i) {
       IrInst& ins = insts[i];
+      // Rewrites preserve the block of every slot. Include dead slots,
+      // and invalidate the bounds if the caller supplied a bad block id.
+      if (first) {
+        if (ins.block >= block_count) {
+          first = nullptr;
+        } else {
+          if (first[ins.block] == kNoVal) first[ins.block] = i;
+          if (ins.block == 0u) entry_end = i + 1u;
+        }
+      }
       if (ins.dead) {
         if (cur_dead_blk != ins.block) {
           cur_dead_blk = ins.block;
@@ -2518,7 +2540,8 @@ void simplify_ir_expressions(
       // MBA algebraic simplification via mba_simplifier.cpp
       if (cfg.enable_mba) {
         uint32_t new_root = kNoVal;
-        if (try_simplify_ir_mba(insts, io_inst_count, inst_cap, i, &new_root, block_ids)) {
+        if (try_simplify_ir_mba_indexed(insts, io_inst_count, inst_cap, i, &new_root,
+                                        nullptr, first, entry_end)) {
           // MBA rewrite may reuse existing OP_CONST slots or dead slots; refresh use_bits if needed.
           use_bits_ready = false;
           stats.mba_simplifications++;

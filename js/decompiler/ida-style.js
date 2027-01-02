@@ -80,7 +80,7 @@ const { rewritePointers } = idaPointersMod;
 import { floatDeclaratorNames, isFloatOperandType, structureLoops } from './ida-structure.js';
 import { annotateNames } from './ida-names.js';
 import { polishLayout, looksLikeDeclarationStmt } from './ida-layout.js';
-import { engineOnlyStyle, idaStyleCoreWasm, NativeStyleDeclined } from './ida-style-wasm-bridge.js';
+import { requiresNativeStyle, idaStyleCoreWasm, NativeStyleDeclined } from './ida-style-wasm-bridge.js';
 import { rewriteTypedPointersOnLines } from './ida-ptr-array-wasm-bridge.js';
 import { eliminateDeadPreCallStores } from './ida-precall-dce.js';
 export const IDA_STAGE_ORDER = Object.freeze(['structure', 'types', 'variables', 'names', 'layout']);
@@ -706,7 +706,7 @@ function recFromLine(item, indentUnit = 4) {
 function recordsFromLines(lines, indentUnit, options) {
   const texts = lines.map(lineText);
   const masked = maskLinesWasm(texts.map(text => text.trim()), options);
-  if (!masked && lines.length && options?.autoWasm) autoWasmRequired('ida_mask_lines','hex_ida_mask_lines');
+  if (!masked && lines.length && requiresNativeStyle(options)) autoWasmRequired('ida_mask_lines','hex_ida_mask_lines');
   // Some legacy map(recFromLine) sites used the index as their unit argument.
   return lines.map((line, i) => recFromMaskedLine(line, indentUnit ?? i, masked?.[i], texts[i]));
 }
@@ -4347,7 +4347,7 @@ function idaStyleCore(lines, options, plan = null) {
       const indent=preRecs[pSig].indent+1;
       const slots=preBody.map((r,index)=>({text:r.code,index,stackSlot:r.indent===indent}));
       const native=slots.length?cleanupBatchWasm(slots,6,options):slots;
-      if (!native && options.autoWasm) autoWasmRequired('ida_stack','hex_ida_cleanup');
+      if (!native && requiresNativeStyle(options)) autoWasmRequired('ida_stack','hex_ida_cleanup');
       const demoted=native ? (native===slots ? preBody : native.map(({index,text})=>
         ({...preBody[index],code:text}))) : demoteAliasedStackSlots(preBody,indent);
       if (demoted !== preBody) wasmInputLines = [...preRecs.slice(0, pOpen + 1), ...demoted, ...preRecs.slice(pClose)].map((r) => recToLine(r, preObj));
@@ -4356,7 +4356,7 @@ function idaStyleCore(lines, options, plan = null) {
   // REG-WASM-OPTIONAL-STYLE (wasm-pseudoc-batch): a declaration that shadows
   // another one keeps the original unit and mapping instead of going through
   // either rewriter. REG-STYLE-ENGINE-ONLY: the ARM64 screen does the same.
-  if ((options?.autoWasm || engineOnlyStyle(options)) && (hasAllmanStateMachine || hasNestedBodyDecl)) {
+  if (requiresNativeStyle(options) && (hasAllmanStateMachine || hasNestedBodyDecl)) {
     throw new NativeStyleDeclined('guarded-scope');
   }
   const wasmRes = (hasAllmanStateMachine || hasNestedBodyDecl) ? undefined : idaStyleCoreWasm(wasmInputLines, wasmOpts, {
@@ -4382,7 +4382,7 @@ function idaStyleCore(lines, options, plan = null) {
       && (options?.dwarfTypes || options?.functionDwarfTypes || options?.dwarfGlobals?.size || options?.inferredParamStructs?.size)
     ) {
       const native=debugLayoutsWasm(outWasm,wasmOpts);
-      if (!native && options.autoWasm) autoWasmRequired('ida_dwarf','hex_ida_cleanup');
+      if (!native && requiresNativeStyle(options)) autoWasmRequired('ida_dwarf','hex_ida_cleanup');
       const dwarfOut=native ?? idaPointersMod.rewriteDwarfStructsOnLines(outWasm,wasmOpts);
       if (Array.isArray(dwarfOut)) outWasm = dwarfOut;
     }
@@ -4393,27 +4393,27 @@ function idaStyleCore(lines, options, plan = null) {
       && typeof idaPointersMod.inferParamStructsOnLines === 'function'
     ) {
       const native=outWasm.length?cleanupBatchWasm(outWasm,7,wasmOpts,hints):outWasm;
-      if (!native && options?.autoWasm) autoWasmRequired('ida_layouts','hex_ida_cleanup');
+      if (!native && requiresNativeStyle(options)) autoWasmRequired('ida_layouts','hex_ida_cleanup');
       if (native && wasmOpts._nativeLayouts) wasmOpts._nativeLayouts.native=true;
       const infOut=native ?? idaPointersMod.inferParamStructsOnLines(outWasm,wasmOpts);
       if (Array.isArray(infOut)) outWasm = infOut;
     }
     if (Array.isArray(outWasm) && options?.structure !== false) {
       const loop=hints.loop ?? loopHintWasm(outWasm,wasmOpts);
-      if (loop==null && options?.autoWasm) autoWasmRequired('ida_loops','hex_ida_cleanup');
+      if (loop==null && requiresNativeStyle(options)) autoWasmRequired('ida_loops','hex_ida_cleanup');
       if (!(loop ?? outWasm.some(l=>/^\s*do(?:\s*\{)?\s*$/.test(lineText(l))))) return outWasm;
       const postObj = outWasm.some((x) => x !== null && typeof x === 'object'), postIndent = postObj ? 4 : detectIndentUnit(outWasm);
       const postRecs=recordsFromLines(outWasm,postIndent,options);
       const input=postRecs.map((r,index)=>({text:r.code,index,indent:r.indent}));
       const native=cleanupBatchWasm(input,8,options);
-      if (!native && options.autoWasm) autoWasmRequired('ida_loops','hex_ida_cleanup');
+      if (!native && requiresNativeStyle(options)) autoWasmRequired('ida_loops','hex_ida_cleanup');
       const structuredPost=native ? (native===input?postRecs:native.map(({index,text})=>
         ({...postRecs[index],code:text}))) : structureGuardedCountdownLoops(postRecs);
       if (structuredPost.length !== postRecs.length || structuredPost.some((r, idx) => r !== postRecs[idx])) outWasm = structuredPost.map((r) => recToLine(r, postObj));
     }
     return outWasm;
   }
-  if (options?.autoWasm) autoWasmRequired('ida_style_full','hex_ida_style_core');
+  if (requiresNativeStyle(options)) autoWasmRequired('ida_style_full','hex_ida_style_core');
   // The budget counts work, not time, so the same input always gives the same view.
   // Every rewrite below is meaning-preserving on its own, so stopping early only
   // leaves a huge function less folded; it keeps the iPad UI responsive.
@@ -16822,7 +16822,7 @@ function styleLines(lines, options = {}) {
     const reexecutable = options.reexecutable === true;
     if (!reexecutable) lines = hideRepeatedCompareComments(lines);
     let unit = reexecutable ? unitPlanWasm(null, lines, options) : null;
-    if (!unit && reexecutable && options.autoWasm) autoWasmRequired('ida_unit','hex_ida_cleanup');
+    if (!unit && reexecutable && requiresNativeStyle(options)) autoWasmRequired('ida_unit','hex_ida_cleanup');
     let recsAll;
     if (!unit) {
       const usesObj = lines.some((x) => x !== null && typeof x === 'object');
@@ -16830,8 +16830,8 @@ function styleLines(lines, options = {}) {
       if (!reexecutable && fixPosixArity(recsAll)) {
         lines = recsAll.map((r, i) => (r.blank ? lines[i] : recToLine(r, usesObj)));
       }
-      if (options.reexecutable || options.autoWasm) unit = unitPlanWasm(recsAll, lines, options);
-      if (!unit && options.autoWasm) autoWasmRequired('ida_unit','hex_ida_cleanup');
+      if (options.reexecutable || requiresNativeStyle(options)) unit = unitPlanWasm(recsAll, lines, options);
+      if (!unit && requiresNativeStyle(options)) autoWasmRequired('ida_unit','hex_ida_cleanup');
     }
     const { chunks, tail } = unit ?? functionChunks(recsAll);
     if (unit) lines=unit.lines;
@@ -16906,7 +16906,7 @@ function styleLines(lines, options = {}) {
             return [...originalNotes].some(([note, count]) => (notes.get(note) ?? 0) < count);
           };
           if (losesNotes(done)) {
-            done = chunkOpts.autoWasm || engineOnlyStyle(chunkOpts) || chunkOpts._engine === 'js' ? null : idaStyleCore(part, { ...chunkOpts, _engine: 'js' });
+            done = requiresNativeStyle(chunkOpts) || chunkOpts._engine === 'js' ? null : idaStyleCore(part, { ...chunkOpts, _engine: 'js' });
             if (done && losesNotes(done)) done = null;
           }
         }
@@ -17038,7 +17038,7 @@ export function liftReexecutableLines(lines, options = {}) {
   if (bufferPass.applied) return {...res,lines:withStrHdr,applied:res.applied || withStrHdr!==res.lines};
   const uniform=withStrHdr.length?cleanupBatchWasm(withStrHdr,9,options):withStrHdr;
   if (uniform) return {...res,lines:uniform,applied:res.applied || uniform!==withStrHdr};
-  if (options.autoWasm) autoWasmRequired('ida_buffers','hex_ida_cleanup');
+  if (requiresNativeStyle(options)) autoWasmRequired('ida_buffers','hex_ida_cleanup');
   const rawText = withStrHdr.map((l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''))).join('\n');
   const ugRes = rewriteUniformGlobalBuffers(rawText, { fileBytes: options.fileBytes ?? null, sections: options.sections ?? null });
   if (ugRes.changed) {

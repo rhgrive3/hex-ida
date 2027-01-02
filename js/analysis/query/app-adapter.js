@@ -2529,68 +2529,69 @@ export function createAppAnalysisQueryAdapter(app) {
   const isCxxMangledSymbol = (sym) =>
     typeof sym === 'string' && (/^_?_Z/.test(sym) || sym.startsWith('?'));
 
-  // Shared by ordinary decompilation and explicit member-only recovery. The
-  // same IR and canonical producer establish every published binary fact.
-  const projectCxxFunction = async (result, id, options = {}) => {
-    const address=addressOf(id)??result?.value?.startAddr??result?.value?.startAddress;
-    const returnsValue=(result?.value?.setsReturnValue??result?.value?.model?.facts?.setsReturnValue)===true?true:undefined;
-    let projectionIr=null,cxxEvidence=null;
-    if(result?.value?.model&&supportsArm64SemanticAnalysis(architectureOf(app))){
-      const entry=ensureCxxEvidenceProviderForApp(app);
-      if(entry){
-        if(entry.__settled===undefined){
-          entry.__settled=false;
-          entry.buildPromise.then(()=>{entry.__settled=true;},()=>{entry.__settled=true;});
-        }
-        const isLargeBinary = (app?.symbols?.funcs?.length ?? 0) > 4000;
-        // Small binaries always wait for the C++ index: it is cheap there, and
-        // skipping it made the same function decompile differently depending
-        // on timing (a non-mangled method lost its vtable-proven receiver type).
-        // Large binaries keep the non-blocking path.
-        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || !isLargeBinary;
-        if(!shouldAwaitCxx) return { projectionIr: null, cxxEvidence: null };
-        const builtIndex=await entry.buildPromise;
-        throwIfAborted(options.signal);
-        if(cxxMemberIndexForApp(app)!==entry.provider.memberIndex())throw new Error('C++ recovery binding changed');
-        if(builtIndex&&!builtIndex.empty){
-          let addrBig = null; try { addrBig = address != null ? BigInt(address) : null; } catch { addrBig = null; }
-          const addrKey = addrBig != null ? addrBig.toString() : null;
-          const fnSymName = addrBig == null ? null : app?.symbols?.nameAt?.(addrBig);
-          const indexedSymName = builtIndex.symbolNameFor?.(addrBig) ?? null;
-          const isCxxCandidate = addrKey != null && (
-            Boolean(builtIndex.bySlotAddress?.has(addrKey)) ||
-            Boolean(builtIndex.symbolOwners?.has(addrKey)) ||
-            Boolean(builtIndex.typedArguments?.has(addrKey)) ||
-            isCxxMangledSymbol(indexedSymName) ||
-            isCxxMangledSymbol(fnSymName)
-          );
-          if(isCxxCandidate){
-            try {projectionIr=irFor(result.value.model,{...architectureDecompilerOptions(app,result.value.model,result.value,options),...(returnsValue?{returnsValue}:{}),symbolFor:(a)=>app?.symbols?.nameAt?.(a)??null});} catch {projectionIr=null;}
-            if(projectionIr){
-              try {
-                cxxEvidence=entry.provider.projectForFunction({functionAddress:addrBig,
-                  functionName:fnSymName,ir:projectionIr,
-                  enableTypedArguments:options.typedArgumentRecovery===true});
-              } catch {cxxEvidence=null;}
-            }
-          } else {
-            try {
-              entry.provider.projectForFunction({functionAddress:addrBig,
-                functionName:fnSymName,ir:null,
-                enableTypedArguments:options.typedArgumentRecovery===true});
-            } catch { cxxEvidence=null; }
-          }
-        } else {
-          try {
-            const addrBig = address != null ? BigInt(address) : null;
-            entry.provider.projectForFunction({functionAddress:addrBig,
-              functionName:addrBig==null?null:app?.symbols?.nameAt?.(addrBig),ir:null,
-              enableTypedArguments:options.typedArgumentRecovery===true});
-          } catch { cxxEvidence=null; }
-        }
+  // Share receiver binding between display, explicit member recovery and
+  // non-strict translation units. A TU always waits for the index and uses
+  // its own symbol resolver. Typed arguments remain an explicit recovery.
+  const projectCxxFunction = async (result, id, options = {}, unit = null) => {
+    const empty = { projectionIr:null, cxxEvidence:null };
+    if (!result?.value?.model || !supportsArm64SemanticAnalysis(architectureOf(app))) return empty;
+    // REG-CXX-DEMAND-IR (arm64-engine-policy.test.mjs): a TU already
+    // captured the input facts. A second getter read can fail or bind a
+    // different address or return fact, even on _Z13test_cpp_rttiv.
+    const {address, returnsValue} = unit ?? {
+      address:addressOf(id) ?? result.value.startAddr ?? result.value.startAddress,
+      returnsValue:(result.value.setsReturnValue ?? result.value.model.facts?.setsReturnValue) === true,
+    };
+    const entry = ensureCxxEvidenceProviderForApp(app);
+    if (!entry) return empty;
+    if (!unit) {
+      if (entry.__settled === undefined) {
+        entry.__settled = false;
+        entry.buildPromise.then(() => { entry.__settled = true; }, () => { entry.__settled = true; });
       }
+      // Small binaries always wait for the C++ index: it is cheap there, and
+      // skipping it made the same function decompile differently depending
+      // on timing (a non-mangled method lost its vtable-proven receiver type).
+      const isLargeBinary = (app?.symbols?.funcs?.length ?? 0) > 4000;
+      if (isLargeBinary && options.awaitCxxIndex !== true && entry.__settled !== true) return empty;
     }
-    return {address,returnsValue,projectionIr,cxxEvidence};
+    const index = await entry.buildPromise;
+    throwIfAborted(options.signal);
+    if (cxxMemberIndexForApp(app) !== entry.provider.memberIndex()) throw new Error('C++ recovery binding changed');
+
+    let functionAddress = null;
+    try { if (address != null) functionAddress = BigInt(address); } catch { functionAddress = null; }
+    const key = functionAddress?.toString();
+    // REG-CXX-DEMAND-IR: an empty index for "plain" cannot bind a
+    // receiver. Keep reporting the unproven attempt even when nameAt
+    // is unavailable (arm64-engine-policy.test.mjs).
+    const indexed = index && !index.empty && key != null;
+    const functionName = unit ? unit.name : indexed ? app?.symbols?.nameAt?.(functionAddress) : null;
+    const candidate = indexed && (
+      index.bySlotAddress?.has(key) || index.symbolOwners?.has(key) || index.typedArguments?.has(key) ||
+      isCxxMangledSymbol(index.symbolNameFor?.(functionAddress)) || isCxxMangledSymbol(functionName)
+    );
+    if (unit && !candidate) return empty;
+    // REG-CXX-DEMAND-IR (arm64-engine-policy.test.mjs, review 5123789804):
+    // _Z13test_cpp_rttiv has no receiver. Supplying an unbound IR forces
+    // explicit_js_ir even though the native engine can lift the function.
+    let projectionIr = null;
+    try {
+      const cxxEvidence = entry.provider.projectForFunction({
+        functionAddress, functionName, enableTypedArguments:!unit && options.typedArgumentRecovery === true,
+        get ir() {
+          if (!candidate) return null;
+          const { model } = result.value;
+          projectionIr = irFor(model, {
+            ...architectureDecompilerOptions(app, model, result.value, options),
+            ...(returnsValue ? { returnsValue } : {}),
+            symbolFor:unit?.symbolFor ?? (a => app?.symbols?.nameAt?.(a) ?? null),
+          });
+          return projectionIr;
+        },
+      });
+      return cxxEvidence ? { projectionIr, cxxEvidence } : empty;
+    } catch { return empty; }
   };
 
   const codeSymbolName = (selectedName, target) => resolveCodeSymbolName(selectedName, target, app);
@@ -3587,37 +3588,7 @@ export function createAppAnalysisQueryAdapter(app) {
           let cxxEvidence = strictUnit ? null : options.cxxEvidence ?? null;
           let projectionIr = null;
           if (!strictUnit && !cxxEvidence && supportsArm64SemanticAnalysis(architectureOf(app))) {
-            const entry = ensureCxxEvidenceProviderForApp(app);
-            if (entry) {
-              const builtIndex = await entry.buildPromise;
-              throwIfAborted(options.signal);
-              if (cxxMemberIndexForApp(app) !== entry.provider.memberIndex()) {
-                throw new Error('C++ recovery binding changed');
-              }
-              let addrBig = null;
-              try { addrBig = address != null ? BigInt(address) : null; } catch { addrBig = null; }
-              const addrKey = addrBig != null ? addrBig.toString() : null;
-              const indexedSymName = builtIndex && !builtIndex.empty ? (builtIndex.symbolNameFor?.(addrBig) ?? null) : null;
-              const isCxxCandidate = Boolean(builtIndex && !builtIndex.empty && addrKey != null && (
-                Boolean(builtIndex.bySlotAddress?.has(addrKey)) ||
-                Boolean(builtIndex.symbolOwners?.has(addrKey)) ||
-                Boolean(builtIndex.typedArguments?.has(addrKey)) ||
-                isCxxMangledSymbol(indexedSymName) ||
-                isCxxMangledSymbol(name)
-              ));
-              if (isCxxCandidate) {
-                try {
-                  projectionIr = irFor(result.value.model, { ...architectureDecompilerOptions(app, result.value.model, result.value, options), ...(returnsValue ? { returnsValue } : {}), symbolFor });
-                  cxxEvidence = entry.provider.projectForFunction({
-                    functionAddress: addrBig,
-                    functionName: name,
-                    ir: projectionIr,
-                  });
-                } catch {
-                  cxxEvidence = null;
-                }
-              }
-            }
+            ({projectionIr, cxxEvidence} = await projectCxxFunction(result, id, options, {address, returnsValue, name, symbolFor}));
           }
           const imageOptions = imageDecompilerOptions(
             app,
@@ -3647,7 +3618,7 @@ export function createAppAnalysisQueryAdapter(app) {
             ...(dwarfGlobals ? { dwarfGlobals } : {}),
             ...(returnsValue ? { returnsValue } : {}),
             // #10308: a strict TU producer must never receive a JS IR.
-            ...(engineOnly ? { engineOnly } : !strictQuery && projectionIr ? { ir:projectionIr } : {}),
+            ...(engineOnly ? { engineOnly } : !strictQuery && cxxEvidence && projectionIr ? { ir:projectionIr } : {}),
             ...(cxxEvidence ? { cxxEvidence } : {}),
           });
           } catch (error) {
