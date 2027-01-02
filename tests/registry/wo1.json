@@ -1164,7 +1164,10 @@
     {
       "path": "tests/decompiler/decompile-engine-field.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "needs": [
+        "c-compiler"
+      ]
     },
     {
       "path": "tests/decompiler/faithful-emitter-hygiene.test.mjs",

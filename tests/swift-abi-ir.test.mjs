@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { checkAliasWordExpression, executeAliasWordFixture } from './helpers/alias-word-oracle.mjs';
 
 import {
   resolveABIPlugin,
@@ -111,7 +112,20 @@ test('Layer 3 (WASM IR pipeline): Swift property getter ldr x0, [x20, #0x10] dec
   const res = decompile(makeArm64Model('_$s4Demo3FooC5valueSivg', words));
   assert.equal(res.wasmAccelerated, true);
   assert.match(res.pseudocode, /\buint64_t\*\s+swift_self\b/);
-  assert.match(res.pseudocode, /return swift_self\[2\];/);
+  const read = res.pseudocode.match(/return ([^;\n]+);/);
+  assert.ok(read, res.pseudocode);
+  checkAliasWordExpression(res.pseudocode,read[1],'swift_self',2);
+  executeAliasWordFixture(res.pseudocode + `
+    int main(int argc,char **argv) {
+      (void)argv;
+      for (unsigned i=0;i<64;++i) {
+        uint64_t q[]={i, i+1, UINT64_C(0x8000000000000001)^i}, wanted;
+        memcpy(&wanted,(uint8_t*)q+16,8);
+        if ((uint64_t)s4Demo3FooC5valueSivg(q)!=(wanted^(argc>1))) return 1;
+      }
+      return 0;
+    }
+  `);
 });
 
 test('Layer 3 (WASM IR pipeline): Swift method with call preserves x20 = swift_self instead of zero-init', () => {
@@ -127,7 +141,23 @@ test('Layer 3 (WASM IR pipeline): Swift method with call preserves x20 = swift_s
   assert.equal(res.wasmAccelerated, true);
   assert.match(res.pseudocode, /\buint64_t\*\s+swift_self\b/);
   assert.doesNotMatch(res.pseudocode, /\bx20\s*=\s*0\b/);
-  assert.match(res.pseudocode, /return sub_100004010\(swift_self\[2\]\) \+ \(uint64_t\)swift_self;/);
+  const read = res.pseudocode.match(/return sub_100004010\(([^;\n]+)\) \+ \(uint64_t\)swift_self;/);
+  assert.ok(read,res.pseudocode);
+  checkAliasWordExpression(res.pseudocode,read[1],'swift_self',2,true);
+  executeAliasWordFixture(res.pseudocode + `
+    static uint64_t seen, count;
+    uint64_t sub_100004010(uint64_t x) { seen=x; ++count; return x+9; }
+    int main(int argc,char **argv) {
+      (void)argv;
+      for (unsigned i=0;i<64;++i) {
+        uint64_t q[]={i,i+1, UINT64_C(0x8000000000000001)^i}, wanted;
+        memcpy(&wanted,(uint8_t*)q+16,8); count=0;
+        uint64_t got=(uint64_t)s4Demo3FooC7computeySiyF(1,2,3,q);
+        if (got!=((wanted^ (argc>1))+9+(uintptr_t)q) || seen!=wanted || count!=1) return 1;
+      }
+      return 0;
+    }
+  `);
 });
 
 test('Layer 3 (WASM IR pipeline): stripped call retains its result and Swift x21 needs ABI evidence', () => {

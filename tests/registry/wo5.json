@@ -2674,7 +2674,10 @@
     {
       "path": "tests/swift-abi-ir.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full"
+      "lane": "pr-full",
+      "needs": [
+        "c-compiler"
+      ]
     },
     {
       "path": "tests/swift-class-vtable-singleton-init-and-overrides.test.mjs",
