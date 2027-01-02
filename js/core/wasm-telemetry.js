@@ -68,6 +68,107 @@ export function probeWasmBulkMemory() {
 const WASM_TRAP_REASON_RE = /(?:[:_]wasm_(?:exception|error|throw)|:exception(?:_|$))/i;
 let callTotal = 0;
 
+// #10308 (wasm-memory-ceiling.test.mjs): da1c's actual module declares
+// 179 pages; its pre-train counterpart declares 178. A grown buffer or an
+// independently initialized private instance cannot describe the shared binary.
+let layoutOwner = null;
+let onlyRegisteredLayout = null;
+let multipleLayouts = false;
+export function registerEngineLayout(read) {
+  if (onlyRegisteredLayout && onlyRegisteredLayout !== read) multipleLayouts = true;
+  else onlyRegisteredLayout = read;
+}
+export function bindEngineLayoutOwner(read) { layoutOwner = read; }
+export function currentEngineInitialMemoryBytes() {
+  return (layoutOwner ?? (multipleLayouts ? null : onlyRegisteredLayout))?.() ?? null;
+}
+
+const LAYOUT_PREFIX_BYTES = 64 * 1024;
+export function declaredEngineMemoryBytes(input) {
+  let bytes;
+  if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+  else if (ArrayBuffer.isView(input) && input.buffer instanceof ArrayBuffer) {
+    bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  } else return null; // opaque module or concurrently mutable shared input
+  if (bytes.length < 8 || bytes[0] !== 0 || bytes[1] !== 97 || bytes[2] !== 115 ||
+      bytes[3] !== 109 || bytes[4] !== 1 || bytes[5] || bytes[6] || bytes[7]) return null;
+  let i = 8;
+  function u32(end) {
+    let n = 0;
+    for (let k = 0; k < 5 && i < end; k++) {
+      const v = bytes[i++];
+      if (k === 4 && v > 15) return -1;
+      n += (v & 127) * 2 ** (7 * k);
+      if (!(v & 128)) return n;
+    }
+    return -1;
+  }
+  const limit = Math.min(bytes.length, LAYOUT_PREFIX_BYTES);
+  while (i < limit) {
+    const id = bytes[i++], length = u32(limit), end = i + length;
+    if (length < 0 || end > limit) return null;
+    if (id === 2 && u32(end) !== 0) return null; // unified module has no imports
+    if (id === 5) {
+      if (u32(end) !== 1) return null;
+      const flags = u32(end), min = u32(end);
+      const max = flags === 1 ? u32(end) : 65536;
+      if ((flags !== 0 && flags !== 1) || min < 0 || max < min || max > 65536 || i !== end) return null;
+      return min * 65536;
+    }
+    i = end;
+  }
+  return null;
+}
+
+// Decode at most the small header window, never the multi-megabyte payload.
+// The closure belongs to one immutable packaged artifact, including old loaders.
+export function packagedEngineLayout(base64) {
+  let cached;
+  return () => {
+    if (cached !== undefined) return cached;
+    if (typeof base64 !== 'string' || !base64 || typeof atob !== 'function') return (cached = null);
+    try {
+      // Both tracked 178- and rebuilt 179-page modules carry the section
+      // before 8 KiB; the second bounded probe handles larger type tables.
+      for (const end of [8192, LAYOUT_PREFIX_BYTES]) {
+        const chars = 4 * Math.ceil(end / 3);
+        const text = atob(base64.slice(0, chars));
+        cached = declaredEngineMemoryBytes(Uint8Array.from(text, c => c.charCodeAt(0)));
+        if (cached !== null || chars >= base64.length) break;
+      }
+    } catch { cached = null; } // no verifiable package header
+    return cached;
+  };
+}
+
+// Read a bounded prefix alongside real streaming instantiation, without
+// changing its Response, repeating the fetch or blocking engine publication.
+export async function streamedEngineLayout(response) {
+  if (typeof Response !== 'function' || !(response instanceof Response)) return null;
+  let reader;
+  try {
+    if (!response.body) return null;
+    reader = response.clone().body.getReader();
+    const prefix = new Uint8Array(LAYOUT_PREFIX_BYTES);
+    let used = 0, nextProbe = 128;
+    while (used < prefix.length) {
+      const { done, value } = await reader.read();
+      if (done) return declaredEngineMemoryBytes(prefix.subarray(0, used));
+      if (!value?.byteLength) return null;
+      const portion = value.subarray(0, prefix.length - used);
+      prefix.set(portion, used);
+      used += portion.length;
+      if (used >= nextProbe) {
+        const result = declaredEngineMemoryBytes(prefix.subarray(0, used));
+        if (result !== null) return result;
+        nextProbe = Math.min(prefix.length, used * 2);
+      }
+    }
+  } catch { return null; } // Metadata cannot change streaming success or failure.
+  finally { if (reader) void Promise.resolve().then(() => reader.cancel()).catch(() => undefined); }
+  return null;
+}
+
 export function registerWasmTrapObserver(fn, owner = null) {
   if (typeof fn === 'function') trapObservers.set(fn, owner);
 }

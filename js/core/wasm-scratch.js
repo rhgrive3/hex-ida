@@ -1,8 +1,23 @@
 // @ts-check
-import { getHexEngineExports, getHexEngineWasmModule, initHexEngineWasmAsync, invalidateHexEngineInstanceOnTrap } from './hex-engine-wasm.js';
-import { autoWasmRequired, bindLegacyWasmOwner, claimWasmTrap, isRetiredEngine, recordFallback, retireEngine } from './wasm-telemetry.js';
+import * as engineLayoutApi from './hex-engine-wasm.js';
+import { HEX_ENGINE_WASM_BASE64, getHexEngineExports, getHexEngineStatus, getHexEngineWasmModule, initHexEngineWasmAsync, invalidateHexEngineInstanceOnTrap } from './hex-engine-wasm.js';
+import { autoWasmRequired, bindEngineLayoutOwner, packagedEngineLayout, bindLegacyWasmOwner, claimWasmTrap, isRetiredEngine, recordFallback, retireEngine } from './wasm-telemetry.js';
 
 export { autoWasmRequired, isRetiredEngine, retireEngine };
+
+// Only the canonical shared bridge binds the profile; private engines or a
+// second loader cannot replace its identity. Pre-train loaders only prove the
+// immutable inline bytes; never infer an active foreign module from a URL,
+// a changed injection, or the current post-growth length of a memory.
+const oldPackagedLayout = packagedEngineLayout(HEX_ENGINE_WASM_BASE64);
+bindEngineLayoutOwner(() => {
+  const read = Reflect.get(engineLayoutApi, 'getHexEngineInitialMemoryBytes');
+  if (typeof read === 'function') return read();
+  if (getHexEngineWasmModule()) return getHexEngineStatus().source === 'inline-base64' ? oldPackagedLayout() : null;
+  if (typeof WebAssembly === 'object' && typeof WebAssembly.Module === 'function' &&
+      Reflect.get(globalThis, '__HEX_ENGINE_WASM_MODULE__') instanceof WebAssembly.Module) return null;
+  return Reflect.get(globalThis, '__HEX_ENGINE_WASM_BYTES__') == null ? oldPackagedLayout() : null;
+});
 
 // REG-WASM-OWNER (tests/wasm-trap-recovery.test.mjs): the pre-train
 // loader publishes module and exports together. Never call the resolving
