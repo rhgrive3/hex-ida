@@ -17,14 +17,27 @@ inline bool unknown(Str word) { return hexSuffix(word,"unk_"); }
 // In '/* unk_A */ puts("unk_A"); use(unk_A)' change only the last
 // occurrence. Copy untouched bytes from the source, including BOM and
 // multiline literals. Masking preserves byte offsets and physical lines.
-inline U mask(char* p,U n) {
+struct MaskState {
   char quote=0;
   bool block=false,line=false;
+};
+inline U mask(char* p,U n,MaskState& state) {
+  auto& [quote,block,line]=state;
   U bound=0;
   for (U i=0;i<n;++i) {
     const char c=p[i],next=i+1<n?p[i+1]:0;
     if (c=='\n') { line=false; continue; }
-    if (line) { p[i]=' '; continue; }
+    if (line) {
+      // NEW-5 (test_wasm_batch_native.cpp): a spliced // comment hides
+      // the next static char unk_1000[1]; too. Keep the physical newline.
+      p[i]=' ';
+      if (c=='\\' && next=='\n') ++i;
+      else if (c=='\\' && next=='\r' && i+2<n && p[i+2]=='\n') {
+        p[i+1]=' ';
+        i+=2;
+      }
+      continue;
+    }
     if (block) {
       if (c=='*' && next=='/') { block=false; p[i++]=' '; }
     } else if (quote) {
@@ -241,7 +254,8 @@ inline int32_t run(U* buffer,U bytes,U n,U length) {
     if (!masked) return -1;
     __builtin_memcpy(masked,source.p,length);
   }
-  const U bound=mask(masked,length);
+  MaskState state;
+  const U bound=mask(masked,length,state);
   const Str code{masked,length};
   Table tokens(a,count?count:bound),addresses(a,count),names(a,count);
   auto* links=a.alloc<Link>(count);

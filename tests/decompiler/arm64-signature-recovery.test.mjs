@@ -1143,10 +1143,22 @@ test('REG-NATIVE-POINTER-ORACLE: direct and indexed native roles preserve numeri
         }
         emitted.push(r.pseudocode);
       }
+      // REG-EXTENT-DEFINITION / live BSS binding: when both emitted functions
+      // bind `bytes` to shared live storage via `#define bytes (__hex_live_<va> + <off>)`,
+      // supply the single-image backing symbol `unk_<va>` (unless `.comm` is
+      // already emitted) rather than a colliding `unsigned char bytes[64];`.
+      const live = emitted.map(src => /^#define bytes \(__hex_live_([0-9a-f]+) \+ (\d+)\)$/m.exec(src));
+      assert.equal(live[0]?.[1] ?? null, live[1]?.[1] ?? null, emitted.join('\n---\n'));
+      assert.equal(live[0]?.[2] ?? null, live[1]?.[2] ?? null, emitted.join('\n---\n'));
+      const storage = !live[0]
+        ? '\nunsigned char bytes[64];\n'
+        : emitted.some(src => src.includes(`.comm unk_${live[0][1]},`))
+          ? '\n'
+          : `\nunsigned char unk_${live[0][1]}[${Number(live[0][2]) + 64}];\n`;
       for (const emittedOpt of ['-O0','-O2']) {
         const executable = file+emittedOpt+'.out';
         const arg = opt==='-O0' ? '(uintptr_t)values' : 'values';
-        compile(emitted.join('\n')+'\nunsigned char bytes[64];\n'+driver(arg),emittedOpt,executable);
+        compile(emitted.join('\n')+storage+driver(arg),emittedOpt,executable);
         run(executable);
         generated += 768;
       }

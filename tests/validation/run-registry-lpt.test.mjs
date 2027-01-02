@@ -513,7 +513,10 @@ test('REG-CLI-CANCEL: an interrupted registry reaps running work and never start
     ] }));
     fs.writeFileSync(path.join(root, 'tests/a.mjs'), `
       import fs from 'node:fs';
-      fs.writeFileSync('ready', String(process.pid));
+      // R2-5 (this REG-CLI-CANCEL test): a reader can see an empty
+      // 'ready' between creation and write. Publish the complete PID.
+      fs.writeFileSync('ready.tmp', String(process.pid));
+      fs.renameSync('ready.tmp', 'ready');
       setInterval(() => {}, 250);
       setTimeout(() => process.exit(0), 10000);
     `);
@@ -527,8 +530,14 @@ test('REG-CLI-CANCEL: an interrupted registry reaps running work and never start
     try {
       const ready = path.join(root, 'ready');
       const end = Date.now() + 6000;
-      while (!fs.existsSync(ready) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
-      pid = Number(fs.readFileSync(ready, 'utf8'));
+      let value = '';
+      while (Date.now() < end) {
+        if (fs.existsSync(ready)) value = fs.readFileSync(ready, 'utf8').trim();
+        if (value) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.ok(value, 'fixture child published its PID');
+      pid = Number(value);
       assert.ok(Number.isInteger(pid) && pid > 0, 'fixture child has started');
       assert.ok(proc.kill(signal));
       assert.deepEqual(await exit, { code: expectedCode, sig: null });
