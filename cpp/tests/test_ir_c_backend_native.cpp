@@ -2092,6 +2092,7 @@ static void test_neon_frint_nan_bits() {
   source << R"(
 #include <stdint.h>
 #include <stdio.h>
+#include <fenv.h>
 #ifdef ORACLE
 typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));
 #endif
@@ -2143,8 +2144,11 @@ static void check(hex_vec128_t (*fn)(hex_vec128_t), const char *name) {
     {{0x7fefffffffffffff, 0x8000000000000001}}
   };
   for (unsigned i = 0; i < sizeof(inputs)/sizeof(*inputs); ++i) {
+    // #10308: sNaNs must set invalid even when the quieted bits match.
+    if (feclearexcept(FE_ALL_EXCEPT)) __builtin_trap();
     Vec result = {.v = fn(inputs[i].v)};
-    printf("%s %u %016llx %016llx\n", name, i,
+    const int invalid = !!fetestexcept(FE_INVALID);
+    printf("%s %u %d %016llx %016llx\n", name, i, invalid,
            (unsigned long long)result.bits[0], (unsigned long long)result.bits[1]);
   }
 }
@@ -2172,7 +2176,7 @@ int main(void) {
   fs::current_path(dir);
   const std::string cmd =
       "(if command -v clang-18 >/dev/null; then cc=clang-18; else cc=clang; fi; "
-      "aarch64-linux-gnu-gcc -static -O2 -DORACLE round.c -o oracle && "
+      "aarch64-linux-gnu-gcc -static -O2 -DORACLE round.c -o oracle -lm && "
       "qemu-aarch64 ./oracle > expected && test -s expected && "
       "gcc -O2 round.c -o g -lm && ./g > gcc.out && "
       "$cc -O2 round.c -o c -lm && ./c > clang.out && "

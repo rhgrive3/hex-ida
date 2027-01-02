@@ -8189,7 +8189,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       continue;
     }
     const bool multi_use = use_counts[i] > 1u;
-    const bool side_eff = ir_op_has_side_effect(ins.op);
+    const bool side_eff = ir_op_has_side_effect(ins.op) || detail::neon_fp_effect(ins);
     const bool is_user_renamed =
         (ins.var_idx >= 0 && static_cast<uint32_t>(ins.var_idx) < name_table.var_count &&
          (name_table.vars[ins.var_idx].renamed_by_user != 0u ||
@@ -8358,7 +8358,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     for (uint32_t i = 0u; i < inst_count; ++i) {
       const IrInst& ins = input.insts[i];
       if (ins.dead != 0u || ins.block >= input.block_count) continue;
-      if (ir_op_has_side_effect(ins.op)) ++effect_count[ins.block];
+      if (ir_op_has_side_effect(ins.op) || detail::neon_fp_effect(ins)) ++effect_count[ins.block];
       if (ins.op == OP_PHI && phi_live[i] != 0u && input.phi_args &&
           (ins.reg_class == REG_CLASS_MEM || ins.slot == kSlotMemToken || ins.slot == kSlotExclusiveMonitor)) {
         for (uint32_t k = 0u; k < ins.phi_cnt && ins.phi_off + k < input.phi_arg_count; ++k) {
@@ -12980,8 +12980,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       CExpr* expr = builder.make_call(hex::StringView("__hex_clrex", 11u),
                                      args, config.display_abi_gaps ? 0u : 2u, CType::void_t(), ins.pc, b);
       stmt = builder.make_expr_stmt(expr, ins.pc, b);
-    } else if (!use_counts[i] && !config.printer.ambiguous_return &&
-               detail::ordered_fp_effect(ins, config.printer.reduction_display_width)) {
+    } else if (!use_counts[i] && (detail::neon_fp_effect(ins) ||
+               (!config.printer.ambiguous_return &&
+                detail::ordered_fp_effect(ins, config.printer.reduction_display_width)))) {
       // REG-DECLARED-FP-EFFECTS (test_fp_reduction_views). Evaluate an
       // unused FDIV at its original block, even on a branch returning X0.
       materialized[i] = 0u;

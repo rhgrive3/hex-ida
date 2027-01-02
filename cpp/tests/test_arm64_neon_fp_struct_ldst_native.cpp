@@ -147,7 +147,12 @@ void test_widen_add_sub() {
           assert(e.reads == ((1ULL << (32 + d.rn)) | (1ULL << (32 + d.rm))));
           assert(e.writes == (1ULL << (32 + d.rd)) && e.may_write == e.writes);
         }
-        if (size == 3) continue;
+        if (size == 3) {
+          const uint32_t reserved[] = {op | (1u << 16), kRet};
+          for (auto intent : {IrV2OutputIntent::Recompile, IrV2OutputIntent::Display})
+            decompile_check(reserved, "reserved_widen", false, nullptr, 0u, nullptr, intent);
+          continue;
+        }
         const bool sign = !(op & (1u << 29)), sub = op & (1u << 13);
         // Rd aliases Rn. Check both SSA dependencies before the destination write.
         const uint32_t words[] = {kLdrQ0_X0, 0x3dc00021u, op | (1u << 16), 0x3d800040u, kRet};
@@ -347,6 +352,15 @@ void test_mixed_vector_returns() {
     }
   };
   constexpr uint32_t add_x0 = 0x91000420;  // ADD X0,X1,#1
+  // #10308: a FABD evaluated for its FP effects still has an ambiguous
+  // return when the unconsumed result reaches V0 alongside X0.
+  for (uint32_t op : {0x2ea1d400u, 0x6ea1d400u, 0x6ee1d400u}) {
+    check({kLdrQ0_X0, add_x0, op, kRet}, true);
+    check({kLdrQ0_X0, add_x0, op | 2u, kRet}, false);  // V2 only
+    check({kLdrQ0_X0, add_x0, op | 2u, 0x4ea21c40, kRet}, true);  // MOV V0,V2
+    check({kLdrQ0_X0, add_x0, op, 0x3dc00040, kRet}, false);  // V0 overwritten
+    check({kLdrQ0_X0, add_x0, 0x14000002, op, kRet}, false);  // unreachable
+  }
   // Clang -O2: v = vld1_f32(p); ext(); return vrndp_f32(v).
   // D8 survives the call, FRINTP V0.2S,V8.2S clears the high half.
   check({0xfc1e0fe8, 0xa9017bfd, 0x910043fd, 0xfd400008, 0x97fffff0,
@@ -956,6 +970,13 @@ int main() {
   test_vector_rounding();
   test_round_helper_name_collisions();
   test_mixed_vector_returns();
+  // #10308: even an integer-only return must evaluate FABD for FE_INVALID.
+  const uint32_t discarded[] = {0x6ea1d402u, 0x52800020u, kRet};
+  for (auto intent : {IrV2OutputIntent::Recompile, IrV2OutputIntent::Display}) {
+    const char* text = decompile_check(discarded, "discarded", true, nullptr, 0u, nullptr, intent);
+    const char* body = std::strstr(text, " discarded(");
+    assert(body && std::strstr(body, "__hex_neon_fabd(32, 4, "));
+  }
   test_postindex_return_cost(false);
   test_postindex_return_cost(true);
   test_round_store();
@@ -993,6 +1014,9 @@ int main() {
       assert((ok && d.kind == DEC_SIMD_BINOP && d.subop == SIMD_FABD) == expected);
       if (opcode == 0x2ee0d400u) assert(!ok);
     }
+    const uint32_t reserved[] = {0x2ee0d400u, kRet};
+    for (auto intent : {IrV2OutputIntent::Recompile, IrV2OutputIntent::Display})
+      decompile_check(reserved, "reserved_fabd", false, nullptr, 0u, nullptr, intent);
     constexpr uint32_t forms[] = {0x2ea0d400u, 0x6ea0d400u, 0x6ee0d400u};
     for (uint32_t op : forms) {
       const bool q = (op & (1u << 30u)) != 0u;

@@ -11109,7 +11109,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       const IrInst& ins = fn.insts[i];
       if (ins.dead) continue;
       if (!fn.cfg.reachable_mask[ins.block]) continue;
-      if (ir_op_has_side_effect(ins) || detail::ordered_fp_effect(ins, fn.ordered_fp_width)) {
+      if (ir_op_has_side_effect(ins) || detail::neon_fp_effect(ins) ||
+          detail::ordered_fp_effect(ins, fn.ordered_fp_width)) {
         mark_live(i);
       }
     }

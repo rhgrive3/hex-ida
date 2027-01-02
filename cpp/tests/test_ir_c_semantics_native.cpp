@@ -1970,6 +1970,9 @@ int main(void) {
     const uint32_t fabd_2s[] = {0x3dc00000u, 0x3dc00021u, 0x2ea1d400u, 0x3d800040u, 0xd65f03c0u};
     const uint32_t fabd_4s[] = {0x3dc00000u, 0x3dc00021u, 0x6ea1d401u, 0x3d800041u, 0xd65f03c0u};
     const uint32_t fabd_2d[] = {0x3dc00000u, 0x3dc00021u, 0x6ee1d400u, 0x3d800040u, 0xd65f03c0u};
+    // #10308: the result of FABD V2.4S,V0.4S,V1.4S is discarded. The
+    // invalid exception for same-sign infinities must survive both sweeps.
+    const uint32_t fabd_discard[] = {0x3dc00000u, 0x3dc00021u, 0x6ea1d402u, 0x52800020u, 0xd65f03c0u};
     // FABD V1.4S,V1.4S,V5.4S followed by ordered scalar additions of
     // lanes 0,1,2,3. Pairwise addition would give 2^24 + 2 instead of 2^24.
     const uint32_t fabd_sum[] = {
@@ -2007,6 +2010,7 @@ uint64_t __hex_read_tpidr_el0(void) { return (uintptr_t)target_tls; }
         << decompile(fabd_2s, "fabd_2s") << "\n"
         << decompile(fabd_4s, "fabd_4s") << "\n"
         << decompile(fabd_2d, "fabd_2d") << "\n"
+        << decompile(fabd_discard, "fabd_discard", true, nullptr, nullptr, IrV2OutputIntent::Recompile) << "\n"
         << decompile(fabd_sum, "fabd_sum", true, nullptr, nullptr, IrV2OutputIntent::Recompile) << "\n"
         << decompile(aud001_fadd_words, "aud001_fadd") << "\n"
         << decompile(aud001_fmul_words, "aud001_fmul") << "\n"
@@ -2039,6 +2043,14 @@ uint64_t __hex_read_tpidr_el0(void) { return (uintptr_t)target_tls; }
 #endif
   float fa[4] = {-5.25f, -0.0f, 0x1p-149f, 2.5f}, fb[4] = {1.25f, 0.0f, 0.0f, -4.5f};
   float fr[4], expected[4] = {6.5f, 0.0f, 0x1p-149f, 7.0f};
+  uint32_t inf_a[4] = {0,0,0,0x7f800000u}, inf_b[4] = {0,0,0,0x7f800000u};
+  assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+  assert(fabd_discard(inf_a, inf_b) == 1);
+  assert(fetestexcept(FE_ALL_EXCEPT) == FE_INVALID);
+  inf_b[3] = 0xff800000u;
+  assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+  assert(fabd_discard(inf_a, inf_b) == 1);
+  assert(!fetestexcept(FE_ALL_EXCEPT));
   fabd_4s(fa, fb, fr);
   assert(memcmp(fr, expected, sizeof fr) == 0);
   fabd_2s(fa, fb, fr);

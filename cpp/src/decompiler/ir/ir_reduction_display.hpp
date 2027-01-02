@@ -4,6 +4,15 @@
 
 namespace hex::decompiler::ir::detail {
 
+// #10308 (test_mixed_vector_returns, test_neon_frint_nan_bits): FABD V2.4S,
+// V0.4S,V1.4S followed by MOV W0,#1 and RET still raises invalid for
+// +inf minus +inf. These lane helpers also preserve invalid for signaling
+// NaNs. Keep them independent of any scalar reduction or return bank.
+inline bool neon_fp_effect(const IrInst& v) {
+  return v.op == OP_NEON_INTRINSIC && (v.subop == IR_NEON_FABD ||
+      (v.subop == IR_NEON_FP_UNOP && is_simd_fp_round(v.imm & 0xffu)));
+}
+
 // REG-DECLARED-FP-EFFECTS (test_fp_reduction_views). FDIV S31,S0,S1
 // can raise FE_DIVBYZERO even when RET returns X0 or a later FADD in S0.
 // Preserve these operations through both dead-code sweeps. The printer

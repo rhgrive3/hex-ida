@@ -1719,22 +1719,28 @@ class CPrinter {
       if (func.arm64_neon_helper_mask & kNeonStoreD) emit_scalar_store_prelude(true);
       // REG-NEON-FRINT-SNAN (test_neon_frint_nan_bits): for 0ea18800 GCC
       // -O2 can leave 0x7f800001 signaling instead of 0x7fc00001. Only NaNs
-      // have magnitude above infinity. Keep the rounding call in the other
-      // branch so NaNs never pass through host FP and retain sign and payload.
+      // have magnitude above infinity. #10308: a signaling input must also
+      // set FE_INVALID. Evaluate one volatile FP addition for that effect,
+      // but use the original bits for the sign and payload, even on hosts
+      // that canonicalize NaNs. Quiet inputs must not raise invalid.
       // REG-NEON-FRINT-SCALAR (emit_repeated_frint): bind the lane once
       // per statement expression. The rounding argument reads its local view.
       if (func.arm64_neon_helper_mask & kNeonFrintS) {
         emit_c("#ifndef HEX_A64_FRINT_S\n#define HEX_A64_FRINT_S\n"
                "#define __hex_frint_arg_s() (__hex_lane_s.f)\n"
                "#define __hex_frint_s(x, r) __extension__ ({ union { uint32_t u; float f; } __hex_lane_s = { .u = (x) }; "
-               "if ((__hex_lane_s.u & 0x7FFFFFFFu) > 0x7F800000u) __hex_lane_s.u |= 0x00400000u; "
+               "if ((__hex_lane_s.u & 0x7FFFFFFFu) > 0x7F800000u) { "
+               "if (!(__hex_lane_s.u & 0x00400000u)) { volatile float __hex_snan = __hex_lane_s.f; __hex_snan += 1; } "
+               "__hex_lane_s.u |= 0x00400000u; } "
                "else __hex_lane_s.f = (r); __hex_lane_s.u; })\n#endif\n");
       }
       if (func.arm64_neon_helper_mask & kNeonFrintD) {
         emit_c("#ifndef HEX_A64_FRINT_D\n#define HEX_A64_FRINT_D\n"
                "#define __hex_frint_arg_d() (__hex_lane_d.f)\n"
                "#define __hex_frint_d(x, r) __extension__ ({ union { uint64_t u; double f; } __hex_lane_d = { .u = (x) }; "
-               "if ((__hex_lane_d.u & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) __hex_lane_d.u |= 0x0008000000000000ULL; "
+               "if ((__hex_lane_d.u & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) { "
+               "if (!(__hex_lane_d.u & 0x0008000000000000ULL)) { volatile double __hex_snan = __hex_lane_d.f; __hex_snan += 1; } "
+               "__hex_lane_d.u |= 0x0008000000000000ULL; } "
                "else __hex_lane_d.f = (r); __hex_lane_d.u; })\n#endif\n");
       }
       if (func.arm64_neon_helper_mask & kNeonHelperArith) {

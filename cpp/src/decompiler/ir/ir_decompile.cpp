@@ -1794,7 +1794,7 @@ static inline bool post_call_dce_has_side_effect(const IrInst& ins) {
     case OP_SWITCH:
       return true;
     case OP_NEON_INTRINSIC:
-      return ins.reg_class == REG_CLASS_MEM ||
+      return ins.reg_class == REG_CLASS_MEM || detail::neon_fp_effect(ins) ||
              ins.subop == IR_NEON_ST_LANE ||
              ins.subop == IR_NEON_ST_STRUCT_REG;
     default:
@@ -3483,6 +3483,10 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       const uint64_t index = (v.pc - fn.base_addr) / 4u;
       if (index >= fn.word_count) return false;
       const auto& d = fn.dec[index];
+      // #10308: FABD with an independent X0 result competes for the return
+      // bank. Preserve the store-only form with no GP result (fabd_2s,
+      // test_ir_c_semantics_native) when its vector value was consumed.
+      if (d.kind == DEC_SIMD_BINOP && d.subop == SIMD_FABD) return fn.has_ret_val || !v.use_count;
       return (d.kind == DEC_SIMD_FP_UNOP && is_simd_fp_round(d.subop)) ||
              (d.kind == DEC_SIMD_BINOP && d.subop >= SIMD_SADDW && d.subop <= SIMD_USUBW);
     };
@@ -3557,7 +3561,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         // A dead PHI or COPY alone can still describe a live store in an
         // integer-returning loop (loopstorernd in test_mixed_vector_returns).
         auto path = static_cast<Path>(key % paths);
-        if (path == Live && v.dead && v.op != OP_PHI && v.op != OP_COPY) path = Dropped;
+        // #10308 (test_mixed_vector_returns): FABD V0.4S,V0.4S,V1.4S
+        // after ADD X0,X1,#1 may be the result. Executing FABD solely for
+        // its FP exceptions is not evidence that its V0 value was consumed.
+        if (path == Live && ((v.dead && v.op != OP_PHI && v.op != OP_COPY) ||
+            (!v.use_count && detail::neon_fp_effect(v)))) path = Dropped;
         if (path != Live && is_tracked_vector(v)) { ambiguous = true; break; }
         if (path >= Widen8 && is_extension(v) && ((v.imm >> 8u) & 0xffu) == (8u << (path - Widen8))) {
           ambiguous = true;
