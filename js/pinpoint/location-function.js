@@ -1536,7 +1536,7 @@ function buildFunctionCandidate(c, goal, o) {
     named.sort((a, b) => b.lr - a.lr);
     for (const { s, lr } of named.slice(0, EXCLUSIVE_MAX_STRINGS)) {
       ev.push(evidence('fn-string-exclusive', 1,
-        { text: s.text, addr: s.addr, site: s.site, users: s.users, of: total, sourceKey: `string:${s.text}` }, lr));
+        { text: s.text, term: s.term, addr: s.addr, site: s.site, users: s.users, of: total, sourceKey: `string:${s.text}` }, lr));
     }
   }
   if (owner) {

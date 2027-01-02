@@ -239,7 +239,7 @@ function openOrchardList(ctx, multi = false, snapshot = async () => ({}), initia
       snapshot,
       search:(_s, {regionId, kind}, {offset}, {onProgress, signal}) => new Promise((resolve, reject) => {
         calls.push({regionId, kind, offset, onProgress, signal, reject, respond(names, next = null, completeness = 'complete', page = {}, reason = null) {
-          resolve({value:names.map(text => ({text})), completeness, status:{completeness, reason}, page:{...page, next}});
+          resolve({value:names.map(text => typeof text === 'string' ? {text} : text), completeness, status:{completeness, reason}, page:{...page, next}});
         }});
       }),
     },
@@ -777,8 +777,9 @@ test('REG-NUMERIC-SEARCH: a malformed input retires the previous hits and shows 
     searchKind:'num', searchQuery:'9999999', architecture:'arm64',
   });
   go.click(); await flush();
-  calls[0].respond(['old result']); await flush();
+  calls[0].respond([{text:'old result',addr:0x1010n}]); await flush();
   assert.match(body.textContent, /old result/);
+  assert.match(body.textContent, /0x00001010/);
   body.querySelector('input').value = '1.2.3';
   go.click(); await flush();
   assert.equal(status(), t('search.badNum'));

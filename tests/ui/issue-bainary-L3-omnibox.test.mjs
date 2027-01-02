@@ -409,6 +409,39 @@ test('installCommandCenter: Dropdown Top Item, Enter, and Go button agree across
   }
 });
 
+test('REG-DEMANGLED-JUMP: Enter only jumps to unambiguous display names', async () => {
+  const dom = setupMockDom();
+  try {
+    const { installCommandCenter } = await import('../../js/ui/product-base.js');
+    const app = createSyntheticApp([]);
+    const host = new MockElement('div');
+    app.symbols.names[1] = '_ZN6Widget4tickEv';
+    const routes = [];
+    const cc = installCommandCenter(app, {navigate:url => routes.push(url)}, {register() {}}, host, () => null);
+    const submit = async value => {
+      routes.length = 0;
+      cc.input.value = value;
+      await host.querySelector('.ui-command-center').dispatchEvent('submit');
+      return routes.filter(route => route.startsWith('/function/'));
+    };
+    try {
+      assert.deepEqual(await submit('Widget::tick'), ['/function/8192/pseudocode']);
+      assert.deepEqual(await submit('Widget::tick()'), ['/function/8192/pseudocode']);
+      app.symbols.names[0] = '_ZN6Widget4tickEi';
+      app.symbols.gen = 1;
+      assert.deepEqual(await submit('Widget::tick'), []);
+      assert.deepEqual(await submit('Widget::tick(int)'), ['/function/4096/pseudocode']);
+      // PR #10307: template arguments disappear from the short name.
+      app.symbols.names[0] = '_ZN6WidgetIiE4tickEv';
+      app.symbols.gen++;
+      assert.deepEqual(await submit('Widget::tick'), []);
+      assert.deepEqual(await submit('Widget<int>::tick()'), ['/function/4096/pseudocode']);
+      app.symbols.renames = new Map([[INTERNAL_ADDR, 'renamed']]);
+      assert.deepEqual(await submit('Widget::tick()'), []);
+    } finally { cc.destroy(); }
+  } finally { dom.restore(); }
+});
+
 test('REG-OMNIBOX-SWITCH: file changes retire the active option and a pending submit', async (t) => {
   const dom = setupMockDom();
   try {

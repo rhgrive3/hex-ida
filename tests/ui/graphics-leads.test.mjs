@@ -189,3 +189,12 @@ test('#10273: purchase and draw results disclose uncertainty about server decisi
     } finally { setLang('ja'); }
   }
 });
+
+test('REG-3D-LABEL: unknown classifications are localized while API names stay intact', () => {
+  setLang('ja');
+  const hit = {kind:'futureKind', api:'constructor', name:'glDepthFunc', source:'symbol'};
+  const row = graphicsEvidence(hit);
+  assert.match(row.kind, /分類未確認/);
+  assert.doesNotMatch(row.kind, /futureKind|function Object/);
+  assert.match(graphicsEvidence({...hit, kind:'depthFunc', api:'gl'}).kind, /深度の比べ方 · OpenGL/);
+});

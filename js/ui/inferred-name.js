@@ -4,7 +4,7 @@
 // function screen kept only the symbol. These helpers read the engine's cards;
 // they infer nothing. The symbol and the address always stay the real identity.
 import { pick } from '../i18n.js';
-import { clipAround } from '../format.js';
+import { evidenceExcerpt } from '../format.js';
 
 const UNNAMED = /^(?:sub_|loc_|fun_)[0-9a-f]+$/i;
 const YIELD_EVERY = 4096;
@@ -97,7 +97,7 @@ export function virtualSlotWords(app, { addr, slot, name = null }, className) {
   return { number, real, details:[
     !real && inferred && inferredText(inferred),
     owner && owner !== className && pick(`${owner} の実装`, `from ${owner}`),
-    !real && !inferred && text && pick(`「${clipAround(text, 36)}」を参照`, `refers to “${clipAround(text, 36)}”`),
+    !real && !inferred && text && pick(`「${evidenceExcerpt(text, 36)}」を参照`, `refers to “${evidenceExcerpt(text, 36)}”`),
   ].filter(Boolean) };
 }
 

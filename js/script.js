@@ -36,7 +36,7 @@ import { architectureAdapter, unsupportedArchitectureResult, UnsupportedArchitec
 import { Emulator, emulatorImage } from './emu.js';
 
 export { UnsupportedArchitectureError } from './architecture/index.js';
-import { runInSandbox, SANDBOX_EXECUTION_CONTEXT } from './sandbox.js';
+import { runInSandbox, markStringPage, SANDBOX_EXECUTION_CONTEXT } from './sandbox.js';
 import { investigationServiceFor } from './analysis/investigation-service.js';
 
 function executableRegionForAddress(app, address) {
@@ -602,8 +602,13 @@ export function createApi(app, out, options = {}) {
 
     /* ── 文字列 ───────────────────────────────────────── */
 
-    /** 集めた文字列（あらかじめ「文字列」画面を開くか、await hex.loadStrings() が要る）。 */
-    strings() { return app.stringIndex || []; },
+    /** 収集済みの文字列。引数なしで一覧、await hex.strings('coin') は findStrings と同じ上限付き検索。 */
+    // REG-STRINGS-QUERY (tests/issue-5900-findstrings-cancellation.test.mjs):
+    // keep strings() synchronous on the host. Filter queries before the RPC.
+    strings(...rawArgs) {
+      const { args } = resolveExecution(rawArgs, 2);
+      return args.length ? api.findStrings(...rawArgs) : app.stringIndex || [];
+    },
 
     async loadStrings(...rawArgs) {
       const { signal } = resolveExecution(rawArgs, 0);
@@ -658,6 +663,7 @@ export function createApi(app, out, options = {}) {
         capped: results.length >= max && total > results.length,
         reason: complete ? null : (scanned >= maxScanned ? 'scan-budget-exhausted' : 'result-limit'),
       });
+      if (hasHostContext) markStringPage(results);
       return results;
     },
 

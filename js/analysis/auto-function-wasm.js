@@ -372,8 +372,8 @@ export function autoFunctions(o, goal, ranked) {
     const owner = !o.fields ? null : index==null ? o.autoEvidence.location.ownerOf(o.fields,c.addr) : owners[index];
     const {name,details,strings,hits,reasons:ev}=projected ?? project([c])[0];
     for (const {i,lr} of hits) {
-      const {text,addr,site,users}=strings[i];
-      ev.push(evidence('fn-string-exclusive',1,{text,addr,site,users,of:universe,sourceKey:'string:'+text},lr));
+      const {text,term,addr,site,users}=strings[i];
+      ev.push(evidence('fn-string-exclusive',1,{text,term,addr,site,users,of:universe,sourceKey:'string:'+text},lr));
     }
     if (owner) {
       const m = lookup.name(owner.sel || '');

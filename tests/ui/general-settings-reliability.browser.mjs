@@ -337,6 +337,8 @@ try {
       await editor(p).waitFor({state:'detached'});
       await check('R43','wide sidebar desire survives constrained viewport and no-motion clicks',async()=>{
         const edge=p.locator('.nt-source-edge');const read=()=>p.evaluate(k=>({width:document.querySelector('.nt-source').offsetWidth,aria:Number(document.querySelector('.nt-source-edge').getAttribute('aria-valuenow')),stored:JSON.parse(localStorage.getItem(k)||'{}').list?.width??null}),SOURCE);
+        assert.match(await edge.getAttribute('aria-description'),/ドラッグ|Drag/);
+        assert.ok(await edge.evaluate(el=>parseFloat(getComputedStyle(el,'::before').height)>0));
         await edge.focus();for(let i=0;i<15;i++)await p.keyboard.press('ArrowRight');const wide=await read();
         await p.setViewportSize({width:744,height:700});await p.waitForTimeout(80);const narrow=await read();await edge.focus();await p.keyboard.press('ArrowRight');const afterArrow=await read();await edge.click();const afterClick=await read();await p.setViewportSize({width:1280,height:900});await p.waitForTimeout(80);const restored=await read();
         await edge.dblclick();const auto=await read();await edge.click();const autoClick=await read();

@@ -1301,7 +1301,7 @@ test('Evidence tab says what each row means instead of printing codes', async ()
     analysisQueries:{
       snapshot:async () => ({ binaryId:'game', analysisEpoch:5 }),
       evidence:async () => ({ value:[
-        { addr:address, why:'goal', goal:'exp', goalLabel:'経験値', updates:[{}, {}], compares:[{}, {}, {}, {}], strings:['exp_gain'], instructions:70 },
+        { addr:address, why:'goal', goal:'exp', goalLabel:'経験値', updates:[{}, {}], compares:[{}, {}, {}, {}], strings:['exp_gain', {text:'noise\0scoreTotal\0tail', term:'score'}], instructions:70 },
       ], completeness:'complete', page:{ next:null } }),
     },
   };
@@ -1316,6 +1316,8 @@ test('Evidence tab says what each row means instead of printing codes', async ()
   assert.match(shown, /addExp/);
   assert.match(shown, /unlisted-code/, 'an unknown code is still shown rather than dropped');
   assert.match(shown, /「経験値」の候補/);
+  assert.match(shown, /「scoreTotal」/);
+  assert.doesNotMatch(shown, /noise|tail/);
   assert.match(shown, /書き換える所 2 か所(?!以上).*比べる所 4 か所以上.*「exp_gain」/);
   assert.deepEqual(panel.children.map(n => n.className), ['ui-stack']);
   assert.equal(panel.querySelector('.ui-pinpoint-reason').querySelector('.evidence-badge').dataset.evidence, 'unverified');

@@ -331,7 +331,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   const numeric = decimalSearchAvailable(app, raw)
     ? { kind: 'search-code', badge: '⌗', mode: 'num', query: raw,
       title: ja ? `「${raw}」を10進数として検索` : `Search for ${raw} as a decimal number`,
-      subtitle: ja ? '数値検索' : 'Number search' }
+      subtitle: ja ? `10進アドレスに移動するには #${raw}` : `Jump to decimal address with #${raw}` }
     : null;
   const mapped = parsed != null && (!numeric || canJumpToMappedAddress(app, parsed));
   if (mapped) {
@@ -370,10 +370,13 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   }
 
   // 2. Unique defined (internal) function symbol (or explicit symbol prefix)
+  const fns = hasFile && typeof deps.matchingFunctionItems === 'function'
+    ? await deps.matchingFunctionItems(app, raw, { limit: 1000, signal }) : null;
+  if (signal?.aborted) return { items: [], autoSelectFirst: false, intent, syncHandled: false };
   const explicitPrefix = hasExplicitSymbolPrefix(raw);
   if (hasFile && parsed == null) {
     const exactInternal = deps.resolveUniqueExactSymbol
-      ? deps.resolveUniqueExactSymbol(app, raw, { requireFunction: true, excludeExternal: true })
+      ? deps.resolveUniqueExactSymbol(app, raw, { requireFunction: true, excludeExternal: true, functions: fns })
       : { addr: null, ambiguous: false };
     if (exactInternal?.addr != null) {
       const title = deps.functionName ? deps.functionName(app, exactInternal.addr) : raw;
@@ -480,9 +483,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   // 100 inferred names of bainary-test and in 60 texts. Counted as functions,
   // they hid the texts, so an inferred name is a hit of its own, after others.
   const inferredHits = [];
-  if (hasFile && typeof deps.matchingFunctionItems === 'function') {
-    const fns = await deps.matchingFunctionItems(app, raw, { limit: 1000, signal });
-    if (signal?.aborted) return { items: [], autoSelectFirst: false, intent, syncHandled: false };
+  if (fns) {
     const len = Number(fns?.length || 0);
     const rawFns = [];
     for (let i = 0; i < len; i++) {

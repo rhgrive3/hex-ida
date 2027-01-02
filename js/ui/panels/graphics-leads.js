@@ -37,9 +37,11 @@ const KIND_LABELS = {
 /** @type {Record<string, string>} */
 const FAMILY_LABELS = { d3d:'Direct3D', gl:'OpenGL', metal:'Metal', vulkan:'Vulkan', unity:'Unity', unreal:'Unreal Engine',
   raylib:'raylib', directx:'DirectX', glm:'GLM' };
-const label = (table, key) => Object.hasOwn(table, key) ? pick(...table[key]) : String(key);
+// REG-3D-LABEL (tests/ui/graphics-leads.test.mjs): a newer report can
+// include unknown categories. Never render internal keys or inherited methods.
+const label = (table, key) => Object.hasOwn(table, key) ? pick(...table[key]) : pick('分類未確認', 'Unclassified');
 const groupLabel = field => label(GROUP_LABELS, field);
-const familyLabel = value => FAMILY_LABELS[value] ?? pick('特定の API に限らない名前', 'Not tied to one API');
+const familyLabel = value => Object.hasOwn(FAMILY_LABELS, value) ? FAMILY_LABELS[value] : pick('特定の API に限らない名前', 'Not tied to one API');
 
 // An imported API has two entries, its stub and the pointer the stub reads.
 // Without the place, the second one looked like an unused duplicate.

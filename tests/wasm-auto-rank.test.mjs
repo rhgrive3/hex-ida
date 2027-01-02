@@ -1812,3 +1812,23 @@ test('#10244 stdlib is a ranking signal without becoming a third-party SDK', asy
     assert.equal(vendorConflicts('score', hit, 'stdlib'), false);
   }
 });
+
+test('PR #10307: both exclusive and ordinary references identify the matched line', async () => {
+  const {pinpointFunction} = await import('../js/pinpoint/location-function.js');
+  const {autoEvidence} = await import('../js/analysis/auto-fusion-wasm.js');
+  const {evidenceItem} = await import('../js/ui/result-evidence.js');
+  const goal = goalFromPreset('score');
+  const program = { functionsReferencing:() => [{addr:16n, site:20n}], callersOf:() => [],
+    calleesOf:() => [], functionRange:() => null, callCountOf:() => 1 };
+  for (const autoWasm of [false, true]) {
+    const strings = [{addr:555n, text:'Menu\nTotal score'}];
+    const ranked = mode(autoWasm ? 'auto' : 'js', () => rankCandidates({program,goal,strings,autoWasm})).candidates;
+    const {candidates} = await pinpointFunction({goal,ranked,autoWasm,autoEvidence,shapeIndex:{byGoal:()=>[]}});
+    for (const code of ['fn-string-ref', 'fn-string-exclusive']) {
+      const row = candidates[0].evidence.find(e => e.code === code);
+      assert.equal(row.detail.term, 'score');
+      assert.match(evidenceItem(row).text, /Total score/);
+      assert.doesNotMatch(evidenceItem(row).text, /Menu/);
+    }
+  }
+});

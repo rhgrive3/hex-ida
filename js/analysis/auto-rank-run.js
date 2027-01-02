@@ -256,7 +256,7 @@ function addReason(c, code, points, detail, kind, extra = null) {
 }
 function readLabel(ms, u, users) {
   const sites = Array.isArray(u.sites) ? u.sites.slice() : null;
-  return { addr:ms.addr, text:ms.text, site:u.site, kind:u.kind, users:users.length,
+  return { addr:ms.addr, text:ms.text, term:ms.term, site:u.site, kind:u.kind, users:users.length,
     score:ms.score, complete:users.complete !== false,
     ...(sites ? { sites, siteCount:u.count, sitesComplete:users.complete === true && sites.length === u.count } : {}) };
 }

@@ -35,7 +35,7 @@ import {
 import { findGlobals, importInventory } from '../linkage.js';
 import { patchVirtualAddress } from '../patch.js';
 import { inlinePatchAddress } from './inline-patch-entry.js';
-import { findCxxClasses, demangleSwiftObjcBridgeName } from '../rtti.js';
+import { findCxxClasses, demangleSwiftObjcBridgeName, isMangled, readableName } from '../rtti.js';
 import { GOAL_BUTTON_LABELS } from '../goals.js';
 import { compileGoal } from '../goalc.js';
 import { arm64DisplayOptions, decompile, decompiledText } from '../decompile.js';
@@ -6928,16 +6928,19 @@ function downloadBlob(blob,name) {
   a.href=url;a.download=name||'analysis.hexproj';a.style.display='none';document.body.append(a);a.click();a.remove();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
+function exportReceipt(message, name, blob) {
+  toast(message + ' ' + name + ' · ' + sizeText(blob.size), { duration: 4500 });
+}
 async function exportProjectFromProduct(app) {
   if (guardFileLoading(app)) return;
   const name=(app.store.get('fileInfo')?.name||'analysis')+'.hexproj';
-  try { const blob=await app.exportProjectFile(); downloadBlob(blob,name); toast(text('プロジェクトを書き出しました。','Project exported.')); }
+  try { const blob=await app.exportProjectFile(); downloadBlob(blob,name); exportReceipt(text('プロジェクトを書き出しました。','Project exported.'), name, blob); }
   catch(error){toast(formatProjectError(error, i18nLang()));}
 }
 async function exportReportFromProduct(app, format) {
   if (guardFileLoading(app)) return;
   if (!app.stringIndex && app.stringsBusy && !(await waitForReportStrings(app))) return;
-  try { const { blob, name } = reportFile(app, format, { ja: ja() }); downloadBlob(blob, name); markMission(app, 'report'); toast(text('レポートを書き出しました。', 'Report exported.')); }
+  try { const { blob, name } = reportFile(app, format, { ja: ja() }); downloadBlob(blob, name); markMission(app, 'report'); exportReceipt(text('レポートを書き出しました。', 'Report exported.'), name, blob); }
   catch (error) { toast(text('レポートを書き出せませんでした。', 'Could not export the report.')); console.error(error); }
 }
 export async function importProjectFromProduct(app) {
@@ -6982,7 +6985,7 @@ async function exportDeltaFromProduct(app) {
     const body = data instanceof Blob ? data : (data && typeof data === 'object' && typeof data.json === 'string' ? data.json : (typeof data === 'string' ? data : JSON.stringify(data, null, 2)));
     const blob = body instanceof Blob ? body : new Blob([body], { type: 'application/json' });
     downloadBlob(blob, filename);
-    toast(text('変更を書き出しました。', 'Changes exported.'));
+    exportReceipt(text('変更を書き出しました。', 'Changes exported.'), filename, blob);
   } catch (error) {
     toast(formatProjectError(error, i18nLang()));
   }
@@ -8185,7 +8188,7 @@ function getSymbolLookupEntry(sym) {
     if (!renameVal || !String(renameVal).trim()) continue;
     try { addAliases(renameVal, BigInt(addrKey), true, true); } catch { recordFallback('product-base:catch_L5194'); }
   }
-  const entry = { gen, renameSize, renameGen, renameFingerprint, map, exact };
+  const entry = { gen, renameSize, renameGen, renameFingerprint, map, exact, renamedAddrs };
   symbolLookupCache.set(sym, entry);
   return entry;
 }
@@ -8217,12 +8220,12 @@ function isExternalSymbolAddr(app, addr) {
   return false;
 }
 
-function resolveUniqueExactSymbol(app, name, { requireFunction = false, excludeExternal = false } = {}) {
+function resolveUniqueExactSymbol(app, name, { requireFunction = false, excludeExternal = false, functions = null } = {}) {
   const wanted = String(name || '').trim().toLowerCase();
   if (!wanted) return { addr: null, ambiguous: false };
   const sym = app?.symbols;
   if (!sym) return { addr: null, ambiguous: false };
-  const { exact } = getSymbolLookupEntry(sym);
+  const { exact, renamedAddrs } = getSymbolLookupEntry(sym);
   const candidates = wanted.startsWith('_') ? [wanted] : [wanted, '_' + wanted];
   for (const key of candidates) {
     const set = exact.get(key);
@@ -8235,6 +8238,23 @@ function resolveUniqueExactSymbol(app, name, { requireFunction = false, excludeE
     const fnMatches = requireFunction ? matches : matches.filter((a) => isFunctionStart(app, a));
     if (fnMatches.length === 1) return { addr: fnMatches[0], ambiguous: false };
     return { addr: null, ambiguous: true };
+  }
+  // REG-DEMANGLED-JUMP (tests/ui/issue-bainary-L3-omnibox.test.mjs).
+  // Reuse the cancellable function search. A page may hide an overload,
+  // and rebuilding aliases for every symbol here would block typing.
+  if (requireFunction && functions?.completeness === 'complete' && functions.queryPage?.total === functions.length) {
+    const hits = new Set();
+    for (const item of functions) {
+      const raw = item?.name;
+      if (typeof raw !== 'string' || item.inferred || (!isMangled(raw) && !/^_?_R/.test(raw))) continue;
+      if (prettyName(raw).toLowerCase() !== wanted && readableName(raw).toLowerCase() !== wanted) continue;
+      const addr = toBigIntStrict(item.addr);
+      if (addr == null || renamedAddrs.has(addr) || !isFunctionStart(app, addr)) continue;
+      if (excludeExternal && isExternalSymbolAddr(app, addr)) continue;
+      hits.add(addr);
+      if (hits.size > 1) return { addr: null, ambiguous: true };
+    }
+    if (hits.size) return { addr: hits.values().next().value, ambiguous: false };
   }
   return { addr: null, ambiguous: false };
 }
@@ -8666,6 +8686,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     }
     dropdownItems.forEach((item, idx) => {
       const li = h('li', 'ui-command-result');
+      if (item.kind === 'search-code' && item.mode === 'num') li.classList.add('is-number-search');
       li.id = `ui-cmd-opt-${idx}`;
       li.setAttribute('role', 'option');
       li.setAttribute('aria-selected', 'false');

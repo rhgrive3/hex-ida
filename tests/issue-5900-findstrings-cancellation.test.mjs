@@ -118,3 +118,16 @@ test('issue #5900: hex.findStrings respects cancellation signal and scan budget'
     assert.ok(accessed > 0 && accessed <= 256, `unbounded synchronous work: ${accessed}`);
   });
 });
+
+test('REG-STRINGS-QUERY: filter before transport, retaining legacy no-query access', async () => {
+  const rows = [{text:'noise'}, {text:'GoldCoin'}, {text:'silvercoin'}];
+  const {api} = createApi({stringIndex:rows}, () => {});
+  assert.equal(api.strings(), rows);
+  const result = await api.strings('coin', {limit:1});
+  assert.deepEqual([...result], [rows[1]]);
+  assert.equal(result.reason, 'result-limit');
+  const partial = await api.strings('coin', {maxScanned:1});
+  assert.equal(partial.length, 0);
+  assert.equal(partial.reason, 'scan-budget-exhausted');
+  await assert.rejects(async () => api.strings('coin', {signal:AbortSignal.abort()}), {name:'AbortError'});
+});
