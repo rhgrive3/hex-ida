@@ -2132,6 +2132,15 @@ static uint64_t mask_imm_by_size(int64_t imm, uint8_t op_size) {
   }
 }
 
+// REG-X86-PINSRB: the ModRM source is r32/m8, so register encodings
+// 4..7 name the low byte of ESP..EDI even when REX is absent.
+static uint8_t pinsr_source_width(const HexX86Decoded& d) {
+  if (str_eq(d.mn, "pinsrb")) return 8u;
+  if (str_eq(d.mn, "pinsrd")) return 32u;
+  if (str_eq(d.mn, "pinsrq")) return 64u;
+  return 0u;
+}
+
 static bool is_sse2_insn(const HexX86Decoded& d) {
   if (d.opcode != 0x0fu) return false;
   switch (d.opcode2) {
@@ -5073,7 +5082,8 @@ HexStatus try_emit_x86_64_general(
         if (mod == 3u) mark_reg_write(d.rm, gpr_used, gpr_written, d.op_size);
       } else if (d.opcode2 == 0x3au && (gi.sse_op3 == 0x20u || gi.sse_op3 == 0x22u)) {
         // pinsrb/pinsrd/pinsrq xmm, r/m, imm8
-        if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+        if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used,
+                                    pinsr_source_width(d));
         mark_xmm_read(d.reg, 0u);
         mark_xmm_write(d.reg, 0u);
       } else if (d.opcode2 == 0xc4u) {
@@ -8705,14 +8715,16 @@ HexStatus try_emit_x86_64_general(
         tb.put_str(" }\n");
       } else if (d.opcode2 == 0x3au && (gi.sse_op3 == 0x20u || gi.sse_op3 == 0x22u)) {
         // pinsrb / pinsrd / pinsrq xmm, r/m, imm8
-        const uint8_t bw = (gi.sse_op3 == 0x20u) ? 8u : (d.op_size == 64u ? 64u : 32u);
+        const uint8_t bw = pinsr_source_width(d);
+        if (!bw) return HEX_ERR_UNSUPPORTED;
         const uint32_t mask_l = (bw == 8u) ? 15u : (bw == 32u) ? 3u : 1u;
         const uint32_t lane = static_cast<uint32_t>(d.imm) & mask_l;
         const uint32_t per_q = 64u / bw;
         const bool hi = (lane >= per_q);
         const uint32_t sh = (lane % per_q) * bw;
         tb.put_str("{ uint64 __iv = (uint64)");
-        emit_rm_read(tb, d, bw, globals, global_count);
+        if (mod == 3u) emit_gpr_read(tb, d.rm, bw);
+        else emit_mem_deref(tb, d, bw, globals, global_count);
         tb.put_str("; ");
         if (hi) tb.put_xmm_hi(d.reg); else tb.put_xmm(d.reg);
         if (bw == 64u) {
@@ -10568,7 +10580,11 @@ int32_t hex_x86_64_infer_arity(
       if (d.opcode2 == 0x2cu || d.opcode2 == 0x50u || d.opcode2 == 0xd7u) add_write(d.reg);
       if (d.opcode2 == 0xc4u && mod == 3u) add_read_w(d.rm, 16u);
       if (d.opcode2 == 0xc5u) add_write(d.reg);
-      if (d.opcode2 == 0x3au && mod == 3u) return -1;
+      if (d.opcode2 == 0x3au && mod == 3u) {
+        const uint8_t width = pinsr_source_width(d);
+        if (width == 0u) return -1;
+        gen[i] |= gpr_lanes(d.rm, width) & ~kill[i];
+      }
       continue;
     }
 
