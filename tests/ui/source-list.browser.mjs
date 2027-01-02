@@ -432,6 +432,23 @@ for (const [engine, browser] of engines) {
       await page.waitForTimeout(350);
       const source = page.locator('.nt-source');
       assert.equal(await source.evaluate((node) => Math.round(node.getBoundingClientRect().left)), 0);
+      const edge = source.locator('.nt-source-edge');
+      const drawerWidth = async () => {
+        const bounds = await source.boundingBox();
+        assert.ok(bounds, 'the open sidebar must be visible');
+        return bounds.width;
+      };
+      const before = await drawerWidth();
+      const grip = await edge.boundingBox();
+      assert.ok(grip, 'the sidebar must expose a resize handle');
+      assert.ok(grip.width >= 24);
+      await page.mouse.move(grip.x + grip.width / 2, grip.y + 100);
+      await page.mouse.down();
+      await page.mouse.move(grip.x + grip.width / 2 - 32, grip.y + 100, {steps:5});
+      await page.mouse.up();
+      assert.equal(await drawerWidth(), before - 32);
+      await edge.press('ArrowRight');
+      assert.equal(await drawerWidth(), before - 16);
       const lefts = await page.evaluate(async () => {
         const node = document.querySelector('.nt-source');
         const seen = [];

@@ -3858,7 +3858,8 @@ function showScriptHelp() {
       entry('await hex.bytes(addr, 16)', '生バイト', 'Read bytes'),
       entry('await hex.string(addr)', '文字列として読む', 'Read a string'),
       entry('await hex.loadStrings()', '文字列を集める', 'Collect strings'),
-      entry('await hex.findStrings("error")', '文字列を探す', 'Search strings'),
+      entry('await hex.strings("coin")', '必要な文字列を収集して検索（既定で最大200件を返す）', 'Collect and search strings (returns up to 200 by default)'),
+      entry('await hex.findStrings("error")', '収集済みの先頭1万件を検索', 'Search the first 10,000 indexed strings'),
     ]],
     [pick('書く・動かす', 'Edit and run'), [
       entry('await hex.rename(addr, "name")', '名前を付ける', 'Rename a function'),

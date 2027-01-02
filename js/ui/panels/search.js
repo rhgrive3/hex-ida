@@ -61,6 +61,14 @@ export function numericResultOwner(app, item) {
   const index = app?.symbols;
   const owner = index?.functionAt?.(at);
   const start = toBigIntStrict(owner?.start), end = toBigIntStrict(owner?.end);
+  if (!owner && item?.instruction) {
+    // #10273: the bounded next-start window is an estimate, never a
+    // proven range. Do not assign a raw data hit to its preceding label.
+    const candidate = toBigIntStrict(index?.functionStartAt?.(at));
+    if (candidate != null && candidate >= 0n && candidate <= at) {
+      return pick('所属関数（推定） ', 'Likely function ') + (index.nameAt?.(candidate) || 'sub_' + addrText(candidate, 1));
+    }
+  }
   if (start == null || start < 0n || (at !== start && !(start < at && end != null && at < end))) return '';
   return pick('所属関数 ', 'Function ') + (index.nameAt?.(start) || 'sub_' + addrText(start, 1));
 }
@@ -855,6 +863,16 @@ export function showSearch(app, opts = {}) {
     try {
       // #10273: building the program index can advance the analysis epoch.
       // Take the search snapshot after that work, including on the first run.
+      if (kind === 'num' && targetRegions.some(r => r.exec) && !app.symbols?.funcs?.length && app.ensureFunctions) {
+        const code = app.codeRegion?.() || targetRegions.find(r => r.exec);
+        try {
+          await app.ensureFunctions(code, {signal:controller.signal});
+        } catch {
+          // Raw byte search remains available without a function index.
+          if (!controller.signal.aborted) recordFallback('search:numeric-owner-index');
+        }
+        if (controller.signal.aborted || !isCurrentBinary() || !sheet.root.isConnected) return;
+      }
       if (kind === 'asm' && instructionLabelQuery(text) && targetRegions.some(r => r.exec)
           && /^arm64(?:e|_32)?$/i.test(app.store.get('architecture')) && app.ensureProgram) {
         await app.ensureProgram({ signal:controller.signal, priority:'user-visible' });
@@ -983,7 +1001,7 @@ export function showSearch(app, opts = {}) {
       for (; shown < end; shown++) {
         const item = items[shown];
         const owner = kind === 'num' ? numericResultOwner(app, item) : '';
-        const sub = [owner, item?.regionName, item?.text].filter(Boolean).join(' · ');
+        const sub = [owner, item?.regionName, item?.instruction || item?.text].filter(Boolean).join(' · ');
         const formatAddress = kind === 'num' ? addrHex : addrText;
         frag.append(tapRow(item?.addr != null ? formatAddress(item.addr) : '—', { sub, onTap:() => navigateToAddress(item) }));
       }

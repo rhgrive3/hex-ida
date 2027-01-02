@@ -954,6 +954,12 @@ test('#10273: number rows identify an indexed owner without guessing through unk
   symbols.functionAt = () => ({start:10n, end:null});
   assert.equal(numericResultOwner({symbols}, {addr:12n}), '');
   assert.match(numericResultOwner({symbols}, {addr:10n}), /drawTable/);
+  symbols.functionAt = () => null;
+  symbols.functionStartAt = () => 10n;
+  const hit = {addr:12n, instruction:'MOVZ W3, #0x64'};
+  assert.match(numericResultOwner({symbols}, hit), /(?:推定|Likely).*drawTable/);
+  assert.equal(numericResultOwner({symbols}, {...hit, region:{exec:false}}), '');
+  assert.equal(numericResultOwner({symbols}, {addr:12n, text:'64 00 00 00'}), '');
 });
 
 test('#10273: named BL text uses the displayed index, keeps scope, pagination and incomplete coverage', async () => {
