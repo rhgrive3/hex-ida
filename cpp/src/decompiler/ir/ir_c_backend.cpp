@@ -1367,6 +1367,13 @@ struct LoweringCtx {
   mutable bool reads_tpidr_el0 = false;
   bool* uses_arm64_svc = nullptr;
   uint32_t* neon_helper_mask = nullptr;
+
+  template <size_t N>
+  CExpr* neon_call(const NeonHelper& helper, CExpr* (&args)[N], CType type, uint64_t pc, uint32_t blk) const {
+    if (neon_helper_mask) *neon_helper_mask |= helper.bit;
+    return builder->make_call(helper.symbol, args, N, type, pc, blk);
+  }
+
   bool vector_memory = false;
   uint32_t entry_sp_id = kNoVal;
   bool caller_stack_in_sp = false;
@@ -1407,7 +1414,8 @@ struct LoweringCtx {
   };
   const PromotedStackSlot* stack_slots = nullptr;
   uint32_t stack_slot_count = 0u;
-  uint8_t* referenced_unnamed = nullptr;
+  enum class LocalRef : uint8_t { None, Named, Unnamed };
+  LocalRef* local_refs = nullptr;
   const SparseInstMap<CType>* upgraded_var_types = nullptr;
   const uint8_t* llsc_role = nullptr;
   const uint8_t* vec128_wide = nullptr;
@@ -1533,6 +1541,7 @@ struct LoweringCtx {
         if (ve->kind == IR_VAR_PARAM || ve->kind == IR_VAR_SWIFT_SPECIAL) {
           declared = !((promote_sp || frame_size != 0u) && idx == entry_sp_id);
         } else if (ve->kind == IR_VAR_LOCAL) {
+          if (local_refs) local_refs[idx] = LocalRef::Named;
           declared = (materialized != nullptr && materialized[idx] != 0u &&
                       insts[idx].dead == 0u &&
                       insts[idx].reg_class != REG_CLASS_MEM &&
@@ -1590,12 +1599,12 @@ struct LoweringCtx {
     if ((insts[idx].reg_class == REG_CLASS_FLAGS && (!materialized || materialized[idx] == 0u)) ||
         insts[idx].reg_class == REG_CLASS_MEM) {
       if (undeclared_ref_count) ++*undeclared_ref_count;
-    } else if (referenced_unnamed && materialized && materialized[idx] != 0u &&
+    } else if (local_refs && materialized && materialized[idx] != 0u &&
                insts[idx].dead == 0u && insts[idx].op != OP_PARAM &&
                insts[idx].op != OP_CALLEE_SAVED &&
                !(insts[idx].op == OP_PHI && insts[idx].reg_class == REG_CLASS_SP && has_sp_off && has_sp_off[idx] != 0u)) {
       // Only declare a temporary when Stage 4 has a definition for it.
-      referenced_unnamed[idx] = 1u;
+      local_refs[idx] = LocalRef::Unnamed;
     } else if (undeclared_ref_count) {
       ++*undeclared_ref_count;
     }
@@ -6242,26 +6251,24 @@ struct LoweringCtx {
           if (ins.subop == IR_NEON_DUP_GEN || ins.subop == IR_NEON_DUP_ELEM) {
             const uint8_t esize = arr_esize(ins.vec_arrangement);
             if (esize != 0u) {
-              if (neon_helper_mask) *neon_helper_mask |= kNeonHelperLane;
               CExpr* val_u64 = nullptr;
               if (ins.subop == IR_NEON_DUP_GEN) {
                 val_u64 = required_cast(CType::u(64u), integer_register_bits(build_val_expr(ins.src0, depth + 1u), pc, blk), pc, blk);
               } else {
                 CExpr* gargs[3] = {ku32(esize), ku32(static_cast<uint32_t>(ins.imm)),
                                    vec_u128_operand(ins.src0, pc, blk, depth + 1u)};
-                val_u64 = builder->make_call(hex::StringView("__hex_a64_neon_lane_get", 23u), gargs, 3u, CType::u(64u), pc, blk);
+                val_u64 = neon_call(kNeonLaneGet, gargs, CType::u(64u), pc, blk);
               }
               CExpr* dargs[3] = {ku32(esize), ku32(w), val_u64};
-              return builder->make_call(hex::StringView("__hex_a64_neon_dup", 18u), dargs, 3u, u128, pc, blk);
+              return neon_call(kNeonDup, dargs, u128, pc, blk);
             }
           }
           if (ins.subop == IR_NEON_DUP_SCALAR) {
             const uint8_t esize = static_cast<uint8_t>((ins.imm >> 8u) & 0xFFu);
             const uint32_t lidx = static_cast<uint32_t>(ins.imm & 0xFFu);
             if (esize != 0u) {
-              if (neon_helper_mask) *neon_helper_mask |= kNeonHelperLane;
               CExpr* gargs[3] = {ku32(esize), ku32(lidx), vec_u128_operand(ins.src0, pc, blk, depth + 1u)};
-              CExpr* val_u64 = builder->make_call(hex::StringView("__hex_a64_neon_lane_get", 23u), gargs, 3u, CType::u(64u), pc, blk);
+              CExpr* val_u64 = neon_call(kNeonLaneGet, gargs, CType::u(64u), pc, blk);
               return required_cast(u128, val_u64, pc, blk);
             }
           }
@@ -6269,26 +6276,24 @@ struct LoweringCtx {
             const uint8_t esize = static_cast<uint8_t>((ins.imm >> 16u) & 0xFFu);
             const uint32_t dst_lane = static_cast<uint32_t>(ins.imm & 0xFFu);
             if (esize != 0u) {
-              if (neon_helper_mask) *neon_helper_mask |= kNeonHelperLane;
               CExpr* val_u64 = nullptr;
               if (ins.subop == IR_NEON_LANE_INS_GEN) {
                 val_u64 = required_cast(CType::u(64u), integer_register_bits(build_val_expr(ins.src1, depth + 1u), pc, blk), pc, blk);
               } else {
                 const uint32_t src_lane = static_cast<uint32_t>((ins.imm >> 8u) & 0xFFu);
                 CExpr* gargs[3] = {ku32(esize), ku32(src_lane), vec_u128_operand(ins.src1, pc, blk, depth + 1u)};
-                val_u64 = builder->make_call(hex::StringView("__hex_a64_neon_lane_get", 23u), gargs, 3u, CType::u(64u), pc, blk);
+                val_u64 = neon_call(kNeonLaneGet, gargs, CType::u(64u), pc, blk);
               }
               CExpr* sargs[4] = {ku32(esize), ku32(dst_lane), vec_u128_operand(ins.src0, pc, blk, depth + 1u), val_u64};
-              return builder->make_call(hex::StringView("__hex_a64_neon_lane_set", 23u), sargs, 4u, u128, pc, blk);
+              return neon_call(kNeonLaneSet, sargs, u128, pc, blk);
             }
           }
           if (ins.subop == IR_NEON_LANE_UMOV || ins.subop == IR_NEON_SMOV) {
             const uint8_t esize = static_cast<uint8_t>((ins.imm >> 8u) & 0xFFu);
             const uint32_t lidx = static_cast<uint32_t>(ins.imm & 0xFFu);
             if (esize == 8u || esize == 16u || esize == 32u || esize == 64u) {
-              if (neon_helper_mask) *neon_helper_mask |= kNeonHelperLane;
               CExpr* gargs[3] = {ku32(esize), ku32(lidx), vec_u128_operand(ins.src0, pc, blk, depth + 1u)};
-              CExpr* val_u64 = builder->make_call(hex::StringView("__hex_a64_neon_lane_get", 23u), gargs, 3u, CType::u(64u), pc, blk);
+              CExpr* val_u64 = neon_call(kNeonLaneGet, gargs, CType::u(64u), pc, blk);
               if (ins.subop == IR_NEON_LANE_UMOV) {
                 return required_cast(ins.width == 32u ? CType::u(32u) : CType::u(64u), val_u64, pc, blk);
               }
@@ -6327,23 +6332,21 @@ struct LoweringCtx {
             const uint32_t esize = static_cast<uint32_t>((ins.imm >> 8u) & 0xFFu);
             const uint32_t sh = static_cast<uint32_t>(ins.imm & 0xFFu);
             if (esize != 0u) {
-              if (neon_helper_mask) *neon_helper_mask |= kNeonHelperWiden;
               CExpr* args[5] = {ku32(ins.subop == IR_NEON_SXTL ? 1u : 0u), ku32(is_high),
                                 ku32(esize), ku32(sh),
                                 vec_u128_operand(ins.src0, pc, blk, depth + 1u)};
-              return builder->make_call(hex::StringView("__hex_a64_neon_widen", 20u), args, 5u, u128, pc, blk);
+              return neon_call(kNeonWiden, args, u128, pc, blk);
             }
           }
           if (ins.subop == IR_NEON_XTN) {
             const uint32_t is_high = static_cast<uint32_t>((ins.imm >> 8u) & 1u);
             const uint32_t esize = static_cast<uint32_t>(ins.imm & 0xFFu);
             if (esize != 0u) {
-              if (neon_helper_mask) *neon_helper_mask |= kNeonHelperWiden;
               CExpr* d = is_high ? vec_u128_operand(ins.src0, pc, blk, depth + 1u)
                                  : builder->make_const_int(0ULL, u128, false, false, pc, blk);
               CExpr* args[4] = {ku32(is_high), ku32(esize), d,
                                 vec_u128_operand(ins.src1, pc, blk, depth + 1u)};
-              return builder->make_call(hex::StringView("__hex_a64_neon_xtn", 18u), args, 4u, u128, pc, blk);
+              return neon_call(kNeonXtn, args, u128, pc, blk);
             }
           }
           if (ins.subop == IR_NEON_UADDLV || ins.subop == IR_NEON_ADDV) {
@@ -6357,19 +6360,17 @@ struct LoweringCtx {
             }
           }
           if (ins.subop == IR_NEON_TBL && ins.imm == 0ULL) {
-            if (neon_helper_mask) *neon_helper_mask |= kNeonHelperTbl;
             CExpr* args[3] = {ku32(w), vec_u128_operand(ins.src0, pc, blk, depth + 1u),
                               vec_u128_operand(ins.src1, pc, blk, depth + 1u)};
-            return builder->make_call(hex::StringView("__hex_a64_neon_tbl1", 19u), args, 3u, u128, pc, blk);
+            return neon_call(kNeonTbl, args, u128, pc, blk);
           }
           if (ins.subop == IR_NEON_TBL_STEP) {
-            if (neon_helper_mask) *neon_helper_mask |= kNeonHelperTbl;
             CExpr* acc = (ins.src2 == kNoVal) ? required_cast(u128, ku32(0u), pc, blk)
                                               : vec_u128_operand(ins.src2, pc, blk, depth + 1u);
             CExpr* args[5] = {ku32(w), ku32(static_cast<uint32_t>(ins.imm & 0xFFu)),
                               vec_u128_operand(ins.src0, pc, blk, depth + 1u),
                               vec_u128_operand(ins.src1, pc, blk, depth + 1u), acc};
-            return builder->make_call(hex::StringView("__hex_a64_neon_tbl_step", 23u), args, 5u, u128, pc, blk);
+            return neon_call(kNeonTblStep, args, u128, pc, blk);
           }
         }
         if (ins.op == OP_NEON_INTRINSIC && is_lowered_neon_fp_subop(ins.subop)) {
@@ -6437,7 +6438,7 @@ struct LoweringCtx {
               return result;
             }
             CExpr* args[5] = {ku32(uop), ku32(sz), ku32(lanes), as_u128(ins.src0), as_u128(ins.src1)};
-            return builder->make_call(hex::StringView("__hex_neon_fp_unop", 18u), args, 5u, u128, pc, blk);
+            return neon_call(kNeonFpUnop, args, u128, pc, blk);
           }
           if (ins.subop == IR_NEON_FP_ELEM) {
             const uint32_t eop = static_cast<uint32_t>(ins.imm & 0xFFu);
@@ -6447,7 +6448,7 @@ struct LoweringCtx {
             arr_sz_lanes(arr, sz, lanes);
             CExpr* args[7] = {ku32(eop), ku32(sz), ku32(lanes), ku32(lane),
                               as_u128(ins.src0), as_u128(ins.src1), as_u128(ins.src2)};
-            return builder->make_call(hex::StringView("__hex_neon_fp_elem", 18u), args, 7u, u128, pc, blk);
+            return neon_call(kNeonFpElem, args, u128, pc, blk);
           }
           uint32_t sz = 32u, lanes = 2u;
           arr_sz_lanes(ins.vec_arrangement, sz, lanes);
@@ -6475,7 +6476,7 @@ struct LoweringCtx {
           }
           CExpr* args[6] = {ku32(fp_bop), ku32(sz), ku32(lanes),
                             as_u128(ins.src0), as_u128(ins.src1), as_u128(ins.src2)};
-          return builder->make_call(hex::StringView("__hex_neon_fp_binop", 19u), args, 6u, u128, pc, blk);
+          return neon_call(kNeonFpBinop, args, u128, pc, blk);
         }
         if (ins.op == OP_NEON_INTRINSIC &&
             (is_lowered_neon_struct_load_subop(ins.subop) || is_lowered_neon_store_subop(ins.subop))) {
@@ -6490,21 +6491,21 @@ struct LoweringCtx {
             const uint32_t reg_bytes = (ins.imm & 0x10u) ? 16u : 8u;
             const uint32_t lanes = reg_bytes / esize;
             CExpr* args[3] = {ptr, ku32(esize), ku32(lanes)};
-            return builder->make_call(hex::StringView("__hex_neon_ld1r", 15u), args, 3u, u128, pc, blk);
+            return neon_call(kNeonLd1r, args, u128, pc, blk);
           }
           if (ins.subop == IR_NEON_LD_LANE) {
             const uint32_t lane = static_cast<uint32_t>(ins.imm & 0xFFu);
             const uint32_t esize = 1u << static_cast<uint32_t>((ins.imm >> 8u) & 3u);
             CExpr* old_v = vec_u128_operand(ins.src1, pc, blk, depth + 1u);
             CExpr* args[4] = {ptr, old_v, ku32(esize), ku32(lane)};
-            return builder->make_call(hex::StringView("__hex_neon_ld_lane", 18u), args, 4u, u128, pc, blk);
+            return neon_call(kNeonLdLane, args, u128, pc, blk);
           }
           if (ins.subop == IR_NEON_ST_LANE) {
             const uint32_t lane = static_cast<uint32_t>(ins.imm & 0xFFu);
             const uint32_t esize = 1u << static_cast<uint32_t>((ins.imm >> 8u) & 3u);
             CExpr* v = vec_u128_operand(ins.src1, pc, blk, depth + 1u);
             CExpr* args[4] = {ptr, v, ku32(esize), ku32(lane)};
-            return builder->make_call(hex::StringView("__hex_neon_st_lane", 18u), args, 4u, CType::void_t(), pc, blk);
+            return neon_call(kNeonStLane, args, CType::void_t(), pc, blk);
           }
           if (ins.subop == IR_NEON_LD_STRUCT_LANE) {
             const uint32_t k = static_cast<uint32_t>((ins.imm >> 16u) & 7u);
@@ -6513,7 +6514,7 @@ struct LoweringCtx {
             const uint32_t reg_bytes = (ins.imm & 1u) ? 16u : 8u;
             const uint32_t lanes = reg_bytes / esize;
             CExpr* args[5] = {ptr, ku32(k), ku32(r), ku32(esize), ku32(lanes)};
-            return builder->make_call(hex::StringView("__hex_neon_ld_struct_reg", 24u), args, 5u, u128, pc, blk);
+            return neon_call(kNeonLdStruct, args, u128, pc, blk);
           }
           if (ins.subop == IR_NEON_ST_STRUCT_REG) {
             const uint32_t k = static_cast<uint32_t>((ins.imm >> 16u) & 7u);
@@ -6523,7 +6524,7 @@ struct LoweringCtx {
             const uint32_t lanes = reg_bytes / esize;
             CExpr* v = vec_u128_operand(ins.src1, pc, blk, depth + 1u);
             CExpr* args[6] = {ptr, v, ku32(k), ku32(r), ku32(esize), ku32(lanes)};
-            return builder->make_call(hex::StringView("__hex_neon_st_struct_reg", 24u), args, 6u, CType::void_t(), pc, blk);
+            return neon_call(kNeonStStruct, args, CType::void_t(), pc, blk);
           }
         }
         if (ins.op == OP_NEON_INTRINSIC && is_lowered_neon_tail_subop(ins.subop)) {
@@ -6543,14 +6544,14 @@ struct LoweringCtx {
           const uint32_t sh = static_cast<uint32_t>((ins.imm >> 16u) & 0xFFu);
           if (ins.subop == IR_NEON_TAIL_UNOP) {
             CExpr* args[4] = {ku32(top), ku32(sz_log2), ku32(q), as_u128(ins.src0)};
-            return builder->make_call(hex::StringView("__hex_neon_tail_unop", 20u), args, 4u, u128, pc, blk);
+            return neon_call(kNeonTailUnop, args, u128, pc, blk);
           }
           if (ins.subop == IR_NEON_TAIL_SHIFT || ins.subop == IR_NEON_TAIL_SHIFT_ACC) {
             CExpr* args[6] = {ku32(top), ku32(sz_log2), ku32(q), ku32(sh), as_u128(ins.src0), as_u128(ins.src1)};
-            return builder->make_call(hex::StringView("__hex_neon_tail_shift", 21u), args, 6u, u128, pc, blk);
+            return neon_call(kNeonTailShift, args, u128, pc, blk);
           }
           CExpr* args[6] = {ku32(top), ku32(sz_log2), ku32(q), as_u128(ins.src0), as_u128(ins.src1), as_u128(ins.src2)};
-          return builder->make_call(hex::StringView("__hex_neon_tail_binop", 21u), args, 6u, u128, pc, blk);
+          return neon_call(kNeonTailBinop, args, u128, pc, blk);
         }
         if (ins.op == OP_NEON_INTRINSIC && unhandled_op_count) ++*unhandled_op_count;
         // REG-TPIDR-EL0 (test_display_unmodeled_effects_native,
@@ -11001,10 +11002,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
   bool q_helpers = false;
   bool neon_values = false;
-  bool neon_fp_helpers = false;
-  bool neon_fp_to_int = false;
-  bool neon_struct_helpers = false;
-  bool neon_tail_helpers = false;
   auto is_q_load = [&](uint32_t i) -> bool {
     const IrInst& ins = input.insts[i];
     return ins.dead == 0u && elided_spill_inst[i] == 0u &&
@@ -11121,24 +11118,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u) continue;
     if (ins.op == OP_NEON_INTRINSIC) {
-      if (is_lowered_neon_tail_subop(ins.subop)) neon_tail_helpers = true;
       const bool round_lanes = ins.subop == IR_NEON_FP_UNOP && is_simd_fp_round(ins.imm & 0xffu);
       if (round_lanes && ins.src0 < inst_count) materialized[ins.src0] = 1u;  // evaluate once for all lanes
-      if (!round_lanes && ins.subop != IR_NEON_FABD && is_lowered_neon_fp_subop(ins.subop)) {
-        neon_fp_helpers = true;
-        if (ins.subop == IR_NEON_FP_UNOP) {
-          const uint32_t uop = static_cast<uint32_t>(ins.imm & 0xFFu);
-          if (uop == SIMD_FP_FCVTZS || uop == SIMD_FP_FCVTZU) neon_fp_to_int = true;
-        }
-      }
-      if (is_lowered_neon_struct_load_subop(ins.subop) || is_lowered_neon_store_subop(ins.subop)) {
-        neon_struct_helpers = true;
-      }
       if (is_lowered_neon_store_subop(ins.subop)) {
         materialized[i] = 1u;
-      }
-      if (is_lowered_neon_tail_subop(ins.subop)) {
-        neon_tail_helpers = true;
       }
     }
     const bool captured_vec_clobber =
@@ -13080,13 +13063,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.sp_off = sp_off;
   lctx.stack_slots = stack_slots;
   lctx.stack_slot_count = stack_slot_count;
-  uint8_t* referenced_unnamed = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
-  if (!referenced_unnamed) {
+  using LocalRef = LoweringCtx::LocalRef;
+  auto* local_refs = hex::arena_alloc_zeroed<LocalRef>(scratch_arena, inst_count > 0u ? inst_count : 1u);
+  if (!local_refs) {
     res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
-  lctx.referenced_unnamed = referenced_unnamed;
+  lctx.local_refs = local_refs;
 
   StructurerBlock* sblocks = hex::arena_alloc_zeroed<StructurerBlock>(scratch_arena, input.block_count);
   // #10016, idx 3253, test_recursive_void_gp_use: BL self; B external
@@ -14773,10 +14757,24 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // ---------------------------------------------------------------------------
   // Stage 6: Assemble CFuncAst (header + params + materialized locals) & Print
   // ---------------------------------------------------------------------------
+  // REG-UNUSED-CALL-LOCAL (test_ir_emit_dependencies_native): BL f; MOV
+  // W0,#0; RET emits the call but never constructs its result variable.
+  // Keep materialization through out-of-SSA so an implicit read cannot
+  // inline a second call. Only now omit untouched generated declarations.
+  // Frame shims also read carry names directly, outside make_var_for_inst.
+  auto declare_local = [&](const IrVarNameEntry& ve) {
+    const uint32_t id = ve.inst_idx;
+    if (ve.kind != IR_VAR_LOCAL || id >= inst_count || !materialized[id]) return false;
+    if (entry_frame || local_refs[id] != LocalRef::None || use_counts[id] ||
+        ve.renamed_by_user || ve.named_by_til || (input.user_ctx && input.user_ctx->var_type_count)) return true;
+    const auto& ins = input.insts[id];
+    return ins.op != OP_CALL && ins.op != OP_ICALL &&
+        !(ins.op == OP_NEON_INTRINSIC && is_lowered_neon_store_subop(ins.subop));
+  };
   uint32_t unnamed_local_count = 0u;
-  if (referenced_unnamed) {
+  if (local_refs) {
     for (uint32_t i = 0u; i < inst_count; ++i) {
-      if (referenced_unnamed[i] != 0u) ++unnamed_local_count;
+      if (local_refs[i] == LocalRef::Unnamed) ++unnamed_local_count;
     }
   }
   // #10016, test_x8_active_fp_input. STR D0,[X2] before BL reads
@@ -14834,8 +14832,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if ((promote_sp || frame_size != 0u) && ve.inst_idx == entry_sp_id) continue;
       if (bank_view(ve) || entry_x8_view(ve)) ++local_count;
       else ++param_count;
-    } else if (ve.kind == IR_VAR_LOCAL && ve.inst_idx < inst_count &&
-               materialized[ve.inst_idx] != 0u) {
+    } else if (declare_local(ve)) {
       ++local_count;
     }
   }
@@ -14988,8 +14985,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       params[pi++] = builder.make_decl(lctx.void_selector, CType::custom("SEL", 64u), nullptr, {}, pc, blk, true);
     } else if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
       params[pi++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, true);
-    } else if (ve.kind == IR_VAR_LOCAL && idx < inst_count &&
-               materialized[idx] != 0u) {
+    } else if (declare_local(ve)) {
       locals[li++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, false);
     }
   }
@@ -15029,9 +15025,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const hex::StringView nm(phi_temps[t].name, phi_temps[t].name_len);
     locals[li++] = builder.make_decl(nm, phi_temps[t].type, nullptr, {}, 0ULL, input.entry_block, false);
   }
-  if (referenced_unnamed) {
+  if (local_refs) {
     for (uint32_t i = 0u; i < inst_count; ++i) {
-      if (referenced_unnamed[i] == 0u) continue;
+      if (local_refs[i] != LocalRef::Unnamed) continue;
       char ubuf[32];
       const uint32_t un = format_unique_temp_name(&name_table, i, ubuf, sizeof(ubuf));
       const CType i_upg = upgraded_var_types_map.get(i);
@@ -15396,8 +15392,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
 
   CFuncAst func_ast{};
-  // The NEON FP helper body always calls __hex_a64_fp_to_int.
-  func_ast.arm64_fp_to_int_helper = uses_arm64_fp_to_int || neon_fp_to_int || neon_fp_helpers;
+  // REG-NEON-HELPER-SUBSETS (test_ir_emit_dependencies_native): FADD
+  // needs no conversion support. FMUL by element calls the binary helper,
+  // and even FNEG uses a unary body containing calls to fp_to_int. Resolve
+  // these dependencies before both symbol validation and code generation.
+  if (neon_helper_mask & kNeonFpElem.bit) neon_helper_mask |= kNeonFpBinop.bit;
+  if (neon_helper_mask & (kNeonTailBinop.bit | kNeonTailUnop.bit | kNeonTailShift.bit))
+    neon_helper_mask |= kNeonTailBits.bit;
+  func_ast.arm64_fp_to_int_helper = uses_arm64_fp_to_int || (neon_helper_mask & kNeonFpUnop.bit);
   func_ast.arm64_fp_minmax_helper = uses_arm64_fp_minmax;
   func_ast.arm64_svc_helper = uses_arm64_svc;
   for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
@@ -15437,6 +15439,26 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   for (const auto& h : helpers)
     if ((neon_helper_mask & h.bit) && helper_conflict(h.name))
       ++res.unhandled_op_count;
+  // A generated #define must not erase a function identifier such as
+  // HEX_A64_NEON_FP_ELEM or hide an external call with the same name.
+  static constexpr NeonHelper split_helpers[] = {
+      kNeonDup, kNeonLaneGet, kNeonLaneSet,
+      kNeonFpBinop, kNeonFpElem, kNeonFpUnop,
+      kNeonWiden, kNeonXtn,
+      kNeonTbl, kNeonTblStep,
+      kNeonLd1r, kNeonLdLane, kNeonStLane, kNeonLdStruct, kNeonStStruct,
+      kNeonTailBits, kNeonTailBinop, kNeonTailUnop, kNeonTailShift,
+  };
+  if (neon_helper_mask) {
+    for (const auto& h : split_helpers)
+      if ((neon_helper_mask & h.bit) && (helper_conflict(h.symbol) || helper_conflict(h.guard)))
+        ++res.unhandled_op_count;
+    if ((neon_helper_mask & kNeonTailBits.bit) && helper_conflict("__hex_mask_u64"))
+      ++res.unhandled_op_count;
+    if ((neon_helper_mask & kNeonFpUnop.bit) &&
+        (helper_conflict("__hex_a64_fp_to_int") || helper_conflict("HEX_A64_FP_TO_INT_VALUE")))
+      ++res.unhandled_op_count;
+  }
   if (lctx.reads_tpidr_el0) {
     // REG-TPIDR-EL0. Never bind an MRS to a program symbol of the same name.
     if (helper_conflict("__hex_read_tpidr_el0") || helper_conflict("HEX_A64_TPIDR_EL0"))
@@ -15691,9 +15713,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.arm64_math_header = uses_math_header;
   func_ast.arm64_ret_typedef_mask = ret_typedef_mask;
   func_ast.arm64_neon_helper_mask = neon_helper_mask;
-  func_ast.arm64_neon_fp_helpers = neon_fp_helpers;
-  func_ast.arm64_neon_struct_helpers = neon_struct_helpers;
-  func_ast.arm64_neon_tail_helpers = neon_tail_helpers;
   if (effective_types != nullptr) {
     for (uint32_t i = 0u; i < inst_count; ++i) {
       if (input.insts[i].dead) continue;

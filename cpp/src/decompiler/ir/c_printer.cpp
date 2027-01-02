@@ -1878,10 +1878,19 @@ class CPrinter {
             "}\n"
             "#endif\n");
       }
-      if (func.arm64_neon_helper_mask & kNeonHelperLane) {
-        emit_c(
-            "#ifndef HEX_A64_NEON_LANE\n"
-            "#define HEX_A64_NEON_LANE\n"
+      // REG-NEON-HELPER-SUBSETS (test_ir_emit_dependencies_native):
+      // a preceding UMOV must not suppress DUP in the next function.
+      // Honor a pre-existing complete family, but guard each new definition
+      // separately so overlapping subsets compose in either order.
+      auto neon_definition = [&](const NeonHelper& h, const char* body) {
+        if (!(func.arm64_neon_helper_mask & h.bit)) return;
+        emit_c("#ifndef "); emit_sv(h.guard); emit_c("\n#define "); emit_sv(h.guard); emit_ch('\n');
+        emit_c(body);
+        emit_c("#endif\n");
+      };
+      if (func.arm64_neon_helper_mask & (kNeonDup.bit | kNeonLaneGet.bit | kNeonLaneSet.bit)) {
+        emit_c("#ifndef HEX_A64_NEON_LANE\n");
+        neon_definition(kNeonDup,
             "static inline unsigned __int128 __hex_a64_neon_dup(unsigned esize, unsigned w, uint64_t val) {\n"
             "    unsigned __int128 out = 0;\n"
             "    uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);\n"
@@ -1889,17 +1898,19 @@ class CPrinter {
             "    unsigned lanes = w / esize;\n"
             "    for (unsigned i = 0u; i < lanes; ++i) out |= ((unsigned __int128)v) << (i * esize);\n"
             "    return out;\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonLaneGet,
             "static inline uint64_t __hex_a64_neon_lane_get(unsigned esize, unsigned idx, unsigned __int128 a) {\n"
             "    uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);\n"
             "    return (uint64_t)(a >> (idx * esize)) & mask;\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonLaneSet,
             "static inline unsigned __int128 __hex_a64_neon_lane_set(unsigned esize, unsigned idx, unsigned __int128 d, uint64_t val) {\n"
             "    unsigned __int128 mask = (esize == 64u) ? (unsigned __int128)~0ULL : (((unsigned __int128)1 << esize) - 1);\n"
             "    unsigned sh = idx * esize;\n"
             "    return (d & ~(mask << sh)) | (((unsigned __int128)val & mask) << sh);\n"
-            "}\n"
-            "#endif\n");
+            "}\n");
+        emit_c("#endif\n");
       }
       if (func.arm64_neon_helper_mask & kNeonHelperPerm) {
         emit_c(
@@ -1973,17 +1984,16 @@ class CPrinter {
             "}\n"
             "#endif\n");
       }
-      if (func.arm64_neon_fp_helpers) {
+      if (func.arm64_neon_helper_mask & kNeonFpUnop.bit) {
         // The NEON FP helper calls __hex_a64_fp_to_int, which is defined below.
         emit_c("static inline uint64_t __hex_a64_fp_to_int(double x, unsigned bits, unsigned sign, unsigned mode);\n");
       }
-      if (func.arm64_neon_fp_helpers) {
+      if (func.arm64_neon_helper_mask & (kNeonFpBinop.bit | kNeonFpElem.bit | kNeonFpUnop.bit)) {
         // C10-004, test_ir_c_semantics_native.cpp. FMAXNM/FMINNM ignore
         // a lone quiet NaN, but must quiet the first signaling NaN (e.g.
         // 0xFF800011 -> 0xFFC00011) before selecting a numeric operand.
-        emit_c(
-            "#ifndef HEX_A64_NEON_FP_HELPERS\n"
-            "#define HEX_A64_NEON_FP_HELPERS\n"
+        emit_c("#ifndef HEX_A64_NEON_FP_HELPERS\n");
+        neon_definition(kNeonFpBinop,
             "static inline unsigned __int128 __hex_neon_fp_binop(unsigned op, unsigned sz, unsigned lanes, unsigned __int128 a, unsigned __int128 b, unsigned __int128 c) {\n"
             "    unsigned __int128 out = 0;\n"
             "    for (unsigned i = 0; i < lanes; ++i) {\n"
@@ -2042,7 +2052,8 @@ class CPrinter {
             "        }\n"
             "    }\n"
             "    return out;\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonFpElem,
             "static inline unsigned __int128 __hex_neon_fp_elem(unsigned op, unsigned sz, unsigned lanes, unsigned lane, unsigned __int128 a, unsigned __int128 b, unsigned __int128 c) {\n"
             "    unsigned __int128 bcast = 0;\n"
             "    if (sz == 32u) {\n"
@@ -2054,7 +2065,8 @@ class CPrinter {
             "    }\n"
             "    unsigned bop = (op == 0u) ? 6u : ((op == 1u) ? 20u : 21u);\n"
             "    return __hex_neon_fp_binop(bop, sz, lanes, a, bcast, c);\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonFpUnop,
             "static inline unsigned __int128 __hex_neon_fp_unop(unsigned op, unsigned sz, unsigned lanes, unsigned __int128 a, unsigned __int128 d) {\n"
             "    if (op == 7u || op == 8u) {\n"
             "        uint64_t lo = 0;\n"
@@ -2111,8 +2123,8 @@ class CPrinter {
             "        }\n"
             "    }\n"
             "    return out;\n"
-            "}\n"
-            "#endif\n");
+            "}\n");
+        emit_c("#endif\n");
       }
       if (func.arm64_neon_helper_mask & kNeonHelperExt) {
         emit_c(
@@ -2130,10 +2142,9 @@ class CPrinter {
             "}\n"
             "#endif\n");
       }
-      if (func.arm64_neon_helper_mask & kNeonHelperWiden) {
-        emit_c(
-            "#ifndef HEX_A64_NEON_WIDEN\n"
-            "#define HEX_A64_NEON_WIDEN\n"
+      if (func.arm64_neon_helper_mask & (kNeonWiden.bit | kNeonXtn.bit)) {
+        emit_c("#ifndef HEX_A64_NEON_WIDEN\n");
+        neon_definition(kNeonWiden,
             "static inline unsigned __int128 __hex_a64_neon_widen(unsigned is_signed, unsigned is_high, unsigned esize, unsigned sh, unsigned __int128 a) {\n"
             "    unsigned __int128 out = 0;\n"
             "    uint64_t smask = (1ULL << esize) - 1ULL;\n"
@@ -2149,7 +2160,8 @@ class CPrinter {
             "        out |= ((unsigned __int128)r) << (i * desize);\n"
             "    }\n"
             "    return out;\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonXtn,
             "static inline unsigned __int128 __hex_a64_neon_xtn(unsigned is_high, unsigned esize, unsigned __int128 d, unsigned __int128 a) {\n"
             "    unsigned __int128 out = is_high ? (d & (unsigned __int128)0xFFFFFFFFFFFFFFFFULL) : 0;\n"
             "    uint64_t mask = (1ULL << esize) - 1ULL;\n"
@@ -2160,8 +2172,8 @@ class CPrinter {
             "        out |= ((unsigned __int128)v) << (base_sh + i * esize);\n"
             "    }\n"
             "    return out;\n"
-            "}\n"
-            "#endif\n");
+            "}\n");
+        emit_c("#endif\n");
       }
       if (func.arm64_neon_helper_mask & kNeonHelperReduce) {
         emit_c(
@@ -2177,10 +2189,9 @@ class CPrinter {
             "}\n"
             "#endif\n");
       }
-      if (func.arm64_neon_helper_mask & kNeonHelperTbl) {
-        emit_c(
-            "#ifndef HEX_A64_NEON_TBL\n"
-            "#define HEX_A64_NEON_TBL\n"
+      if (func.arm64_neon_helper_mask & (kNeonTbl.bit | kNeonTblStep.bit)) {
+        emit_c("#ifndef HEX_A64_NEON_TBL\n");
+        neon_definition(kNeonTbl,
             "static inline unsigned __int128 __hex_a64_neon_tbl1(unsigned w, unsigned __int128 tbl, unsigned __int128 idx) {\n"
             "    unsigned __int128 out = 0;\n"
             "    unsigned bytes = w / 8u;\n"
@@ -2189,7 +2200,8 @@ class CPrinter {
             "        if (k < 16u) out |= ((tbl >> (k * 8u)) & (unsigned __int128)0xFFu) << (i * 8u);\n"
             "    }\n"
             "    return out;\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonTblStep,
             "static inline unsigned __int128 __hex_a64_neon_tbl_step(unsigned w, unsigned base, unsigned __int128 tbl, unsigned __int128 idx, unsigned __int128 acc) {\n"
             "    unsigned __int128 out = acc;\n"
             "    unsigned bytes = w / 8u;\n"
@@ -2201,29 +2213,31 @@ class CPrinter {
             "        }\n"
             "    }\n"
             "    return (w == 64u) ? (out & (unsigned __int128)0xFFFFFFFFFFFFFFFFULL) : out;\n"
-            "}\n"
-            "#endif\n");
+            "}\n");
+        emit_c("#endif\n");
       }
-      if (func.arm64_neon_struct_helpers) {
-        emit_c(
-            "#ifndef HEX_A64_NEON_STRUCT_HELPERS\n"
-            "#define HEX_A64_NEON_STRUCT_HELPERS\n"
+      if (func.arm64_neon_helper_mask & (kNeonLd1r.bit | kNeonLdLane.bit | kNeonStLane.bit | kNeonLdStruct.bit | kNeonStStruct.bit)) {
+        emit_c("#ifndef HEX_A64_NEON_STRUCT_HELPERS\n");
+        neon_definition(kNeonLd1r,
             "static inline unsigned __int128 __hex_neon_ld1r(const void* p, unsigned esize, unsigned lanes) {\n"
             "    uint64_t elem = 0; __builtin_memcpy(&elem, p, esize);\n"
             "    unsigned __int128 out = 0;\n"
             "    for (unsigned i = 0; i < lanes; ++i) out |= ((unsigned __int128)elem) << (i * esize * 8u);\n"
             "    return out;\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonLdLane,
             "static inline unsigned __int128 __hex_neon_ld_lane(const void* p, unsigned __int128 v, unsigned esize, unsigned lane) {\n"
             "    uint64_t elem = 0; __builtin_memcpy(&elem, p, esize);\n"
             "    unsigned sh = lane * esize * 8u;\n"
             "    unsigned __int128 mask = (esize == 8u) ? (unsigned __int128)0xFFFFFFFFFFFFFFFFULL : (((unsigned __int128)1 << (esize * 8u)) - 1u);\n"
             "    return (v & ~(mask << sh)) | (((unsigned __int128)elem) << sh);\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonStLane,
             "static inline void __hex_neon_st_lane(void* p, unsigned __int128 v, unsigned esize, unsigned lane) {\n"
             "    uint64_t elem = (uint64_t)(v >> (lane * esize * 8u));\n"
             "    __builtin_memcpy(p, &elem, esize);\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonLdStruct,
             "static inline unsigned __int128 __hex_neon_ld_struct_reg(const void* p, unsigned k, unsigned r, unsigned esize, unsigned lanes) {\n"
             "    const unsigned char* bp = (const unsigned char*)p;\n"
             "    unsigned __int128 out = 0;\n"
@@ -2232,20 +2246,20 @@ class CPrinter {
             "        out |= ((unsigned __int128)elem) << (i * esize * 8u);\n"
             "    }\n"
             "    return out;\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonStStruct,
             "static inline void __hex_neon_st_struct_reg(void* p, unsigned __int128 v, unsigned k, unsigned r, unsigned esize, unsigned lanes) {\n"
             "    unsigned char* bp = (unsigned char*)p;\n"
             "    for (unsigned i = 0; i < lanes; ++i) {\n"
             "        uint64_t elem = (uint64_t)(v >> (i * esize * 8u));\n"
             "        __builtin_memcpy(bp + (i * k + r) * esize, &elem, esize);\n"
             "    }\n"
-            "}\n"
-            "#endif\n");
+            "}\n");
+        emit_c("#endif\n");
       }
-      if (func.arm64_neon_tail_helpers) {
-        emit_c(
-            "#ifndef HEX_A64_NEON_TAIL_HELPERS\n"
-            "#define HEX_A64_NEON_TAIL_HELPERS\n"
+      if (func.arm64_neon_helper_mask & (kNeonTailBits.bit | kNeonTailBinop.bit | kNeonTailUnop.bit | kNeonTailShift.bit)) {
+        emit_c("#ifndef HEX_A64_NEON_TAIL_HELPERS\n");
+        neon_definition(kNeonTailBits,
             "static inline int64_t __hex_sext_u64(uint64_t v, unsigned bits) {\n"
             "    if (bits >= 64u) return (int64_t)v;\n"
             "    uint64_t m = 1ULL << (bits - 1u);\n"
@@ -2253,7 +2267,8 @@ class CPrinter {
             "}\n"
             "static inline uint64_t __hex_mask_u64(unsigned bits) {\n"
             "    return (bits >= 64u) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << bits) - 1ULL);\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonTailBinop,
             "static inline unsigned __int128 __hex_neon_tail_binop(unsigned op, unsigned sz_log2, unsigned q, unsigned __int128 a, unsigned __int128 b, unsigned __int128 c) {\n"
             "    unsigned esize = 8u << sz_log2;\n"
             "    unsigned reg_bits = q ? 128u : 64u;\n"
@@ -2348,7 +2363,8 @@ class CPrinter {
             "        out |= ((unsigned __int128)r) << (i * esize);\n"
             "    }\n"
             "    return out;\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonTailUnop,
             "static inline unsigned __int128 __hex_neon_tail_unop(unsigned op, unsigned sz_log2, unsigned q, unsigned __int128 a) {\n"
             "    if (op == 135u) return (unsigned __int128)((uint64_t)a + (uint64_t)(a >> 64u));\n" 
             "    unsigned esize = 8u << sz_log2;\n"
@@ -2364,7 +2380,8 @@ class CPrinter {
             "        else if (op == 127u && u < acc) acc = u;\n"
             "    }\n"
             "    return (unsigned __int128)acc;\n"
-            "}\n"
+            "}\n");
+        neon_definition(kNeonTailShift,
             "static inline unsigned __int128 __hex_neon_tail_shift(unsigned op, unsigned sz_log2, unsigned q, unsigned sh, unsigned __int128 a, unsigned __int128 d) {\n"
             "    unsigned esize = 8u << sz_log2;\n"
             "    uint64_t mask = __hex_mask_u64(esize);\n"
@@ -2403,8 +2420,8 @@ class CPrinter {
             "        out |= ((unsigned __int128)r) << (i * esize);\n"
             "    }\n"
             "    return out;\n"
-            "}\n"
-            "#endif\n");
+            "}\n");
+        emit_c("#endif\n");
       }
       if (func.arm64_ret_typedef_mask & kRetTypedefV128x2) {
         emit_c("#ifndef HEX_A64_RET_V128X2\n#define HEX_A64_RET_V128X2\ntypedef struct { hex_vec128_t v0; hex_vec128_t v1; } hex_ret_v128x2_t;\n#endif\n");
@@ -2415,7 +2432,7 @@ class CPrinter {
       if (func.arm64_ret_typedef_mask & kRetTypedefV128x4) {
         emit_c("#ifndef HEX_A64_RET_V128X4\n#define HEX_A64_RET_V128X4\ntypedef struct { hex_vec128_t v0; hex_vec128_t v1; hex_vec128_t v2; hex_vec128_t v3; } hex_ret_v128x4_t;\n#endif\n");
       }
-      if (func.arm64_fp_to_int_helper || func.arm64_neon_fp_helpers) {
+      if (func.arm64_fp_to_int_helper) {
         // Value semantics only: FPSR/FPCR exception side effects are not
         // represented by this C backend. Never execute an out-of-range cast.
         emit_c(
