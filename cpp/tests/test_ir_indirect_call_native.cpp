@@ -1077,19 +1077,65 @@ static void test_swift_vwt_blr() {
     CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 0u);
   }
 
-  // Negative 4: non-canonical offset (0x68 intentionally excluded, and 0x40).
-  const uint32_t bad_offs[2] = {0x68u, 0x40u};
-  for (uint32_t bi = 0u; bi < 2u; ++bi) {
-    const uint32_t bad_off = bad_offs[bi];
+  // Positive 5: destructiveInjectEnumTag (0x68, argc=3, void, self in x2).
+  {
     const uint32_t code[] = {
-        enc_ldur64(9u, 1u, -8),         // ldur x9, [x1, #-8]
-        enc_ldr64_uoff(8u, 9u, bad_off),// ldr  x8, [x9, #bad_off]
-        enc_blr_reg(8u),                // blr  x8
-        0xD65F03C0u,                    // ret
+        enc_ldur64(9u, 2u, -8),      // ldur x9, [x2, #-8]
+        enc_ldr64_uoff(8u, 9u, 0x68),// ldr  x8, [x9, #0x68]
+        enc_blr_reg(8u),             // blr  x8
+        0xD65F03C0u,                 // ret
     };
     hex::Arena arena;
     SsaFunction fn{};
     build_vwt_ssa(code, 4u, arena, &fn);
+    uint64_t off = 999ULL;
+    uint16_t argc = 0u;
+    CHECK(count_vwt(fn, &off, &argc, nullptr) == 1u);
+    CHECK(off == 0x68ULL);
+    CHECK(argc == 3u);
+  }
+
+  // Negative 4: non-canonical offset (0x40 is not a Swift 5+ VWT entry).
+  {
+    const uint32_t code[] = {
+        enc_ldur64(9u, 1u, -8),       // ldur x9, [x1, #-8]
+        enc_ldr64_uoff(8u, 9u, 0x40), // ldr  x8, [x9, #0x40]
+        enc_blr_reg(8u),              // blr  x8
+        0xD65F03C0u,                  // ret
+    };
+    hex::Arena arena;
+    SsaFunction fn{};
+    build_vwt_ssa(code, 4u, arena, &fn);
+    CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 0u);
+  }
+
+  // Positive 6: intervening unrelated stack store advances mem_token, but VWT is immutable.
+  {
+    const uint32_t code[] = {
+        enc_ldur64(9u, 1u, -8),       // ldur x9, [x1, #-8]
+        0xF90003E0u,                  // str  x0, [sp, #0]
+        enc_ldr64_uoff(8u, 9u, 0x08), // ldr  x8, [x9, #0x08]
+        enc_blr_reg(8u),              // blr  x8
+        0xD65F03C0u,                  // ret
+    };
+    hex::Arena arena;
+    SsaFunction fn{};
+    build_vwt_ssa(code, 5u, arena, &fn);
+    CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 1u);
+  }
+
+  // Negative 5: direct store to [xMeta, #-8] invalidates VWT match.
+  {
+    const uint32_t code[] = {
+        enc_ldur64(9u, 1u, -8),       // ldur x9, [x1, #-8]
+        0xF81F8020u,                  // stur x0, [x1, #-8]
+        enc_ldr64_uoff(8u, 9u, 0x08), // ldr  x8, [x9, #0x08]
+        enc_blr_reg(8u),              // blr  x8
+        0xD65F03C0u,                  // ret
+    };
+    hex::Arena arena;
+    SsaFunction fn{};
+    build_vwt_ssa(code, 5u, arena, &fn);
     CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 0u);
   }
 }
@@ -1252,6 +1298,96 @@ static void test_tlv_bootstrap_blr() {
   CHECK(count_tlv(24u, true) == 1u);
   CHECK(count_tlv(8u, true) == 0u);
   CHECK(count_tlv(24u, false) == 0u);
+
+  // Stack-spilled TLV thunk pointer (STR x8, [sp]; LDR x9, [sp]; BLR x9).
+  {
+    const uint32_t code[] = {
+        enc_adrp(0u, kPc, kTlvBase),
+        0x91006000u,  // add x0, x0, #24
+        0xF9400008u,  // ldr x8, [x0]
+        0xF90003E8u,  // str x8, [sp, #0]
+        0xF94003E9u,  // ldr x9, [sp, #0]
+        0xD63F0120u,  // blr x9
+        0xD65F03C0u,  // ret
+    };
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    uctx.tlv_vars_va = kTlvBase;
+    uctx.tlv_vars_size = 0x60ULL;
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.darwin_abi = true;
+    opts.run_optimize = false;
+    const HexStatus rc = build_arm64_ssa(arena, code, 7u, kPc, &opts, &fn);
+    uctx.reset();
+    CHECK(rc == HEX_OK);
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (!fn.insts[i].dead && fn.insts[i].op == OP_ICALL &&
+          fn.insts[i].subop == BLR_TLV_BOOTSTRAP) {
+        ++n;
+      }
+    }
+    CHECK(n == 1u);
+  }
+}
+
+static void test_outlined_reg_shuffle_tail_thunk() {
+  constexpr uint64_t kFnBase    = 0x200000000ULL;
+  constexpr uint64_t kThunkBase = 0x200001000ULL;
+  constexpr uint64_t kFinalTgt  = 0x200002000ULL;
+  static uint8_t arena_buf[512 * 1024];
+
+  auto enc_bl = [](uint64_t pc, uint64_t tgt) -> uint32_t {
+    const int64_t delta = (static_cast<int64_t>(tgt) - static_cast<int64_t>(pc)) >> 2;
+    return 0x94000000u | (static_cast<uint32_t>(delta) & 0x03FFFFFFu);
+  };
+  auto enc_b = [](uint64_t pc, uint64_t tgt) -> uint32_t {
+    const int64_t delta = (static_cast<int64_t>(tgt) - static_cast<int64_t>(pc)) >> 2;
+    return 0x14000000u | (static_cast<uint32_t>(delta) & 0x03FFFFFFu);
+  };
+  const uint32_t caller[] = {
+      enc_bl(kFnBase, kThunkBase),
+      0xD65F03C0u,  // ret
+  };
+  const uint32_t thunk[] = {
+      0x1E604100u,  // fmov d0, d8
+      0x1E604121u,  // fmov d1, d9
+      0x1E604142u,  // fmov d2, d10
+      0x1E604163u,  // fmov d3, d11
+      enc_b(kThunkBase + 16ULL, kFinalTgt),
+  };
+  const Arm64CodeRegion reg{kThunkBase, thunk, 5u};
+
+  auto run_case = [&](bool has_proto, bool disable_shuf) -> uint64_t {
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    if (has_proto) {
+      const uint8_t kinds[4] = {1u, 1u, 1u, 1u};
+      uctx.add_call_proto(kFinalTgt, 4u, 1u, 0u, kinds, 4u);
+    }
+    uctx.disable_outlined_reg_shuffle = disable_shuf;
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.darwin_abi = true;
+    opts.run_optimize = false;
+    opts.callee_code_regions = &reg;
+    opts.callee_code_count = 1u;
+    const HexStatus rc = build_arm64_ssa(arena, caller, 2u, kFnBase, &opts, &fn);
+    uctx.reset();
+    CHECK(rc == HEX_OK);
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (!fn.insts[i].dead && fn.insts[i].op == OP_CALL) return fn.insts[i].imm;
+    }
+    return 0ULL;
+  };
+  CHECK(run_case(true, false) == kFinalTgt);
+  CHECK(run_case(false, false) == kThunkBase);
+  CHECK(run_case(true, true) == kThunkBase);
 }
 
 int main() {
@@ -1268,6 +1404,7 @@ int main() {
   test_swift_vwt_blr();
   test_outlined_epilogues_and_trampolines();
   test_tlv_bootstrap_blr();
+  test_outlined_reg_shuffle_tail_thunk();
   std::printf("[PASS] test_ir_indirect_call_native (%u checks)\n", g_checks);
   return 0;
 }

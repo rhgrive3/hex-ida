@@ -342,8 +342,10 @@ class MachoDisplayImports {
         nslog_dup |= nslog != nullptr;
         nslog = &row;
         row.length = 0;  // Variadic NSLog requires static __cfstring format proof.
-      } else if (symbol(row) == "_sscanf") {
-        row.length = 0;  // Variadic sscanf requires format proof for top-level callers.
+      } else if (symbol(row) == "_sscanf" || symbol(row) == "_snprintf" ||
+                 symbol(row) == "_fprintf" || symbol(row) == "_sprintf" ||
+                 symbol(row) == "_asprintf") {
+        row.length = 0;  // Variadic C I/O requires format proof for top-level callers.
       } else resolved = true;
     }
     uint32_t added = 0;
@@ -1000,14 +1002,30 @@ class MachoDisplayImports {
         name == "__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm" ||
         name == "__ZNSt3__119__shared_weak_count14__release_weakEv" ||
         name == "__ZNSt3__15mutex4lockEv" || name == "__ZNSt3__15mutex6unlockEv" ||
-        name == "___cxa_allocate_exception") return Cxx;
+        name == "___cxa_allocate_exception" ||
+        name == "__ZNSt3__111__call_onceERVmPvPFvS2_E") return Cxx;
     if (name == "_swift_getInitializedObjCClass" || name == "_swift_getObjectType" ||
         name == "_swift_initStaticObject" || name == "_swift_retain_n" ||
         name == "_swift_conformsToProtocol" || name == "_swift_dynamicCast" ||
         name == "_swift_isUniquelyReferenced_nonNull_native" ||
         name == "_swift_getSingletonMetadata" || name == "_swift_getGenericMetadata" || name == "_$sSaMa" ||
         name == "_$ss21_findStringSwitchCase5cases6stringSiSays06StaticB0VG_SStF" ||
-        name == "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") return Swift;
+        name == "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF" ||
+        name == "_swift_updateClassMetadata2" ||
+        name == "_$sSqMa" || name == "_$sSDMa" ||
+        name == "_$ss25FloatingPointRoundingRuleOMa") return Swift;
+    if (name == "_$s10Foundation3URLVMa" || name == "_$s10Foundation4DateVMa" ||
+        name == "_$s10Foundation10URLRequestVMa" || name == "_$s10Foundation11JSONEncoderCMa" ||
+        name == "_$s10Foundation4UUIDVMa" || name == "_$s10Foundation11JSONDecoderCMa" ||
+        name == "_$sSS10FoundationE8EncodingVMa" || name == "_$s10Foundation12CharacterSetVMa" ||
+        name == "_$s10Foundation6LocaleVMa") return SwiftFoundation;
+    if (name == "_$s8Dispatch0A3QoSVMa" || name == "_$s8Dispatch0A13WorkItemFlagsVMa" ||
+        name == "_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyOMa" ||
+        name == "_$sSo17OS_dispatch_queueC8DispatchE10AttributesVMa" ||
+        name == "_$s8Dispatch0A4TimeVMa") return SwiftDispatch;
+    if (name == "_$s9CryptoKit0aB5ErrorOMa") return CryptoKit;
+    if (name == "_$s7Network13NWPathMonitorCMa") return SwiftNetwork;
+    if (name == "_$sScMMa") return SwiftConcurrency;
     if (name == "_object_getClass" || name == "_objc_opt_class" ||
         name == "_objc_opt_self" || name == "_objc_exception_throw") return Objc;
     if (name == "_NSStringFromClass" || name == "_NSStringFromSelector" ||
@@ -1103,7 +1121,8 @@ class MachoDisplayImports {
         name == "_swift_allocObject" || name == "_swift_deallocObject" ||
         name == "_swift_deallocClassInstance" || name == "_swift_beginAccess" ||
         name == "_swift_endAccess") return Swift;
-    if (name == "_printf" || name == "_sscanf" || name == "___stack_chk_fail" || name == "__Unwind_Resume" || name == "___assert_rtn" ||
+    if (name == "_printf" || name == "_sscanf" || name == "_snprintf" || name == "_fprintf" ||
+        name == "_sprintf" || name == "_asprintf" || name == "___stack_chk_fail" || name == "__Unwind_Resume" || name == "___assert_rtn" ||
         name == "_dispatch_async" || name == "_malloc" || name == "_calloc" || name == "_free" ||
         name == "_bzero" || name == "_memcpy" || name == "_memmove" || name == "_memset" ||
         name == "_memcmp" || name == "_strcmp" || name == "_strlen") return System;
@@ -1517,7 +1536,6 @@ class MachoDisplayImports {
       if (!decode_arm64_word(w, pc, c.base, c.count, &d)) return 0;
       if (d.kind == DEC_BR || d.kind == DEC_BLR) return 0;
       if (d.kind == DEC_BL || d.kind == DEC_B_TAIL) {
-        if (d.kind == DEC_BL && d.target_idx != kInvalidTargetIdx) return 0;
         if (d.target_idx == kInvalidTargetIdx &&
             (d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc)) return 0;
         if (d.kind == DEC_B_TAIL) {
@@ -2450,9 +2468,10 @@ class MachoDisplayImports {
 
     uint8_t row_ret_cls[max_targets]{};
     uint32_t row_ret_local_obj[max_targets]{};
-    uint32_t local_candidates[batch]{}, local_objs[batch]{};
-    bool local_is_inst[batch]{};
+    uint32_t local_candidates[max_targets]{}, local_objs[max_targets]{};
+    bool local_is_inst[max_targets]{};
     uint32_t local_count = 0;
+    uint32_t local_class_count = 0;
     bool requested = false;
     bool has_objc_alloc_helper = false;
     for (uint32_t i = 0; i < count; ++i) {
@@ -2516,14 +2535,14 @@ class MachoDisplayImports {
       // 0x1016e4920 is one of 38 direct targets. Once all selector batches
       // are present, the adjacent proof checks the whole caller without
       // indexing the single-batch local method slots or tracking ARC.
-      if (count > batch && !any_sel) continue;
+      if (count > max_targets && !any_sel) continue;
       uint32_t sel_colons = 0;
       for (size_t si = 0; si < sel.size(); ++si)
         if (sel[si] == ':') ++sel_colons;
       const bool local_cand = local_sections() && rows[i].strong_objc && sel_colons <= HEX_USER_CTX_MAX_CALL_PROTO_ARGS - 2u;
       if (!any_sel && !local_cand) continue;
       const uint32_t argc = sel_argc ? sel_argc : (2u + sel_colons);
-      const auto general = (count <= batch || any_sel) ? class_receiver(c, rows[i].target, argc, sel_argc ? gp_mask : 0u) : 0;
+      const auto general = (count <= max_targets || any_sel) ? class_receiver(c, rows[i].target, argc, sel_argc ? gp_mask : 0u) : 0;
       auto slot = general;
       if (!slot && any_sel && rows[i].strong_objc && c.count <= factory_words) slot = adjacent_factory(c, rows[i].target, sel_argc >= 3);
       if (slot < class_va_ || slot - class_va_ >= classes_.size) continue;
@@ -2540,11 +2559,12 @@ class MachoDisplayImports {
       if (!bound(info, bytes + code, off - skip, uint32_t(slot - class_segment_))) continue;
       const auto word = u64(bytes + code + skip + (slot - class_va_));
       if (general && local_cand && word && !(word & 0x8007ffff00000000ull)) {
-        if (local_count < batch) {
+        if (local_count < max_targets) {
           local_candidates[local_count] = i;
           local_objs[local_count] = uint32_t(word);
           local_is_inst[local_count] = false;
           ++local_count;
+          ++local_class_count;
         }
         continue;
       }
@@ -3303,8 +3323,8 @@ class MachoDisplayImports {
           }
         }
         if (!any_new) {
-          if (count <= batch && local_sections()) {
-            for (uint32_t k = 0; k < count && local_count < batch; ++k) {
+          if (count <= max_targets && local_sections()) {
+            for (uint32_t k = 0; k < count && local_count < max_targets; ++k) {
               if (!rows[k].selector || !rows[k].strong_objc ||
                   rows[k].plain_nullary || rows[k].class_argc || rows[k].instance_argc) continue;
               const uint8_t lidx = seen_local_obj[k];
@@ -3497,9 +3517,12 @@ class MachoDisplayImports {
     }
     propagate_instance_classes(local_meta);
 
-    if (count <= batch && local_count && (allow_multi_local || local_count == 1)) {
+    const uint32_t lm_run_count = allow_multi_local
+        ? local_count
+        : (local_count == 1u ? 1u : 0u);
+    if (count <= max_targets && lm_run_count) {
       Pages pages{bytes + size, length - size, limit - size, extra};
-      if (local_count == 1) {
+      if (lm_run_count == 1u) {
         const uint32_t ci = local_candidates[0];
         auto& row = rows[ci];
         uint8_t lm_argc = 0, lm_ret = 0, lm_pf = 0, lm_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS]{};
@@ -3514,7 +3537,7 @@ class MachoDisplayImports {
           else row.class_argc = lm_argc;
         }
       } else {
-        for (uint32_t lc = 0; lc < local_count; ++lc) {
+        for (uint32_t lc = 0; lc < lm_run_count; ++lc) {
           const uint32_t ci = local_candidates[lc];
           auto& row = rows[ci];
           uint8_t lm_argc = 0, lm_ret = 0, lm_pf = 0, lm_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS]{};
@@ -3572,7 +3595,7 @@ class MachoDisplayImports {
     }
     if (total == span) return 0;
     if (length < total) return request_batch(plan, count, length, extra);
-    uint32_t slots[batch]{};
+    uint32_t slots[max_targets]{};
     uint32_t pos = span, names = 0;
     plan[0] = {};
     for (uint32_t i = 0; i < count; ++i) {
@@ -3586,7 +3609,7 @@ class MachoDisplayImports {
       resolve_got(bind, load(pc + 8, p + 8, 16), UINT32_MAX);
       if (!bind.length || !bound(info, bytes, off - skip, uint32_t(slot - ref_segment_))) continue;
       rows[i].strong_objc = bind.strong_objc;
-      if (i < batch) slots[i] = uint32_t(slot - image_);
+      if (i < max_targets) slots[i] = uint32_t(slot - image_);
       const auto word = u64(bytes + skip + (slot - ref_va_));
       const auto target = word & 0xfffffffffull;
       // DYLD_CHAINED_PTR_64_OFFSET, no bind, reserved bits or high8.
@@ -3851,6 +3874,7 @@ class MachoDisplayImports {
       {"isEqual:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
       {"respondsToSelector:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
       {"conformsToProtocol:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
+      {"performSelector:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
       {"valueForKey:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
       {"setValue:forKey:", 4, RET_VOID, 0, PK_PTR, PK_PTR, PK_NONE},
       {"class", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
@@ -3913,7 +3937,7 @@ class MachoDisplayImports {
 
     // Precompute exact CFG + dominators once (bounded <= 1024 words, <= 256 BBs, no indirect BR)
     // to recover post-guard callee-saved x19..x28 ADRP+LDR selref/classref/superref definitions.
-    constexpr uint32_t kDomMaxWords = 1024u;
+    constexpr uint32_t kDomMaxWords = 4096u;
     constexpr uint32_t kDomMaxBB = 256u;
     uint16_t dom_bb_start[kDomMaxBB]{};
     uint32_t dom_num_bb = 0u;
@@ -4415,6 +4439,13 @@ class MachoDisplayImports {
                        va >= super_va_ && va - super_va_ < supers_.size && ((va - super_va_) & 7u) == 0u) {
               nk = 3u; nva = va;
             }
+          } else if (rn == 31u) {
+            const uint32_t key = static_cast<uint32_t>(uimm) | 0x80000000u;
+            for (uint32_t s = 0u; s < stack_count; ++s) {
+              if (stack_slots[s].off == key && stack_slots[s].kind == 1u) {
+                nk = 1u; nva = stack_slots[s].va; break;
+              }
+            }
           }
           clear_reg(rt);
           if (rt < 31u && nk) {
@@ -4471,17 +4502,35 @@ class MachoDisplayImports {
               clear_stack_slot(off);
             }
             clear_stack_slot(off + 8u);
+            clear_stack_slot(off | 0x80000000u);
+            clear_stack_slot((off + 8u) | 0x80000000u);
+          } else {
+            for (uint32_t s = 0u; s < stack_count; ++s) {
+              if (stack_slots[s].kind == 1u) stack_slots[s].kind = 0u;
+            }
           }
           continue;
         }
         if ((iw & 0xffc00000u) == 0xf9000000u) {  // STR Xt, [Xn, #uimm]
           const uint32_t rt = iw & 31u, rn = (iw >> 5) & 31u;
           const uint32_t off = ((iw >> 10) & 0xfffu) * 8u;
-          if (rn == 31u && off >= 8u) {
-            if (rt < 31u && (slot_kind[rt] == 2u || slot_kind[rt] == 3u)) {
-              record_stack_slot(off - 8u, slot_va[rt], slot_kind[rt]);
+          if (rn == 31u) {
+            if (rt < 31u && slot_kind[rt] == 1u) {
+              record_stack_slot(off | 0x80000000u, slot_va[rt], 1u);
             } else {
-              clear_stack_slot(off - 8u);
+              clear_stack_slot(off | 0x80000000u);
+            }
+            if (off >= 8u) {
+              if (rt < 31u && (slot_kind[rt] == 2u || slot_kind[rt] == 3u)) {
+                record_stack_slot(off - 8u, slot_va[rt], slot_kind[rt]);
+              } else {
+                clear_stack_slot(off - 8u);
+              }
+            }
+          } else {
+            // Unknown-base store could alias a local slot: clear selref spills conservatively.
+            for (uint32_t s = 0u; s < stack_count; ++s) {
+              if (stack_slots[s].kind == 1u) stack_slots[s].kind = 0u;
             }
           }
           continue;

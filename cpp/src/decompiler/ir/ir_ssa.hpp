@@ -148,6 +148,10 @@ struct SsaBuildOptions {
   // Optional read-only image/section memory reader for external jump tables (.rodata).
   bool (*read_mem)(void* user, uint64_t addr, uint32_t size, uint8_t* out) = nullptr;
   void* read_mem_user = nullptr;
+  // Optional read-only callee instruction regions (Arm64CodeRegion[]) for
+  // resolving outlined epilogues/trampolines and pure register-shuffle tail thunks.
+  const void* callee_code_regions = nullptr;
+  uint32_t callee_code_count = 0u;
   // W3a/E13: which pre-call registers are real call arguments and must stay live through DCE.
   // Bits 0..30 = x0..x30 (x0..x8 + Swift x20..x22), bits 32..39 = v0..v7.
   // Swift roles: x20 = swift_self, x21 = swift_error, x22 = swift_async.

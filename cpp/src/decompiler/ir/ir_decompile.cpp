@@ -2489,6 +2489,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   ssa_opts.call_arg_roots_user = &root_ctx;
   ssa_opts.read_mem = in.read_mem;
   ssa_opts.read_mem_user = in.read_mem_user;
+  ssa_opts.callee_code_regions = in.callee_code_regions;
+  ssa_opts.callee_code_count = in.callee_code_count;
 
   ssa_opts.is_noreturn_target = [](void* user, uint64_t target) -> bool {
     const IrV2Inputs* inp = static_cast<const IrV2Inputs*>(user);

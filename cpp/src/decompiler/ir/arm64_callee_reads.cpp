@@ -534,7 +534,6 @@ struct BodyWalk {
     s.v0_state = n.v0_ret;
     s.v0_bits = n.v0_ret_bits;
     if (n.uses_incoming_flags) uses_incoming_flags = true;
-    if (n.saw_unknown_callee) saw_unknown_callee = true;
     s.flags_defined = false;
     if (n.verified_noreturn) {
       if (n.stack_hi == kUnbounded) {
@@ -545,6 +544,7 @@ struct BodyWalk {
       }
       return;
     }
+    if (n.saw_unknown_callee) saw_unknown_callee = true;
     if (n.abi_stack) unknown_callee(s);
     if (n.stack_hi == kUnbounded) {
       stack_unbounded();
@@ -1177,9 +1177,161 @@ void step(const Ctx& c, uint64_t pc, BodyWalk& bw, State& s, uint32_t w, const D
         }
       }
       if (post || pre) {
-        const int32_t v = shifted(base, d.imm_s);
+        int32_t v = shifted(base, d.imm_s);
+        bool v_inex = rn_inex;
+        // Bounded post-index local stack loop: if rn points into the local frame (base < 0)
+        // and advances by positive d.imm_s inside a straight-line single-block loop whose
+        // back-edge is guarded by either:
+        //   (a) CMP rn, xEnd; B.NE/B.LO/B.LT loop with exact local s.off[xEnd] <= 0, OR
+        //   (b) SUB xCnt, xCnt, #step; CMN/CMP xCnt, #lim; B.NE loop (or SUBS xCnt, xCnt, #step; B.NE)
+        //       with straight-line preheader constant init proving base + iters * d.imm_s <= 0,
+        // then stabilize rn at the proven upper bound (<= 0, inexact) so the loop join stays local.
+        if (post && rn != 31u && rn != 29u &&
+            base != kNotStack && base != kUnknownStack && base < 0 && d.imm_s > 0) {
+          bool bounded_post = false;
+          int32_t bounded_post_hi = base;
+          bool bad = false;
+          uint64_t back_edge_target = 0u;
+          uint32_t end_reg = 31u;
+          uint32_t cnt_reg = 31u;
+          uint32_t cnt_step = 0u;
+          int32_t cmp_lim = 0;
+          bool is_cmn = false;
+          bool is_subs_cnt = false;
+          bool has_cmp = false;
+          for (uint32_t k = 1u; k <= 16u; ++k) {
+            const uint64_t npc = pc + 4u * k;
+            uint32_t nw = 0u;
+            DecInsn nd{};
+            if (!fetch(c, npc, &nw) || !decode_arm64_for_lifting(nw, npc, npc, 1u, &nd)) {
+              bad = true; break;
+            }
+            if (nd.kind == DEC_BL || nd.kind == DEC_BLR || nd.kind == DEC_SVC ||
+                is_return(nd) || is_indirect_jump(nd) || nd.kind == DEC_B || nd.kind == DEC_B_TAIL) {
+              bad = true; break;
+            }
+            // CMP rn, xEnd (SUBS XZR, rn, xEnd)
+            if (nd.kind == DEC_SUB_REG && (nd.flags & DEC_FLAG_SETS_FLAGS) != 0u &&
+                nd.rd == 31u && ((nw >> 31u) != 0u) && nd.rn == rn && nd.rm < 31u) {
+              end_reg = nd.rm;
+              has_cmp = true;
+              continue;
+            }
+            // SUB[S] xCnt, xCnt, #step
+            if (nd.kind == DEC_SUB_IMM && nd.rd < 31u && nd.rd == nd.rn && nd.imm_s > 0 &&
+                cnt_reg == 31u) {
+              cnt_reg = nd.rd;
+              cnt_step = static_cast<uint32_t>(nd.imm_s);
+              is_subs_cnt = (nd.flags & DEC_FLAG_SETS_FLAGS) != 0u;
+              continue;
+            }
+            // CMN/CMP xCnt, #imm12
+            if ((nd.kind == DEC_ADD_IMM || nd.kind == DEC_SUB_IMM) &&
+                (nd.flags & DEC_FLAG_SETS_FLAGS) != 0u && nd.rd == 31u &&
+                cnt_reg < 31u && nd.rn == cnt_reg) {
+              is_cmn = (nd.kind == DEC_ADD_IMM);
+              cmp_lim = static_cast<int32_t>(nd.imm_s);
+              has_cmp = true;
+              continue;
+            }
+            if (nd.kind == DEC_B_COND && nd.target_addr <= pc) {
+              const uint8_t cc = static_cast<uint8_t>(nw & 0xFu);
+              back_edge_target = nd.target_addr;
+              if (end_reg < 31u && has_cmp && (cc == 1u || cc == 3u || cc == 11u)) {
+                const int32_t eoff = s.off[end_reg];
+                if (eoff != kNotStack && eoff != kUnknownStack && eoff <= 0 && eoff >= base) {
+                  const int64_t diff = static_cast<int64_t>(eoff) - static_cast<int64_t>(base);
+                  const int64_t step = static_cast<int64_t>(d.imm_s);
+                  if (cc == 1u) {
+                    if (eoff > base && (diff % step) == 0) {
+                      bounded_post = true;
+                      bounded_post_hi = eoff;
+                    }
+                  } else {
+                    const int64_t rem = diff % step;
+                    const int64_t hi = (eoff == base)
+                        ? (static_cast<int64_t>(base) + step)
+                        : (rem == 0 ? static_cast<int64_t>(eoff)
+                                    : (static_cast<int64_t>(eoff) + (step - rem)));
+                    if (hi <= 0) {
+                      bounded_post = true;
+                      bounded_post_hi = static_cast<int32_t>(hi);
+                    }
+                  }
+                }
+              } else if (cnt_reg < 31u && cnt_step > 0u && (is_subs_cnt || has_cmp) && cc == 1u) {
+                // Verify straight-line preheader constant init of cnt_reg just before back_edge_target.
+                bool cnt_init_ok = false;
+                int64_t cnt_init = 0;
+                for (uint32_t pk = 1u; pk <= 16u; ++pk) {
+                  if (back_edge_target < 4u * pk) break;
+                  const uint64_t ppc = back_edge_target - 4u * pk;
+                  uint32_t pw = 0u;
+                  DecInsn pd{};
+                  if (!fetch(c, ppc, &pw) || !decode_arm64_for_lifting(pw, ppc, ppc, 1u, &pd)) break;
+                  if (pd.kind == DEC_MOVZ && pd.rd == cnt_reg && pd.aux == 0u) {
+                    cnt_init = static_cast<int64_t>(pd.imm_u);
+                    cnt_init_ok = true;
+                    break;
+                  }
+                  if (is_cond_branch(pd.kind) || pd.kind == DEC_B || pd.kind == DEC_B_TAIL ||
+                      pd.kind == DEC_BL || pd.kind == DEC_BLR || pd.kind == DEC_SVC ||
+                      is_return(pd) || is_indirect_jump(pd)) break;
+                  if ((arm64_reg_effects(pw, pd).may_write & gp(cnt_reg)) != 0u) break;
+                }
+                if (cnt_init_ok) {
+                  const int64_t stop_val = has_cmp
+                      ? (is_cmn ? -static_cast<int64_t>(cmp_lim) : static_cast<int64_t>(cmp_lim))
+                      : 0;
+                  const int64_t span = cnt_init - stop_val;
+                  if (span > 0 && (span % static_cast<int64_t>(cnt_step)) == 0) {
+                    const int64_t iters = span / static_cast<int64_t>(cnt_step);
+                    if (iters > 0 && iters <= 4096) {
+                      const int64_t hi = static_cast<int64_t>(base) + iters * static_cast<int64_t>(d.imm_s);
+                      if (hi <= 0) {
+                        bounded_post = true;
+                        bounded_post_hi = static_cast<int32_t>(hi);
+                      }
+                    }
+                  }
+                }
+              }
+              break;
+            }
+            if (is_cond_branch(nd.kind)) { bad = true; break; }
+            const uint64_t mw = arm64_reg_effects(nw, nd).may_write;
+            if ((mw & gp(rn)) != 0u) { bad = true; break; }
+            if (end_reg < 31u && (mw & gp(end_reg)) != 0u) { bad = true; break; }
+            if (cnt_reg < 31u && (mw & gp(cnt_reg)) != 0u) { bad = true; break; }
+          }
+          // Verify straight-line loop body [back_edge_target, pc) does not modify rn/end_reg/cnt_reg.
+          if (bounded_post && !bad && back_edge_target != 0u && pc - back_edge_target <= 128u) {
+            for (uint64_t a = back_edge_target; a < pc; a += 4u) {
+              uint32_t lw = 0u;
+              DecInsn ld{};
+              if (!fetch(c, a, &lw) || !decode_arm64_for_lifting(lw, a, a, 1u, &ld)) {
+                bounded_post = false; break;
+              }
+              if (ld.kind == DEC_BL || ld.kind == DEC_BLR || ld.kind == DEC_SVC ||
+                  is_return(ld) || is_indirect_jump(ld) ||
+                  ld.kind == DEC_B || ld.kind == DEC_B_TAIL || is_cond_branch(ld.kind)) {
+                bounded_post = false; break;
+              }
+              const uint64_t mw = arm64_reg_effects(lw, ld).may_write;
+              if ((mw & gp(rn)) != 0u ||
+                  (end_reg < 31u && (mw & gp(end_reg)) != 0u) ||
+                  (cnt_reg < 31u && (mw & gp(cnt_reg)) != 0u)) {
+                bounded_post = false; break;
+              }
+            }
+            if (bounded_post) {
+              v = bounded_post_hi;
+              v_inex = true;
+            }
+          }
+        }
         if (rn == 31u) s.sp = v;
-        else set_reg(rn, v, false, rn_inex);
+        else set_reg(rn, v, false, v_inex);
       }
       break;
     }

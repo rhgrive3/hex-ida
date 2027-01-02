@@ -1,4 +1,5 @@
 #include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/ir/arm64_callee_reads.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -427,6 +428,11 @@ static bool lookup_swift_vwt_witness(uint64_t off,
       if (out_void) *out_void = true;
       if (out_ret_bits) *out_ret_bits = 64u;
       return true;
+    case 0x68ULL: // destructiveInjectEnumTag(enumAddr, tag, self) -> void
+      if (out_argc) *out_argc = 3u;
+      if (out_void) *out_void = true;
+      if (out_ret_bits) *out_ret_bits = 64u;
+      return true;
     default:
       return false;
   }
@@ -714,14 +720,26 @@ static bool try_match_swift_vwt_ssa(const SsaFunction* fn,
       vwt_ins.reg_class != REG_CLASS_GP) {
     return false;
   }
-  // No aliasing store or call between ldur xVWT, [xMeta, #-8] and ldr xFn, [xVWT, #off].
-  if (vwt_ins.mem_token != fn_ins.mem_token) return false;
-
   uint32_t meta_val = kNoVal;
   int64_t meta_disp = 0;
   if (!decompose_ssa_base_disp_local(insts, n, vwt_ins.src0, &meta_val, &meta_disp) ||
       meta_disp != -8 || meta_val == kNoVal || meta_val >= n) {
     return false;
+  }
+  // Swift 5+ Value Witness Table pointers at [meta - 8] and their witness entries
+  // are immutable once published. If an intervening store or call advanced mem_token,
+  // still reject if any OP_MEM_STORE in the function directly targets [meta - 8] or [vwt + off].
+  if (vwt_ins.mem_token != fn_ins.mem_token) {
+    for (uint32_t si = 0u; si < n; ++si) {
+      if (insts[si].op != OP_MEM_STORE) continue;
+      uint32_t sb = kNoVal;
+      int64_t sd = 0;
+      if (decompose_ssa_base_disp_local(insts, n, insts[si].src0, &sb, &sd)) {
+        if ((sb == meta_val && sd == -8) || (sb == vwt_base && sd == vwt_disp)) {
+          return false;
+        }
+      }
+    }
   }
 
   // Preserve strict same-block VWT-register liveness check when caller-saved fn_reg
@@ -865,6 +883,81 @@ static OutlinedTailKind resolve_outlined_tailcall(const uint32_t* words,
     return result;
   }
   return result;
+}
+
+struct OutlinedRegShuffleMove {
+  bool is_fp;
+  uint8_t width;
+  uint8_t rd;
+  uint8_t rs;
+  uint8_t vec_subview;
+};
+
+static bool resolve_outlined_reg_shuffle_tailcall(const uint32_t* words,
+                                                  uint64_t base_addr,
+                                                  uint32_t word_count,
+                                                  const SsaBuildOptions& opts,
+                                                  uint64_t caller_pc,
+                                                  uint64_t initial_target,
+                                                  OutlinedRegShuffleMove* out_moves,
+                                                  uint32_t* out_move_count,
+                                                  uint64_t* out_target) {
+  if (!out_moves || !out_move_count || !out_target) return false;
+  *out_move_count = 0u;
+  *out_target = initial_target;
+  // Detect a 1..8-insn pure register-shuffle tail-call thunk (e.g. LLVM MachineOutliner
+  // `fmov d0..d3, d8..d11; b _CGRectGetMinX`): only caller-saved arg regs (x0..x7 / v0..v7)
+  // are written, no stack/memory/flags/callee-saved effects, ending in unconditional B.
+  auto read_thunk_word = [&](uint64_t addr, uint32_t* out_w) -> bool {
+    if ((addr & 3ULL) != 0ULL) return false;
+    if (opts.callee_code_regions && opts.callee_code_count > 0u) {
+      const auto* regs = static_cast<const Arm64CodeRegion*>(opts.callee_code_regions);
+      for (uint32_t ri = 0u; ri < opts.callee_code_count; ++ri) {
+        const auto& reg = regs[ri];
+        if (!reg.words || reg.count == 0u) continue;
+        const uint64_t bytes = static_cast<uint64_t>(reg.count) * 4ULL;
+        if (reg.va <= UINT64_MAX - bytes && addr >= reg.va && addr < reg.va + bytes) {
+          *out_w = reg.words[(addr - reg.va) >> 2u];
+          return true;
+        }
+      }
+    }
+    return read_insn_word_at(words, base_addr, word_count, opts, addr, out_w);
+  };
+  uint32_t mcnt = 0u;
+  for (uint32_t k = 0u; k <= 8u; ++k) {
+    uint32_t wk = 0u;
+    const uint64_t pk = initial_target + static_cast<uint64_t>(k) * 4ULL;
+    if (!read_thunk_word(pk, &wk)) return false;
+    DecInsn dk{};
+    if (!decode_arm64_for_lifting(wk, pk, initial_target, 9u, &dk)) return false;
+    if (dk.kind == DEC_B || dk.kind == DEC_B_TAIL) {
+      if (mcnt == 0u || dk.target_addr == caller_pc || dk.target_addr == initial_target) return false;
+      // Only inline-forward when the final target has a verified prototype in the active context
+      // (so we never rewrite a thunk call into an unknown/unverified target).
+      const auto& uctx = hex::decompiler::get_user_decompile_context();
+      if (uctx.disable_outlined_reg_shuffle || !uctx.lookup_call_proto(dk.target_addr)) return false;
+      *out_move_count = mcnt;
+      *out_target = dk.target_addr;
+      return true;
+    }
+    if (mcnt >= 8u) return false;
+    if (dk.kind == DEC_FP_MOV && dk.subop == FP_MOV_REG && dk.rd < 8u && dk.rn < 32u) {
+      out_moves[mcnt++] = OutlinedRegShuffleMove{true, dk.width, dk.rd, dk.rn, dk.vec_subview};
+      continue;
+    }
+    if ((wk & 0x7FE0FFE0u) == 0x2A0003E0u) {
+      const uint8_t rd = static_cast<uint8_t>(wk & 31u);
+      const uint8_t rm = static_cast<uint8_t>((wk >> 16u) & 31u);
+      const uint8_t wbits = (wk >> 31u) ? 64u : 32u;
+      if (rd < 8u && rm < 31u) {
+        out_moves[mcnt++] = OutlinedRegShuffleMove{false, wbits, rd, rm, 0u};
+        continue;
+      }
+    }
+    return false;
+  }
+  return false;
 }
 
 // A lone B.LS may be the in-range edge into dispatch. Every other incoming
@@ -5403,9 +5496,29 @@ static HexStatus build_arm64_ssa_sized(
             }
 
             case DEC_BL: {
+              uint64_t bl_target = d.target_addr;
+              OutlinedRegShuffleMove smoves[8]{};
+              uint32_t smove_cnt = 0u;
+              if (resolve_outlined_reg_shuffle_tailcall(
+                      words, base_addr, word_count, eff_opts, d.pc, d.target_addr,
+                      smoves, &smove_cnt, &bl_target)) {
+                for (uint32_t mi = 0u; mi < smove_cnt; ++mi) {
+                  const auto& mv = smoves[mi];
+                  if (mv.is_fp) {
+                    const uint32_t res = read_vec(mv.rs, mv.width ? mv.width : 64u);
+                    if (res == kNoVal) return HEX_ERR_OOM;
+                    if (!set_slot(reg_slot_vec(mv.rd), res)) return HEX_ERR_OOM;
+                  } else {
+                    const uint32_t res = read_gp(b, mv.rs, mv.width, d.pc, false);
+                    if (res == kNoVal) return HEX_ERR_OOM;
+                    if (!set_slot(reg_slot_gp(mv.rd), res)) return HEX_ERR_OOM;
+                    if (mv.rd == 0u) any_x0_written = true;
+                  }
+                }
+              }
               IrInst call = make_base_inst(OP_CALL, 64u, b, d.pc);
               call.reg_class = REG_CLASS_GP;
-              call.imm = d.target_addr;
+              call.imm = bl_target;
               call.mem_token = cur_val[kSlotMemToken];
               call.src0 = cur_val[reg_slot_gp(0u)];
               call.src1 = cur_val[reg_slot_gp(1u)];
@@ -5466,32 +5579,104 @@ static HexStatus build_arm64_ssa_sized(
                 bool rn_is_tlv_thunk = false;
                 if (has_tlv_va && d.rn < 31u &&
                     hex::decompiler::get_user_decompile_context().is_tlv_descriptor_va(tlv_va)) {
-                  const uint32_t fn_def = follow_ssa_copies_local(out->insts, out->num_insts, cur_val[reg_slot_gp(d.rn)]);
-                  if (fn_def != kNoVal && fn_def < out->num_insts && (out->insts[fn_def].op == OP_LOAD || out->insts[fn_def].op == OP_MEM_LOAD) && out->insts[fn_def].imm == 0ULL) {
-                    const uint32_t laddr = follow_ssa_copies_local(out->insts, out->num_insts, out->insts[fn_def].src0);
+                  auto check_tlv_load_direct = [&](uint32_t cand) -> bool {
+                    cand = follow_ssa_copies_local(out->insts, out->num_insts, cand);
+                    if (cand == kNoVal || cand >= out->num_insts) return false;
+                    const IrInst& fi = out->insts[cand];
+                    if ((fi.op != OP_LOAD && fi.op != OP_MEM_LOAD) || fi.imm != 0ULL) return false;
+                    const uint32_t laddr = follow_ssa_copies_local(out->insts, out->num_insts, fi.src0);
+                    if (laddr == x0_def) return true;
+                    if (laddr == kNoVal || laddr >= out->num_insts) return false;
+                    const IrInst& li = out->insts[laddr];
                     uint64_t lva = 0ULL;
                     bool has_lva = false;
-                    if (laddr == x0_def) {
-                      rn_is_tlv_thunk = true;
-                    } else if (laddr != kNoVal && laddr < out->num_insts) {
-                      const IrInst& li = out->insts[laddr];
-                      if (li.op == OP_CONST || li.op == OP_ADDR_GLOBAL) {
-                        lva = li.imm; has_lva = true;
-                      } else if (li.op == OP_ADD) {
-                        const uint32_t al = follow_ssa_copies_local(out->insts, out->num_insts, li.src0);
-                        const uint32_t ar = follow_ssa_copies_local(out->insts, out->num_insts, li.src1);
-                        if (al == x0_def && ar != kNoVal && ar < out->num_insts &&
-                            out->insts[ar].op == OP_CONST && out->insts[ar].imm == 0ULL) {
-                          rn_is_tlv_thunk = true;
-                        } else if (al != kNoVal && al < out->num_insts &&
-                                   (out->insts[al].op == OP_CONST || out->insts[al].op == OP_ADDR_GLOBAL) &&
-                                   ar != kNoVal && ar < out->num_insts && out->insts[ar].op == OP_CONST) {
-                          lva = out->insts[al].imm + out->insts[ar].imm; has_lva = true;
-                        }
+                    if (li.op == OP_CONST || li.op == OP_ADDR_GLOBAL) {
+                      lva = li.imm; has_lva = true;
+                    } else if (li.op == OP_ADD) {
+                      const uint32_t al = follow_ssa_copies_local(out->insts, out->num_insts, li.src0);
+                      const uint32_t ar = follow_ssa_copies_local(out->insts, out->num_insts, li.src1);
+                      if (al == x0_def && ar != kNoVal && ar < out->num_insts &&
+                          out->insts[ar].op == OP_CONST && out->insts[ar].imm == 0ULL) {
+                        return true;
                       }
-                      if (has_lva && lva == tlv_va) rn_is_tlv_thunk = true;
+                      if (al != kNoVal && al < out->num_insts &&
+                          (out->insts[al].op == OP_CONST || out->insts[al].op == OP_ADDR_GLOBAL) &&
+                          ar != kNoVal && ar < out->num_insts && out->insts[ar].op == OP_CONST) {
+                        lva = out->insts[al].imm + out->insts[ar].imm; has_lva = true;
+                      }
                     }
-                  }
+                    return has_lva && lva == tlv_va;
+                  };
+                  auto check_tlv_load = [&](auto&& self, uint32_t cand, uint32_t depth) -> bool {
+                    cand = follow_ssa_copies_local(out->insts, out->num_insts, cand);
+                    if (cand == kNoVal || cand >= out->num_insts) return false;
+                    if (check_tlv_load_direct(cand)) return true;
+                    if (depth >= 2u) return false;
+                    const IrInst& fi = out->insts[cand];
+                    // Unwrap OP_PHI when all non-self incoming values resolve to the same TLV load.
+                    if (fi.op == OP_PHI && fi.phi_cnt > 0u && out->phi_args &&
+                        fi.phi_off <= out->num_phi_args &&
+                        fi.phi_cnt <= out->num_phi_args - fi.phi_off) {
+                      bool any_non_self = false;
+                      for (uint32_t pi = 0u; pi < fi.phi_cnt; ++pi) {
+                        const uint32_t av = follow_ssa_copies_local(
+                            out->insts, out->num_insts, out->phi_args[fi.phi_off + pi].val);
+                        if (av == cand) continue;
+                        any_non_self = true;
+                        if (!self(self, av, depth + 1u)) return false;
+                      }
+                      return any_non_self;
+                    }
+                    // Unwrap single-definition local stack spill of the TLV thunk pointer.
+                    if (fi.op == OP_MEM_LOAD && fi.width == 64u && fi.mem_bytes == 8u) {
+                      uint32_t sb = kNoVal;
+                      int64_t sd = 0;
+                      if (decompose_ssa_base_disp_local(out->insts, out->num_insts, fi.src0, &sb, &sd) &&
+                          sb != kNoVal && sb < out->num_insts &&
+                          out->insts[sb].op == OP_PARAM &&
+                          out->insts[sb].reg_class == REG_CLASS_SP) {
+                        bool slot_safe = true;
+                        uint32_t matched_stores = 0u;
+                        for (uint32_t si = 0u; si < out->num_insts; ++si) {
+                          const IrInst& st = out->insts[si];
+                          if (st.op != OP_MEM_STORE) continue;
+                          uint32_t stb = kNoVal;
+                          int64_t std = 0;
+                          if (!decompose_ssa_base_disp_local(out->insts, out->num_insts, st.src0, &stb, &std) ||
+                              stb == kNoVal || stb >= out->num_insts) {
+                            slot_safe = false;
+                            break;
+                          }
+                          if (stb == sb) {
+                            const int64_t st_bytes = static_cast<int64_t>(st.mem_bytes ? st.mem_bytes : 8u);
+                            if (std == sd && st_bytes == 8) {
+                              if (!self(self, st.src1, depth + 1u)) { slot_safe = false; break; }
+                              ++matched_stores;
+                            } else if (std < sd + 8 && std + st_bytes > sd) {
+                              slot_safe = false;
+                              break;
+                            }
+                          } else if (out->insts[stb].reg_class == REG_CLASS_SP ||
+                                     out->insts[stb].op == OP_PHI ||
+                                     out->insts[stb].op == OP_SELECT) {
+                            slot_safe = false;
+                            break;
+                          }
+                          // If entry SP itself is stored into memory, an indirect reload could alias [sb + sd].
+                          uint32_t vb = kNoVal;
+                          int64_t vd = 0;
+                          if (decompose_ssa_base_disp_local(out->insts, out->num_insts, st.src1, &vb, &vd) &&
+                              vb == sb) {
+                            slot_safe = false;
+                            break;
+                          }
+                        }
+                        if (slot_safe && matched_stores > 0u) return true;
+                      }
+                    }
+                    return false;
+                  };
+                  rn_is_tlv_thunk = check_tlv_load(check_tlv_load, cur_val[reg_slot_gp(d.rn)], 0u);
                 }
                 if (rn_is_tlv_thunk) {
                   IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
@@ -5592,6 +5777,29 @@ static HexStatus build_arm64_ssa_sized(
               if (ot_kind == OutlinedTailKind::EPILOGUE_RET) {
                 tail_is_outlined_ret = true;
                 break;
+              }
+              if (ot_kind == OutlinedTailKind::NONE) {
+                OutlinedRegShuffleMove smoves[8]{};
+                uint32_t smove_cnt = 0u;
+                uint64_t shuf_target = tc_target;
+                if (resolve_outlined_reg_shuffle_tailcall(
+                        words, base_addr, word_count, eff_opts, d.pc, d.target_addr,
+                        smoves, &smove_cnt, &shuf_target)) {
+                  for (uint32_t mi = 0u; mi < smove_cnt; ++mi) {
+                    const auto& mv = smoves[mi];
+                    if (mv.is_fp) {
+                      const uint32_t res = read_vec(mv.rs, mv.width ? mv.width : 64u);
+                      if (res == kNoVal) return HEX_ERR_OOM;
+                      if (!set_slot(reg_slot_vec(mv.rd), res)) return HEX_ERR_OOM;
+                    } else {
+                      const uint32_t res = read_gp(b, mv.rs, mv.width, d.pc, false);
+                      if (res == kNoVal) return HEX_ERR_OOM;
+                      if (!set_slot(reg_slot_gp(mv.rd), res)) return HEX_ERR_OOM;
+                      if (mv.rd == 0u) any_x0_written = true;
+                    }
+                  }
+                  tc_target = shuf_target;
+                }
               }
               IrInst tc = make_base_inst(OP_TAILCALL, 64u, b, d.pc);
               tc.reg_class = REG_CLASS_GP;

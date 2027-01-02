@@ -558,6 +558,10 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     v2_in.read_mem = hex::decompiler::RodataSlice::read;
     v2_in.read_mem_user = rodata;
   }
+  if (callee_code && callee_code->count > 0u) {
+    v2_in.callee_code_regions = callee_code->regions;
+    v2_in.callee_code_count = callee_code->count;
+  }
   v2_in.emit_stdint_header = true;
   v2_in.emit_unk_extern_decls = true;
   v2_in.output_intent = (emit_flags & HEX_EMIT_FLAG_RECOMPILE_C) != 0u
@@ -705,14 +709,67 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
                   ne.addr, 0x7ULL, 0x3ULL, false, 0u, false, false};
               continue;
             }
-            if ((abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
-                 abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) &&
-                (raw_nsv == "_printf" || raw_nsv == "printf")) {
-              // On Darwin ARM64, variadic arguments are passed strictly on [sp+0..],
-              // never in x1..x7 or v0..v7. Only fixed fmt (x0) is read in registers.
+            if (raw_nsv == "_swift_updateClassMetadata2" || raw_nsv == "swift_updateClassMetadata2") {
+              // MetadataDependency swift_updateClassMetadata2(ClassMetadata *self, ClassLayoutFlags flags,
+              //                                               size_t numFields, const TypeLayout * const *fieldTypes,
+              //                                               size_t *fieldOffsets)
               known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{
-                  ne.addr, 1ULL, 1ULL, false, 0u, true, false};
+                  ne.addr, 0x1FULL, 0x3ULL, false, 0u, false, false};
               continue;
+            }
+            if (raw_nsv == "_$sSDMa") {
+              known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{
+                  ne.addr, 0xFULL, 0x3ULL, false, 0u, false, false};
+              continue;
+            }
+            if (raw_nsv == "_$sSqMa" || raw_nsv == "_$sSaMa") {
+              known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{
+                  ne.addr, 0x3ULL, 0x3ULL, false, 0u, false, false};
+              continue;
+            }
+            if (raw_nsv == "_$s10Foundation3URLVMa" || raw_nsv == "_$s8Dispatch0A3QoSVMa" ||
+                raw_nsv == "_$s10Foundation4DateVMa" || raw_nsv == "_$s8Dispatch0A13WorkItemFlagsVMa" ||
+                raw_nsv == "_$s10Foundation10URLRequestVMa" ||
+                raw_nsv == "_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyOMa" ||
+                raw_nsv == "_$sSo17OS_dispatch_queueC8DispatchE10AttributesVMa" ||
+                raw_nsv == "_$s10Foundation11JSONEncoderCMa" || raw_nsv == "_$ss25FloatingPointRoundingRuleOMa" ||
+                raw_nsv == "_$s10Foundation4UUIDVMa" || raw_nsv == "_$s10Foundation11JSONDecoderCMa" ||
+                raw_nsv == "_$sSS10FoundationE8EncodingVMa" || raw_nsv == "_$s9CryptoKit0aB5ErrorOMa" ||
+                raw_nsv == "_$s8Dispatch0A4TimeVMa" || raw_nsv == "_$s7Network13NWPathMonitorCMa" ||
+                raw_nsv == "_$s10Foundation12CharacterSetVMa" || raw_nsv == "_$s10Foundation6LocaleVMa" ||
+                raw_nsv == "_$sScMMa") {
+              known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{
+                  ne.addr, 0x1ULL, 0x3ULL, false, 0u, false, false};
+              continue;
+            }
+            if (raw_nsv == "__ZNSt3__111__call_onceERVmPvPFvS2_E") {
+              known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{
+                  ne.addr, 0x7ULL, 0x0ULL, false, 0u, false, false};
+              continue;
+            }
+            if (abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
+                abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+              // On Darwin ARM64, variadic arguments are passed strictly on [sp+0..],
+              // never in x1..x7 or v0..v7. Only fixed params are read in registers.
+              uint64_t dv_reads = 0ULL;
+              uint64_t dv_written = 1ULL;
+              if (raw_nsv == "_printf" || raw_nsv == "printf") {
+                dv_reads = 0x1ULL;
+              } else if (raw_nsv == "_NSLog" || raw_nsv == "NSLog") {
+                dv_reads = 0x1ULL; dv_written = 0ULL;
+              } else if (raw_nsv == "_sscanf" || raw_nsv == "sscanf" ||
+                         raw_nsv == "_fprintf" || raw_nsv == "fprintf" ||
+                         raw_nsv == "_sprintf" || raw_nsv == "sprintf" ||
+                         raw_nsv == "_asprintf" || raw_nsv == "asprintf") {
+                dv_reads = 0x3ULL;
+              } else if (raw_nsv == "_snprintf" || raw_nsv == "snprintf") {
+                dv_reads = 0x7ULL;
+              }
+              if (dv_reads != 0ULL) {
+                known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{
+                    ne.addr, dv_reads, dv_written, false, 0u, true, false};
+                continue;
+              }
             }
             const bool is_nr =
                 hex::decompiler::ir::is_known_noreturn_symbol(ne.name, ne.name_len);
@@ -1534,8 +1591,77 @@ bool resolve_known_library_call_proto(
     const hex::StringView sv(sym_name);
     const bool is_f32 = (sv == hex::StringView("___sincosf_stret", 16u));
     const bool is_f64 = (sv == hex::StringView("___sincos_stret", 15u));
+    if ((sv == hex::StringView("_$s10Foundation3URLVMa") ||
+         sv == hex::StringView("_$s8Dispatch0A3QoSVMa") ||
+         sv == hex::StringView("_$s10Foundation4DateVMa") ||
+         sv == hex::StringView("_$s8Dispatch0A13WorkItemFlagsVMa") ||
+         sv == hex::StringView("_$s10Foundation10URLRequestVMa") ||
+         sv == hex::StringView("_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyOMa") ||
+         sv == hex::StringView("_$sSo17OS_dispatch_queueC8DispatchE10AttributesVMa") ||
+         sv == hex::StringView("_$s10Foundation11JSONEncoderCMa") ||
+         sv == hex::StringView("_$ss25FloatingPointRoundingRuleOMa") ||
+         sv == hex::StringView("_$s10Foundation4UUIDVMa") ||
+         sv == hex::StringView("_$s10Foundation11JSONDecoderCMa") ||
+         sv == hex::StringView("_$sSS10FoundationE8EncodingVMa") ||
+         sv == hex::StringView("_$s9CryptoKit0aB5ErrorOMa") ||
+         sv == hex::StringView("_$s8Dispatch0A4TimeVMa") ||
+         sv == hex::StringView("_$s7Network13NWPathMonitorCMa") ||
+         sv == hex::StringView("_$s10Foundation12CharacterSetVMa") ||
+         sv == hex::StringView("_$s10Foundation6LocaleVMa") ||
+         sv == hex::StringView("_$sScMMa")) && max_args >= 1u && arg_buf) {
+      *out = hex::abi::CallPrototype{};
+      out->library_proto = true;
+      out->has_args = true;
+      out->arg_count = 1u;
+      out->fixed_param_count = -1;
+      arg_buf[0] = make_param_type_desc(hex_known_sigs::PK_UINT64);
+      out->args = arg_buf;
+      return true;
+    }
+    if (sv == hex::StringView("_swift_updateClassMetadata2") && max_args >= 5u && arg_buf) {
+      *out = hex::abi::CallPrototype{};
+      out->library_proto = true;
+      out->has_args = true;
+      out->arg_count = 5u;
+      out->fixed_param_count = -1;
+      arg_buf[0] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[1] = make_param_type_desc(hex_known_sigs::PK_UINT64);
+      arg_buf[2] = make_param_type_desc(hex_known_sigs::PK_SIZE);
+      arg_buf[3] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[4] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      out->args = arg_buf;
+      return true;
+    }
+    if (sv == hex::StringView("_$sSDMa") && max_args >= 4u && arg_buf) {
+      *out = hex::abi::CallPrototype{};
+      out->library_proto = true;
+      out->has_args = true;
+      out->arg_count = 4u;
+      out->fixed_param_count = -1;
+      arg_buf[0] = make_param_type_desc(hex_known_sigs::PK_UINT64);
+      arg_buf[1] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[2] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[3] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      out->args = arg_buf;
+      return true;
+    }
+    if (sv == hex::StringView("__ZNSt3__111__call_onceERVmPvPFvS2_E") && max_args >= 3u && arg_buf) {
+      *out = hex::abi::CallPrototype{};
+      out->library_proto = true;
+      out->has_args = true;
+      out->has_return = true;
+      out->arg_count = 3u;
+      out->fixed_param_count = -1;
+      arg_buf[0] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[1] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[2] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      out->args = arg_buf;
+      out->ret = make_ret_type_desc(hex_known_sigs::RET_VOID);
+      return true;
+    }
     if ((sv == hex::StringView("_swift_getSingletonMetadata", 27u) ||
-         sv == hex::StringView("_$sSaMa", 7u)) && max_args >= 2u && arg_buf) {
+         sv == hex::StringView("_$sSaMa", 7u) ||
+         sv == hex::StringView("_$sSqMa", 7u)) && max_args >= 2u && arg_buf) {
       *out = hex::abi::CallPrototype{};
       out->library_proto = true;
       out->has_args = true;

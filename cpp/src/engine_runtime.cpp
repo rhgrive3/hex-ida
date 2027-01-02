@@ -1023,6 +1023,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     arc_trusted[i] = true;
   }
   bool added[kMachoTargets]{};
+  bool allow_shuf = true;
   const auto refined = [&]() {
     uint32_t changed = 0;
     uint32_t named_stubs[kMachoTargets]{}, named_count = 0;
@@ -1172,6 +1173,74 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       }
       added[i] = true;
     }
+    // Resolve verified import-stub targets behind pure register-shuffle outlined
+    // tail-call thunks (e.g. `fmov d0..d3, d8..d11; b _CGRectGetMinX`) so that
+    // inlining the thunk in SSA immediately finds the target's verified prototype.
+    if (allow_shuf && installed && imports.stubs_va() && imports.stubs_size() >= 12u &&
+        g_default_decomp_session.callee_code.count > 0u) {
+      const uint64_t sb = imports.stubs_va();
+      const uint64_t se = sb + imports.stubs_size();
+      const auto& cc = g_default_decomp_session.callee_code;
+      uint64_t added_shuf[16]{};
+      uint32_t added_shuf_cnt = 0u;
+      for (uint32_t wi = 0u; wi < count && added_shuf_cnt < 16u; ++wi) {
+        const uint32_t w = words[wi];
+        if ((w & 0x7C000000u) != 0x14000000u) continue;
+        const int32_t imm26 = static_cast<int32_t>((w & 0x03FFFFFFu) << 6u) >> 4;
+        const uint64_t t = base + static_cast<uint64_t>(wi) * 4u + static_cast<int64_t>(imm26);
+        if (t >= sb && t < se) continue;
+        const uint32_t* tw = nullptr;
+        uint32_t tc = 0u;
+        uint64_t tbase = 0ULL;
+        for (uint32_t ri = 0u; ri < cc.count; ++ri) {
+          const auto& reg = cc.regions[ri];
+          if (reg.words && reg.count && t >= reg.va && t < reg.va + static_cast<uint64_t>(reg.count) * 4ULL &&
+              ((t - reg.va) & 3ULL) == 0ULL) {
+            const uint32_t off_w = static_cast<uint32_t>((t - reg.va) >> 2u);
+            tw = reg.words + off_w;
+            tc = reg.count - off_w;
+            tbase = t;
+            break;
+          }
+        }
+        if (!tw || tc < 2u) continue;
+        uint64_t final_stub = 0ULL;
+        uint32_t mcnt = 0u;
+        for (uint32_t k = 0u; k < tc && k <= 8u; ++k) {
+          hex::decompiler::ir::DecInsn dk{};
+          if (!hex::decompiler::ir::decode_arm64_for_lifting(tw[k], tbase + static_cast<uint64_t>(k) * 4ULL, tbase, 9u, &dk)) break;
+          if (dk.kind == hex::decompiler::ir::DEC_B || dk.kind == hex::decompiler::ir::DEC_B_TAIL) {
+            if (mcnt > 0u) final_stub = dk.target_addr;
+            break;
+          }
+          if (mcnt >= 8u) break;
+          if ((dk.kind == hex::decompiler::ir::DEC_FP_MOV && dk.subop == hex::decompiler::ir::FP_MOV_REG && dk.rd < 8u && dk.rn < 32u) ||
+              ((tw[k] & 0x7FE0FFE0u) == 0x2A0003E0u && (tw[k] & 31u) < 8u && ((tw[k] >> 16u) & 31u) < 31u)) {
+            ++mcnt;
+            continue;
+          }
+          break;
+        }
+        if (final_stub < sb || final_stub >= se) continue;
+        bool seen = false;
+        for (uint32_t si = 0u; si < added_shuf_cnt; ++si) if (added_shuf[si] == final_stub) { seen = true; break; }
+        if (seen || ctx.lookup_name(final_stub) != nullptr) continue;
+        hex::StringView sym{};
+        if (!imports.resolve_stub_symbol(final_stub, &sym) || sym.empty() || sym.size() >= 192u) continue;
+        if (fixed_only && hex::decompiler::ir::is_known_noreturn_symbol(sym.data(), static_cast<uint32_t>(sym.size()))) continue;
+        char sbuf[192]{};
+        hex::mem_copy(sbuf, sym.data(), sym.size());
+        sbuf[sym.size()] = 0;
+        hex::abi::CallPrototype tmp_proto{};
+        hex::abi::TypeDesc tmp_args[8]{};
+        if (!hex::decompiler::passes::resolve_known_library_call_proto(sbuf, &tmp_proto, tmp_args, 8u, true) ||
+            tmp_proto.variadic || !tmp_proto.has_args) continue;
+        if (ctx.add_name(final_stub, sym.data(), sym.size()) == HEX_OK) {
+          ctx.add_call_proto(final_stub, 0, hex_known_sigs::RET_UINT64, inferred | verified, nullptr, 0);
+          added_shuf[added_shuf_cnt++] = final_stub;
+        }
+      }
+    }
     // REG-MACHO-DELETE-BIND: RET and B __ZdlPv can disagree about X0.
     // A rejected refinement must leave the original partial display intact.
     // An unconfigured session defaults to AAPCS64. The verified libSystem
@@ -1200,6 +1269,8 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       ctx.chkstk_blr_pcs = chkstk_pcs;
       ctx.chkstk_blr_count = chkstk_count;
     }
+    const bool prev_disable_shuf = ctx.disable_outlined_reg_shuffle;
+    ctx.disable_outlined_reg_shuffle = !allow_shuf;
     const uint64_t prev_tlv_va = ctx.tlv_vars_va;
     const uint64_t prev_tlv_size = ctx.tlv_vars_size;
     if (imports.tlv_vars_size()) {
@@ -1243,12 +1314,14 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           sym_buf[sym.size()] = '\0';
           if (hex_engine_decompile_get_abi_profile() != 2u) {
             uint64_t dv_reads = 0u;
+            uint64_t dv_written = 1ULL;
             if (sym == "_printf") dv_reads = 0x1ULL;
-            else if (sym == "_fprintf" || sym == "_sprintf" || sym == "_sscanf") dv_reads = 0x3ULL;
+            else if (sym == "_NSLog") { dv_reads = 0x1ULL; dv_written = 0ULL; }
+            else if (sym == "_fprintf" || sym == "_sprintf" || sym == "_sscanf" || sym == "_asprintf") dv_reads = 0x3ULL;
             else if (sym == "_snprintf") dv_reads = 0x7ULL;
             if (dv_reads != 0u) {
               extra_known[extra_known_count++] =
-                  hex::decompiler::ir::Arm64KnownCallee{t, dv_reads, 1ULL, false, 0u, true};
+                  hex::decompiler::ir::Arm64KnownCallee{t, dv_reads, dv_written, false, 0u, true};
               continue;
             }
           }
@@ -1335,6 +1408,18 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             else if (rn != "void") wmask = 1ULL;
           } else if (arg_only_lib && !is_nr && !proto.ret.indirect_result) {
             if (sym == "_swift_getSingletonMetadata" || sym == "_swift_getGenericMetadata" || sym == "_$sSaMa" ||
+                sym == "_$sSqMa" || sym == "_$sSDMa" || sym == "_swift_updateClassMetadata2" ||
+                sym == "_$s10Foundation3URLVMa" || sym == "_$s8Dispatch0A3QoSVMa" ||
+                sym == "_$s10Foundation4DateVMa" || sym == "_$s8Dispatch0A13WorkItemFlagsVMa" ||
+                sym == "_$s10Foundation10URLRequestVMa" ||
+                sym == "_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyOMa" ||
+                sym == "_$sSo17OS_dispatch_queueC8DispatchE10AttributesVMa" ||
+                sym == "_$s10Foundation11JSONEncoderCMa" || sym == "_$ss25FloatingPointRoundingRuleOMa" ||
+                sym == "_$s10Foundation4UUIDVMa" || sym == "_$s10Foundation11JSONDecoderCMa" ||
+                sym == "_$sSS10FoundationE8EncodingVMa" || sym == "_$s9CryptoKit0aB5ErrorOMa" ||
+                sym == "_$s8Dispatch0A4TimeVMa" || sym == "_$s7Network13NWPathMonitorCMa" ||
+                sym == "_$s10Foundation12CharacterSetVMa" || sym == "_$s10Foundation6LocaleVMa" ||
+                sym == "_$sScMMa" ||
                 sym == "_swift_allocError" || sym == "_swift_getAssociatedTypeWitness") {
               wmask = 3ULL;
             } else if (sym == "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") {
@@ -1405,6 +1490,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     ctx.extra_known_callee_count = prev_extra_known_count;
     ctx.chkstk_blr_pcs = prev_chkstk_pcs;
     ctx.chkstk_blr_count = prev_chkstk_count;
+    ctx.disable_outlined_reg_shuffle = prev_disable_shuf;
     ctx.tlv_vars_va = prev_tlv_va;
     ctx.tlv_vars_size = prev_tlv_size;
     for (uint32_t i = 0; i < named_count; ++i) ctx.names[named_stubs[i]].supplies_x1 = false;
@@ -1414,6 +1500,10 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     return status;
   };
   auto status = refined();
+  if (status != HEX_OK && allow_shuf) {
+    allow_shuf = false;
+    status = refined();
+  }
   if (status != HEX_OK) {
     // REG-MACHO-FP-RETRY (wasm-first-migration): in fixture 4921 the
     // D0 return of CACurrentMediaTime rejects the combined refinement.

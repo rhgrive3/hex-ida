@@ -3359,6 +3359,7 @@ struct LoweringCtx {
         case 0x28ULL: vwt_name = "vwt_assignWithTake"; vwt_argc = 3u; break;
         case 0x30ULL: vwt_name = "vwt_getEnumTagSinglePayload"; vwt_argc = 3u; vwt_ret_u32 = true; break;
         case 0x38ULL: vwt_name = "vwt_storeEnumTagSinglePayload"; vwt_argc = 4u; vwt_void = true; break;
+        case 0x68ULL: vwt_name = "vwt_destructiveInjectEnumTag"; vwt_argc = 3u; vwt_void = true; break;
         default: break;
       }
       if (vwt_name != nullptr && vwt_argc > 0u) {
