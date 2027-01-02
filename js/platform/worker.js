@@ -24,7 +24,7 @@ import { analyzeSemanticFunction } from '../analysis/semantic-function.js';
 import { machOPointerImport, resolveMachOPointer, scopedPointerProjection } from '../binary/macho-dyld.js';
 import { machOParseIncomplete, machOPointersCut } from '../binary/macho-budget.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
-import { searchWorkerNumbers, wasmScanWorkerStrings } from '../core/hex-engine-bridge.js';
+import { MAX_DISPLAY_ELF_BYTES, dwarfIntegerFormalKey, searchWorkerNumbers, wasmScanWorkerStrings } from '../core/hex-engine-bridge.js';
 import { interpreterFilter, programStringWindow, scanUtf16Buffer } from '../binary/strings.js';
 
 const ROW_BYTES = 4;
@@ -863,11 +863,28 @@ async function prefetchDwarfSections(selected, signal) {
   if (!hasDebugInfo) return null;
 
   const baseOffset = BigInt(selected?.fileOffset ?? 0);
+  // REG-DWARF-GP-FORMAL-BITS (#10314): parse the sections and derive
+  // the image identity from a single snapshot, even for mutable sources.
+  let imageBytes = null;
+  if (selected.format === 'elf' && selected.metadata?.machine === 183 &&
+      [2, 3].includes(selected.metadata.type) && selected.fileSize > 0 && selected.fileSize <= MAX_DISPLAY_ELF_BYTES) {
+    try {
+      imageBytes = new Uint8Array(await readBoundedRange(source, baseOffset, Number(selected.fileSize), signal));
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      recordFallback('dwarf_formals:image-unavailable');
+    }
+  }
   const rows = [];
   try {
     for (const { sec, size } of matched) {
       if (signal?.aborted) throw new Error('Analysis cancelled');
       let bytes = sec.bytes instanceof Uint8Array ? sec.bytes : null;
+      if (imageBytes) {
+        const start = Number(sec.fileOffset);
+        if (sec.fileOffset == null || !Number.isSafeInteger(start) || start < 0 || start + size > imageBytes.length) return null;
+        bytes = imageBytes.subarray(start, start + size);
+      }
       if (!bytes) {
         if (!source || sec.fileOffset == null) continue;
         // REG-DWARF-LARGE-SECTION (tests/loader-dwarf-sections.test.mjs): one
@@ -881,7 +898,7 @@ async function prefetchDwarfSections(selected, signal) {
     console.warn('[hex-worker] DWARF section prefetch skipped:', err?.message || err);
     return null;
   }
-  return rows;
+  return { rows, imageBytes };
 }
 
 async function prefetchGoFunctions(selected, signal) {
@@ -926,12 +943,23 @@ async function analyzeImage(msg, signal) {
     if (!selected) return emptyAnalysis();
   }
   if (signal.aborted) throw new Error('Analysis cancelled');
-  const dwarfSections = await prefetchDwarfSections(selected, signal);
+  const dwarf = await prefetchDwarfSections(selected, signal);
   if (signal.aborted) throw new Error('Analysis cancelled');
   const goFunctions = await prefetchGoFunctions(selected, signal);
   // Only the files this request was keyed with, not one attached meanwhile.
   const companions = (debugCompanions.get(selected) || []).filter((c) => c.id === null || msg.debugFiles?.includes(c.id));
-  return analysisFromBinaryImage(selected, { dwarfSections, goFunctions, companions });
+  const analysis = analysisFromBinaryImage(selected, { dwarfSections:dwarf?.rows, goFunctions, companions });
+  // Detached debug companions are unavailable to the standalone bridge.
+  if (dwarf?.imageBytes && !companions.length) {
+    let imageHash;
+    for (const [address, proto] of Object.entries(analysis.funcPrototypes)) {
+      const d = proto.dwarfIntegerFormals;
+      if (!d) continue;
+      imageHash ??= new IncrementalSha256().update(dwarf.imageBytes).hexDigest();
+      d.imageDeclaration = new IncrementalSha256().update(dwarfIntegerFormalKey(imageHash, address, d)).hexDigest();
+    }
+  }
+  return analysis;
 }
 
 function genericFunctionSeeds(autoWasm=false) {

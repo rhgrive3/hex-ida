@@ -10055,20 +10055,65 @@ function lp64IntegerName(type) {
   }
 }
 
+// REG-DWARF-GP-FORMAL-BITS (#10314): two ELFs can have identical text,
+// symbol records and build ID but a different DW_AT_type. Bind the worker's
+// evidence to both the complete bounded image and its decoded declaration.
+export function dwarfIntegerFormalKey(imageHash, address, d) {
+  return new TextEncoder().encode(JSON.stringify([imageHash, String(address), d.name, d.size, d.returnType, d.params]));
+}
+
+function dwarfDigest(bytes) {
+  const digest = wasmSha256Hash(bytes);
+  return digest && Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Share the digest across functions only while every byte still agrees
+// with one private snapshot. The caller's Uint8Array may change in place.
+let lastDwarfImage = null;
+function currentDwarfImageHash(view) {
+  const current = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  const previous = lastDwarfImage?.bytes;
+  if (previous?.length === current.length && sameDwarfImage(previous, current)) return lastDwarfImage.hash;
+  const bytes = current.slice();
+  const hash = dwarfDigest(bytes);
+  if (hash) lastDwarfImage = { bytes, hash };
+  return hash;
+}
+
+function sameDwarfImage(previous, current) {
+  let offset = 0;
+  if (current.byteOffset % 4 === 0) {
+    const count = current.length >>> 2;
+    const a = new Uint32Array(previous.buffer, 0, count);
+    const b = new Uint32Array(current.buffer, current.byteOffset, count);
+    for (let i = 0; i < count; ++i) if (a[i] !== b[i]) return false;
+    offset = count * 4;
+  }
+  for (; offset < current.length; ++offset) if (previous[offset] !== current[offset]) return false;
+  return true;
+}
+
 // Source evidence applies only to the unchanged function bytes in a linked
 // LP64 AArch64 ELF; never infer declarations from display names alone.
 function verifiedIntegerFormals(words, baseAddr, fileBytes, proto) {
-  const d = proto?.dwarfIntegerFormals;
-  if (!d || !Array.isArray(d.params) || d.params.length < 1 || d.params.length > 8 ||
-      d.returnType !== lp64IntegerName(proto.returnType) || !/^(u?int)(8|16|32|64)_t$/.test(d.returnType) ||
+  const evidence = proto?.dwarfIntegerFormals;
+  const params = evidence?.params;
+  const count = params?.length;
+  if (!Array.isArray(params) || !Number.isInteger(count) || count < 1 || count > 8) return null;
+  // Do not reread caller-owned properties after checking the evidence.
+  const d = { name:evidence.name, size:evidence.size, returnType:evidence.returnType,
+    params:Array.from({length:count}, (_, i) => params[i]), imageDeclaration:evidence.imageDeclaration };
+  if (typeof d.returnType !== 'string' || d.returnType !== lp64IntegerName(proto.returnType) || !/^(u?int)(8|16|32|64)_t$/.test(d.returnType) ||
       d.size !== words.length * 4 || d.params.length !== proto.params?.length ||
-      !d.params.every((t, i) => t === lp64IntegerName(proto.params[i]?.type) && /^(u?int)(8|16|32|64)_t$/.test(t))) return null;
+      !d.params.every((t, i) => typeof t === 'string' && t === lp64IntegerName(proto.params[i]?.type) && /^(u?int)(8|16|32|64)_t$/.test(t))) return null;
   if (!elfPrintfCallImageMatches(words, baseAddr, fileBytes)) return null;
   const h = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
   if (![2, 3].includes(h.getUint16(16, true)) || h.getUint16(18, true) !== 183) return null;
   // Shared buffers cannot give a stable synchronous proof.
   if (typeof SharedArrayBuffer !== 'undefined' && fileBytes.buffer instanceof SharedArrayBuffer) return null;
-  if (!matchesCurrentElfFunction(h, baseAddr, d)) return null;
+  if (typeof d.imageDeclaration !== 'string' || !matchesCurrentElfFunction(h, baseAddr, d)) return null;
+  const hash = currentDwarfImageHash(h);
+  if (!hash || dwarfDigest(dwarfIntegerFormalKey(hash, baseAddr, d)) !== d.imageDeclaration) return null;
   return d.params.map(t => Number(t.match(/[0-9]+/)[0]) | (t.startsWith('u') ? 0 : 128));
 }
 

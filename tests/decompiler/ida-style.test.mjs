@@ -1931,6 +1931,17 @@ test('REG-IDA-FORWARD-SCOPE: keep conversions with nested shadowed bindings', ()
         return x >> 1;
     }
 }`;
+  // #10314: the inner declaration can be at the same indentation as
+  // the outer one. At UINT32_MAX, bypassing the narrowing produces 2^32+1.
+  const flat = `uint64_t orig_flat(uint64_t a1)
+{
+    uint64_t z;
+    {
+    uint32_t z;
+    z = a1 + 1;
+    return z + 1;
+    }
+}`;
   const inFor = `uint64_t orig_for(uint64_t a1, uint32_t a2)
 {
     uint64_t x;
@@ -1950,9 +1961,9 @@ test('REG-IDA-FORWARD-SCOPE: keep conversions with nested shadowed bindings', ()
       // product may decline this specialized shape before reaching WASM.
       ['native',raw=>idaStyleCoreWasm(raw.split('\n'),{_engine:'wasm',reexecutable:true})?.join('\n')],
     ]) {
-      const outputs = [wide,sign,inFor].map(raw=>render(raw.replace('orig_','styled_')));
+      const outputs = [wide,sign,inFor,flat].map(raw=>render(raw.replace('orig_','styled_')));
       assert.ok(outputs.every(x=>typeof x==='string'&&x.length>0),mode);
-      const src = '#include <stdint.h>\n'+[wide,sign,inFor,...outputs].join('\n')+`
+      const src = '#include <stdint.h>\n'+[wide,sign,inFor,flat,...outputs].join('\n')+`
 int main(void) {
     const uint32_t a[] = {0,1,2,0x7fffffffu,0x80000000u,0xfffffffdu,0xfffffffeu,0xffffffffu};
     if (styled_wide(0,0xfffffffeu) != UINT64_C(4294967296)) return 1;
@@ -1960,6 +1971,7 @@ int main(void) {
         if (orig_wide(0,a[i]) != styled_wide(0,a[i])) return 2;
         if (orig_sign(0,(int32_t)a[i]) != styled_sign(0,(int32_t)a[i])) return 3;
         if (orig_for(0,a[i]) != styled_for(0,a[i])) return 4;
+        if (orig_flat(a[i]) != styled_flat(a[i])) return 5;
     }
     return 0;
 }`;

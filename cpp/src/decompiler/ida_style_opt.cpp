@@ -1160,6 +1160,23 @@ bool may_reach_hidden_entry(Str code) {
   return starts_with_word_c(code, "return") || starts_with_word_c(code, "__asm") || stmt_has_call(code);
 }
 
+static int32_t line_brace_delta(Str s) {
+  int32_t d = 0;
+  char str_q = 0;
+  for (uint32_t k = 0u; k < s.n; ++k) {
+    char ch = s.p[k];
+    if (str_q) {
+      if (ch == '\\' && k + 1u < s.n) { ++k; continue; }
+      if (ch == str_q) str_q = 0;
+      continue;
+    }
+    if (ch == '"' || ch == '\'') { str_q = ch; continue; }
+    if (ch == '{') ++d;
+    else if (ch == '}') --d;
+  }
+  return d;
+}
+
 bool eliminate_dead_and_nops_indices(StyleCtx& ctx, AVec<StyleRec>& body,
                                      const AVec<uint32_t>& idxs, bool strip_void) {
   bool changed = false;
@@ -1228,22 +1245,6 @@ bool eliminate_dead_and_nops_indices(StyleCtx& ctx, AVec<StyleRec>& body,
     }
     // Unreachable statements immediately after an unconditional terminator at the same indent.
     // Skip if `r.code` itself closes an enclosing brace (e.g. `return 0; }`) or `prev` opened one.
-    auto line_brace_delta = [](Str s) -> int32_t {
-      int32_t d = 0;
-      char str_q = 0;
-      for (uint32_t k = 0u; k < s.n; ++k) {
-        char ch = s.p[k];
-        if (str_q) {
-          if (ch == '\\' && k + 1u < s.n) { ++k; continue; }
-          if (ch == str_q) str_q = 0;
-          continue;
-        }
-        if (ch == '"' || ch == '\'') { str_q = ch; continue; }
-        if (ch == '{') ++d;
-        else if (ch == '}') --d;
-      }
-      return d;
-    };
     const bool closes_enclosing = line_brace_delta(r.code) < 0 ||
                                   (prev && !prev->removed() && line_brace_delta(prev->code) > 0);
     if (is_term_code(r.code) && !after_braceless && !closes_enclosing) {
@@ -6593,11 +6594,27 @@ bool run_pre_tidy_optimization(
   // No flat integer-type proof is valid across declarations in nested
   // scopes (including a for initializer). Normal decompiler loops without
   // declarations keep all existing forwarding opportunities.
+  // REG-IDA-FORWARD-SCOPE (#10314): an unindented inner uint32_t z
+  // still shadows uint64_t z. Track braces in the body (the function's
+  // own delimiters are separate records), not just layout hints.
+  int32_t depth = 0;
   for (uint32_t i = 0u; i < body.len; ++i) {
     const auto& r = body[i];
     if (r.removed() || r.blank()) continue;
     const Str t = r.code.trim();
-    if (r.indent > ctx.body_indent && is_decl_rec(r)) {
+    if (depth > 0 || r.indent > ctx.body_indent) {
+      uint32_t end = 0u;
+      while (end < t.n && is_word(t.p[end])) ++end;
+      // Grouped and array declarations need not be scalar parse_decl entries.
+      if (is_decl_rec(r) || (end && is_type_word(t.slice(0u, end)))) {
+        st.guarded_forward_scope = true;
+        break;
+      }
+    }
+    depth += line_brace_delta(t);
+    const int32_t open = t.find_char('{');
+    // A declaration inside an inline block need not start a record.
+    if (depth < 0 || (open >= 0 && t.slice(static_cast<uint32_t>(open)+1u, t.n).find_char(';') >= 0)) {
       st.guarded_forward_scope = true;
       break;
     }
@@ -6609,6 +6626,8 @@ bool run_pre_tidy_optimization(
       }
     }
   }
+
+  if (depth != 0) st.guarded_forward_scope = true;
 
   // Arrays are not scalar parse_decl entries. Only top-level, one-dimensional
   // fixed integer arrays can establish the element's effective type here.
