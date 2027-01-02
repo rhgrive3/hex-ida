@@ -234,6 +234,23 @@ test('REG-RELOAD-SCREEN: a different identity clears inherited history without u
   assert.deepEqual(page.calls, [['navigate', '/code/200'], ['reset', '/code/200']]);
 });
 
+test('REG-RESUME-HISTORY-SKIP (#10314): history wins only for a committed route on Skip', async () => {
+  for (const committed of [true, false]) {
+    const page = reloadedPage({ restored:false });
+    page.app.startupRestoreSkipped = true;
+    page.restore.historyNavigated('/settings');
+    if (committed) page.router.current = { fullPath:'/settings' };
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(page.calls, [['reset', committed ? '/settings' : '/code']]);
+  }
+  // A pop before choosing a different binary cannot authorize its view.
+  const mismatch = reloadedPage({ opened:{ binaryId:OTHER } });
+  mismatch.restore.historyNavigated('/settings');
+  mismatch.router.current = { fullPath:'/settings' };
+  await mismatch.open();
+  assert.deepEqual(mismatch.calls, [['reset', '/code']]);
+});
+
 test('REG-RELOAD-SCREEN: opening the first binary without a note quarantines browser history', async () => {
   const page = reloadedPage({ hasNote:false });
   await page.open();

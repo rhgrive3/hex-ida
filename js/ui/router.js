@@ -599,11 +599,11 @@ export class ProductRouter {
         try { nextView.restoreState(state); } catch (error) { this._handleError(error, { phase: 'restore', current: nextCurrent }); }
       });
     }
-    if (!meta.deferState) this._notifyState();
+    if (!meta.deferState) this._notifyState(meta);
     return true;
   }
 
-  _notifyState() {
+  _notifyState(meta = {}) {
     try {
       this.onState({
         current: this.current,
@@ -611,7 +611,7 @@ export class ProductRouter {
         canForward: this.canForward(),
         backLabel: this.backLabel(),
         forwardLabel: this.forwardLabel(),
-      });
+      }, meta);
     } catch (error) { this._handleError(error, { phase: 'state', current: this.current }); }
   }
 }

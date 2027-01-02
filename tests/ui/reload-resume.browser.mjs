@@ -160,6 +160,45 @@ try {
   assert.equal(await page.evaluate(() => window.__app.startupRestoreReady), false);
   assert.equal(await page.evaluate(() => !!window.__app.store.get('fileInfo')), false);
   assert.equal(await page.locator('.ui-resume-note:not([hidden]), .ui-cache-resume').count(), 0);
+  // REG-RESUME-HISTORY-SKIP (#10314): the inherited Results route
+  // is unverified. Only a navigation after the offer started should win.
+  assert.equal(await page.evaluate(() => location.hash), '#/code');
+  for (const action of ['back', 'forward', 'hash']) {
+    await page.setInputFiles('#file-input', { name:sameName, mimeType:'application/octet-stream', buffer:bytes });
+    await settled();
+    await go('/settings');
+    await onScreen('settings');
+    await go('/results');
+    await onScreen('results');
+    if (action === 'forward') {
+      await page.evaluate(() => history.back());
+      await onScreen('settings');
+    }
+    await page.reload({ waitUntil:'domcontentloaded' });
+    const decline = offer.getByRole('button', {name:'開かない'});
+    await page.waitForSelector('.ui-screen-restoring');
+    await decline.focus();
+    await page.evaluate(direction => {
+      if (direction === 'hash') location.hash = '#/settings';
+      else if (direction === 'back') history.back();
+      else history.forward();
+    }, action);
+    const chosen = action === 'forward' ? 'results' : 'settings';
+    await onScreen(chosen);
+    const oldScope = await page.evaluate(() => history.state.hexFileScope);
+    await decline.click();
+    assert.equal(await page.evaluate(() => window.__app.startupRestoreReady), false);
+    const route = await page.evaluate(() => ({
+      hash:location.hash, depth:history.state.depth, view:history.state.viewState,
+      scope:history.state.hexFileScope, file:!!window.__app.store.get('fileInfo'),
+    }));
+    assert.equal(route.hash, '#/' + chosen, action);
+    assert.equal(route.depth, 0, action);
+    assert.equal(route.view, null, action);
+    assert.notEqual(route.scope, oldScope, action);
+    assert.equal(route.file, false, action);
+    await onScreen(chosen);
+  }
   // REG-RESUME-ROUTE-LOCALE (#10313): Skip discards the old file
   // history, not a newer explicitly chosen screen. Updating labels must
   // preserve the paused choice and existing controls.

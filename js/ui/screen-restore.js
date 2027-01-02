@@ -77,6 +77,8 @@ export function createScreenRestore(app, router, ui) {
   /** @type {string} 'opening', 'checking', 'missing' or 'done' */
   let phase = note ? 'opening' : 'done';
   let heldPath = here;
+  /** @type {string|null} */
+  let chosenHistoryPath = null;
   let disposed = false;
   let firstFileOpened = true;
   let stopChecking = null;
@@ -136,9 +138,12 @@ export function createScreenRestore(app, router, ui) {
     return shown;
   };
 
-  const discard = () => {
-    // Never replay native history from the unverified file. Explicit UI navigation wins.
-    const target = ui.didNavigate?.() ? router.current?.fullPath : null;
+  const discard = ({ skip = false } = {}) => {
+    // REG-RESUME-HISTORY-SKIP (#10314, reload-resume.browser): Back from
+    // Results can open Settings while the offer is pending. Keep the chosen
+    // path on Skip, but never its old file scope, depth or view state.
+    const current = router.current?.fullPath;
+    const target = ui.didNavigate?.() || (skip && chosenHistoryPath === current) ? current : null;
     settle(false);
     router.resetFileHistory(target || '/code');
   };
@@ -162,6 +167,10 @@ export function createScreenRestore(app, router, ui) {
     get pending() { return phase !== 'done'; },
     /** True when the route of the older saved session must not move the screen. */
     get ownsRoute() { return phase !== 'done' || (shownEpoch != null && shownEpoch === app.backend?.gen); },
+    /** @param {string} path */
+    historyNavigated(path) {
+      if (phase === 'opening') chosenHistoryPath = path;
+    },
     /** Call after router.start(). */
     begin() {
       if (phase !== 'opening') return;
@@ -174,7 +183,7 @@ export function createScreenRestore(app, router, ui) {
           // REG-RESUME-ROUTE-LOCALE (#10313, reload-resume.browser):
           // Skip rejects the inherited file history, not a newer Settings
           // navigation selected while the choice was pending.
-          discard();
+          discard({ skip:true });
           return;
         }
         showMissing();
