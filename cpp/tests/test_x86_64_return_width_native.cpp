@@ -35,6 +35,24 @@ std::string decomp(const uint8_t* bytes, uint32_t len, uint32_t flags,
   return get_emitted_text();
 }
 
+void test_rip_data_relocation_addend() {
+  const uint8_t code[] = {0x48, 0x8b, 0x05, 0x01, 0x10, 0, 0, 0xc3};
+  const auto render = [&]() {
+    CHECK(hex_engine_decompile_x86_64(code, sizeof(code), 0x1000, "fn", 2,
+          HEX_X86_ABI_SYSV_AMD64, HEX_X86_EMIT_FLAG_CLEAN_C) == HEX_OK);
+    return get_emitted_text();
+  };
+  hex_x86_64_ctx_reset();
+  CHECK(hex_x86_64_ctx_add_data_relocation(0x2008, "object", 6, -8) == HEX_OK);
+  CHECK(render().find("&object - 0x8ULL);") != std::string::npos);
+  CHECK(hex_x86_64_ctx_add_data_relocation(0x2008, "object", 6, INT64_MIN) == HEX_OK);
+  CHECK(render().find("&object - 0x8000000000000000ULL);") != std::string::npos);
+  // An ordinary replacement must not inherit the previous relocation.
+  CHECK(hex_x86_64_ctx_add_symbol(0x2008, "other", 5, -1, HEX_X86_SYM_FLAG_DATA) == HEX_OK);
+  CHECK(render().find("got_2008 = (void *)&other;") != std::string::npos);
+  hex_x86_64_ctx_reset();
+}
+
 void test_eax_sub_zero_extends_in_clean_mode() {
   static const uint8_t kSub32[] = {0x89, 0xf8, 0x29, 0xf0, 0xc3};
   const std::string clean = decomp(kSub32, sizeof(kSub32), HEX_X86_EMIT_FLAG_CLEAN_C | 1u);
@@ -158,6 +176,7 @@ void test_stdio_calls() {
 }  // namespace
 
 int main() {
+  test_rip_data_relocation_addend();
   test_eax_sub_zero_extends_in_clean_mode();
   test_eax_const_high_bit_zero_extends();
   test_rax_64bit_unchanged();

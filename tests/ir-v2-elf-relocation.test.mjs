@@ -161,8 +161,8 @@ const guardGot = 'uint64_t f(void) { void* g = *(void**)((uint8_t*)unk_2000 + 0x
 test('#10308: x86-64 RIP loads preserve ELF relocation semantics alongside the ARM64 guard reader', () => {
   // MOV RAX,[RIP+0x1001] at 0x1000 reads 0x2008, then RET.
   const bytes = Uint8Array.of(0x48, 0x8b, 0x05, 0x01, 0x10, 0x00, 0x00, 0xc3);
-  const load = relocType => {
-    const fileBytes = makeGuardGotElf({ symbolName: 'externData', relocType });
+  const load = (relocType, addend = 0n) => {
+    const fileBytes = makeGuardGotElf({ symbolName: 'externData', relocType, addend });
     const dv = new DataView(fileBytes.buffer);
     dv.setUint16(18, 62, true); // EM_X86_64
     if (relocType === 8) dv.setBigUint64(0x408, 8n, true); // R_X86_64_RELATIVE, no symbol
@@ -171,6 +171,10 @@ test('#10308: x86-64 RIP loads preserve ELF relocation semantics alongside the A
   for (const type of [1, 6, 7]) {
     assert.match(load(type), /static void \*const got_2008 = \(void \*\)&externData;/);
   }
+  assert.match(load(1, 8n), /got_2008 = \(void \*\)\(\(uintptr_t\)&externData \+ 0x8ULL\);/);
+  assert.match(load(1, -8n), /&externData - 0x8ULL\);/);
+  assert.match(load(1, -(1n << 63n)), /&externData - 0x8000000000000000ULL\);/);
+  for (const type of [6, 7]) assert.match(load(type, 8n), /got_2008 = \(void \*\)&externData;/);
   assert.match(load(8), /extern uint64 global_2008;/);
   assert.doesNotMatch(load(1025), /externData/, 'R_AARCH64_GLOB_DAT is not an x86-64 slot');
 });

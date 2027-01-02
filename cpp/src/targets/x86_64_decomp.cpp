@@ -82,6 +82,7 @@ constexpr uint32_t kMaxX86CtxRodata = 32u;
 
 struct X86CtxSymbol {
   uint64_t addr;
+  int64_t addend;
   char name[128];
   uint32_t name_len;
   int32_t param_count;  // -1 => unknown
@@ -6545,8 +6546,15 @@ HexStatus try_emit_x86_64_general(
       tb.put_bytes(gsym->name, gsym->name_len);
       tb.put_str(";\nstatic void *const got_");
       tb.put_u64_hex(globals[g], true);
-      tb.put_str(" = (void *)&");
+      // R_X86_64_64 is S + A in bytes, including negative addends.
+      tb.put_str(gsym->addend ? " = (void *)((uintptr_t)&" : " = (void *)&");
       tb.put_bytes(gsym->name, gsym->name_len);
+      if (gsym->addend) {
+        const uint64_t bits = static_cast<uint64_t>(gsym->addend);
+        tb.put_str(gsym->addend < 0 ? " - 0x" : " + 0x");
+        tb.put_u64_hex(gsym->addend < 0 ? 0ull - bits : bits, true);
+        tb.put_str("ULL)");
+      }
       tb.put_str(";\n");
     } else if (gsym != nullptr && (gsym->flags & HEX_X86_SYM_FLAG_RODATA) != 0u) {
       const X86CtxRodata* grd = find_ctx_rodata(globals[g]);
@@ -10355,13 +10363,9 @@ void hex_x86_64_ctx_reset(void) {
   g_x86_ctx.clean_mode = false;
 }
 
-HEX_WASM_EXPORT("hex_x86_64_ctx_add_symbol")
-HexStatus hex_x86_64_ctx_add_symbol(
-    uint64_t addr,
-    const char* name_utf8,
-    uint32_t name_len,
-    int32_t param_count,
-    uint32_t flags) {
+static HexStatus add_x86_ctx_symbol(
+    uint64_t addr, const char* name_utf8, uint32_t name_len,
+    int32_t param_count, uint32_t flags, int64_t addend) {
   if (!name_utf8 || name_len == 0u) return HEX_ERR_INVALID_ARG;
   // Ignore COFF/ELF/PE section symbols and linker-local labels (.bss, .data, .rdata, .rodata, .text, etc.).
   if (name_utf8[0] == '.') return HEX_OK;
@@ -10373,11 +10377,28 @@ HexStatus hex_x86_64_ctx_add_symbol(
   if (slot >= kMaxX86CtxSymbols) return HEX_ERR_RESOURCE_LIMIT;
   X86CtxSymbol& dst = g_x86_ctx.syms[slot];
   dst.addr = addr;
+  dst.addend = addend;
   dst.name_len = sanitize_func_name(name_utf8, name_len, addr, dst.name, sizeof(dst.name));
   dst.param_count = param_count;
   dst.flags = flags;
   if (slot == g_x86_ctx.sym_count) ++g_x86_ctx.sym_count;
   return HEX_OK;
+}
+
+HEX_WASM_EXPORT("hex_x86_64_ctx_add_symbol")
+HexStatus hex_x86_64_ctx_add_symbol(
+    uint64_t addr,
+    const char* name_utf8,
+    uint32_t name_len,
+    int32_t param_count,
+    uint32_t flags) {
+  return add_x86_ctx_symbol(addr, name_utf8, name_len, param_count, flags, 0);
+}
+
+HEX_WASM_EXPORT("hex_x86_64_ctx_add_data_relocation")
+HexStatus hex_x86_64_ctx_add_data_relocation(
+    uint64_t addr, const char* name_utf8, uint32_t name_len, int64_t addend) {
+  return add_x86_ctx_symbol(addr, name_utf8, name_len, -1, HEX_X86_SYM_FLAG_DATA, addend);
 }
 
 HEX_WASM_EXPORT("hex_x86_64_ctx_add_string")

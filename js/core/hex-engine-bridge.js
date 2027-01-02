@@ -10948,7 +10948,9 @@ function collectX86_64ExternalContext(ex, {
       const cleanGot = cleanX86_64SymbolName(gotRel.name);
       if (cleanGot) {
         seenSym.add(addr);
-        symbols.push({ addr, name: cleanGot, arity: -1, flags: HEX_X86_SYM_FLAG_DATA });
+        // Only R_X86_64_64 uses S + A. GLOB_DAT and JUMP_SLOT use S.
+        const addend = gotRel.type === 1 ? gotRel.addend : 0n;
+        symbols.push({ addr, name: cleanGot, arity: -1, flags: HEX_X86_SYM_FLAG_DATA, addend });
       }
     } else if (!seenSym.has(addr) && typeof symbolFor === 'function') {
       let rawName = '';
@@ -11128,7 +11130,12 @@ export function wasmDecompileX86_64Function({
           const sym = extCtx.symbols[i];
           const sBuf = writeUtf8ToScratch(ex, sym.name);
           if (!sBuf) break;
-          ex.hex_x86_64_ctx_add_symbol(sym.addr, sBuf.ptr, sBuf.len, sym.arity, sym.flags);
+          if (sym.addend) {
+            // Older engines cannot represent this initializer. Keep the slot external.
+            ex.hex_x86_64_ctx_add_data_relocation?.(sym.addr, sBuf.ptr, sBuf.len, sym.addend);
+          } else {
+            ex.hex_x86_64_ctx_add_symbol(sym.addr, sBuf.ptr, sBuf.len, sym.arity, sym.flags);
+          }
         }
       }
       if (typeof ex.hex_x86_64_ctx_add_string === 'function') {
