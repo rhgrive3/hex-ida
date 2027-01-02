@@ -170,6 +170,11 @@ export function createScreenRestore(app, router, ui) {
         if (disposed || phase !== 'opening') return;
         // A file that is still opening reports itself through fileOpened().
         if (app.store.get('fileInfo') || app.store.get('fileLoading')) return;
+        if (app.startupRestoreSkipped) {
+          settle(false);
+          router.resetFileHistory('/code');
+          return;
+        }
         showMissing();
       });
     },

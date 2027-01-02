@@ -10,6 +10,7 @@
  *   silent fallbacks).
  */
 import { runEngineBlock, scanWorkerNumbers, scanWorkerStrings } from './worker-scans-wasm.js';
+export { moveWideText } from './worker-scans-wasm.js';
 import { autoWasmRequired, createPrivateEngine, isRetiredEngine, legacyWasmLoader, recordBridgeFailure, registerBridgeInitializer, resetScratchSafe } from './wasm-scratch.js';
 import {
   recordWasmCall,

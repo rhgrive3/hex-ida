@@ -947,7 +947,11 @@ test('REG-SIDEBAR-ENTER-OWNER: editing during a pending Enter never navigates th
 });
 
 test('#10273: number rows identify an indexed owner without guessing through unknown bounds', async () => {
-  const { numericResultOwner } = await import('../js/ui/panels/search.js');
+  const { numericResultOwner, numericInstructionText } = await import('../js/ui/panels/search.js');
+  assert.equal(numericInstructionText({instruction:'MOVZ W3, #0x64 · MOVK W3, #0xff, LSL #16'}),
+    'MOVZ W3, #0x64 (100) · MOVK W3, #0xff (255), LSL #16');
+  assert.equal(numericInstructionText({instruction:'FMOV S2, #1.5'}), 'FMOV S2, #1.5');
+  assert.equal(numericInstructionText({text:'0x64'}), '0x64');
   const symbols = {functionAt:() => ({start:10n, end:14n}), nameAt:() => 'drawTable'};
   assert.match(numericResultOwner({symbols}, {addr:12n}), /drawTable/);
   assert.equal(numericResultOwner({symbols}, {addr:14n}), '');

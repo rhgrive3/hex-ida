@@ -84,7 +84,20 @@ async function listing(page) {
     return {height:r.height, painted:el.querySelector('canvas').clientHeight,
       hit:el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + 1)), width:innerWidth};
   });
-  assert.ok(map.hit && map.painted >= 12 && map.height >= (map.width < 1000 ? 44 : 24), JSON.stringify(map));
+  assert.ok(map.hit && map.painted >= 24 && map.height >= 44, JSON.stringify(map));
+  if (map.width <= 390) {
+    const annotation = await viewport.locator('.rows > .row').first().evaluate(row => {
+      const copy = row.cloneNode(true);
+      copy.classList.add('has-comment');
+      row.after(copy);
+      const note = copy.querySelector('.c-note');
+      note.textContent = '// ' + 'annotation'.repeat(15);
+      const result = [note.clientWidth > 0, note.clientWidth < note.scrollWidth, getComputedStyle(note).textOverflow];
+      copy.remove();
+      return result;
+    });
+    assert.deepEqual(annotation, [true, true, 'ellipsis'], 'REG-ASM-NOTE');
+  }
   // Exactly one CSS pixel short is still a partial row at normal scale.
   const beforeEnd = await viewport.evaluate(el => el.scrollHeight - el.clientHeight - 1);
   for (const offset of [0, 13, beforeEnd, Number.MAX_SAFE_INTEGER]) {
@@ -611,17 +624,31 @@ async function searchReceipts(page) {
     const a = window.__app;
     return String(a.viewer.rowAddress(a.store.get('selectedRow')));
   }), target);
+  // REG-MOV-ALIAS: paste the displayed numeric result back into instruction search.
+  const search = async (kind, query) => page.evaluate(async args => {
+    (await import('/js/ui.js')).closeAllSheets();
+    (await import('/js/panels.js')).showSearch(window.__app,{...args,autorun:true});
+  }, {kind, query});
+  await search('num','1');
+  const active = page.locator('.sheet:not(.parked)').last();
+  await active.getByText(/MOVZ W1, #0x1 \(1\)/).first().waitFor({timeout:10000});
+  const literal = (await active.innerText()).match(/MOVZ W1, #0x1 \(1\)/)[0];
+  await search('asm',literal);
+  await active.getByText(/mov w1, #1/i).first().waitFor({timeout:10000});
+  assert.match(await active.innerText(), /100000454/);
   await page.evaluate(async () => {
+    (await import('/js/ui.js')).closeAllSheets();
     const {classifyFeaturesAndEngineAsync} = await import('/js/features.js');
     const strings = Array.from({length:260}, (_, i) => ({text:'user_login_token_reward_' + i}));
     const index = await classifyFeaturesAndEngineAsync(strings);
     (await import('/js/panels-base.js')).showFeatures({
-      store:window.__app.store, backend:{}, stringIndex:strings, featureIndex:{...index,source:strings},
+      store:window.__app.store, backend:{}, stringIndex:strings, featureIndex:{...index,source:strings,engine:{id:'unity',note:'Unity (cached guess)'}},
     });
   });
   const sheet = page.locator('.sheet:not(.parked)').last();
   await sheet.getByText(/260 strings scanned.*Groups can overlap/).waitFor({timeout:5000});
   assert.ok(await sheet.getByText('200 shown / 260 matched', {exact:true}).count() >= 2);
+  assert.doesNotMatch(await sheet.innerText(), /Unity/);
   assert.match(await sheet.locator('.feature-totals').innerText(), /260 total = 260 classified \+ 0 unclassified \+ 0 metadata/);
 }
 

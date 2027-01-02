@@ -148,5 +148,8 @@ test('REG-LATE-STRING: a cold or partial index is collected before filtering', a
     assert.equal(hits[0].text,'coin');
     assert.equal(hits.complete,true);
     assert.equal(hits.scanned,rows.length);
+    const found = await api.findStrings('coin');
+    assert.deepEqual([...found], [...hits]);
+    assert.equal(found.scanned, rows.length);
   }
 });

@@ -20,7 +20,7 @@ export function addrText(v, pad = 8) {
 // #10273: never present neighbouring NUL-separated or malformed strings
 // as one quotation. Preserve the stored evidence and only change its display.
 export function evidenceExcerpt(value, max, word = '') {
-  const parts = String(value ?? '').split(/[\x00-\x08\x0a-\x1f\x7f\u0085\u2028\u2029\ufffd]+/u).filter(s => s.trim());
+  const parts = String(value ?? '').split(/[\x00-\x1f\x7f-\x9f\u2028\u2029\ufffd]+/u).filter(s => s.trim());
   const key = String(word ?? '').trim().toLowerCase();
   const part = (key && parts.find(s => s.toLowerCase().includes(key))) || parts[0] || '';
   // REG-SCORE-EXCERPT (tests/evidence-strings.test.mjs): in XscoreYYY
@@ -28,11 +28,14 @@ export function evidenceExcerpt(value, max, word = '') {
   // without claiming it is a standalone string. Keep named words like highScore.
   // PR #10307: uniform-case labels such as HIGHSCOREBOARD carry no
   // evidence of a join. Leave them readable in full.
-  if (/^[a-z]{4,}$/.test(key) && /^[A-Za-z]+$/.test(part) && /[a-z]/.test(part)
-      && /[A-Z]/.test(part) && key.length + 2 <= max) {
+  // REG-SCORE-EXCERPT: a non-word byte or digit elsewhere in the
+  // record must not prevent narrowing an embedded mixed-case fragment.
+  const token = /^[a-z]{4,}$/.test(key) && part.match(/[A-Za-z]+/g)?.find(t => t.toLowerCase().includes(key));
+  if (token && /[a-z]/.test(token) && /[A-Z]/.test(token) && key.length + 2 <= max) {
     const at = part.toLowerCase().indexOf(key);
     const end = at + key.length;
-    if (at > 0 && end < part.length && !/[a-z][A-Z]/.test(part.slice(at - 1, at + 1))) {
+    if (at > 0 && end < part.length && /[A-Za-z]/.test(part[at - 1]) && /[A-Za-z]/.test(part[end])
+        && !/[a-z][A-Z]/.test(part.slice(at - 1, at + 1))) {
       return '…' + part.slice(at, end) + '…';
     }
   }

@@ -107,9 +107,10 @@ const FEATURES = [
 
 /** 実行エンジンの見当をつける（読み方がまるごと変わるので、先に伝えたい）。 */
 const ENGINES = [
-  { id: 'unity', re: /il2cpp|UnityEngine|libunity|mono_|Assembly-CSharp/i,
-    ja: 'Unity 製の可能性が高いです。ゲームのロジックの大半は libil2cpp.so / UnityFramework 側にあり、この実行ファイルにはほとんど入っていないことがあります。',
-    en: 'Looks like a Unity app; most game logic lives in the il2cpp binary, not here.' },
+  // REG-ENGINE-MONO (wasm-auto-summary): Mono alone does not identify Unity.
+  { id: 'unity', re: /il2cpp|UnityEngine|libunity|UnityFramework|Assembly-CSharp/i,
+    ja: 'Unity 関連の文字列があります。これだけでは実行エンジンを特定できません。',
+    en: 'Unity-related strings were found. They alone do not identify the engine.' },
   { id: 'unreal', re: /UnrealEngine|\bUE4\b|FEngineLoop|\.uasset/i,
     ja: 'Unreal Engine 製の可能性が高いです。',
     en: 'Looks like an Unreal Engine app.' },
@@ -189,7 +190,15 @@ const ALL_FEATURES_ASCII_RE = new RegExp(
 const ALL_FEATURES_RE = new RegExp(FEATURES.map((f) => `(?:${f.re.source})`).join('|'), 'i');
 const ALL_ENGINES_RE = new RegExp(ENGINES.map((e) => `(?:${e.re.source})`).join('|'), 'i');
 
+const METADATA_LABELS = {
+  __objc_classname: ['Objective-C クラス名', 'Objective-C class names'],
+  __objc_methname: ['メソッド表に同名のセレクタあり', 'Selector names found in method metadata'],
+  __objc_methname_unverified: ['__objc_methname のその他の文字列（用途未確認）', 'Other __objc_methname strings (unverified)'],
+};
+
 export function featureLabelOf(id) {
+  // REG-FEATURE-LANGUAGE: labels stored before a language change are stale.
+  if (Object.hasOwn(METADATA_LABELS, id)) return pick(...METADATA_LABELS[id]);
   const f = FEATURES.find((x) => x.id === id);
   return f ? pick(f.ja, f.en) : id;
 }
@@ -361,11 +370,7 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
   let detectedEngine = null;
   let detectedEngineRank = ENGINES.length;
 
-  const metadata = [
-    { id: '__objc_classname', label: pick('Objective-C クラス名', 'Objective-C class names'), items: [], matched: 0 },
-    { id: '__objc_methname', label: pick('メソッド表に同名のセレクタあり', 'Selector names found in method metadata'), items: [], matched: 0 },
-    { id: '__objc_methname_unverified', label: pick('__objc_methname のその他の文字列（用途未確認）', 'Other __objc_methname strings (unverified)'), items: [], matched: 0 },
-  ];
+  const metadata = Object.keys(METADATA_LABELS).map(id => ({ id, label:featureLabelOf(id), items:[], matched:0 }));
   const counts = FEATURES.map(() => 0);
   const scanner = options.scanner;
   const total = strings?.length || 0;
