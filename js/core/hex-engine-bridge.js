@@ -10238,7 +10238,8 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
   // image proof and LSR W0,W0,#1 for engine upload may not carry the
   // declaration across those different words. Snapshot once, including
   // normal and global-display requests, or decline this source witness.
-  const elfProofWords = ((!globalDataDisplay && allowLinkedStorageDisplay === true) ||
+  const allowLinkedPrintf = !globalDataDisplay && allowLinkedStorageDisplay === true;
+  const elfProofWords = (allowLinkedPrintf ||
     functionPrototype?.dwarfIntegerFormals != null) &&
     fileBytes instanceof Uint8Array && fileBytes.length >= 64 && fileBytes.length <= MAX_DISPLAY_ELF_BYTES &&
     fileBytes[0] === 0x7f && fileBytes[1] === 0x45 && fileBytes[2] === 0x4c && fileBytes[3] === 0x46
@@ -10664,7 +10665,7 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       // file bytes for the native immutable-format proof. Borrow the same
       // small image only for a verified import and the exact file-backed
       // caller; do not turn on global folding or change Raw/Recompile.
-      const linkedPrintfEvidence = !displayGlobals && elfProofWords &&
+      const linkedPrintfEvidence = allowLinkedPrintf && elfProofWords &&
         verifiedPrintfImport && !ilp32 && pointerSizeBytes !== 4 && !isSwiftAbiCall &&
         elfPrintfCallImageMatches(elfProofWords, BigInt(baseAddr), fileBytes);
       if ((displayGlobals || linkedPrintfEvidence) && typeof ex.hex_engine_decompile_arm64_elf_display === 'function'

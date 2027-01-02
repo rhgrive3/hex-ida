@@ -571,6 +571,10 @@ describe('Hex-IDA Local Stdio MCP Server (Track D)', () => {
       assert.match(result.pseudocode, /variadic arguments not fully verified/);
     };
     mustRemainUnknown({ allowLinkedStorageDisplay:false });
+    // A DWARF caller snapshot must not confer linked-storage display permission.
+    const functionPrototype = { dwarfIntegerFormals: {} };
+    mustRemainUnknown({ allowLinkedStorageDisplay:false, globalDataDisplay:false, functionPrototype });
+    assert.equal(emit({ functionPrototype })?.completeness, 'complete');
     // These non-canonical numbers coerce into valid uint32 words on a typed
     // copy. They are not file-byte identity evidence for the incoming sequence.
     mustRemainUnknown({ words:[words[0] + 0.5, ...words.slice(1)] });
