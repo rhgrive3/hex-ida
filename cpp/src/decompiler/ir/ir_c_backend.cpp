@@ -12986,7 +12986,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       // REG-DECLARED-FP-EFFECTS (test_fp_reduction_views). Evaluate an
       // unused FDIV at its original block, even on a branch returning X0.
       materialized[i] = 0u;
-      stmt = builder.make_expr_stmt(lctx.build_inst_rhs(i, 0u), ins.pc, b);
+      CExpr* effect = lctx.build_inst_rhs(i, 0u);
+      // #10308 (test_fp_reduction_views): the lane helpers are joined
+      // by bitwise OR. Discard that packed result explicitly.
+      if (ins.op == OP_NEON_INTRINSIC && ins.subop == IR_NEON_FP_UNOP)
+        effect = builder.make_cast(CType::void_t(), effect, ins.pc, b);
+      stmt = builder.make_expr_stmt(effect, ins.pc, b);
     } else if (ins.op == OP_MEM_LOAD && (ins.call_arg_flags & IR_MEM_DISPLAY_EVAL) &&
                !use_counts[i]) {
       // #10212 (test_objc_dispatch_display_native): LDR X0,[X0,#8]; RET

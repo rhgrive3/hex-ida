@@ -1110,6 +1110,12 @@ static void test_fp_reduction_views() {
   // REG-DECLARED-FP-EFFECTS. SCVTF S31,W0 loses FE_INEXACT at
   // -O2 on hosts if only the volatile input survives the unused cast.
   const uint32_t cvt[] = {0x1e22001fu, 0x1e212800u, 0x91000400u, 0xd65f03c0u};
+  // #10308: FRINTA and FABD overwrite V0 but only X0 is returned.
+  // Exercise the emitted helpers on a last-lane exception at -O2.
+  const uint32_t frinta[] = {0x6e218800u, 0x91000400u, 0xd65f03c0u};
+  const uint32_t fabd[] = {0x6ea1d400u, 0x91000400u, 0xd65f03c0u};
+  const auto rounded = typed(frinta, "rounded", "int", true);
+  const auto distance = typed(fabd, "distance", "int", true);
   const auto converted = typed(cvt, "converted", "uint64_t", true);
   assert(converted.find("hex_ordered_scvtf_converted((int32_t)a1)") != std::string::npos);
   const auto advance = typed(mixed, "advance", "float *", true);
@@ -1123,11 +1129,19 @@ static void test_fp_reduction_views() {
   const std::string exe = (dir / "views").string();
   auto* file = std::fopen(src.c_str(), "w");
   assert(file);
-  std::fprintf(file, "%s\n", converted.c_str());
+  std::fprintf(file, "%s\n%s\n%s\n", converted.c_str(), rounded.c_str(), distance.c_str());
   std::fprintf(file, "#include <fenv.h>\n%s\n%s\n%s\n%s\n", advance.c_str(), deviation.c_str(),
                integer.c_str(), scalar.c_str());
   std::fprintf(file, "%s\n#define HEX_A64_RETURN_X0\n%s\n#undef HEX_A64_RETURN_X0\n"
                      "int main(void) {\n"
+                     "    union { uint32_t u[4]; hex_vec128_t q; } lane = {{0, 0, 0, 0x7f800001u}};\n"
+                     "    feclearexcept(FE_ALL_EXCEPT);\n"
+                     "    if (rounded(8, lane.q) != 9 || fetestexcept(FE_ALL_EXCEPT) != FE_INVALID) return 10;\n"
+                     "    lane.u[3] = 0x7fc00001u;\n"
+                     "    feclearexcept(FE_ALL_EXCEPT);\n"
+                     "    if (rounded(8, lane.q) != 9 || fetestexcept(FE_ALL_EXCEPT)) return 11;\n"
+                     "    lane.u[3] = 0x7f800000u;\n"
+                     "    if (distance(8, lane.q, lane.q) != 9 || fetestexcept(FE_ALL_EXCEPT) != FE_INVALID) return 12;\n"
                      "    float v[] = {1, 2, 3, 4, 5, 6};\n"
                      "    if (advance(v, 6) != v + 4 || deviation(v, 6) != 1.5f) return 5;\n"
                      "    feclearexcept(FE_ALL_EXCEPT);\n"
@@ -1147,7 +1161,7 @@ static void test_fp_reduction_views() {
   const int closed = std::fclose(file);
   assert(closed == 0);
   const int compiled = run_argv({c_compiler(), "-std=gnu11", "-O2", "-Werror=int-conversion",
-                                 "-Werror=return-type", src.c_str(), "-lm", "-o", exe.c_str(), nullptr});
+                                 "-Werror=return-type", "-Werror=unused-value", src.c_str(), "-lm", "-o", exe.c_str(), nullptr});
   assert(compiled == 0);
   const int ran = run_argv({exe.c_str(), nullptr});
   std::remove(src.c_str());
@@ -1174,10 +1188,18 @@ static void test_fp_reduction_views() {
   for (bool strict : {false, true}) {
     typed(root, "root", "uint64_t", strict, true);
     for (const auto* type : {"float", "uint64_t"}) {
-      // Dead FSQRT, vector FDIV, FABD and saturating SQADD may set FPSR.
-      for (auto op : {0x1e21c03fu, 0x6e21fc3fu, 0x6ea1d43fu, 0x4ea10c3fu}) {
+      // Dead FSQRT, vector FDIV, vector FSQRT and saturating SQADD may set FPSR.
+      for (auto op : {0x1e21c03fu, 0x6e21fc3fu, 0x6ee1f83fu, 0x4ea10c3fu}) {
         discarded[0] = op;
         typed(discarded, "discarded", type, strict, true);
+      }
+      // #10308: FABD now executes even with only a GP result and
+      // no ordered scalar arithmetic. The FP bank remains unsupported.
+      discarded[0] = 0x6ea1d43fu;
+      if (std::strcmp(type, "float") == 0) typed(discarded, "discarded", type, strict, true);
+      else {
+        const auto gp = typed(discarded, "discarded", type, strict);
+        assert(gp.find("__hex_neon_fabd(32, 4, ", gp.find(" discarded(")) != std::string::npos);
       }
       discarded[0] = extra[7];
       typed(discarded, "plain_add", type, strict);

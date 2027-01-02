@@ -230,6 +230,40 @@ void test_vector_rounding() {
   }
 }
 
+// #10308 (Pullfrog): FRINTA V0.4S,V0.4S; ADD X0,X0,#1; RET.
+// An explicit int return resolves the competing V0 result. The discarded
+// instruction still has to execute, including its last lane.
+void test_declared_gp_vector_effects() {
+  hex::decompiler::UserDecompileContext ctx{};
+  assert(ctx.set_func("step", 4u, "int", 3u) == HEX_OK);
+  for (auto intent : {IrV2OutputIntent::Recompile, IrV2OutputIntent::Display}) {
+    for (uint32_t base : {0x0e218800u, 0x0ea18800u, 0x0e219800u, 0x0ea19800u, 0x2e218800u, 0x2ea1d400u}) {
+      for (uint32_t shape : {0u, 0x40000000u, 0x40400000u}) {
+        const uint32_t words[] = {base | shape, 0x91000400u, kRet};
+        const char* text = decompile_check(words, "step", true, "int step(", 0u,
+                                           "__possible_fp_return", intent, &ctx);
+        const char* body = std::strstr(text, "int step(");
+        const char* helper = base == 0x2ea1d400u ? "__hex_neon_fabd(" :
+                             shape == 0x40400000u ? "__hex_frint_d(" : "__hex_frint_s(";
+        const char* ret = std::strstr(body, "return a1 + 1;");
+        assert(ret);
+        const unsigned calls = base == 0x2ea1d400u ? 1u : shape == 0x40000000u ? 4u : 2u;
+        for (unsigned lane = 0; lane < calls; ++lane) {
+          body = std::strstr(body, helper);
+          assert(body && body < ret);
+          ++body;
+        }
+        assert(!std::strstr(body, helper));
+      }
+    }
+    // An unsupported FP operation in the same leaf still fails validation.
+    for (uint32_t op : {kFsqrtV0_2d, kFdivV0_2d, kFaddV0_4s}) {
+      const uint32_t words[] = {op, 0x6e218800u, 0x91000400u, kRet};
+      decompile_check(words, "step", false, nullptr, 0u, nullptr, intent, &ctx);
+    }
+  }
+}
+
 // PR10308-FRINT-HELPER-NAMES: an enabled helper macro must never
 // expand an input function's definition. A distinct or unused helper name
 // must remain accepted, including in the strict C projection.
@@ -674,9 +708,9 @@ void test_mixed_vector_returns() {
   check({0x6e218800, 0x3d800000, 0xb9400020, 0x35000040, 0x17ffffca, kRet}, true);
   check({0x6e218800, 0x3d800000, 0xb9400020, 0x35000060, 0x97ffffca, kRet, kRet}, true);
 
-  // An enclosing pointer declaration settles the bank for UADDW.
-  // FRINTA also needs separate ordered FP effect support for this signature.
+  // An enclosing pointer declaration settles the bank for UADDW and FRINTA.
   check({0xf9400000, 0x2e611000, 0x3d800000, kRet}, false, nullptr, &pointer_result);
+  check({0xf9400000, 0x6e218800, 0x3d800000, kRet}, false, nullptr, &pointer_result);
 
   // REG-NEON-SIGNED-RELOAD: overwriting S[0] leaves the sign
   // dependency in D[0]'s upper word for X loads, but never W loads.
@@ -968,6 +1002,7 @@ int main() {
   test_scalar_copy_octets();
   test_widen_add_sub();
   test_vector_rounding();
+  test_declared_gp_vector_effects();
   test_round_helper_name_collisions();
   test_mixed_vector_returns();
   // #10308: even an integer-only return must evaluate FABD for FE_INVALID.

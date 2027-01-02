@@ -3483,6 +3483,10 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       const uint64_t index = (v.pc - fn.base_addr) / 4u;
       if (index >= fn.word_count) return false;
       const auto& d = fn.dec[index];
+      // #10308 (test_declared_gp_vector_effects): a declared GP return
+      // settles the bank when the vector helper preserves the FP effect.
+      if (ssa_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::GP &&
+          !v.dead && detail::neon_fp_effect(v)) return false;
       // #10308: FABD with an independent X0 result competes for the return
       // bank. Preserve the store-only form with no GP result (fabd_2s,
       // test_ir_c_semantics_native) when its vector value was consumed.

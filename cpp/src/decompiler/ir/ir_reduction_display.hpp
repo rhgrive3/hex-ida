@@ -35,6 +35,10 @@ inline uint8_t declared_fp_effect_width(const SsaFunction& f) {
     const auto& v = f.insts[i];
     if (v.dead || !f.cfg.reachable_mask[v.block]) continue;
     if (v.op == OP_NEON_INTRINSIC) {
+      // #10308 (test_declared_gp_vector_effects): with an explicit GP
+      // return, FRINT and FABD execute via their own lane helpers even
+      // when no scalar operation selects an ordered reduction width.
+      if (!f.ret_is_fp && neon_fp_effect(v)) continue;
       // ADD V31.4S,V1.4S,V1.4S can disappear without affecting FPSR.
       // Vector FP and saturating integer operations (QC) cannot.
       if (v.subop == IR_NEON_FADD || v.subop == IR_NEON_FMUL ||
