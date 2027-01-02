@@ -4,6 +4,7 @@ import { noFileActions, openFilePicker } from './no-file-actions.js';
 import { X86_64_DECOMPILE_MAX_BYTES, engineRequired } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
+import { X86_64_ARCHITECTURE } from '../targets/architecture/index.js';
 import { interactiveQuery, programAutoWasm, programPublication } from '../analysis/interactive-priority.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
 import { isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
@@ -6041,189 +6042,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           preview = { program:null };
         }
       }
-      let program = preview ? preview.program : await app.ensureProgram({ signal:tabSignal, autoWasm });
+      const program = preview ? preview.program : await app.ensureProgram({ signal:tabSignal, autoWasm });
       if (!viewCurrent() || tabSignal.aborted) return;
-      if (!autoWasm && !supportedCalls(program) && architectureOf(app) === 'x86_64' && app.backend?.disassembleAt) {
-        try {
-          const fn = app.symbols?.functionAt?.(addr);
-          const start = safeBigInt(fn?.start ?? fn?.addr ?? addr) ?? addr;
-          const end = safeBigInt(fn?.end) ?? (start + 4096n);
-          const len = Number(end > start ? (end - start > 32768n ? 32768n : end - start) : 256n);
-          const parseX64CallTarget = (ins) => {
-            if (typeof ins?.branchTarget === 'bigint') return ins.branchTarget;
-            if (typeof ins?.target === 'bigint') return ins.target;
-            const m = /^(?:0x)?([0-9a-f]+)$/i.exec(String(ins?.operands || ins?.opStr || '').trim());
-            if (!m) return null;
-            try { return BigInt('0x' + m[1]); }
-            catch (e) { recordFallback('product-base:x86_64_calls_parse', e); return null; }
-          };
-          const dec = await app.backend.disassembleAt(start, { architecture: 'x86_64', length: len, signal: tabSignal });
-          if (!viewCurrent() || tabSignal.aborted) return;
-          const insts = Array.isArray(dec?.instructions) ? dec.instructions : [];
-          const callees = [];
-          const seenT = new Map();
-          for (const ins of insts) {
-            const mn = String(ins?.mnemonic || '').trim().toLowerCase();
-            if (mn !== 'call' && mn !== 'jmp') continue;
-            const tgt = parseX64CallTarget(ins);
-            if (tgt != null && (mn === 'call' || tgt < start || tgt >= end)) {
-              const site = safeBigInt(ins?.address);
-              const existing = seenT.get(tgt);
-              if (existing) {
-                existing.count += 1;
-              } else {
-                const row = { addr: tgt, site, target: tgt, to: tgt, from: site, count: 1, kind: mn === 'call' ? 'call' : 'tail-call' };
-                seenT.set(tgt, row);
-                callees.push(row);
-              }
-            }
-          }
-          const rawFuncs = app.symbols?.funcs;
-          const funcs = (Array.isArray(rawFuncs) || ArrayBuffer.isView(rawFuncs)) ? rawFuncs : [];
-          const regions = app.store?.get?.('regions') || [];
-          const resolveX64CallerFn = (site) => {
-            const hit = app.symbols?.functionAt?.(site);
-            const hitStart = safeBigInt(hit?.start ?? hit?.addr);
-            if (hitStart != null) return hitStart;
-            if (!funcs.length) return null;
-            let lo = 0;
-            let hi = funcs.length - 1;
-            let best = -1;
-            while (lo <= hi) {
-              const mid = (lo + hi) >>> 1;
-              const fAddr = safeBigInt(funcs[mid]);
-              if (fAddr == null) break;
-              if (fAddr <= site) { best = mid; lo = mid + 1; }
-              else hi = mid - 1;
-            }
-            if (best < 0) return null;
-            const candidate = safeBigInt(funcs[best]);
-            if (candidate == null) return null;
-            const fEnd = safeBigInt(app.symbols?._functionEnd?.(best));
-            if (fEnd != null && site >= fEnd) return null;
-            if (regions.length) {
-              const sReg = regionContainingAddress(regions, site);
-              const cReg = regionContainingAddress(regions, candidate);
-              if (sReg && cReg && sReg !== cReg) return null;
-            }
-            return site - candidate <= 0x40000n ? candidate : null;
-          };
-          const callerMap = new Map();
-          const addCallerSite = (callerStart, site, kind = 'call') => {
-            const key = callerStart != null ? `f:${callerStart}` : `s:${site}`;
-            const existing = callerMap.get(key);
-            if (existing) {
-              existing.count += 1;
-            } else {
-              callerMap.set(key, {
-                addr: callerStart,
-                site,
-                from: callerStart ?? site,
-                to: start,
-                callSite: site,
-                count: 1,
-                kind,
-              });
-            }
-          };
-          let scannedByBytes = false;
-          if (typeof app.backend?.readAt === 'function' && regions.length) {
-            const execRegions = regions.filter((r) => r && r.exec && r.zerofill !== true && r.vmAddr != null && r.size != null && BigInt(r.size) > 0n);
-            const MAX_SCAN_BYTES = 4 * 1024 * 1024;
-            const CHUNK_BYTES = 256 * 1024;
-            let scannedBytes = 0;
-            for (const reg of execRegions) {
-              if (scannedBytes >= MAX_SCAN_BYTES) break;
-              const regStart = safeBigInt(reg.vmAddr);
-              const regSize = safeBigInt(reg.size);
-              if (regStart == null || regSize == null || regSize <= 0n) continue;
-              const regEnd = regStart + regSize;
-              let cursor = regStart;
-              while (cursor < regEnd && scannedBytes < MAX_SCAN_BYTES) {
-                if (!viewCurrent() || tabSignal.aborted) return;
-                const remainingReg = regEnd - cursor;
-                const remainingBudget = BigInt(MAX_SCAN_BYTES - scannedBytes);
-                const toReadBig = remainingReg < remainingBudget ? remainingReg : remainingBudget;
-                const readLen = Number(toReadBig < BigInt(CHUNK_BYTES) ? toReadBig : BigInt(CHUNK_BYTES));
-                if (!Number.isSafeInteger(readLen) || readLen < 5) break;
-                let readRes = null;
-                try {
-                  readRes = await app.backend.readAt(cursor, readLen, false);
-                } catch (e) {
-                  recordFallback('product-base:x86_64_callers_read', e);
-                  break;
-                }
-                if (!viewCurrent() || tabSignal.aborted) return;
-                const bytes = readRes?.found && readRes.bytes ? readRes.bytes : null;
-                if (!bytes || bytes.length < 5) break;
-                scannedByBytes = true;
-                scannedBytes += bytes.length;
-                const limit = bytes.length - 5;
-                for (let i = 0; i <= limit; i++) {
-                  if (bytes[i] !== 0xE8) continue;
-                  const rel = (bytes[i + 1] | (bytes[i + 2] << 8) | (bytes[i + 3] << 16) | (bytes[i + 4] << 24)) | 0;
-                  const site = cursor + BigInt(i);
-                  const tgt = (site + 5n + BigInt(rel)) & 0xFFFFFFFFFFFFFFFFn;
-                  if (tgt === start) {
-                    const callerStart = resolveX64CallerFn(site);
-                    addCallerSite(callerStart, site, 'call');
-                  }
-                }
-                if (bytes.length < readLen) break;
-                const step = BigInt(bytes.length - 4);
-                cursor += step > 0n ? step : BigInt(bytes.length);
-              }
-            }
-          }
-          if (!scannedByBytes) {
-            const maxFuncs = Math.min(funcs.length, 256);
-            for (let i = 0; i < maxFuncs; i++) {
-              const oStart = safeBigInt(funcs[i]);
-              if (oStart == null) continue;
-              const oEnd = safeBigInt(app.symbols?._functionEnd?.(i)) ?? safeBigInt(app.symbols?.functionAt?.(oStart)?.end);
-              const nextStart = i + 1 < funcs.length ? safeBigInt(funcs[i + 1]) : null;
-              const fallbackEnd = oEnd ?? (nextStart != null && nextStart > oStart ? nextStart : oStart + 256n);
-              const oLen = Number(fallbackEnd > oStart ? (fallbackEnd - oStart > 8192n ? 8192n : fallbackEnd - oStart) : 256n);
-              const oDec = oStart === start
-                ? dec
-                : await app.backend.disassembleAt(oStart, { architecture: 'x86_64', length: oLen, signal: tabSignal }).catch((e) => {
-                  recordFallback('product-base:x86_64_callers_disasm', e);
-                  return null;
-                });
-              if (!viewCurrent() || tabSignal.aborted) return;
-              for (const ins of (oDec?.instructions || [])) {
-                const mn = String(ins?.mnemonic || '').trim().toLowerCase();
-                if (mn !== 'call' && mn !== 'jmp') continue;
-                const tgt = parseX64CallTarget(ins);
-                if (tgt === start) {
-                  addCallerSite(oStart, safeBigInt(ins?.address) ?? oStart, mn === 'call' ? 'call' : 'tail-call');
-                }
-              }
-            }
-          }
-          const callers = Array.from(callerMap.values()).sort((a, b) => {
-            const aa = a.addr ?? a.site ?? 0n;
-            const bb = b.addr ?? b.site ?? 0n;
-            return aa < bb ? -1 : aa > bb ? 1 : 0;
-          });
-          program = {
-            unsupported: false,
-            graphCompleteness: { supported: true, callsComplete: false },
-            functionRange: (a) => {
-              const f = app.symbols?.functionAt?.(a);
-              if (f) {
-                const fs = safeBigInt(f.start ?? f.addr ?? a) ?? a;
-                return { start: fs, end: safeBigInt(f.end) ?? (fs + 4096n) };
-              }
-              return a === start ? { start, end } : null;
-            },
-            callersOf: (a, limit) => (a === start ? (limit != null ? callers.slice(0, limit) : callers) : []),
-            calleesOf: (s, e, limit) => (s === start ? (limit != null ? callees.slice(0, limit) : callees) : []),
-          };
-        } catch (e) { recordFallback('product-base:x86_64_calls', e); }
+      // REG-CALLS-UNION: never start a second producer while the index is publishing.
+      let fallbackProgram = null;
+      if (!publication && !autoWasm && !supportedCalls(program) &&
+          app.backend?.disassembleAt && architectureOf(app) === 'x86_64') {
+        try { fallbackProgram = await manualX64Calls(); }
+        catch (e) { recordFallback('product-base:x86_64_calls', e); }
       }
       if (!publication) {
-        drawCalls(program, null);
+        if (!viewCurrent() || tabSignal.aborted) return;
+        drawCalls(fallbackProgram ?? program, null);
         return;
       }
       const local = supportedCalls(program) ? program : null;
@@ -6250,6 +6080,69 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     } catch (err) {
       if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
       throw err;
+    }
+
+    // REG-X64-CALLS (#10315, tests/ui/fewer-clearer-screens.test.mjs):
+    // 48 B8 E8 E9 FF FF FF 00 00 00 at 0x4010 is a MOV, not a call to
+    // 0x4000. Only project structured decoder rows from known function
+    // starts. Neither the next symbol nor a byte budget proves ownership.
+    async function manualX64Calls() {
+      const symbols = app.symbols;
+      const root = symbols?.functionAt?.(addr);
+      if (root?.start !== addr) return null;
+      const generation = symbols.gen;
+      const current = () => viewCurrent() && !tabSignal.aborted && app.symbols === symbols && symbols.gen === generation;
+      const callers = new Map(), callees = new Map();
+      const add = (rows, target, site) => {
+        const row = rows.get(target);
+        if (row) row.count++;
+        else rows.set(target, { addr:target, site, count:1, kind:'call' });
+      };
+      const starts = new Set([addr]);
+      const funcs = symbols.funcs;
+      for (let i = 0; i < Math.min(funcs?.length ?? 0, 256); i++) starts.add(funcs[i]);
+      let decoded = false;
+      for (const start of starts) {
+        if (!current()) return null;
+        const fn = symbols.functionAt(start);
+        if (fn?.start !== start || typeof fn.end !== 'bigint' || fn.end <= start) continue;
+        const length = Math.min(Number(fn.end - start), start === addr ? 32768 : 8192);
+        let result;
+        try {
+          result = await app.backend.disassembleAt(start, { architecture:'x86_64', length, signal:tabSignal });
+        } catch (error) {
+          if (!current() || error?.stale || error?.name === 'StaleRequestError') return null;
+          recordFallback('product-base:x86_64_callers_disasm', error);
+          continue;
+        }
+        if (!current()) return null;
+        const end = start + BigInt(length);
+        let cursor = start;
+        for (const ins of result?.instructions || []) {
+          // Skipdata, a gap, or a terminal transfer ends the trusted prefix.
+          // A RET followed by E8 in padding must not contribute a caller.
+          if (ins.detailStatus !== 'complete' || ins.address !== cursor ||
+              !Number.isInteger(ins.length) || ins.length < 1 || ins.length > 15) break;
+          cursor += BigInt(ins.length);
+          if (cursor > end) break;
+          decoded = true;
+          const kind = X86_64_ARCHITECTURE.classifyControlFlow(ins);
+          if (kind === 'fallthrough' || kind === 'conditional-branch') continue;
+          if (kind !== 'call') break;
+          const direct = X86_64_ARCHITECTURE.directControlTarget(ins);
+          if (direct == null) continue;
+          const target = BigInt.asUintN(64, direct);
+          if (target === addr) add(callers, start, ins.address);
+          if (start === addr) add(callees, target, ins.address);
+        }
+      }
+      if (!decoded) return null;
+      return {
+        graphCompleteness:{ supported:true, callsComplete:false },
+        functionRange:a => a === addr ? root : null,
+        callersOf:(a, limit) => a === addr ? [...callers.values()].slice(0, limit) : [],
+        calleesOf:(a, end, limit) => a === addr ? [...callees.values()].slice(0, limit) : [],
+      };
     }
 
     function supportedCalls(program) {

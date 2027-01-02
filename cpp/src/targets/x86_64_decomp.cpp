@@ -869,6 +869,16 @@ static inline uint8_t phys_gpr_index(const HexX86Decoded& d, uint8_t reg, uint8_
   return is_high8_reg(d, reg, op_size) ? static_cast<uint8_t>(reg - 4u) : reg;
 }
 
+// REG-X86-SETCC-BYTE: each 16-bit plane covers one part of every GPR.
+// A 32-bit write zeroes the upper half, so bits 16..63 share a plane.
+static inline uint64_t gpr_lanes(uint8_t reg, uint8_t width = 64u, bool high8 = false) {
+  if (reg >= 16u) return 0u;
+  const uint64_t low = 1ULL << reg;
+  if (width == 8u) return high8 ? low << 16u : low;
+  const uint64_t word = low | (low << 16u);
+  return width == 16u ? word : word | (low << 32u);
+}
+
 bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
   b.cur_pc = d.pc;
   const FrameStepKind fstep = step_frame_state(d, b.frame);
@@ -3554,9 +3564,9 @@ HexStatus try_emit_x86_64_general(
   int32_t* rot_b_latch = work_arena.alloc<int32_t>(kMaxGeneralX86Insns);
   int32_t* rot_h_start = work_arena.alloc<int32_t>(kMaxGeneralX86Insns);
   int32_t* rot_h_end = work_arena.alloc<int32_t>(kMaxGeneralX86Insns);
-  uint16_t* insn_gpr_gen = hex::arena_alloc_zeroed<uint16_t>(work_arena, kMaxGeneralX86Insns);
-  uint16_t* insn_gpr_kill = hex::arena_alloc_zeroed<uint16_t>(work_arena, kMaxGeneralX86Insns);
-  uint16_t* insn_live_in = hex::arena_alloc_zeroed<uint16_t>(work_arena, kMaxGeneralX86Insns);
+  uint64_t* insn_gpr_gen = hex::arena_alloc_zeroed<uint64_t>(work_arena, kMaxGeneralX86Insns);
+  uint64_t* insn_gpr_kill = hex::arena_alloc_zeroed<uint64_t>(work_arena, kMaxGeneralX86Insns);
+  uint64_t* insn_live_in = hex::arena_alloc_zeroed<uint64_t>(work_arena, kMaxGeneralX86Insns);
   uint64_t* callees = work_arena.alloc<uint64_t>(kMaxGeneralCallees);
   uint64_t* globals = work_arena.alloc<uint64_t>(kMaxGeneralGlobals);
   if (!insns || !target_idx || !label_refs || !orig_label_refs || !sets_live_flags ||
@@ -4515,34 +4525,21 @@ HexStatus try_emit_x86_64_general(
   uint32_t param_used = 0u;
   uint32_t cur_insn_idx = 0u;
   auto mark_reg_read = [&](uint8_t reg, uint32_t a_id, uint32_t& gu,
-                           uint32_t gw, uint32_t& pu) {
+                           uint32_t gw, uint32_t& pu, uint8_t width = 64u, bool high8 = false) {
     if (reg >= 16u) return;
     gu |= (1u << reg);
-    if ((insn_gpr_kill[cur_insn_idx] & static_cast<uint16_t>(1u << reg)) == 0u) {
-      insn_gpr_gen[cur_insn_idx] |= static_cast<uint16_t>(1u << reg);
-    }
+    insn_gpr_gen[cur_insn_idx] |= gpr_lanes(reg, width, high8) & ~insn_gpr_kill[cur_insn_idx];
     if ((gw & (1u << reg)) == 0u) {
       const int32_t pidx = abi_param_index(a_id, reg);
       if (pidx >= 0 && pidx < 6) pu |= (1u << static_cast<uint32_t>(pidx));
     }
   };
-  auto mark_reg_write = [&](uint8_t reg, uint32_t& gu, uint32_t& gw) {
+  auto mark_reg_write = [&](uint8_t reg, uint32_t& gu, uint32_t& gw,
+                            uint8_t width = 64u, bool high8 = false) {
     if (reg >= 16u) return;
     gu |= (1u << reg);
     gw |= (1u << reg);
-    insn_gpr_kill[cur_insn_idx] |= static_cast<uint16_t>(1u << reg);
-  };
-  auto mark_reg_write_w = [&](uint8_t reg, uint8_t width, uint32_t a_id,
-                              uint32_t& gu, uint32_t& gw, uint32_t& pu) {
-    if (width == 8u || width == 16u) {
-      mark_reg_read(reg, a_id, gu, gw, pu);
-      if (reg < 16u) {
-        gu |= (1u << reg);
-        gw |= (1u << reg);
-      }
-      return;
-    }
-    mark_reg_write(reg, gu, gw);
+    insn_gpr_kill[cur_insn_idx] |= gpr_lanes(reg, width, high8);
   };
   auto mark_mem_regs_read = [&](const HexX86Decoded& md, uint32_t a_id,
                                 uint32_t& gu, uint32_t gw,
@@ -4640,7 +4637,7 @@ HexStatus try_emit_x86_64_general(
 
     if (gi.is_popcnt) {
       if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
-      mark_reg_write_w(d.reg, d.op_size, abi_id, gpr_used, gpr_written, param_used);
+      mark_reg_write(d.reg, gpr_used, gpr_written, d.op_size);
       continue;
     }
     if (gi.is_bswap) {
@@ -4675,7 +4672,7 @@ HexStatus try_emit_x86_64_general(
     if (d.kind == HEX_X86_KIND_POP) {
       uses_stack = true;
       gpr_used |= (1u << 4u);
-      if (d.rm < 16u) mark_reg_write_w(d.rm, d.op_size, abi_id, gpr_used, gpr_written, param_used);
+      if (d.rm < 16u) mark_reg_write(d.rm, gpr_used, gpr_written, d.op_size);
       continue;
     }
 
@@ -4801,7 +4798,8 @@ HexStatus try_emit_x86_64_general(
         for (uint32_t p = 0u; p < max_abi; ++p) {
           if ((local_written & (1u << abi_regs[p])) != 0u) inferred = p + 1u;
         }
-        resolved_arity = static_cast<int32_t>(inferred);
+        // No local write cannot rule out forwarding an untouched ABI argument.
+        if (inferred != 0u) resolved_arity = static_cast<int32_t>(inferred);
       }
 
       if (max_stack_arg_arity > 0u &&
@@ -4907,17 +4905,17 @@ HexStatus try_emit_x86_64_general(
     if (is_bit_scan_or_count(d)) {
       uses_flags = true;
       if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
-      mark_reg_write_w(d.reg, d.op_size, abi_id, gpr_used, gpr_written, param_used);
+      mark_reg_write(d.reg, gpr_used, gpr_written, d.op_size);
       if (d.reg == 0u) last_rax_write = static_cast<int32_t>(i);
       continue;
     }
 
     if (is_shld_shrd_insn(d)) {
       mark_reg_read(d.reg, abi_id, gpr_used, gpr_written, param_used);
-      if (d.opcode2 == 0xa5u || d.opcode2 == 0xadu) mark_reg_read(1u, abi_id, gpr_used, gpr_written, param_used);
+      if (d.opcode2 == 0xa5u || d.opcode2 == 0xadu) mark_reg_read(1u, abi_id, gpr_used, gpr_written, param_used, 8u);
       if (mod == 3u) {
         mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
-        mark_reg_write_w(d.rm, d.op_size, abi_id, gpr_used, gpr_written, param_used);
+        mark_reg_write(d.rm, gpr_used, gpr_written, d.op_size);
         if (d.rm == 0u) last_rax_write = static_cast<int32_t>(i);
       }
       continue;
@@ -4929,7 +4927,7 @@ HexStatus try_emit_x86_64_general(
       if (mod == 3u) {
         mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
         if (d.opcode2 != 0xa3u && !(d.opcode2 == 0xbau && ((d.modrm >> 3u) & 7u) == 4u)) {
-          mark_reg_write_w(d.rm, d.op_size, abi_id, gpr_used, gpr_written, param_used);
+          mark_reg_write(d.rm, gpr_used, gpr_written, d.op_size);
         }
       }
       continue;
@@ -4996,7 +4994,7 @@ HexStatus try_emit_x86_64_general(
         mark_xmm_write(d.reg, fp_w);
       } else if (d.opcode2 == 0x2cu) {
         if (mod == 3u) mark_xmm_read(d.rm, fp_w);
-        mark_reg_write_w(d.reg, d.op_size, abi_id, gpr_used, gpr_written, param_used);
+        mark_reg_write(d.reg, gpr_used, gpr_written, d.op_size);
       } else if (d.opcode2 == 0x5au) {
         const uint8_t sw = (gi.sse_pfx == 3u) ? 32u : 64u;
         const uint8_t dw = (gi.sse_pfx == 3u) ? 64u : 32u;
@@ -5008,7 +5006,7 @@ HexStatus try_emit_x86_64_general(
       } else if (d.opcode2 == 0xd7u || d.opcode2 == 0x50u) {
         // pmovmskb / movmskps / movmskpd r, xmm
         mark_xmm_read(d.rm, 0u);
-        mark_reg_write_w(d.reg, 32u, abi_id, gpr_used, gpr_written, param_used);
+        mark_reg_write(d.reg, gpr_used, gpr_written, 32u);
       } else if (d.opcode2 == 0x38u && (gi.sse_op3 == 0x10u || gi.sse_op3 == 0x14u || gi.sse_op3 == 0x15u)) {
         // pblendvb / blendvps / blendvpd xmm, xmm/m128, <xmm0>
         mark_xmm_read(0u, 0u);
@@ -5022,7 +5020,7 @@ HexStatus try_emit_x86_64_general(
       } else if (d.opcode2 == 0x3au && (gi.sse_op3 == 0x14u || gi.sse_op3 == 0x15u || gi.sse_op3 == 0x16u)) {
         // pextrb/pextrw/pextrd/pextrq r/m, xmm, imm8
         mark_xmm_read(d.reg, 0u);
-        if (mod == 3u) mark_reg_write_w(d.rm, d.op_size, abi_id, gpr_used, gpr_written, param_used);
+        if (mod == 3u) mark_reg_write(d.rm, gpr_used, gpr_written, d.op_size);
       } else if (d.opcode2 == 0x3au && (gi.sse_op3 == 0x20u || gi.sse_op3 == 0x22u)) {
         // pinsrb/pinsrd/pinsrq xmm, r/m, imm8
         if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
@@ -5034,7 +5032,7 @@ HexStatus try_emit_x86_64_general(
         mark_xmm_write(d.reg, 0u);
       } else if (d.opcode2 == 0xc5u) {
         if (mod == 3u) mark_xmm_read(d.rm, 0u);
-        mark_reg_write_w(d.reg, 32u, abi_id, gpr_used, gpr_written, param_used);
+        mark_reg_write(d.reg, gpr_used, gpr_written, 32u);
       } else if (d.opcode2 == 0x7eu) {
         if (gi.is_f3_movq != 0u) {
           if (mod == 3u) mark_xmm_read(d.rm, 0u);
@@ -5089,6 +5087,15 @@ HexStatus try_emit_x86_64_general(
       continue;
     }
 
+    auto mark_operand_read = [&](uint8_t raw, uint8_t width) {
+      mark_reg_read(phys_gpr_index(d, raw, width), abi_id, gpr_used, gpr_written,
+                    param_used, width, is_high8_reg(d, raw, width));
+    };
+    auto mark_operand_write = [&](uint8_t raw, uint8_t width) {
+      mark_reg_write(phys_gpr_index(d, raw, width), gpr_used, gpr_written,
+                     width, is_high8_reg(d, raw, width));
+    };
+
     if (is_cmovcc_insn(d)) {
       uses_flags = true;
       if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
@@ -5099,17 +5106,8 @@ HexStatus try_emit_x86_64_general(
 
     if (is_setcc_insn(d)) {
       uses_flags = true;
-      // SETcc writes a 1-byte boolean scratch; do not treat it as reading a prior GPR parameter
-      // (e.g. MinGW -O2 `sete r8b` must not shadow Win64 positional `xmm2`).
-      // REG-X86-SETCC-LIVE (arity_api_native): SETE r9b followed by
-      // MOV rax,r9 still needs incoming R9[63:8]. Declare but do not kill it.
-      if (mod == 3u) {
-        const uint8_t parent = phys_gpr_index(d, d.rm, 8u);
-        if (parent < 16u) {
-          gpr_used |= 1u << parent;
-          gpr_written |= 1u << parent;
-        }
-      }
+      // REG-X86-SETCC-LIVE: only a later read of untouched bits needs the parent.
+      if (mod == 3u) mark_operand_write(d.rm, 8u);
       continue;
     }
 
@@ -5119,13 +5117,13 @@ HexStatus try_emit_x86_64_general(
         mark_reg_read(0u, abi_id, gpr_used, gpr_written, param_used);
       } else if ((d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u) {
         if (d.opcode >= 0x38u && d.opcode <= 0x3bu) {
-          mark_reg_read(phys_gpr_index(d, d.reg, d.op_size), abi_id, gpr_used, gpr_written, param_used);
-          if (mod == 3u) mark_reg_read(phys_gpr_index(d, d.rm, d.op_size), abi_id, gpr_used, gpr_written, param_used);
+          mark_operand_read(d.reg, d.op_size);
+          if (mod == 3u) mark_operand_read(d.rm, d.op_size);
         } else if (d.opcode == 0x84u || d.opcode == 0x85u) {
-          mark_reg_read(phys_gpr_index(d, d.reg, d.op_size), abi_id, gpr_used, gpr_written, param_used);
-          if (mod == 3u) mark_reg_read(phys_gpr_index(d, d.rm, d.op_size), abi_id, gpr_used, gpr_written, param_used);
+          mark_operand_read(d.reg, d.op_size);
+          if (mod == 3u) mark_operand_read(d.rm, d.op_size);
         } else {
-          if (mod == 3u) mark_reg_read(phys_gpr_index(d, d.rm, d.op_size), abi_id, gpr_used, gpr_written, param_used);
+          if (mod == 3u) mark_operand_read(d.rm, d.op_size);
         }
       }
       continue;
@@ -5133,15 +5131,15 @@ HexStatus try_emit_x86_64_general(
 
     if (d.kind == HEX_X86_KIND_MOV) {
       if (d.opcode >= 0xb0u && d.opcode <= 0xbfu) {
-        mark_reg_write_w(phys_gpr_index(d, d.rm, d.op_size), d.op_size, abi_id, gpr_used, gpr_written, param_used);
+        mark_operand_write(d.rm, d.op_size);
       } else if (d.opcode == 0xc6u || d.opcode == 0xc7u) {
-        if (mod == 3u) mark_reg_write_w(phys_gpr_index(d, d.rm, d.op_size), d.op_size, abi_id, gpr_used, gpr_written, param_used);
+        if (mod == 3u) mark_operand_write(d.rm, d.op_size);
       } else if (d.opcode == 0x88u || d.opcode == 0x89u) {
-        mark_reg_read(phys_gpr_index(d, d.reg, d.op_size), abi_id, gpr_used, gpr_written, param_used);
-        if (mod == 3u) mark_reg_write_w(phys_gpr_index(d, d.rm, d.op_size), d.op_size, abi_id, gpr_used, gpr_written, param_used);
+        mark_operand_read(d.reg, d.op_size);
+        if (mod == 3u) mark_operand_write(d.rm, d.op_size);
       } else if (d.opcode == 0x8au || d.opcode == 0x8bu) {
-        if (mod == 3u) mark_reg_read(phys_gpr_index(d, d.rm, d.op_size), abi_id, gpr_used, gpr_written, param_used);
-        mark_reg_write_w(phys_gpr_index(d, d.reg, d.op_size), d.op_size, abi_id, gpr_used, gpr_written, param_used);
+        if (mod == 3u) mark_operand_read(d.rm, d.op_size);
+        mark_operand_write(d.reg, d.op_size);
       }
       continue;
     }
@@ -5152,27 +5150,27 @@ HexStatus try_emit_x86_64_general(
         mark_reg_write(0u, gpr_used, gpr_written);
       } else if (d.opcode == 0x99u) {
         mark_reg_read(0u, abi_id, gpr_used, gpr_written, param_used);
-        mark_reg_write(2u, gpr_used, gpr_written);
+        mark_reg_write(2u, gpr_used, gpr_written, d.op_size);
       } else {
         const uint8_t src_w = (d.opcode == 0x63u) ? 32u : ((d.opcode2 == 0xb6u || d.opcode2 == 0xbeu) ? 8u : 16u);
-        if (mod == 3u) mark_reg_read(phys_gpr_index(d, d.rm, src_w), abi_id, gpr_used, gpr_written, param_used);
-        mark_reg_write_w(d.reg, d.op_size, abi_id, gpr_used, gpr_written, param_used);
+        if (mod == 3u) mark_operand_read(d.rm, src_w);
+        mark_reg_write(d.reg, gpr_used, gpr_written, d.op_size);
       }
       continue;
     }
 
     if (d.kind == HEX_X86_KIND_LEA) {
-      mark_reg_write_w(d.reg, d.op_size, abi_id, gpr_used, gpr_written, param_used);
+      mark_reg_write(d.reg, gpr_used, gpr_written, d.op_size);
       continue;
     }
 
     if (d.kind == HEX_X86_KIND_MUL) {
       if (d.opcode == 0xf6u || d.opcode == 0xf7u) {
         mark_reg_read(0u, abi_id, gpr_used, gpr_written, param_used);
-        if (mod == 3u) mark_reg_read(phys_gpr_index(d, d.rm, d.op_size), abi_id, gpr_used, gpr_written, param_used);
+        if (mod == 3u) mark_operand_read(d.rm, d.op_size);
         mark_reg_write(0u, gpr_used, gpr_written);
         if (d.opcode == 0xf7u) {
-          mark_reg_write(2u, gpr_used, gpr_written);
+          mark_reg_write(2u, gpr_used, gpr_written, d.op_size);
         }
       } else if (d.opcode == 0x0fu && d.opcode2 == 0xafu) {
         mark_reg_read(d.reg, abi_id, gpr_used, gpr_written, param_used);
@@ -5180,7 +5178,7 @@ HexStatus try_emit_x86_64_general(
         mark_reg_write(d.reg, gpr_used, gpr_written);
       } else {
         if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
-        mark_reg_write_w(d.reg, d.op_size, abi_id, gpr_used, gpr_written, param_used);
+        mark_reg_write(d.reg, gpr_used, gpr_written, d.op_size);
       }
       continue;
     }
@@ -5190,24 +5188,22 @@ HexStatus try_emit_x86_64_general(
         const uint8_t grp = static_cast<uint8_t>((d.opcode >> 3u) & 7u);
         const uint8_t sub = static_cast<uint8_t>(d.opcode & 7u);
         if (sub == 0u || sub == 1u) {
-          if (grp == 6u && mod == 3u && d.reg == d.rm && d.op_size >= 32u) {
-            mark_reg_write(phys_gpr_index(d, d.rm, d.op_size), gpr_used, gpr_written);
+          if (grp == 6u && mod == 3u && d.reg == d.rm) {
+            mark_operand_write(d.rm, d.op_size);
           } else {
-            mark_reg_read(phys_gpr_index(d, d.reg, d.op_size), abi_id, gpr_used, gpr_written, param_used);
+            mark_operand_read(d.reg, d.op_size);
             if (mod == 3u) {
-              const uint8_t pm = phys_gpr_index(d, d.rm, d.op_size);
-              mark_reg_read(pm, abi_id, gpr_used, gpr_written, param_used);
-              mark_reg_write(pm, gpr_used, gpr_written);
+              mark_operand_read(d.rm, d.op_size);
+              mark_operand_write(d.rm, d.op_size);
             }
           }
         } else if (sub == 2u || sub == 3u) {
-          if (grp == 6u && mod == 3u && d.reg == d.rm && d.op_size >= 32u) {
-            mark_reg_write(phys_gpr_index(d, d.reg, d.op_size), gpr_used, gpr_written);
+          if (grp == 6u && mod == 3u && d.reg == d.rm) {
+            mark_operand_write(d.reg, d.op_size);
           } else {
-            const uint8_t pr = phys_gpr_index(d, d.reg, d.op_size);
-            mark_reg_read(pr, abi_id, gpr_used, gpr_written, param_used);
-            if (mod == 3u) mark_reg_read(phys_gpr_index(d, d.rm, d.op_size), abi_id, gpr_used, gpr_written, param_used);
-            mark_reg_write(pr, gpr_used, gpr_written);
+            mark_operand_read(d.reg, d.op_size);
+            if (mod == 3u) mark_operand_read(d.rm, d.op_size);
+            mark_operand_write(d.reg, d.op_size);
           }
         } else {
           mark_reg_read(0u, abi_id, gpr_used, gpr_written, param_used);
@@ -5218,12 +5214,11 @@ HexStatus try_emit_x86_64_general(
                  (d.opcode >= 0xd0u && d.opcode <= 0xd3u) ||
                  d.opcode == 0xffu) {
         if (d.opcode == 0xd2u || d.opcode == 0xd3u) {
-          mark_reg_read(1u, abi_id, gpr_used, gpr_written, param_used);
+          mark_reg_read(1u, abi_id, gpr_used, gpr_written, param_used, 8u);
         }
         if (mod == 3u) {
-          const uint8_t pm = phys_gpr_index(d, d.rm, d.op_size);
-          mark_reg_read(pm, abi_id, gpr_used, gpr_written, param_used);
-          mark_reg_write(pm, gpr_used, gpr_written);
+          mark_operand_read(d.rm, d.op_size);
+          mark_operand_write(d.rm, d.op_size);
         }
       } else if (d.opcode == 0xf6u || d.opcode == 0xf7u) {
         const uint8_t grp = static_cast<uint8_t>((d.modrm >> 3u) & 7u);
@@ -5232,16 +5227,15 @@ HexStatus try_emit_x86_64_general(
           if (d.opcode == 0xf7u) {
             mark_reg_read(2u, abi_id, gpr_used, gpr_written, param_used);
           }
-          if (mod == 3u) mark_reg_read(phys_gpr_index(d, d.rm, d.op_size), abi_id, gpr_used, gpr_written, param_used);
+          if (mod == 3u) mark_operand_read(d.rm, d.op_size);
           mark_reg_write(0u, gpr_used, gpr_written);
           if (d.opcode == 0xf7u) {
-            mark_reg_write(2u, gpr_used, gpr_written);
+            mark_reg_write(2u, gpr_used, gpr_written, d.op_size);
           }
         } else {
           if (mod == 3u) {
-            const uint8_t pm = phys_gpr_index(d, d.rm, d.op_size);
-            mark_reg_read(pm, abi_id, gpr_used, gpr_written, param_used);
-            mark_reg_write(pm, gpr_used, gpr_written);
+            mark_operand_read(d.rm, d.op_size);
+            mark_operand_write(d.rm, d.op_size);
           }
         }
       }
@@ -5264,7 +5258,7 @@ HexStatus try_emit_x86_64_general(
             const uint32_t max_a = (abi_id == HEX_X86_ABI_MICROSOFT_X64) ? 4u : 6u;
             const uint32_t reg_ar = (call_arity[i] < max_a) ? static_cast<uint32_t>(call_arity[i]) : max_a;
             for (uint32_t p = 0u; p < reg_ar; ++p) {
-              insn_gpr_gen[i] |= static_cast<uint16_t>(1u << aregs[p]);
+              insn_gpr_gen[i] |= gpr_lanes(aregs[p]);
             }
           }
           break;
@@ -5279,7 +5273,7 @@ HexStatus try_emit_x86_64_general(
     for (uint32_t iter = 0u; live_changed && iter < 256u; ++iter) {
       live_changed = false;
       for (uint32_t i = insn_count; i-- > 0u;) {
-        uint16_t live_out = 0u;
+        uint64_t live_out = 0u;
         const GeneralInsn& gi = insns[i];
         if (!gi.is_raw && !gi.is_trap) {
           const HexX86Decoded& d = gi.d;
@@ -5310,8 +5304,7 @@ HexStatus try_emit_x86_64_general(
         } else if (gi.is_raw) {
           if (i + 1u < insn_count) live_out |= insn_live_in[i + 1u];
         }
-        const uint16_t next_in = static_cast<uint16_t>(
-            insn_gpr_gen[i] | static_cast<uint16_t>(live_out & static_cast<uint16_t>(~insn_gpr_kill[i])));
+        const uint64_t next_in = insn_gpr_gen[i] | (live_out & ~insn_gpr_kill[i]);
         if (next_in != insn_live_in[i]) {
           insn_live_in[i] = next_in;
           live_changed = true;
@@ -5319,9 +5312,9 @@ HexStatus try_emit_x86_64_general(
       }
     }
     uint32_t cfg_param_used = 0u;
-    const uint16_t entry_live = insn_live_in[0];
+    const uint64_t entry_live = insn_live_in[0];
     for (uint8_t r = 0u; r < 16u; ++r) {
-      if ((entry_live & static_cast<uint16_t>(1u << r)) != 0u) {
+      if ((entry_live & gpr_lanes(r)) != 0u) {
         const int32_t pidx = abi_param_index(abi_id, r);
         if (pidx >= 0 && pidx < 6) {
           cfg_param_used |= (1u << static_cast<uint32_t>(pidx));
@@ -10387,9 +10380,9 @@ int32_t hex_x86_64_infer_arity(
 
   HexX86Decoded insns[kMaxArityInsns];
   uint32_t pcs[kMaxArityInsns];
-  uint16_t gen[kMaxArityInsns];
-  uint16_t kill[kMaxArityInsns];
-  uint16_t live_in[kMaxArityInsns];
+  uint64_t gen[kMaxArityInsns];
+  uint64_t kill[kMaxArityInsns];
+  uint64_t live_in[kMaxArityInsns];
   int32_t target_idx[kMaxArityInsns];
   uint8_t is_indirect_jmp[kMaxArityInsns];
   uint8_t is_block_start[kMaxArityInsns];
@@ -10455,19 +10448,18 @@ int32_t hex_x86_64_infer_arity(
     const uint8_t mod = static_cast<uint8_t>((d.modrm >> 6u) & 3u);
 
     auto add_read = [&](uint8_t reg) {
-      if (reg < 16u && (kill[i] & static_cast<uint16_t>(1u << reg)) == 0u) {
-        gen[i] |= static_cast<uint16_t>(1u << reg);
-      }
+      gen[i] |= gpr_lanes(reg) & ~kill[i];
     };
     auto add_write = [&](uint8_t reg) {
-      if (reg < 16u) kill[i] |= static_cast<uint16_t>(1u << reg);
+      kill[i] |= gpr_lanes(reg);
     };
-    auto add_write_w = [&](uint8_t reg, uint8_t width) {
-      if (width == 8u || width == 16u) {
-        add_read(reg);
-      } else {
-        add_write(reg);
-      }
+    auto add_read_w = [&](uint8_t raw, uint8_t width) {
+      gen[i] |= gpr_lanes(phys_gpr_index(d, raw, width), width,
+                          is_high8_reg(d, raw, width)) & ~kill[i];
+    };
+    auto add_write_w = [&](uint8_t raw, uint8_t width) {
+      kill[i] |= gpr_lanes(phys_gpr_index(d, raw, width), width,
+                           is_high8_reg(d, raw, width));
     };
 
     if ((d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u && mod != 3u &&
@@ -10507,14 +10499,9 @@ int32_t hex_x86_64_infer_arity(
 
     if (d.kind == HEX_X86_KIND_NOP) continue;
 
-    if (d.kind == HEX_X86_KIND_CALL) {
-      if ((d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u && mod == 3u) add_read(d.rm);
-      const uint16_t clobber = (abi_id == HEX_X86_ABI_MICROSOFT_X64)
-          ? static_cast<uint16_t>((1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 8u) | (1u << 9u) | (1u << 10u) | (1u << 11u))
-          : static_cast<uint16_t>((1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 6u) | (1u << 7u) | (1u << 8u) | (1u << 9u) | (1u << 10u) | (1u << 11u));
-      kill[i] |= clobber;
-      continue;
-    }
+    // REG-X86-CALL-ARITY: the byte-only API has no callee signature.
+    // A call can consume untouched incoming arguments before clobbering them.
+    if (d.kind == HEX_X86_KIND_CALL) return -1;
 
     if (d.kind == HEX_X86_KIND_PUSH) {
       if ((d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u) {
@@ -10550,7 +10537,7 @@ int32_t hex_x86_64_infer_arity(
     }
 
     if (is_setcc_insn(d)) {
-      // REG-X86-SETCC-LIVE: propagate a downstream use of the parent register.
+      if (mod == 3u) add_write_w(d.rm, 8u);
       continue;
     }
 
@@ -10562,7 +10549,7 @@ int32_t hex_x86_64_infer_arity(
 
     if (is_shld_shrd_insn(d)) {
       add_read(d.reg);
-      if (d.opcode2 == 0xa5u || d.opcode2 == 0xadu) add_read(1u);
+      if (d.opcode2 == 0xa5u || d.opcode2 == 0xadu) add_read_w(1u, 8u);
       if (mod == 3u) {
         add_read(d.rm);
         add_write_w(d.rm, d.op_size);
@@ -10578,15 +10565,15 @@ int32_t hex_x86_64_infer_arity(
 
     if (d.kind == HEX_X86_KIND_MOV) {
       if (d.opcode >= 0xb0u && d.opcode <= 0xbfu) {
-        add_write_w(phys_gpr_index(d, d.rm, d.op_size), d.op_size);
+        add_write_w(d.rm, d.op_size);
       } else if (d.opcode == 0xc6u || d.opcode == 0xc7u) {
-        if (mod == 3u) add_write_w(phys_gpr_index(d, d.rm, d.op_size), d.op_size);
+        if (mod == 3u) add_write_w(d.rm, d.op_size);
       } else if (d.opcode == 0x88u || d.opcode == 0x89u) {
-        add_read(phys_gpr_index(d, d.reg, d.op_size));
-        if (mod == 3u) add_write_w(phys_gpr_index(d, d.rm, d.op_size), d.op_size);
+        add_read_w(d.reg, d.op_size);
+        if (mod == 3u) add_write_w(d.rm, d.op_size);
       } else if (d.opcode == 0x8au || d.opcode == 0x8bu) {
-        if (mod == 3u) add_read(phys_gpr_index(d, d.rm, d.op_size));
-        add_write_w(phys_gpr_index(d, d.reg, d.op_size), d.op_size);
+        if (mod == 3u) add_read_w(d.rm, d.op_size);
+        add_write_w(d.reg, d.op_size);
       }
     } else if (d.kind == HEX_X86_KIND_MOVZX || d.kind == HEX_X86_KIND_MOVSX) {
       if (d.opcode == 0x98u) {
@@ -10594,10 +10581,10 @@ int32_t hex_x86_64_infer_arity(
         add_write(0u);
       } else if (d.opcode == 0x99u) {
         add_read(0u);
-        add_write(2u);
+        add_write_w(2u, d.op_size);
       } else {
         const uint8_t src_w = (d.opcode == 0x63u) ? 32u : ((d.opcode2 == 0xb6u || d.opcode2 == 0xbeu) ? 8u : 16u);
-        if (mod == 3u) add_read(phys_gpr_index(d, d.rm, src_w));
+        if (mod == 3u) add_read_w(d.rm, src_w);
         add_write_w(d.reg, d.op_size);
       }
     } else if (d.kind == HEX_X86_KIND_LEA) {
@@ -10606,15 +10593,15 @@ int32_t hex_x86_64_infer_arity(
       if (d.opcode == 0x3cu || d.opcode == 0x3du || d.opcode == 0xa8u || d.opcode == 0xa9u) {
         add_read(0u);
       } else if ((d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u) {
-        if (mod == 3u) add_read(phys_gpr_index(d, d.rm, d.op_size));
-        if ((d.flags & HEX_X86_FLAG_HAS_IMM) == 0u) add_read(phys_gpr_index(d, d.reg, d.op_size));
+        if (mod == 3u) add_read_w(d.rm, d.op_size);
+        if ((d.flags & HEX_X86_FLAG_HAS_IMM) == 0u) add_read_w(d.reg, d.op_size);
       }
     } else if (d.kind == HEX_X86_KIND_MUL) {
       if (d.opcode == 0xf6u || d.opcode == 0xf7u) {
         add_read(0u);
-        if (mod == 3u) add_read(phys_gpr_index(d, d.rm, d.op_size));
+        if (mod == 3u) add_read_w(d.rm, d.op_size);
         add_write(0u);
-        if (d.opcode == 0xf7u) add_write(2u);
+        if (d.opcode == 0xf7u) add_write_w(2u, d.op_size);
       } else if (d.opcode == 0x0fu && d.opcode2 == 0xafu) {
         add_read(d.reg);
         if (mod == 3u) add_read(d.rm);
@@ -10630,24 +10617,22 @@ int32_t hex_x86_64_infer_arity(
         if (sub == 0u || sub == 1u) {
           if (grp == 6u && mod == 3u && d.reg == d.rm) {
             // PR #10315: XOR DI,DI preserves RDI[63:16].
-            if (d.op_size >= 32u) add_write(d.rm);
+            add_write_w(d.rm, d.op_size);
           } else {
-            add_read(phys_gpr_index(d, d.reg, d.op_size));
+            add_read_w(d.reg, d.op_size);
             if (mod == 3u) {
-              const uint8_t pm = phys_gpr_index(d, d.rm, d.op_size);
-              add_read(pm);
-              add_write_w(pm, d.op_size);
+              add_read_w(d.rm, d.op_size);
+              add_write_w(d.rm, d.op_size);
             }
           }
         } else if (sub == 2u || sub == 3u) {
           if (grp == 6u && mod == 3u && d.reg == d.rm) {
             // PR #10315: XOR DI,DI preserves RDI[63:16].
-            if (d.op_size >= 32u) add_write(d.reg);
+            add_write_w(d.reg, d.op_size);
           } else {
-            const uint8_t pr = phys_gpr_index(d, d.reg, d.op_size);
-            add_read(pr);
-            if (mod == 3u) add_read(phys_gpr_index(d, d.rm, d.op_size));
-            add_write_w(pr, d.op_size);
+            add_read_w(d.reg, d.op_size);
+            if (mod == 3u) add_read_w(d.rm, d.op_size);
+            add_write_w(d.reg, d.op_size);
           }
         } else {
           add_read(0u);
@@ -10657,24 +10642,22 @@ int32_t hex_x86_64_infer_arity(
                  d.opcode == 0xc0u || d.opcode == 0xc1u ||
                  (d.opcode >= 0xd0u && d.opcode <= 0xd3u) ||
                  d.opcode == 0xffu) {
-        if (d.opcode == 0xd2u || d.opcode == 0xd3u) add_read(1u);
+        if (d.opcode == 0xd2u || d.opcode == 0xd3u) add_read_w(1u, 8u);
         if (mod == 3u) {
-          const uint8_t pm = phys_gpr_index(d, d.rm, d.op_size);
-          add_read(pm);
-          add_write_w(pm, d.op_size);
+          add_read_w(d.rm, d.op_size);
+          add_write_w(d.rm, d.op_size);
         }
       } else if (d.opcode == 0xf6u || d.opcode == 0xf7u) {
         const uint8_t grp = static_cast<uint8_t>((d.modrm >> 3u) & 7u);
         if (grp == 6u || grp == 7u) {
           add_read(0u);
           if (d.opcode == 0xf7u) add_read(2u);
-          if (mod == 3u) add_read(phys_gpr_index(d, d.rm, d.op_size));
+          if (mod == 3u) add_read_w(d.rm, d.op_size);
           add_write(0u);
-          if (d.opcode == 0xf7u) add_write(2u);
+          if (d.opcode == 0xf7u) add_write_w(2u, d.op_size);
         } else if (mod == 3u) {
-          const uint8_t pm = phys_gpr_index(d, d.rm, d.op_size);
-          add_read(pm);
-          add_write_w(pm, d.op_size);
+          add_read_w(d.rm, d.op_size);
+          add_write_w(d.rm, d.op_size);
         }
       }
     }
@@ -10684,7 +10667,7 @@ int32_t hex_x86_64_infer_arity(
   for (uint32_t iter = 0u; changed && iter < 128u; ++iter) {
     changed = false;
     for (uint32_t i = insn_count; i-- > 0u;) {
-      uint16_t live_out = 0u;
+      uint64_t live_out = 0u;
       const HexX86Decoded& d = insns[i];
       if (d.kind == HEX_X86_KIND_RET) {
       } else if (d.kind == HEX_X86_KIND_JMP) {
@@ -10705,8 +10688,7 @@ int32_t hex_x86_64_infer_arity(
       } else {
         if (i + 1u < insn_count) live_out |= live_in[i + 1u];
       }
-      const uint16_t next_in = static_cast<uint16_t>(
-          gen[i] | static_cast<uint16_t>(live_out & static_cast<uint16_t>(~kill[i])));
+      const uint64_t next_in = gen[i] | (live_out & ~kill[i]);
       if (next_in != live_in[i]) {
         live_in[i] = next_in;
         changed = true;
@@ -10714,10 +10696,10 @@ int32_t hex_x86_64_infer_arity(
     }
   }
 
-  const uint16_t entry_live = live_in[0];
+  const uint64_t entry_live = live_in[0];
   int32_t num_p = 0;
   for (uint8_t r = 0u; r < 16u; ++r) {
-    if ((entry_live & static_cast<uint16_t>(1u << r)) != 0u) {
+    if ((entry_live & gpr_lanes(r)) != 0u) {
       const int32_t pidx = abi_param_index(abi_id, r);
       if (pidx >= 0 && pidx + 1 > num_p) num_p = pidx + 1;
     }

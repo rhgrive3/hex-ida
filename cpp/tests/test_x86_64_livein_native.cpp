@@ -136,6 +136,21 @@ void test_sibling_branch_general_path() {
 }
 
 void test_arity_boundaries() {
+  // Implicit operands also read and replace only their declared width.
+  const uint8_t cl[] = {0x89,0xf8,0x85,0xff,0x0f,0x94,0xc1,0xd3,0xe0,0xc3};
+  const uint8_t cwd[] = {0x31,0xc0,0xb2,0x01,0x66,0x99,0x48,0x89,0xd0,0xc3};
+  const uint8_t mul[] = {0x31,0xc0,0xb2,0x01,0x66,0xf7,0xe0,0x48,0x89,0xd0,0xc3};
+  CHECK(decomp_arity(cl, sizeof(cl), HEX_X86_ABI_SYSV_AMD64) == 1);
+  CHECK(decomp_arity(cwd, sizeof(cwd), HEX_X86_ABI_SYSV_AMD64) == 3);
+  CHECK(decomp_arity(mul, sizeof(mul), HEX_X86_ABI_SYSV_AMD64) == 3);
+  // REG-X86-SETCC-BYTE: MOVZX reads only the byte SETE replaced.
+  const uint8_t low[] = {0x85,0xff,0x41,0x0f,0x94,0xc1,0x41,0x0f,0xb6,0xc1,0xc3};
+  CHECK(decomp_arity(low, sizeof(low), HEX_X86_ABI_SYSV_AMD64) == 1);
+  // SETE DH defines DH, leaving DL as an incoming third argument.
+  const uint8_t dh[] = {0x85,0xff,0x0f,0x94,0xc6,0x0f,0xb6,0xc6,0xc3};
+  const uint8_t dl[] = {0x85,0xff,0x0f,0x94,0xc6,0x0f,0xb6,0xc2,0xc3};
+  CHECK(decomp_arity(dh, sizeof(dh), HEX_X86_ABI_SYSV_AMD64) == 1);
+  CHECK(decomp_arity(dl, sizeof(dl), HEX_X86_ABI_SYSV_AMD64) == 3);
   static const uint8_t kZero[] = {0x31, 0xc0, 0xc3};
   CHECK(decomp_arity(kZero, sizeof(kZero), HEX_X86_ABI_SYSV_AMD64) == 0);
   CHECK(decomp_arity(kZero, sizeof(kZero), HEX_X86_ABI_MICROSOFT_X64) == 0);

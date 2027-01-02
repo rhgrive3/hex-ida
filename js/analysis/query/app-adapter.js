@@ -2789,7 +2789,7 @@ export function createAppAnalysisQueryAdapter(app) {
               if (m) { try { return BigInt('0x' + m[1]); } catch { recordFallback('app-adapter:x86_64_cfg_target_parse'); return null; } }
               return null;
             };
-            const isJcc = (mn) => /^j(?!mp$)[a-z]+$/i.test(mn);
+            const isJcc = (mn) => /^(?:j(?!mp$)[a-z]+|loop(?:ne|nz|e|z)?)$/i.test(mn);
             const isJmp = (mn) => /^jmp$/i.test(mn);
             const isTerm = (mn) => /^(ret|retn|retq|iret|iretq|ud2|hlt)$/i.test(mn);
             const leaders = new Set([0]);

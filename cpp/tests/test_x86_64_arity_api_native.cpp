@@ -100,6 +100,11 @@ void test_win64_0_to_4_args() {
 }
 
 void test_stack_and_partial_liveins() {
+  // REG-X86-CALL-ARITY: a wrapper may forward untouched ABI registers.
+  const uint8_t direct[] = {0xe8,0x10,0,0,0,0xc3};
+  const uint8_t indirect[] = {0xff,0xd0,0xc3};
+  CHECK(hex_x86_64_infer_arity(direct, sizeof(direct), HEX_X86_ABI_SYSV_AMD64) == -1);
+  CHECK(hex_x86_64_infer_arity(indirect, sizeof(indirect), HEX_X86_ABI_MICROSOFT_X64) == -1);
   // REG-X86-STACK-ARITY: a register-only count cannot describe these callees.
   const uint8_t seventh[] = {0x48,0x8b,0x44,0x24,0x08,0xc3};
   const uint8_t fifth[] = {0x48,0x8b,0x44,0x24,0x28,0xc3};
@@ -108,6 +113,21 @@ void test_stack_and_partial_liveins() {
   // REG-X86-SETCC-LIVE: test edi,edi; sete r9b; mov rax,r9; ret.
   const uint8_t high[] = {0x85,0xff,0x41,0x0f,0x94,0xc1,0x4c,0x89,0xc8,0xc3};
   CHECK(hex_x86_64_infer_arity(high, sizeof(high), HEX_X86_ABI_SYSV_AMD64) == 6);
+  // Implicit operands also read and replace only their declared width.
+  const uint8_t cl[] = {0x89,0xf8,0x85,0xff,0x0f,0x94,0xc1,0xd3,0xe0,0xc3};
+  const uint8_t cwd[] = {0x31,0xc0,0xb2,0x01,0x66,0x99,0x48,0x89,0xd0,0xc3};
+  const uint8_t mul[] = {0x31,0xc0,0xb2,0x01,0x66,0xf7,0xe0,0x48,0x89,0xd0,0xc3};
+  CHECK(hex_x86_64_infer_arity(cl, sizeof(cl), HEX_X86_ABI_SYSV_AMD64) == 1);
+  CHECK(hex_x86_64_infer_arity(cwd, sizeof(cwd), HEX_X86_ABI_SYSV_AMD64) == 3);
+  CHECK(hex_x86_64_infer_arity(mul, sizeof(mul), HEX_X86_ABI_SYSV_AMD64) == 3);
+  // REG-X86-SETCC-BYTE: MOVZX reads only the byte SETE replaced.
+  const uint8_t low[] = {0x85,0xff,0x41,0x0f,0x94,0xc1,0x41,0x0f,0xb6,0xc1,0xc3};
+  CHECK(hex_x86_64_infer_arity(low, sizeof(low), HEX_X86_ABI_SYSV_AMD64) == 1);
+  // SETE DH defines DH, leaving DL as an incoming third argument.
+  const uint8_t dh[] = {0x85,0xff,0x0f,0x94,0xc6,0x0f,0xb6,0xc6,0xc3};
+  const uint8_t dl[] = {0x85,0xff,0x0f,0x94,0xc6,0x0f,0xb6,0xc2,0xc3};
+  CHECK(hex_x86_64_infer_arity(dh, sizeof(dh), HEX_X86_ABI_SYSV_AMD64) == 1);
+  CHECK(hex_x86_64_infer_arity(dl, sizeof(dl), HEX_X86_ABI_SYSV_AMD64) == 3);
   const uint8_t dead[] = {0x85,0xff,0x41,0x0f,0x94,0xc1,0x31,0xc0,0xc3};
   CHECK(hex_x86_64_infer_arity(dead, sizeof(dead), HEX_X86_ABI_SYSV_AMD64) == 1);
 }
