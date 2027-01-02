@@ -244,11 +244,11 @@ html.product-ui-ready, html.product-ui-ready body { background: var(--nt-window)
 /* ── where in the file ────────────────────────────────────────────────────
    Drawn like the track of a scroll bar and no louder than one. It can be
    switched off in 「サイドバーを編集」. */
-.app > .ui-file-map.ui-file-map:not([hidden]) { box-sizing: border-box; height: 24px; padding: 6px 14px; border: 0; background: transparent; cursor: pointer; }
+.app > .ui-file-map.ui-file-map:not([hidden]) { display: block; box-sizing: border-box; height: 24px; padding: 6px 14px; border: 0; background: transparent; cursor: pointer; }
 /* REG-FILE-MAP-NARROW (tests/ui/analysis-navigation.mjs): the script draws in
    the box the canvas has. Without a size of its own that was the last drawing:
    from 1440 to 375px it stayed 1168px wide and the page scrolled sideways. */
-@media (pointer: coarse), (max-width: 743.98px) {
+@media (any-pointer: coarse), (max-width: 999.98px) {
   .app > .ui-file-map.ui-file-map:not([hidden]) { height: 44px; padding-block: 12px; }
 }
 .ui-file-map > canvas { display: block; width: 100%; height: 100%; border-radius: 2px; }

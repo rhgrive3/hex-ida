@@ -77,6 +77,14 @@ async function editRow(page, { x, y, row }) {
 async function listing(page) {
   const viewport = page.locator('#viewport.mode-asm');
   await viewport.waitFor();
+  // REG-MAP-TARGET: the tablet width fell between the phone and desktop
+  // display rules. Test the hit area as well as the painted stripe.
+  const map = await page.locator('.ui-file-map').evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return {height:r.height, painted:el.querySelector('canvas').clientHeight,
+      hit:el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + 1)), width:innerWidth};
+  });
+  assert.ok(map.hit && map.painted >= 12 && map.height >= (map.width < 1000 ? 44 : 24), JSON.stringify(map));
   // Exactly one CSS pixel short is still a partial row at normal scale.
   const beforeEnd = await viewport.evaluate(el => el.scrollHeight - el.clientHeight - 1);
   for (const offset of [0, 13, beforeEnd, Number.MAX_SAFE_INTEGER]) {
