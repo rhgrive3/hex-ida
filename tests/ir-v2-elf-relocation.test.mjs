@@ -158,6 +158,49 @@ function makeGuardGotElf({ symbolName = '__stack_chk_guard', relocType = 1025, a
 }
 const guardGot = 'uint64_t f(void) { void* g = *(void**)((uint8_t*)unk_2000 + 0x8); return *(uint64_t*)g; }';
 
+test('REG-X86-EDIT: RIP slot evidence follows in-place edits without indexing unrelated functions', t => {
+  const image = makeGuardGotElf({ symbolName:'externData', relocType:1, addend:8n });
+  // Include an unaligned view and a separate, unused static symbol table.
+  const fileBytes = new Uint8Array(image.length + 65).subarray(1);
+  fileBytes.set(image);
+  const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset);
+  dv.setUint16(18, 62, true);
+  dv.setUint16(60, 7, true);
+  const sh = 0x100 + 6 * 64;
+  dv.setUint32(sh + 4, 2, true);
+  dv.setBigUint64(sh + 24, 0x500n, true);
+  dv.setBigUint64(sh + 32, 48n, true);
+  dv.setUint32(sh + 40, 5, true);
+  dv.setBigUint64(sh + 56, 24n, true);
+  fileBytes[0x51c] = 0x12; // STB_GLOBAL | STT_FUNC
+  dv.setBigUint64(0x520, 0x3000n, true);
+  dv.setBigUint64(0x528, 16n, true);
+  const original = DataView.prototype.getBigUint64;
+  let unrelated = 0;
+  t.mock.method(DataView.prototype, 'getBigUint64', function(offset, le) {
+    if (this.buffer === fileBytes.buffer && this.byteOffset + offset === 0x521) ++unrelated;
+    return original.call(this, offset, le);
+  });
+  const bytes = Uint8Array.of(0x48, 0x8b, 0x05, 1, 0x10, 0, 0, 0xc3);
+  const load = () => wasmDecompileX86_64Function({
+    bytes, baseAddr:0x1000n, fileBytes, abiId:0, funcName:'load64',
+  }).pseudocode;
+  assert.match(load(), /&externData \+ 0x8ULL/);
+  dv.setBigInt64(0x410, -8n, true);
+  assert.match(load(), /&externData - 0x8ULL/);
+  fileBytes[0x481] = 'E'.charCodeAt(0);
+  assert.match(load(), /&ExternData - 0x8ULL/);
+  dv.setUint32(0x408, 6, true);
+  assert.match(load(), /got_2008 = \(void \*\)&ExternData;/);
+  dv.setBigUint64(0x400, 0x2010n, true);
+  assert.doesNotMatch(load(), /ExternData/);
+  dv.setBigUint64(0x400, 0x2008n, true);
+  dv.setUint32(0x408, 257, true);
+  dv.setUint16(18, 183, true);
+  assert.doesNotMatch(load(), /ExternData/);
+  assert.equal(unrelated, 0);
+});
+
 test('#10308: x86-64 RIP loads preserve ELF relocation semantics alongside the ARM64 guard reader', () => {
   // MOV RAX,[RIP+0x1001] at 0x1000 reads 0x2008, then RET.
   const bytes = Uint8Array.of(0x48, 0x8b, 0x05, 0x01, 0x10, 0x00, 0x00, 0xc3);

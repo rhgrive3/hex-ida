@@ -1629,7 +1629,7 @@ function usableElfSymbolName(name) {
 function parseElf64SectionsAndSyms(fileBytes, refresh = false) {
   const cached = ELF64_INFO_CACHE.get(fileBytes);
   if (cached && !refresh) return cached;
-  const info = parseElf64SectionsAndRelocs(fileBytes, true);
+  const info = parseElf64SectionsAndRelocs(fileBytes, { allSymbols:true });
   if (info) ELF64_INFO_CACHE.set(fileBytes, info);
   return info;
 }
@@ -1637,11 +1637,13 @@ function parseElf64SectionsAndSyms(fileBytes, refresh = false) {
 // REG-ELF-GUARD-READER (ir-v2-elf-relocation.test.mjs). Checking one GOT
 // slot in an editable image must not index 50,000 unrelated functions.
 // Share the ELF framing and indexed string lookups with the full reader.
-function parseElf64SectionsAndRelocs(fileBytes, includeSymbols = false) {
+function parseElf64SectionsAndRelocs(fileBytes, { allSymbols = false, x86 = null } = {}) {
+  const guardOnly = !allSymbols && !x86;
   if (!(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
   if (fileBytes[0] !== 0x7f || fileBytes[1] !== 0x45 || fileBytes[2] !== 0x4c || fileBytes[3] !== 0x46) return null;
   if (fileBytes[4] !== 2 || fileBytes[5] !== 1) return null; // 64-bit little-endian
   const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
+  if (x86 && dv.getUint16(18, true) !== 62) return null;
   const shoff = Number(dv.getBigUint64(40, true));
   const shentsize = dv.getUint16(58, true);
   const shnum = dv.getUint16(60, true);
@@ -1680,7 +1682,7 @@ function parseElf64SectionsAndRelocs(fileBytes, includeSymbols = false) {
       const name = readElfStr(strOff, strSize, shName);
       secs.push({ name, type: shType, flags: shFlags, addr: shAddr, offset: shOffset, size: shSize, link: shLink, entsize: shEntSize });
     }
-    if (includeSymbols) for (const sec of secs) {
+    if (allSymbols) for (const sec of secs) {
       if ((sec.type === 2 || sec.type === 11) && sec.entsize >= 24 && sec.link < secs.length) {
         const strSec = secs[sec.link];
         const symStrOff = strSec ? Number(strSec.offset) : 0;
@@ -1729,7 +1731,7 @@ function parseElf64SectionsAndRelocs(fileBytes, includeSymbols = false) {
   const dynsymAddrToName = new Map();
   const eMachine = dv.getUint16(18, true);
   for (const sec of secs) {
-    if (includeSymbols && sec.type === 11 && sec.entsize >= 24) { // SHT_DYNSYM
+    if (!guardOnly && sec.type === 11 && sec.entsize >= 24) { // SHT_DYNSYM
       const strSec = sec.link < secs.length ? secs[sec.link] : null;
       const count = Math.floor(Number(sec.size) / sec.entsize);
       const base = Number(sec.offset);
@@ -1741,6 +1743,7 @@ function parseElf64SectionsAndRelocs(fileBytes, includeSymbols = false) {
         const stBind = stInfo >> 4;
         const stShndx = dv.getUint16(ep + 6, true);
         const stValue = dv.getBigUint64(ep + 8, true);
+        if (x86 && stValue !== x86.base && !x86.ripTargets.has(stValue)) continue;
         if (stShndx !== 0 && stValue > 0n && (stBind === 1 || stBind === 2)) {
           dynsymExportedAddrs.add(stValue);
           if (strSec && stName > 0 && stName < Number(strSec.size)) {
@@ -1750,7 +1753,7 @@ function parseElf64SectionsAndRelocs(fileBytes, includeSymbols = false) {
         }
       }
     }
-    if (sec.type === 4 || (!includeSymbols && sec.type === 9)) {
+    if (sec.type === 4 || (guardOnly && sec.type === 9)) {
       // SHT_REL has no explicit addend. Never treat it as a zero-addend
       // RELA candidate, even when it names the guard.
       const rela = sec.type === 4;
@@ -1769,6 +1772,7 @@ function parseElf64SectionsAndRelocs(fileBytes, includeSymbols = false) {
         const ep = base + i * entsize;
         if (ep + width > fileBytes.length) break;
         const rOffset = dv.getBigUint64(ep, true);
+        if (x86 && !x86.ripTargets.has(rOffset)) continue;
         const rInfo = dv.getBigUint64(ep + 8, true);
         const rType = rInfo & 0xFFFFFFFFn;
         const isRel = (eMachine === 62) ? (rType === 8n) : (rType === 1027n);
@@ -1777,7 +1781,7 @@ function parseElf64SectionsAndRelocs(fileBytes, includeSymbols = false) {
         // in the guard scan, but never publish that name to the x86 backend.
         const armSymbol = rType === 1025n || rType === 1026n || rType === 257n;
         const isSymRel = (eMachine === 62)
-          ? (rType === 6n || rType === 7n || rType === 1n || (!includeSymbols && armSymbol))
+          ? (rType === 6n || rType === 7n || rType === 1n || (guardOnly && armSymbol))
           : armSymbol;
         if (rela && isRel) {
           const rAddend = dv.getBigInt64(ep + 16, true);
@@ -2475,8 +2479,7 @@ function lookupCallAbi(rawName, autoWasm) {
   return undefined;
 }
 
-function readBinaryBytesAt(addr, len, { readBytes, fileBytes, sections }) {
-  const elfInfo = parseElf64SectionsAndSyms(fileBytes);
+function readBinaryBytesAt(addr, len, { readBytes, fileBytes, sections, elfInfo = parseElf64SectionsAndSyms(fileBytes) }) {
   if (elfInfo && elfInfo.secs.length > 0) {
     for (const sec of elfInfo.secs) {
       if (sec.size <= 0n || sec.addr <= 0n) continue;
@@ -11042,8 +11045,11 @@ function collectX86_64ExternalContext(ex, {
     }
   }
 
-  const binCtx = { readBytes, fileBytes, sections };
-  const elfInfo = fileBytes instanceof Uint8Array ? parseElf64SectionsAndSyms(fileBytes) : null;
+  // REG-X86-EDIT: the same editable byte view may now contain a different
+  // RELA addend, symbol or section layout. Read the current call's dynamic
+  // records and RIP slots without building the static function index.
+  const elfInfo = parseElf64SectionsAndRelocs(fileBytes, { x86:{ base:baseAddrBig, ripTargets } });
+  const binCtx = { readBytes, fileBytes, sections, elfInfo };
   const symbols = [];
   const seenSym = new Set();
 
@@ -11208,7 +11214,7 @@ function collectX86_64ExternalContext(ex, {
     }
   }
 
-  return { symbols, strings, rodata, coldBranchTargets };
+  return { symbols, strings, rodata, coldBranchTargets, elfInfo };
 }
 
 function tryResolveColdReturnStub(targetAddr, binCtx) {
@@ -11422,7 +11428,7 @@ export function wasmDecompileX86_64Function({
 
     const mem = ex.memory.buffer;
     const rawPseudocode = textDecoder.decode(new Uint8Array(mem, textPtr, textLen));
-    const pseudocode = autoWasm ? rawPseudocode : inlineColdReturnStubs(rawPseudocode, extCtx, { readBytes, fileBytes, sections });
+    const pseudocode = autoWasm ? rawPseudocode : inlineColdReturnStubs(rawPseudocode, extCtx, { readBytes, fileBytes, sections, elfInfo:extCtx?.elfInfo });
 
     const rawLinemap = (
       typeof ex.hex_x86_64_decomp_get_linemap_ptr === 'function'
