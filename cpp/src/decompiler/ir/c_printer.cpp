@@ -9012,6 +9012,13 @@ typedef struct {
       case CEXPR_ASSIGN: {
         const CExpr* l = unwrap_cast(e->lhs, depth + 1u);
         const CExpr* r = unwrap_cast(e->rhs, depth + 1u);
+        // REG-ALIAS-ARG-ABI: assignment results retain the aligned(1)
+        // lvalue type on GCC14/AArch64 at -O0 (call(*p += 2) and *p = x).
+        // Use a normal uint64_t result only for a proven exact word
+        // assignment; never replace its lvalue or guess a different type.
+        const bool snapshot = in_call_argument_ && !lvalue &&
+            e->type.equals(CType::u(64)) && alias_word_lvalue(l, depth);
+        if (snapshot) emit_c("((uint64_t){");
         emit_child_expr(l, expr_precedence(l) < 14u, depth, true);
         emit_c(assign_op_str(static_cast<CAssignOp>(e->op)));
         if (l && e->op == CASSIGN_EQ) {
@@ -9019,6 +9026,7 @@ typedef struct {
         } else {
           emit_child_expr(r, expr_precedence(r) < 2u, depth);
         }
+        if (snapshot) emit_c("})");
         break;
       }
     }

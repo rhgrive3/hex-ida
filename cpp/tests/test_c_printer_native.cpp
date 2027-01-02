@@ -5343,10 +5343,12 @@ static void test_grouped_display_locals() {
 static void test_word_alias_call_arguments() {
   static uint8_t storage[1024 * 1024];
   std::string source;
-  for (unsigned mode=0; mode<8; ++mode) {
+  const CAssignOp ops[]={CASSIGN_ADD,CASSIGN_SUB,CASSIGN_MUL,CASSIGN_DIV,CASSIGN_MOD,
+                         CASSIGN_AND,CASSIGN_OR,CASSIGN_XOR,CASSIGN_SHL,CASSIGN_SHR};
+  for (unsigned mode=0; mode<31; ++mode) {
     hex::Arena a; init_arena(storage,sizeof(storage),a);
     CAstBuilder b(&a); const auto word=CType::u(64), ptr=CType::ptr_to(word);
-    CDecl p=b.make_decl("p",ptr);
+    CDecl params[]={b.make_decl("p",ptr),b.make_decl("n",word)};
     auto* base=b.make_var("p",ptr);
     auto* v=mode&1 ? b.make_index(base,b.make_const_int(1,word),word) : b.make_deref(base);
     CExpr* arg=v;
@@ -5354,23 +5356,43 @@ static void test_word_alias_call_arguments() {
     if (mode==4 || mode==5) arg=b.make_addr_of(v);
     if (mode==6) arg=b.make_unary(CUN_POST_INC,v,word);
     if (mode==7) arg=b.make_assign_expr(CASSIGN_EQ,v,b.make_const_int(19,word));
+    if (mode>=8 && mode<28) {
+      if (mode&1) {
+        auto* idx=b.make_call("index_once",nullptr,0,word);
+        idx->call_sig=b.make_func_sig(word,nullptr,0);
+        v=b.make_index(base,idx,word);
+      }
+      arg=b.make_assign_expr(ops[(mode-8)/2],v,b.make_const_int(2,word));
+    }
+    if (mode>=28) {
+      auto* n=b.make_var("n",word);
+      if (mode==29) {
+        auto* idx=b.make_call("index_once",nullptr,0,word);
+        idx->call_sig=b.make_func_sig(word,nullptr,0);
+        v=b.make_index(base,idx,word);
+      }
+      arg=b.make_assign_expr(CASSIGN_EQ,mode==30?n:v,mode==30?b.make_const_int(17,word):n);
+    }
     const auto argType=mode==4 || mode==5 ? ptr : word;
     CExpr* args[]={arg}; auto* call=b.make_call(mode==4 || mode==5 ? "remember" : "called",args,1,word);
     call->call_sig=b.make_func_sig(word,&argType,1);
     CStmt* body[]={b.make_return(call)};
     CFuncAst f{};
     const char* names[]={"direct","indexword","xor_direct","xor_index","addr_direct","addr_index","inc","assignword"};
-    f.name=names[mode]; f.params=&p; f.param_count=1; f.ret_type=word; f.body=b.make_block(body,1);
+    const std::string name=mode<8?names[mode]:mode<28?"compound_"+std::to_string(mode-8):
+        mode==28?"assign_direct_variable":mode==29?"assign_index_variable":"assign_ordinary_variable";
+    f.name=hex::StringView(name.data(),name.size()); f.params=params; f.param_count=mode>=28?2:1; f.ret_type=word; f.body=b.make_block(body,1);
     CPrinterOptions opts{}; opts.emit_stdint_header=true;
     const auto out=print_c_function(a,f,opts); assert(out.ok);
-    assert(contains(out.text,"may_alias"));
+    assert(contains(out.text,"may_alias")==(mode!=30));
     // Snapshot mutation results after updating original storage; never
     // replace an address argument by the address of a fresh object.
-    assert(contains(out.text,"((uint64_t){")==(mode<4 || mode==6));
+    assert(contains(out.text,"((uint64_t){")==(mode<4 || (mode>=6 && mode<30)));
     source+=out.text;
   }
   source+=R"(
-static uint64_t seen, calls;
+static uint64_t seen, calls, indexes;
+uint64_t index_once(void) { ++indexes; return 1; }
 static uint64_t *where;
 uint64_t called(uint64_t x) { seen=x; ++calls; return x+9; }
 uint64_t remember(uint64_t *q) { where=q; ++calls; return 1; }
@@ -5382,6 +5404,44 @@ int main(void) {
   if (addr_direct(p)!=1 || where!=p || addr_index(p)!=1 || where!=p+1 || calls!=6) return 4;
   if (inc(p)!=8 || p[0]!=0 || seen!=UINT64_MAX || calls!=7) return 5;
   if (assignword(p)!=28 || p[1]!=19 || seen!=19 || calls!=8) return 6;
+  typedef uint64_t (*Update)(uint64_t*);
+  static const Update update[] = {
+    compound_0, compound_1, compound_2, compound_3, compound_4, compound_5,
+    compound_6, compound_7, compound_8, compound_9, compound_10, compound_11,
+    compound_12, compound_13, compound_14, compound_15, compound_16, compound_17,
+    compound_18, compound_19
+  };
+  // Test every compound op on both a direct word and a dynamically indexed
+  // word. Count the address computation and callback; preserve the other
+  // object and observe the exact converted value after the original store.
+  const uint64_t edge[] = {0,1,2,3,UINT64_MAX,UINT64_C(0x8000000000000000),
+                           UINT64_C(0x89123456abcdef00)};
+  for (unsigned k=0;k<20;++k) for (unsigned i=0;i<sizeof edge/sizeof edge[0];++i) {
+    const unsigned which=k&1;
+    const uint64_t old=edge[i], neighbor=UINT64_C(0x123456789abcdef0);
+    uint64_t expect;
+    switch(k/2) {
+      case 0: expect=old+2; break; case 1: expect=old-2; break;
+      case 2: expect=old*2; break; case 3: expect=old/2; break;
+      case 4: expect=old%2; break; case 5: expect=old&2; break;
+      case 6: expect=old|2; break; case 7: expect=old^2; break;
+      case 8: expect=old<<2; break; default: expect=old>>2; break;
+    }
+    p[which]=old; p[which^1]=neighbor;
+    const uint64_t before_calls=calls,before_indexes=indexes;
+    if (update[k](p)!=expect+9 || seen!=expect || p[which]!=expect ||
+        p[which^1]!=neighbor || calls!=before_calls+1 ||
+        indexes!=before_indexes+which) return 7;
+  }
+  for (unsigned i=0;i<sizeof edge/sizeof edge[0];++i) {
+    const uint64_t v=edge[i], before_calls=calls,before_indexes=indexes, other=p[1];
+    if (assign_direct_variable(p,v)!=v+9 || seen!=v || p[0]!=v ||
+        p[1]!=other || calls!=before_calls+1 || indexes!=before_indexes) return 8;
+    if (assign_index_variable(p,v)!=v+9 || seen!=v || p[1]!=v ||
+        p[0]!=v || calls!=before_calls+2 || indexes!=before_indexes+1) return 9;
+    if (assign_ordinary_variable(p,v)!=26 || seen!=17 || p[0]!=v ||
+        p[1]!=v || calls!=before_calls+3 || indexes!=before_indexes+1) return 10;
+  }
   return 0;
 }
 )";
