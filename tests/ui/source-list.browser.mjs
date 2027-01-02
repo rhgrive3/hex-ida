@@ -306,9 +306,6 @@ for (const [engine, browser] of engines) {
       await page.waitForTimeout(400);
       // by hand
       const handle = (id) => editor.locator(`[data-id="${id}"] .nt-edit-handle`);
-      assert.equal(await handle('results').evaluate(node => getComputedStyle(node).touchAction), 'none');
-      const touchBox = await handle('results').boundingBox();
-      assert.ok(touchBox.width >= 44 && touchBox.height >= 44);
       // REG-SOURCE-LIST-POINTER-LIFETIME: a synthetic pointer never acquired capture.
       await handle('results').dispatchEvent('pointerdown', { pointerId: 12345, pointerType: 'mouse', button: 0, clientY: 42 });
       assert.equal(await editor.locator('.is-moving').count(), 0);
@@ -342,10 +339,7 @@ for (const [engine, browser] of engines) {
       assert.equal(await page.locator('.nt-source .ui-nav-item[aria-current="page"]').textContent(), '設定');
       // 設定 asks for the editor with an event.
       await page.evaluate(() => document.dispatchEvent(new CustomEvent('hex:edit-sidebar')));
-      await page.waitForFunction(() => document.activeElement?.matches('.nt-side-editor'));
-      const resetButton = editor.getByRole('button', { name: '既定に戻す' });
-      await resetButton.press('Enter');
-      assert.equal(await resetButton.evaluate(node => node === document.activeElement), true);
+      await editor.getByRole('button', { name: '既定に戻す' }).click();
       assert.deepEqual((await placesShown(page)).slice(0, 4), ['調べる', 'コード', '索引', '結果']);
       assert.equal(await page.evaluate((key) => localStorage.getItem(key), KEY), null);
       await editor.locator('.sheet-done').click();

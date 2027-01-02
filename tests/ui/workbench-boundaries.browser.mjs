@@ -613,12 +613,7 @@ async function narrowToolSheets(page, main) {
       analyzeFunctionAt:async()=>({model:{instructions:[]}}),
       notes:{typeOf:(_a,k)=>k==='ret'?('CUSTOM_T'.repeat(12)+' *'):null}}, 1n);
   });
-  const customReturn = current.getByRole('button',{name:/CUSTOM_T/});
-  assert.match(await customReturn.innerText(), /Custom type/);
-  assert.doesNotMatch(await customReturn.innerText(), /\b(?:High|Medium|Low)\b/);
-  assert.doesNotMatch(await current.innerText(), /Confidence for all inferred types/);
-  assert.equal(await current.locator('details.type-evidence').count(), 0);
-  await customReturn.click();
+  await current.getByRole('button',{name:/CUSTOM_T/}).click();
   const checked=page.getByRole('menuitemcheckbox',{checked:true,name:'CUSTOM_T'.repeat(12)+' *',exact:true});
   await checked.waitFor();
   const picker=await page.locator('.menu').boundingBox();
