@@ -1044,7 +1044,14 @@ export function buildValues(model, opts) {
       // for both directions (arm64-scalar-entry-bits.test.mjs).
       const move = o.packedFmov?.size && arm64FmovTransfer(insn);
       if (move && o.packedFmov.has(move.v)) {
-        emit(dst, un(move.bits === 32 ? 'uxt32' : 'uxt64', valueOf(srcOp, row, move.bits)));
+        const op = move.bits === 32 ? 'uxt32' : 'uxt64';
+        const input = valueOf(srcOp, row, move.bits);
+        const converted = un(op, input);
+        // #10308: ADD W8; FMOV S1,W8; STR Q1; overwrite S1; return W8.
+        // The cast may be idempotent, but the two writable registers are
+        // distinct definitions. Never name the source node after the copy.
+        // Regression: arm64-scalar-entry-bits.test.mjs, packed FMOV.
+        emit(dst, converted === input ? node('un', {op, a:input}) : converted);
       } else if (base === 'fmov' && isFpOrVecDst && isGpSrc) {
         const w = (regBits(srcOp) === 32 || regBits(dstOp) === 32) ? 32 : 64;
         emit(dst, un(w === 32 ? 'bitcast_u32_f32' : 'bitcast_u64_f64', valueOf(srcOp, row, w)));

@@ -3487,6 +3487,12 @@ export function createAppAnalysisQueryAdapter(app) {
               }
             }
           }
+          // #10308: strict TU and single-function display share the same
+          // scoped native receiver evidence. Full host IR/projection objects
+          // are not a native overlay. See decompile-offthread-fallback.
+          if ((engineOnly || strictQuery) && projectionIr) {
+            cxxEvidence = nativeCppDisplay(cxxEvidence, projectionIr, address)?.evidence ?? null;
+          }
           const imageOptions = imageDecompilerOptions(
             app,
             result.value.model,
@@ -3514,7 +3520,9 @@ export function createAppAnalysisQueryAdapter(app) {
             ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
             ...(dwarfGlobals ? { dwarfGlobals } : {}),
             ...(returnsValue ? { returnsValue } : {}),
-            ...(engineOnly ? { engineOnly } : projectionIr ? { ir:projectionIr } : {}),
+            // #10308: constructor evidence may need a host projection, but a
+            // strict TU producer rejects host IR. Keep only the evidence.
+            ...(engineOnly ? { engineOnly } : !strictQuery && projectionIr ? { ir:projectionIr } : {}),
             ...(cxxEvidence ? { cxxEvidence } : {}),
           });
           } catch (error) {

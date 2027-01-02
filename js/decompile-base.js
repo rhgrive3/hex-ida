@@ -1,5 +1,5 @@
 /* IR-first compatibility facade. Legacy decompilation is used only when Semantic IR cannot faithfully cover a function/instruction. */
-import { decompile as legacyDecompile, packedFmovPlan } from './decompile-legacy.js';
+import { decompile as legacyDecompile, normalizeManualInstructions, packedFmovPlan } from './decompile-legacy.js';
 import { decompileSemantic } from './decompiler/semantic.js';
 import { arm64FmovTransfer } from './types-legacy.js';
 import { getEngineMode } from './core/hex-engine-bridge.js';
@@ -816,15 +816,18 @@ export function decompile(model, opts = {}) {
   // REG-FMOV-JS-SELECTOR: HEX_ENGINE=js must use the same projection
   // as _engine:'js' or a chained UADDLV reads a missing temporary.
   // Automatic requests remain WASM-only (arm64-scalar-entry-bits.test.mjs).
-  if (!opts.autoWasm && model?.instructions?.some(i => i.mnemonic === 'fmov') &&
+  if (!opts.autoWasm && Array.isArray(model?.instructions) &&
       (getEngineMode(opts) === 'js' || opts.forceLegacyDecompiler === true ||
        (opts._engine == null && opts.engine === 'js'))) {
-    const plan = packedFmovPlan(model, opts);
-    if (plan?.registers?.size) return finalize(legacyDecompile(model, opts), model, opts);
-    const loss = plan?.loss ?? unmodeledBitTransfer(model);
-    if (loss) {
-      return { unsupported:true, completeness:'unsupported', semantic:false, lossReasons:[loss],
-        warnings:[loss], pseudocode:'', lines:[], sourceMap:[], evidence:[] };
+    model = normalizeManualInstructions(model);
+    if (model.instructions.some(i => i.mnemonic === 'fmov')) {
+      const plan = packedFmovPlan(model, opts);
+      if (plan?.registers?.size) return finalize(legacyDecompile(model, opts), model, opts);
+      const loss = plan?.loss ?? unmodeledBitTransfer(model);
+      if (loss) {
+        return { unsupported:true, completeness:'unsupported', semantic:false, lossReasons:[loss],
+          warnings:[loss], pseudocode:'', lines:[], sourceMap:[], evidence:[] };
+      }
     }
   }
   if (opts.semanticIR === false || opts.forceLegacyDecompiler === true) {

@@ -67,6 +67,29 @@ const COND_JA = {
 
 /* ── メイン ─────────────────────────────────────────────── */
 
+// #10308: a null slot before (or after) FMOV must not throw in either
+// selector. Normalize the compatibility model once, without mutating an
+// embedder's array. See arm64-scalar-entry-bits.test.mjs.
+export function normalizeManualInstructions(model) {
+  const raw = model?.instructions;
+  if (!Array.isArray(raw)) return model;
+  let clean = null;
+  for (let i = 0; i < raw.length; i++) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object') {
+      clean ??= raw.slice(0, i);
+      continue;
+    }
+    const badMn = entry.mnemonic != null && typeof entry.mnemonic !== 'string';
+    const badOps = entry.ops != null && !Array.isArray(entry.ops);
+    if (badMn || badOps) {
+      clean ??= raw.slice(0, i);
+      clean.push({...entry, ...(badMn ? {mnemonic:''} : {}), ...(badOps ? {ops:[]} : {})});
+    } else if (clean) clean.push(entry);
+  }
+  return clean ? {...model, instructions:clean} : model;
+}
+
 /**
  * @param {object} model  blocks.js の Semantic Model
  * @param {object} opts
@@ -82,30 +105,13 @@ const COND_JA = {
  */
 export function decompile(model, opts) {
   const o = opts || {};
-  const rawInsns = Array.isArray(model?.instructions) ? model.instructions : [];
-  let needsModelCopy = false;
-  const insns = [];
-  for (let idx = 0; idx < rawInsns.length; idx++) {
-    const it = rawInsns[idx];
-    if (!it || typeof it !== 'object') { needsModelCopy = true; continue; }
-    const badMn = it.mnemonic != null && typeof it.mnemonic !== 'string';
-    const badOps = it.ops != null && !Array.isArray(it.ops);
-    if (badMn || badOps) {
-      needsModelCopy = true;
-      insns.push({ ...it, mnemonic: badMn ? '' : it.mnemonic, ops: badOps ? [] : it.ops });
-    } else {
-      insns.push(it);
-    }
-  }
+  model = normalizeManualInstructions(model);
+  const insns = Array.isArray(model?.instructions) ? model.instructions : [];
   const out = [];
   const warnings = [];
   if (!insns.length) {
     return { lines: [line('comment', 0, '// 命令が読み取れませんでした。', null)], signature: '', types: null, warnings: ['命令なし'], labels: new Set(), objcSyntax: o?.objcSyntax === 'c' ? 'c' : 'objc' };
   }
-  if (needsModelCopy) {
-    model = { ...model, instructions: insns };
-  }
-
   const ctx = buildContext(model, o);
   const types = inferTypes(model);
   ctx.types = types;

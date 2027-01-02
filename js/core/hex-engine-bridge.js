@@ -10404,14 +10404,16 @@ export const MAX_DISPLAY_ELF_BYTES = 1024 * 1024;
 // REG-ELF-LOCAL-BSS (wasm-ir-v2-unk-globals): one bounded request per
 // standalone function. Never infer object size from a section or its name.
 export function wasmElfLocalBssSizes(file, addresses, options = {}) {
-  if (getEngineMode(options) === 'js' || !(file instanceof Uint8Array) ||
-      file.length < 64 || file.length > MAX_DISPLAY_ELF_BYTES ||
+  if (!(file instanceof Uint8Array) || file.length < 64 || file.length > MAX_DISPLAY_ELF_BYTES ||
       !Array.isArray(addresses) || !addresses.length || addresses.length > 32 ||
       addresses.some(a => typeof a !== 'bigint' || a <= 0n || a > 0xffffffffffffffffn)) return null;
   const unavailable = () => {
     if (options.autoWasm || options.engineOnly) autoWasmRequired('decompile', 'hex_engine_elf_local_bss_sizes');
     return null;
   };
+  // #10308: disabling WASM for a valid automatic request is an engine
+  // refusal, not evidence that the object has no size (bridge parity test).
+  if (getEngineMode(options) === 'js') return unavailable();
   const ex = getHexEngineExportsSafe(options);
   if (!ex?.hex_engine_elf_local_bss_sizes) {
     noteFallback('decompile', 'elf_bss_unavailable');

@@ -955,3 +955,14 @@ test('REG-ARG-SCAN-UNAVAILABLE: cancellation during a copy is terminal', () => {
     assert.throws(() => withEngineMode(mode, () => inferCallerDefinedArgRegs(lines, 1)), e => e === cancelled);
   }
 });
+
+test('#10308 a disabled BSS lookup refuses required requests while manual and invalid requests remain empty', async () => {
+  const {wasmElfLocalBssSizes} = await import('../js/core/hex-engine-bridge.js');
+  const valid = new Uint8Array(64);
+  for (const mode of [{autoWasm:true},{engineOnly:true}]) {
+    assert.throws(() => wasmElfLocalBssSizes(valid,[4n],{_engine:'js',...mode}),
+      {code:'AUTO_WASM_REQUIRED', operation:'hex_engine_elf_local_bss_sizes'});
+    assert.equal(wasmElfLocalBssSizes(valid,[],{_engine:'js',...mode}),null);
+  }
+  assert.equal(wasmElfLocalBssSizes(valid,[4n],{_engine:'js'}),null);
+});

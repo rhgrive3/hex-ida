@@ -735,3 +735,34 @@ test('explicit worker fallback and legacy display settings respect the product e
     else globalThis.HEX_ENGINE = previous;
   }
 });
+
+test('#10308 strict TU keeps C++ symbol evidence but does not send a JS IR to the native producer', async () => {
+  // Identical two instructions for int Local::read() and the plain C control.
+  const entries = [{mn:'ldr',ops:'w0, [x0, #16]',word:0xb9401000},{mn:'ret',word:0xd65f03c0}];
+  for (const name of ['plain_numeric','_ZNK5Local4readEv']) {
+    const symbols = new SymbolIndex({addrs:BigUint64Array.of(BASE,BASE+16n),
+      names:[name, '_ZN5LocalC1Ev'], funcs:[BASE,BASE+16n]});
+    const app = {symbols, backend:{gen:1,binaryId:'bin_sha256_'+'a'.repeat(64),formatId:'elf',readAt: async()=>({found:false}),
+      platformInfo:{capability:{architecture:'arm64'}}}, store:{get:k => k === 'architecture' ? 'arm64' : null},
+      async analyzeFunction(){return {model:arm64Model(entries),startAddress:BASE,completeness:{complete:true}};}};
+    const api = new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+    const {getFallbackCounts, getWasmCallCount} = await import('../../js/core/wasm-telemetry.js');
+    const fallback = () => getFallbackCounts()['decompile_result:js'] || 0;
+    const jsBefore = fallback(), wasmBefore = getWasmCallCount('decompile_result_wasm');
+    const result = await api.translationUnit(await api.snapshot(),[BASE],{autoWasm:true});
+    assert.equal(fallback(),jsBefore,name);
+    assert.ok(getWasmCallCount('decompile_result_wasm') > wasmBefore,name);
+    if (name === 'plain_numeric') {
+      assert.equal(result.status.completeness,'complete',name);
+    } else {
+      // A receiver is proven, not the entire Local layout: do not upgrade
+      // the packaged TU to complete merely because its producer succeeded.
+      assert.equal(result.status.completeness,'partial',name);
+      assert.equal(result.status.reason,'translation-unit-evidence-incomplete');
+      assert.match(result.value.functions[0].originalPseudocode,/Local\s*\*\s*this\b/);
+      assert.match(result.value.functions[0].originalPseudocode,/this->field_0x10\b/);
+    }
+    assert.equal(result.value.functions.length,1,name);
+    assert.match(result.value.functions[0].originalPseudocode,/return\b/,name);
+  }
+});

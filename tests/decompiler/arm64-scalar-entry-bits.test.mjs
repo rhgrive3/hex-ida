@@ -740,3 +740,52 @@ test('REG-FMOV-EXTENDED proves extension and shift placement for every modifier 
   }
   assert.equal(checked,70);
 });
+
+test('#10308 packed FMOV keeps the original GP result after overwriting the vector copy', async () => {
+  const { decompile: emit } = await import('../../js/decompile.js');
+  const emitCopy = (name, extra, bits) => {
+    const word = bits === 32, gp = word ? 'w' : 'x', fp = word ? 's' : 'd';
+    const rows = [
+      ['add',gp+'8, '+gp+'1, #3',word ? 0x11000c28 : 0x91000c28],
+      ['fmov',fp+'1, '+gp+'8',word ? 0x1e270101 : 0x9e670101],
+      ['str','q1, [x0]',0x3d800001],
+      ...(extra ? [['fmov',fp+'1, '+gp+'2',word ? 0x1e270041 : 0x9e670041]] : []),
+      ['mov',gp+'0, '+gp+'8',word ? 0x2a0803e0 : 0xaa0803e0], ['ret','',0xd65f03c0],
+    ];
+    const model = fmovModel(rows, name);
+    const graph = buildValues(model,{packedFmov:packedFmovRegisters(model)});
+    assert.notEqual(graph.defAt(0,'x8'),graph.defAt(1,'v1'),'separately writable register identities');
+    return emit(model, {_engine:'js', forceLegacyDecompiler:true, arch:'arm64', name}).pseudocode;
+  };
+  for (const bits of [32,64]) {
+    const type = 'uint'+bits+'_t';
+    for (const overwrite of [false,true]) {
+      const body = emitCopy('copy_word',overwrite,bits);
+      runC(body+`
+        int main(void) {
+          const ${type} inputs[] = {0,7,UINT${bits}_MAX,UINT${bits}_MAX-2};
+          for (unsigned i=0;i<4;i++) {
+            unsigned __int128 dst = (unsigned __int128)-1;
+            ${type} want = (${type})(inputs[i]+(${type})3);
+            if ((${type})copy_word(&dst, inputs[i]${overwrite ? ', 99' : ''}) != want) return 1;
+            if (dst != (unsigned __int128)want) return 2;
+          }
+          return 0;
+        }`);
+    }
+  }
+});
+
+test('#10308 malformed manual instruction entries are removed before every packed-FMOV scan', () => {
+  for (const instructions of [[null], [42, null, 'invalid']]) {
+    const result = decompile({instructions, basicBlocks:[]}, {forceLegacyDecompiler:true});
+    assert.deepEqual(result.warnings,['命令なし']);
+  }
+  const entries = [['ldr','q1, [x0]',0x3dc00001],['fmov','w0, s1',0x1e260020],['ret','',0xd65f03c0]];
+  const model = fmovModel(entries);
+  const expected = decompile(model,{forceLegacyDecompiler:true});
+  const mixed = Object.freeze({...model,instructions:Object.freeze([null,...model.instructions,17])});
+  const actual = decompile(mixed,{forceLegacyDecompiler:true});
+  assert.equal(actual.pseudocode,expected.pseudocode);
+  assert.equal(mixed.instructions.length,entries.length+2);
+});
