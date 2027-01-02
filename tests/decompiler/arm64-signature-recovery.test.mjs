@@ -725,8 +725,18 @@ test('REG-WASM-FRAME-INPUTS: a standalone shared writer preserves verified point
         const {decompile, standalonePointerView} = await import('../../js/decompile.js');
         const {value:{model}} = await createAppAnalysisQueryAdapter(product.app)
           .functionById(await product.query.snapshot(), fn.address);
-        const producer = decompile(model, {fileBytes:fs.readFileSync(file), name,
-          symbolFor:a => product.app.symbols.nameAt(a)});
+        const producerOptions = {fileBytes:fs.readFileSync(file), name,
+          symbolFor:a => product.app.symbols.nameAt(a)};
+        const producer = decompile(model, producerOptions);
+        // #10308: the intentionally retained external compatibility view is
+        // not a second product engine. The exact same input in engineOnly
+        // must have no JS frame-input attestation, including after transfer.
+        const strict = decompile(model, {...producerOptions, engineOnly:true});
+        assert.equal(strict.engine, 'wasm');
+        assert.equal(strict.ctx?.frameInputs, undefined);
+        assert.equal(standalonePointerView(strict), strict);
+        const strictTransfer = structuredClone(strict);
+        assert.equal(standalonePointerView(strictTransfer), strictTransfer);
         assert.match(producer.pseudocode, /parse\(uint64_t a1, uint64_t a2\)/);
         // REG-FRAME-NATIVE-SPILLS. Both the scalar store and byte-frame
         // copy keep register words in the TU. Only the view casts pointers.
