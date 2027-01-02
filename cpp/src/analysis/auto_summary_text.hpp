@@ -169,7 +169,9 @@ constexpr Term terms[] = {
   {16,u"通知"},{16,u"お知らせ"},
   {17,u"setting"},{17,u"config"},{17,u"option"},{17,u"preference"},{17,u"language"},
   {17,u"locale"},{17,u"notification"},{17,u"設定"},{17,u"オプション"},{17,u"言語"},{17,u"通知設定"},
-  {18,u"il2cpp"},{18,u"unityengine"},{18,u"libunity"},{18,u"mono_"},{18,u"assembly-csharp"},
+  // REG-ENGINE-MONO (wasm-auto-summary): mono_audio and Mono APIs are
+  // not Unity evidence. Match the same specific markers as features.js.
+  {18,u"il2cpp"},{18,u"unityengine"},{18,u"libunity"},{18,u"unityframework"},{18,u"assembly-csharp"},
   {19,u"unrealengine"},{19,u"ue4",Whole},{19,u"fengineloop"},{19,u".uasset"},
   {20,u"flutter"},{20,u"dart_vm"},{20,u"libapp.so"},
   {21,u"reactnative"},{21,u"react-native"},{21,u"jsbundle"},{21,u"hermes"},

@@ -125,13 +125,21 @@
 .rs-code-head > strong { font-weight: 600; white-space: normal; overflow-wrap: anywhere; }
 .rs-code-head > .mono:not(strong) { flex: none; color: var(--nt-label-2); }
 .rs-code-head > .ui-chevron { flex: none; margin-left: auto; color: var(--nt-label-3); }
-.ui-finding-excerpt { display: block; }
-.ui-finding-excerpt.is-waiting { min-height: calc(var(--lines, 1) * 24px); }
-.ui-finding-insn {
-  display: grid; grid-template-columns: 11ch 7ch minmax(0, 1fr); align-items: center; gap: 1ch; min-height: 24px; padding: 0 14px;
+/* REG-ONE-INSN (results-screens): scroll the excerpt as a unit so the
+   address, mnemonic and operands stay on the same line and remain aligned. */
+.ui-finding-excerpt {
+  display: grid; max-width: 100%; overflow-x: auto; overscroll-behavior-inline: contain;
+  grid-template-columns: max-content max-content minmax(max-content, 1fr); column-gap: 1ch;
   font: 13px/20px var(--ui-mono);
 }
-.ui-finding-insn > * { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ui-finding-excerpt.is-waiting { min-height: calc(var(--lines, 1) * 24px); }
+.ui-finding-insn {
+  /* PR #10313: share the widest address and mnemonic across all rows. */
+  display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center;
+  min-height: 24px; padding: 0 14px;
+}
+.ui-finding-insn > * { white-space: pre; overflow-wrap: normal; }
+.ui-finding-insn .asm-mn { min-width: 7ch; }
 .ui-finding-insn .asm-addr { color: var(--nt-label-3); }
 .ui-finding-insn .asm-mn { color: var(--syntax-op); }
 .ui-finding-insn .asm-reg { color: var(--syntax-reg); }
@@ -289,7 +297,7 @@
 @media (min-width: 744px) and (max-width: 999.98px) and (min-height: 500px) {
   .nt-split { grid-template-columns: 272px minmax(0, 1fr); }
   .nt-detail { padding: 20px 20px 40px; }
-  .ui-finding-insn { grid-template-columns: 11ch 5ch minmax(0, 1fr); }
+  .ui-finding-insn .asm-mn { min-width: 5ch; }
 }
 
 /* phone: rows from edge to edge, the detail is a page of its own */
@@ -320,7 +328,7 @@
   .rs-detail .rs-tools > .rs-tool { flex-direction: column; gap: 3px; height: 56px; min-height: 56px; padding: 0 2px; border: 0; border-radius: 8px; font-size: 11px; line-height: 14px; }
   .rs-tool > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .rs-tool > svg { width: 20px; height: 20px; }
-  .ui-finding-insn { grid-template-columns: 11ch 5ch minmax(0, 1fr); font-size: 12px; }
+  .ui-finding-excerpt { font-size: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .rs-detail summary::after, .auto-secondary > summary::before { transition: none; }

@@ -35,7 +35,7 @@ import {
 import { findGlobals, importInventory } from '../linkage.js';
 import { patchVirtualAddress } from '../patch.js';
 import { inlinePatchAddress } from './inline-patch-entry.js';
-import { findCxxClasses, demangleSwiftObjcBridgeName, isMangled, readableName } from '../rtti.js';
+import { findCxxClasses, demangleSwiftObjcBridgeName } from '../rtti.js';
 import { GOAL_BUTTON_LABELS } from '../goals.js';
 import { compileGoal } from '../goalc.js';
 import { arm64DisplayOptions, decompile, decompiledText } from '../decompile.js';
@@ -8462,8 +8462,7 @@ function resolveUniqueExactSymbol(app, name, { requireFunction = false, excludeE
     const hits = new Set();
     for (const item of functions) {
       const raw = item?.name;
-      if (typeof raw !== 'string' || item.inferred || (!isMangled(raw) && !/^_?_R/.test(raw))) continue;
-      if (prettyName(raw).toLowerCase() !== wanted && readableName(raw).toLowerCase() !== wanted) continue;
+      if (item.inferred || !explorerIndex.matchesDisplayName(raw, wanted)) continue;
       const addr = toBigIntStrict(item.addr);
       if (addr == null || renamedAddrs.has(addr) || !isFunctionStart(app, addr)) continue;
       if (excludeExternal && isExternalSymbolAddr(app, addr)) continue;

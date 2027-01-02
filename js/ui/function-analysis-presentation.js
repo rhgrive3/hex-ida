@@ -995,7 +995,7 @@ function collectMatchedStrings({ candidate, pinpoint, pseudocode, disasm, goalKe
   for (const list of [candidate?.strings, pinpoint?.top?.strings, pinpoint?.strings]) {
     if (!Array.isArray(list)) continue;
     for (const item of list) {
-      add(typeof item === 'string' ? item : item?.text);
+      add(typeof item === 'string' ? item : item?.text, item?.term);
     }
   }
   if (Array.isArray(candidate?.reasons)) {
