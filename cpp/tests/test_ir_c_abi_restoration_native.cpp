@@ -673,7 +673,13 @@ static void test_fp_long_double_fp16_hva_and_single_vec64_returns() {
   CHECK(contains_str(c, "extern long double sub_5000();"));
   CHECK(contains_str(c, "extern double sub_5010();"));
   CHECK(contains_str(c, "extern __fp16 sub_5020();"));
+  // REG-AGGREGATE-CALL-LOCAL: keep the diagnostic type without
+  // inventing a prototype or suppressing the call's effects.
   CHECK(contains_str(c, "hex_hva_t"));
+  CHECK(contains_str(c, "hex_hva_t v4;"));
+  CHECK(count_substr(c, "sub_5030();") == 1u);
+  CHECK(!contains_str(c, "extern hex_hva_t sub_5030"));
+  CHECK(!contains_str(c, "double v2;"));
   CHECK(contains_str(c, "hex_vec64_t"));
   CHECK(!validate_ir_v2_c_output(res).ok);  // unresolved multi-register HVA remains diagnostic
 }

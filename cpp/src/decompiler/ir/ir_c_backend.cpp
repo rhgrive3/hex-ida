@@ -14768,8 +14768,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (entry_frame || local_refs[id] != LocalRef::None || use_counts[id] ||
         ve.renamed_by_user || ve.named_by_til || (input.user_ctx && input.user_ctx->var_type_count)) return true;
     const auto& ins = input.insts[id];
-    return ins.op != OP_CALL && ins.op != OP_ICALL &&
-        !(ins.op == OP_NEON_INTRINSIC && is_lowered_neon_store_subop(ins.subop));
+    if (ins.op == OP_CALL || ins.op == OP_ICALL) {
+      // REG-AGGREGATE-CALL-LOCAL (test_ir_c_abi_restoration_native):
+      // BL returning three vectors, then BL overwriting V0. The printer
+      // withholds unsupported aggregate prototypes, so this local may be
+      // the only record of the ABI return type in diagnostic output.
+      const auto* site = find_call_site(input.call_abi, id);
+      using Kind = hex::decomp::ir::CallReturnKind;
+      return site && site->has_proto &&
+          (site->abi.ret.kind == Kind::HFA_HVA || site->abi.ret.kind == Kind::GPR2 || site->abi.ret.is_aggregate);
+    }
+    return !(ins.op == OP_NEON_INTRINSIC && is_lowered_neon_store_subop(ins.subop));
   };
   uint32_t unnamed_local_count = 0u;
   if (local_refs) {
