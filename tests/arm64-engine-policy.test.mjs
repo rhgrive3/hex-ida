@@ -283,7 +283,7 @@ test('REG-CXX-DEMAND-IR: only a proven receiver can select a compatibility TU pr
   // Free, unproven nested name, const member with unavailable IR, proven const member.
   const names = ['_Z13test_cpp_rttiv', '_ZN6Player5getHPEv', '_ZNK6Player5emptyEv', '_ZNK6Player5getHPEv'];
   const addrs = names.map((_, i) => 0x10000n + BigInt(i * 8));
-  const probes = [0, 0, 0, 0];
+  const probes = [0, 0, 0, 0], factReads = [0, 0, 0, 0];
   const models = addrs.map((addr, i) => {
     const raw = [
       i === 2 ? {row:0, address:addr, mn:'mov', ops:'w0, #1', word:0x52800020}
@@ -294,6 +294,11 @@ test('REG-CXX-DEMAND-IR: only a proven receiver can select a compatibility TU pr
       rowOfAddress:a => raw.find(r => r.address === BigInt(a))?.row ?? null,
       addrOfRow:row => raw[row]?.address ?? null, symbolFor:() => null});
     raw.forEach((r, j) => { model.instructions[j].word = r.word; });
+    const facts = model.facts;
+    model.facts = { ...facts, get setsReturnValue() {
+      factReads[i]++;
+      return facts?.setsReturnValue;
+    } };
     Object.defineProperty(model, 'compat', { get() {
       probes[i]++;
       if (i === 2) throw new Error('compatibility IR unavailable');
@@ -310,10 +315,12 @@ test('REG-CXX-DEMAND-IR: only a proven receiver can select a compatibility TU pr
   for (const mode of ['compat', 'automatic', 'interactive']) {
     app.engineOnly = mode === 'interactive';
     probes.fill(0);
+    factReads.fill(0);
     const native = getWasmCallCount('decompile_result_wasm');
     const js = fallback('decompile_result:js'), explicit = fallback('decompile:explicit_js_ir');
     const unit = await adapter.translationUnit(null, addrs, {autoWasm:mode === 'automatic'});
     const compat = mode === 'compat';
+    assert.deepEqual(factReads, [1, 1, 1, 1], mode);
     assert.deepEqual(probes, compat ? [0, 0, 1, 1] : [0, 0, 0, 0], mode);
     assert.equal(getWasmCallCount('decompile_result_wasm') - native, compat ? 3 : 4);
     assert.equal(fallback('decompile_result:js') - js, compat ? 1 : 0);

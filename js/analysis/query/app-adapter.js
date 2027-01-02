@@ -2535,8 +2535,13 @@ export function createAppAnalysisQueryAdapter(app) {
   const projectCxxFunction = async (result, id, options = {}, unit = null) => {
     const empty = { projectionIr:null, cxxEvidence:null };
     if (!result?.value?.model || !supportsArm64SemanticAnalysis(architectureOf(app))) return empty;
-    const address = addressOf(id) ?? result.value.startAddr ?? result.value.startAddress;
-    const returnsValue = (result.value.setsReturnValue ?? result.value.model.facts?.setsReturnValue) === true;
+    // REG-CXX-DEMAND-IR (arm64-engine-policy.test.mjs): a TU already
+    // captured the input facts. A second getter read can fail or bind a
+    // different address or return fact, even on _Z13test_cpp_rttiv.
+    const {address, returnsValue} = unit ?? {
+      address:addressOf(id) ?? result.value.startAddr ?? result.value.startAddress,
+      returnsValue:(result.value.setsReturnValue ?? result.value.model.facts?.setsReturnValue) === true,
+    };
     const entry = ensureCxxEvidenceProviderForApp(app);
     if (!entry) return empty;
     if (!unit) {
@@ -3578,8 +3583,8 @@ export function createAppAnalysisQueryAdapter(app) {
           const strictUnit = engineOnly || strictQuery;
           let cxxEvidence = strictUnit ? null : options.cxxEvidence ?? null;
           let projectionIr = null;
-          if (!strictUnit && !cxxEvidence) {
-            ({projectionIr, cxxEvidence} = await projectCxxFunction(result, id, options, {name, symbolFor}));
+          if (!strictUnit && !cxxEvidence && supportsArm64SemanticAnalysis(architectureOf(app))) {
+            ({projectionIr, cxxEvidence} = await projectCxxFunction(result, id, options, {address, returnsValue, name, symbolFor}));
           }
           const imageOptions = imageDecompilerOptions(
             app,
