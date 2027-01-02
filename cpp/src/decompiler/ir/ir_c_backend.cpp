@@ -15066,6 +15066,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   if ((lctx.unknown_gp_arg && helper_conflict("__unknown_gp")) ||
       (lctx.unknown_fp_arg_bits && helper_conflict("__unknown_fp")) ||
       (lctx.mixed_fp_arg_holes && helper_conflict("__unknown_fp_alt"))) ++res.unhandled_op_count;
+  // #10308 / 5120583455: a function named __hex_a64_load_s is
+  // macro-expanded in its own definition. Reject only colliding enabled
+  // helper/guard names (test_arm64_neon_fp_struct_ldst_native).
+  const struct { uint32_t bit; hex::StringView macro, guard; } copies[] = {
+      {kNeonLoadS, "__hex_a64_load_s", "HEX_A64_LOAD_S"},
+      {kNeonStoreS, "__hex_a64_store_s", "HEX_A64_STORE_S"},
+      {kNeonLoadD, "__hex_a64_load_d", "HEX_A64_LOAD_D"},
+      {kNeonStoreD, "__hex_a64_store_d", "HEX_A64_STORE_D"}};
+  for (const auto& h : copies)
+    if ((neon_helper_mask & h.bit) && (helper_conflict(h.macro) || helper_conflict(h.guard)))
+      ++res.unhandled_op_count;
   if (lctx.reads_tpidr_el0) {
     // REG-TPIDR-EL0. Never bind an MRS to a program symbol of the same name.
     if (helper_conflict("__hex_read_tpidr_el0") || helper_conflict("HEX_A64_TPIDR_EL0"))

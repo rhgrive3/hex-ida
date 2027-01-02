@@ -172,6 +172,9 @@ struct CallExternSet {
   bool uses_frame = false;
   VarDeclIndex* vars = nullptr;
   bool uses_word_access = false;
+  // Amortize a local type declaration across repeated raw word accesses.
+  static constexpr unsigned kCompactWordMin = 16;
+  unsigned raw_word_candidates = 0;
   bool alias_conflict = false;
   uint32_t alias_type_budget = 4096u;
   static constexpr uint32_t kCap = 256u;
@@ -664,6 +667,10 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
     if (e->kind == CEXPR_VAR && e->text == "stack_frame") set.uses_frame = true;
     if (!cast_targets_only) {
       if (!set.uses_word_access && raw_word_access(e, set.vars)) set.uses_word_access = true;
+      if (set.raw_word_candidates < CallExternSet::kCompactWordMin &&
+          (e->kind == CEXPR_DEREF || e->kind == CEXPR_INDEX) && e->type.equals(CType::u(64)) &&
+          e->lhs && e->lhs->kind == CEXPR_CAST && e->lhs->type.equals(CType::ptr_to(e->type)))
+        ++set.raw_word_candidates;
       if (!set.alias_conflict &&
           (e->text == kAliasWord || word_type_conflict(e->type, set.alias_type_budget) ||
            (e->kind == CEXPR_CALL && word_signature_conflict(e->call_sig, set.alias_type_budget))))
@@ -1704,18 +1711,12 @@ class CPrinter {
         emit_c("#ifndef HEX_A64_LOAD_S\n#define HEX_A64_LOAD_S\n"
                "#define __hex_a64_load_s(p) (*(float *)__builtin_memcpy(&(float){0}, (p), 4))\n#endif\n");
       }
-      if (func.arm64_neon_helper_mask & kNeonStoreS) {
-        emit_c("#ifndef HEX_A64_STORE_S\n#define HEX_A64_STORE_S\n"
-               "#define __hex_a64_store_s(p, v) ((void)__builtin_memcpy((p), &(float){(v)}, 4))\n#endif\n");
-      }
+      if (func.arm64_neon_helper_mask & kNeonStoreS) emit_scalar_store_prelude(false);
       if (func.arm64_neon_helper_mask & kNeonLoadD) {
         emit_c("#ifndef HEX_A64_LOAD_D\n#define HEX_A64_LOAD_D\n"
                "#define __hex_a64_load_d(p) (*(double *)__builtin_memcpy(&(double){0}, (p), 8))\n#endif\n");
       }
-      if (func.arm64_neon_helper_mask & kNeonStoreD) {
-        emit_c("#ifndef HEX_A64_STORE_D\n#define HEX_A64_STORE_D\n"
-               "#define __hex_a64_store_d(p, v) ((void)__builtin_memcpy((p), &(double){(v)}, 8))\n#endif\n");
-      }
+      if (func.arm64_neon_helper_mask & kNeonStoreD) emit_scalar_store_prelude(true);
       // REG-NEON-FRINT-SNAN (test_neon_frint_nan_bits): for 0ea18800 GCC
       // -O2 can leave 0x7f800001 signaling instead of 0x7fc00001. Only NaNs
       // have magnitude above infinity. Keep the rounding call in the other
@@ -2395,7 +2396,15 @@ class CPrinter {
       // Reuse the translation-unit packager's fixed-width alias contract.
       // Do not shadow a user type, external object or call target. Headerless
       // snippets use the embedding application's type environment.
-      if (opts_.emit_stdint_header && call_decls.uses_word_access && !call_decls.alias_conflict &&
+      // #10308 / test_ir_large_function_native: spelling 8,000 raw
+      // byte-safe loads/stores as nested memcpy/memmove exhausted the fixed
+      // output arena. An aligned(1), may_alias word is an equivalent scalar
+      // access in our GCC/Clang C dialect. Keep frame, volatile/inherited
+      // qualifiers, pointer slots and colliding names on their original paths.
+      const bool repeated_words = call_decls.raw_word_candidates >= CallExternSet::kCompactWordMin &&
+                                  !call_decls.uses_frame && !func.arm64_frame_steps && !func.resume_sites;
+      if (((opts_.emit_stdint_header && call_decls.uses_word_access) || repeated_words) &&
+          !call_decls.alias_conflict &&
           func.name != kAliasWord &&
           !func_declares_name(func, kAliasWord)) {
         uint32_t budget = call_decls.alias_type_budget;
@@ -2405,8 +2414,11 @@ class CPrinter {
         for (uint32_t i = 0; func.params && i < func.param_count; ++i)
           conflict |= word_type_conflict(func.params[i].type, budget);
         if (!conflict) {
-          word_alias_ = kAliasWord;
-          emit_c("typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;\n");
+          compact_words_ = repeated_words;
+          if (opts_.emit_stdint_header) {
+            word_alias_ = kAliasWord;
+            emit_c("typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;\n");
+          }
         }
       }
       record_line(func.entry_addr, func.entry_block);
@@ -2611,6 +2623,12 @@ class CPrinter {
 
     const uint32_t body_indent = opts_.emit_function_header ? 1u : 0u;
     bool emitted_decls = false;
+    if (compact_words_ && word_alias_.empty()) {
+      // Headerless embeddings own file scope. A candidate can turn out to
+      // have a known pointer-table type, in which case this alias is unused.
+      emit_indent(body_indent);
+      emit_c("typedef uint64_t __attribute__((aligned(1), may_alias, unused)) __hex_alias_u64;\n");
+    }
     if (call_decls_ && call_decls_->needs_gp_bank()) {
       // #10016 / 4927999910. Only entry leaves need initialization.
       // Other omitted registers are defined by a dominating bridge or
@@ -3039,6 +3057,25 @@ class CPrinter {
       return true;
     }
     return false;
+  }
+
+  // #10308 / REG-NEON-SCALAR-COPY. memcpy from a float into malloc
+  // storage establishes float effective type (C11 6.5p6). A later
+  // integer access would then be undefined. Snapshot the local FP
+  // representation, but write the guest as independently computed octets
+  // through character lvalues, not a typed object copied as an array.
+  void emit_scalar_store_prelude(bool wide) {
+    emit_c(wide ? "#ifndef HEX_A64_STORE_D\n#define HEX_A64_STORE_D\n#define __hex_a64_store_d(p, v) "
+                : "#ifndef HEX_A64_STORE_S\n#define HEX_A64_STORE_S\n#define __hex_a64_store_s(p, v) ");
+    emit_c("__extension__ ({ __auto_type __hex_args = (struct { unsigned char *out; ");
+    emit_c(wide ? "double" : "float");
+    emit_c(" value; }){(unsigned char *)(p), (v)}; ");
+    emit_c(wide ? "uint64_t" : "uint32_t");
+    emit_c(" __hex_bits; __builtin_memcpy(&__hex_bits, &__hex_args.value, sizeof(__hex_bits)); "
+           "for (unsigned __hex_i = 0; __hex_i < sizeof(__hex_bits); ++__hex_i) "
+           "__hex_args.out[__hex_i] = (unsigned char)(__hex_bits >> (8u * "
+           "(__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ ? sizeof(__hex_bits) - 1u - __hex_i : __hex_i))); "
+           "(void)0; })\n#endif\n");
   }
 
   bool emit_word_access_cast(const CExpr* e, const CExpr* base) {
@@ -7788,6 +7825,12 @@ typedef struct {
       return nullptr;
     const auto* ptr = e->lhs;
     if (e->kind == CEXPR_FIELD) {
+      // #10308 / 5120583437, test_frame_lvalues: p->s.hi and p[i].hi
+      // must transfer only the final field, never the containing object.
+      if (const auto* root = member_root(e)) {
+        const auto* element = indexed_element(root);
+        return element ? element->lhs : member_pointer(root);
+      }
       ptr = member_pointer(e);
       if (!ptr || ptr->type.ptr_depth != 1u ||
           (ptr->type.kind != CTYPE_STRUCT && ptr->type.kind != CTYPE_CUSTOM)) return nullptr;
@@ -7821,6 +7864,10 @@ typedef struct {
 
   void emit_transfer_address(const CExpr* access, const CExpr* address, uint32_t depth, bool read = false) {
     if (access->kind == CEXPR_FIELD) {
+      if (const auto* root = member_root(access)) {
+        emit_member_address(access, root, depth);
+        return;
+      }
       auto object = member_pointer(access)->type;
       --object.ptr_depth;
       emit_c(read ? "(const void*)((uintptr_t)(" : "(void*)((uintptr_t)(");
@@ -7872,8 +7919,7 @@ typedef struct {
     emit_sv(e->text);
   }
 
-  void emit_member_address(const CExpr* e, uint32_t depth) {
-    const auto* root = member_root(e);
+  void emit_member_address(const CExpr* e, const CExpr* root, uint32_t depth) {
     const auto* element = indexed_element(root);
     const auto* ptr = element ? element->lhs : member_pointer(root);
     auto object = element ? element->type : ptr->type;
@@ -7890,12 +7936,28 @@ typedef struct {
     emit_c("))");
   }
 
+  // #10308 / 5120583443, test_external_slot_after_frame_publication:
+  // *box->slot may inherit volatile from the external member declaration.
+  // The inferred pointer does not carry that information. Do not copy away
+  // the access (or lose the byte frame's alignment and alias guarantees).
+  static bool external_slot(const CExpr* e) {
+    return e && (e->kind == CEXPR_DEREF || e->kind == CEXPR_INDEX) && e->lhs &&
+           e->lhs->kind == CEXPR_FIELD && !(e->lhs->flags & kCExprFlagFrameMember);
+  }
+
   // Keep an lvalue for compound assignments and increment/decrement. The
   // single packed member has alignment one and may alias any byte of the
   // frame. Never evaluate a read-modify-write address twice.
   void emit_frame_lvalue(const CExpr* e, const CExpr* addr, uint32_t depth) {
     emit_c("((struct __attribute__((packed, may_alias)) { ");
-    emit_type(e->type); emit_c(" value; }*)");
+    if (external_slot(e)) {
+      // A struct pointer field is not variably modified: typeof does not
+      // evaluate its operand. The runtime address is evaluated exactly once.
+      emit_c("__typeof__(*("); emit_expr(e->lhs, depth + 1u); emit_c("))");
+    } else {
+      emit_type(e->type);
+    }
+    emit_c(" value; }*)");
     emit_transfer_address(e, addr, depth);
     emit_c(")->value");
   }
@@ -7977,10 +8039,35 @@ typedef struct {
            (table.width_bits == 32u || table.width_bits == 64u) ? original : nullptr;
   }
 
+  bool compact_slot(const CExpr* e) const {
+    return compact_words_ && e && e->type.equals(CType::u(64)) && !external_slot(e);
+  }
+
+  // The exact validated slot address is evaluated once. Never form a
+  // naturally aligned uint64_t* before the unaligned alias pointer.
+  void emit_compact_slot(const CExpr* e, const CExpr* address, uint32_t depth) {
+    // A dereference already has unary precedence in the AST. An index
+    // has postfix precedence, so only that spelling needs outer parentheses.
+    if (e->kind == CEXPR_INDEX) emit_ch('(');
+    emit_c("*(__hex_alias_u64*)");
+    if (e->kind == CEXPR_INDEX) {
+      emit_transfer_address(e, address, depth);
+    } else {
+      const auto* addr = peel_address_casts(address);
+      emit_child_expr(addr, expr_precedence(addr) < 14u, depth);
+    }
+    if (e->kind == CEXPR_INDEX) emit_ch(')');
+  }
+
   // Copy directly to a matching destination or to a typed compound
   // literal at the original evaluation point. memmove returns the aligned
   // destination, so the only typed dereference is of the new object.
   void emit_slot_load(const CExpr* access, const CExpr* address, const CExpr* dst, uint32_t depth) {
+    if (compact_slot(access)) {
+      if (dst) { emit_expr(dst, depth + 1u); emit_c(" = "); }
+      emit_compact_slot(access, address, depth);
+      return;
+    }
     if (dst) {
       emit_c("__builtin_memmove(&"); emit_expr(dst, depth + 1u);
     } else {
@@ -8437,7 +8524,7 @@ typedef struct {
       const auto* address = byte_frame_address(e);
       if (!lvalue && !address) address = raw_slot_address(e);
       if (address) {
-        if (lvalue) emit_frame_lvalue(e, address, depth);
+        if (lvalue || external_slot(e)) emit_frame_lvalue(e, address, depth);
         else emit_slot_load(e, address, nullptr, depth);
         return;
       }
@@ -8625,9 +8712,9 @@ typedef struct {
             emit_transfer_address(inner, addr, depth);
           break;
         }
-        if (inner && inner->kind == CEXPR_FIELD && member_root(inner)) {
+        if (const auto* root = inner && inner->kind == CEXPR_FIELD ? member_root(inner) : nullptr) {
           emit_ch('('); emit_type(e->type); emit_ch(')');
-          emit_member_address(inner, depth);
+          emit_member_address(inner, root, depth);
           break;
         }
         const uint8_t iprec = expr_precedence(inner);
@@ -9196,12 +9283,16 @@ typedef struct {
         const bool plain = s->assign_op == CASSIGN_EQ && l && l == s->expr && r && r == s->rhs;
         // REG-SPILL-BYTES (test_overlapping_spill_bytes). Snapshot the
         // converted RHS before writing, even when the two slots overlap.
-        const auto* frame_store = s->assign_op == CASSIGN_EQ ? byte_frame_address(l) : nullptr;
+        const auto* frame_store = s->assign_op == CASSIGN_EQ && !external_slot(l) ? byte_frame_address(l) : nullptr;
         const auto* store = frame_store;
         if (!store && s->assign_op == CASSIGN_EQ) store = raw_slot_address(l, r);
-        const auto* load = plain ? byte_frame_address(r) : nullptr;
+        const auto* load = plain && !external_slot(r) ? byte_frame_address(r) : nullptr;
         if (plain && !load) load = raw_slot_address(r);
-        if (store) {
+        if (store && !frame_store && compact_slot(l)) {
+          emit_compact_slot(l, store, depth);
+          emit_c(" = ");
+          emit_assigned_value(l->type, r, depth);
+        } else if (store) {
           emit_c("__builtin_memcpy(");
           emit_transfer_address(l, store, depth);
           // REG-RAW-SLOTS (test_raw_table_stores). For rows[i] = rows[0],
@@ -9439,6 +9530,7 @@ typedef struct {
   uint32_t resume_emit_seq_ = 0u;
   const CExpr** resume_remat_expr_ = nullptr;
   hex::StringView word_alias_{};
+  bool compact_words_ = false;
   hex::StringView body_name_{};
   hex::StringView step_base_name_{};
   hex::StringView epilogue_name_{};

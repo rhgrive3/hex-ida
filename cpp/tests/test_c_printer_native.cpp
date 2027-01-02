@@ -1,3 +1,4 @@
+#include "native_exec_workspace.hpp"
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
@@ -2266,23 +2267,11 @@ static int run_argv_wait(const char* const argv[]) {
   return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
 
-static std::string resolve_exec_temp_base() {
-  const char* work_dir = std::getenv("HEX_NATIVE_TEST_WORK_DIR");
-  const char* tmp_dir = std::getenv("TMPDIR");
-  std::string base = (work_dir && work_dir[0] != '\0')
-                         ? std::string(work_dir)
-                         : ((tmp_dir && tmp_dir[0] != '\0') ? std::string(tmp_dir) : std::string("/tmp"));
-  while (base.size() > 1u && base.back() == '/') {
-    base.pop_back();
-  }
-  return base;
-}
-
 static bool compile_and_run_c_cc(const char* cc, const std::string& code, const char* opt = "-O1",
                                  bool check_alignment = false, bool strict_c11 = false) {
   // Prefer the runner's writable/executable work dir, falling back to TMPDIR or /tmp
   // so read-only checkouts never write into the repository working directory.
-  const std::string tmpl = resolve_exec_temp_base() + "/.hex-c-printer-exec-XXXXXX";
+  const std::string tmpl = native_exec::base_dir().string() + "/.hex-c-printer-exec-XXXXXX";
   std::vector<char> dir_buf(tmpl.begin(), tmpl.end());
   dir_buf.push_back('\0');
   if (!mkdtemp(dir_buf.data())) return false;
@@ -6002,6 +5991,47 @@ int main(void) {
   }
 }
 
+// #10308 review 5120583443. Publishing the frame does not erase a
+// pointee qualifier supplied by an external struct declaration. Test a
+// discarded read too: a nonvolatile copy in this position can disappear.
+static void test_external_slot_after_frame_publication() {
+  static uint8_t storage[512 * 1024];
+  std::string code = "#include <stdint.h>\nstruct Box { volatile uint64_t *slot; };\n";
+  for (bool indexed : {false, true}) {
+    hex::Arena a;
+    init_arena(storage, sizeof(storage), a);
+    CAstBuilder b(&a);
+    auto u = CType::u(64), ptr = CType::ptr_to(u), bytes = CType::ptr_to(CType::u(8));
+    auto box = CType::struct_t("Box", 1);
+    CDecl p = b.make_decl("box", box), frame = b.make_decl("stack_frame[16]", CType::u(8));
+    auto* field = b.make_field(b.make_var("box", box), "slot", true, ptr);
+    auto* read = indexed ? b.make_index(field, b.make_const_int(1, u), u) : b.make_deref(field);
+    CExpr* args[] = {b.make_var("stack_frame", bytes)};
+    auto* publish = b.make_call("publish", args, 1, CType::void_t());
+    publish->call_sig = b.make_func_sig(CType::void_t(), &bytes, 1);
+    CStmt* body[] = {b.make_expr_stmt(publish), b.make_expr_stmt(read), b.make_return(read)};
+    CFuncAst f{};
+    f.name = indexed ? "read_second" : "read_first";
+    f.params = &p; f.param_count = 1;
+    f.locals = &frame; f.local_count = 1;
+    f.ret_type = u; f.body = b.make_block(body, 3);
+    const auto out = print_c_function(a, f);
+    assert(out.ok && !contains(out.text, "__builtin_memmove"));
+    assert(contains(out.text, "__typeof__(")); // qualifiers from the actual C slot
+    code += out.text;
+  }
+  code += R"(
+void publish(uint8_t *p) { (void)p; }
+int main(void) {
+  volatile uint64_t words[2] = {10, 20};
+  struct Box b = {words};
+  return read_first(&b) != 10 || read_second(&b) != 20;
+}
+)";
+  for (const char* cc : {"gcc", "clang"})
+    assert(compile_and_run_c_cc(cc, code, "-O2", true, true));
+}
+
 // REG-FRAME-LVALUE. Preserve the identity of frame members and &*p,
 // including a reassigned parameter when there is no room for frame_defs.
 static void test_frame_lvalues() {
@@ -6075,6 +6105,11 @@ static void test_frame_lvalues() {
     const auto text = render(m.name, ptr, b.make_assign(p, b.make_addr_of(m.target)), b.make_deref(p));
     assert(contains(text.c_str(), m.offset));
     assert(!contains(text.c_str(), "packed") && !contains(text.c_str(), "*p ="));
+    // #10308 review 5120583437: an ordinary scalar value read or store
+    // must touch only .hi, not copy .s or an entire indexed element.
+    const auto direct = render((std::string(m.name) + "_value").c_str(), ptr, nullptr, m.target);
+    assert(contains(direct.c_str(), m.offset));
+    assert(!contains(direct.c_str(), ", sizeof(struct "));
   }
   auto tiny = render("by_param", ptr, b.make_assign(p, high_ptr), b.make_deref(p), true);
   assert(!contains(tiny.c_str(), "*p ="));
@@ -6103,6 +6138,7 @@ int main(void) {
            by_param(x, 0) != low || by_const(x) != low || by_word(x) != low ||
            addr_index(x) != low || addr_field(x) != low || word_addr(x) != low ||
            addr_nested(x) != low || addr_element(x) != low || addr_deep(x) != low ||
+           addr_nested_value(x) != low || addr_element_value(x) != low || addr_deep_value(x) != low ||
            word_add(x) != low || const_add(x) != low || word_cond(x) != low || const_cond(x) != low;
 }
 )";
@@ -6110,6 +6146,63 @@ int main(void) {
     assert(check_c_syntax_cc(cc, code.c_str(), "-std=c11", "-Wall -Werror -Waddress-of-packed-member"));
     assert(compile_and_run_c_cc(cc, code, "-O2", true, true));
   }
+}
+
+// #10308, same raw-word path as the 9,202-instruction size regression.
+// Cross declared element types at unaligned addresses, including overlap.
+// Each destination observes the preceding stores, not a bulk copy.
+static void test_compact_raw_words() {
+  static uint8_t storage[512 * 1024];
+  std::string code = "#include <stdint.h>\n#include <string.h>\n"
+                     "struct Slots { volatile uint64_t *p; };\n";
+  for (bool collision : {false, true}) {
+    hex::Arena arena;
+    init_arena(storage, sizeof(storage), arena);
+    CAstBuilder b(&arena);
+    const auto word = CType::u(64), raw = CType::ptr_to(CType::void_t()), bytes = CType::ptr_to(CType::u(8));
+    const auto box = CType::struct_t("Slots", 1);
+    CDecl params[] = {b.make_decl("out", raw), b.make_decl("src", raw), b.make_decl("box", box)};
+    CStmt* body[21];
+    for (unsigned i = 0; i < 20; ++i) {
+      auto at = [&](const char* p) {
+        auto* addr = b.make_binary(CBIN_ADD, b.make_cast(bytes, b.make_var(p, raw)),
+                                   b.make_const_int(i * 8u + 1u, word), bytes);
+        return b.make_deref(b.make_cast(CType::ptr_to(word), addr));
+      };
+      body[i] = b.make_assign(at("out"), at("src"));
+    }
+    auto* ext = b.make_field(b.make_var("box", box), "p", true, CType::ptr_to(word));
+    body[20] = b.make_return(b.make_deref(ext));
+    CFuncAst f{};
+    f.name = collision ? "__hex_alias_u64" : "unaligned_words";
+    f.params = params; f.param_count = 3; f.ret_type = word; f.body = b.make_block(body, 21);
+    const auto out = print_c_function(arena, f);
+    assert(out.ok && contains(out.text, "return *box->p;"));
+    assert(contains(out.text, "may_alias") == !collision);
+    assert(contains(out.text, "__builtin_memmove") == collision);
+    code += out.text;
+  }
+  code += R"(
+int main(void) {
+  uint32_t src[48]; uint16_t dst[96];
+  unsigned char initial[sizeof src], expected[sizeof src];
+  volatile uint64_t check = 9; struct Slots box = {&check};
+  for (unsigned i = 0; i < sizeof src; ++i) initial[i] = (unsigned char)(i * 17 + 1);
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    uint64_t (*copy)(void*,void*,struct Slots*) = pass ? __hex_alias_u64 : unaligned_words;
+    memcpy(src, initial, sizeof src); memset(dst, 0x54, sizeof dst);
+    memset(expected, 0x54, sizeof expected);
+    memcpy(expected + 1, initial + 1, 160);
+    if (copy(dst, src, &box) != 9 || memcmp(dst, expected, sizeof dst)) return 1;
+    memcpy(expected, initial, sizeof expected);
+    for (unsigned i = 0; i < 20; ++i) memmove(expected + 3 + 8*i, expected + 1 + 8*i, 8);
+    if (copy((unsigned char*)src + 2, src, &box) != 9 || memcmp(src, expected, sizeof src)) return 2;
+  }
+  return 0;
+}
+)";
+  for (const char* cc : {"gcc", "clang"})
+    assert(compile_and_run_c_cc(cc, code, "-O2", true, true));
 }
 
 // REG-TRANSFER-CASTS. The copy of an unaligned frame word converts its
@@ -6252,8 +6345,10 @@ int main() {
   test_scalar_table_computed_word_slots();
   test_uxtw_slots();
   test_computed_word_slots();
+  test_external_slot_after_frame_publication();
   test_escaped_frame_accesses();
   test_frame_lvalues();
+  test_compact_raw_words();
   test_transfer_address_casts();
   test_constant_table_offsets();
   test_raw_table_stores();

@@ -1,3 +1,4 @@
+#include "native_exec_workspace.hpp"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -813,8 +814,8 @@ void test_postindex_return_cost(bool reload) {
 void test_round_store() {
   namespace fs = std::filesystem;
   const auto old = fs::current_path();
-  std::string path = (fs::temp_directory_path() / "hex-frint-XXXXXX").string();
-  if (!mkdtemp(path.data())) std::abort();
+  const auto path = native_exec::make_workspace("hex-frint-");
+  assert(!path.empty());
   fs::current_path(path);
   std::ofstream source("rounding.c");
   source << "#include <stdint.h>\n";
@@ -848,9 +849,69 @@ int main(void) {
   assert(status == 0);
 }
 
+// #10308 / REG-NEON-SCALAR-COPY: use the real emitted helpers on
+// allocated storage and unaligned byte arrays under strict aliasing.
+void test_scalar_copy_octets() {
+  namespace fs = std::filesystem;
+  const auto old = fs::current_path();
+  const auto dir = native_exec::make_workspace("hex-scalar-copy-");
+  assert(!dir.empty());
+  fs::current_path(dir);
+  std::ofstream source("copy.c");
+  const uint32_t s[] = {0x3dc00001u, 0xbd400020u, 0x0ea18400u, 0xbd000040u, kRet};
+  const uint32_t d[] = {0x3dc00001u, 0xfd400020u, 0x0ea18400u, 0xfd000040u, kRet};
+  source << "#include <stdint.h>\n" << decompile_check(s, "copy_s", true)
+         << '\n' << decompile_check(d, "copy_d", true) << R"(
+#include <stdlib.h>
+#include <string.h>
+static int verify(void) {
+  void *dst = malloc(16);
+  if (!dst) return 1;
+  uint32_t zero[4] = {0};
+  // Every octet value independently in each position; source-address and
+  // value expressions for the helpers are evaluated exactly once.
+  for (unsigned i = 0; i < 8; ++i) for (unsigned byte = 0; byte < 256; ++byte) {
+    uint64_t bits = UINT64_C(0xa13579bd2468face) ^ ((uint64_t)byte << (8*i)), got;
+    unsigned char narrow[10];
+    memset(narrow, 0xab, sizeof narrow);
+    double d; memcpy(&d, &bits, sizeof d);
+    copy_d(zero, &d, dst);
+    if (*(uint64_t*)dst != bits) return 2;
+    unsigned ai = 0, vi = 0;
+    __hex_a64_store_d(&narrow[1+ai++], (vi++, d));
+    memcpy(&got, narrow+1, sizeof got);
+    if (ai != 1 || vi != 1 || got != bits || narrow[0] != 0xab || narrow[9] != 0xab) return 3;
+    if (i < 4) {
+      uint32_t a = (uint32_t)bits, b;
+      float f; memcpy(&f, &a, sizeof f);
+      copy_s(zero, &f, dst);
+      if (*(uint32_t*)dst != a) return 4;
+      memset(narrow, 0xab, sizeof narrow); ai = vi = 0;
+      __hex_a64_store_s(&narrow[1+ai++], (vi++, f));
+      memcpy(&b, narrow+1, sizeof b);
+      if (ai != 1 || vi != 1 || b != a || narrow[0] != 0xab || narrow[5] != 0xab) return 5;
+    }
+  }
+  free(dst);
+  return 0;
+}
+int main(void) {return verify();}
+)";
+  source.close();
+  assert(source.good());
+  const int status = std::system("gcc -std=c11 -O2 -fstrict-aliasing -fsanitize=alignment "
+      "-fno-sanitize-recover=alignment -Werror copy.c -o s && ./s && "
+      "clang -std=c11 -O2 -fstrict-aliasing -fsanitize=alignment "
+      "-fno-sanitize-recover=alignment -Werror copy.c -o d && ./d");
+  fs::current_path(old);
+  fs::remove_all(dir);
+  assert(status == 0);
+}
+
 }  // namespace
 
 int main() {
+  test_scalar_copy_octets();
   test_widen_add_sub();
   test_vector_rounding();
   test_mixed_vector_returns();
@@ -965,17 +1026,25 @@ int main() {
   {
     // LDR Q1,[X0]; LDR S0,[X1]; ADD V0.2S,V0.2S,V1.2S; STR S0,[X2].
     const uint32_t s[] = {0x3dc00001u, 0xbd400020u, 0x0ea18400u, 0xbd000040u, kRet};
+    // #10308 review 5120583455: accepting any of these names would
+    // let the prelude expand or hide a function in its own definition.
+    for (const char* name : {"__hex_a64_load_s", "HEX_A64_LOAD_S", "__hex_a64_store_s", "HEX_A64_STORE_S"})
+      decompile_check(s, name, false);
+    decompile_check(s, "__hex_a64_load_d", true);  // unused D helper is not reserved
     decompile_check(s, "copy_s", true, " = __hex_a64_load_s(", 0u, "__hex_a64_load_d(");
     decompile_check(s, "copy_s", true, "    __hex_a64_store_s(", 0u, "__hex_a64_store_d(");
     decompile_check(s, "copy_s", true, "#ifndef HEX_A64_LOAD_S", 0u, "static inline float __hex_a64_load_s(");
     decompile_check(s, "copy_s", true, "#define __hex_a64_load_s(p) (*(float *)__builtin_memcpy(&(float){0}, (p), 4))");
-    decompile_check(s, "copy_s", true, "#define __hex_a64_store_s(p, v) ((void)__builtin_memcpy((p), &(float){(v)}, 4))");
+    decompile_check(s, "copy_s", true, "__hex_args.out[__hex_i] = (unsigned char)", 0u, "__builtin_memcpy((p), &(float)");
     const uint32_t d[] = {0x3dc00001u, 0xfd400020u, 0x0ea18400u, 0xfd000040u, kRet};
+    for (const char* name : {"__hex_a64_load_d", "HEX_A64_LOAD_D", "__hex_a64_store_d", "HEX_A64_STORE_D"})
+      decompile_check(d, name, false);
+    decompile_check(d, "__hex_a64_load_s", true);
     decompile_check(d, "copy_d", true, " = __hex_a64_load_d(", 0u, "__hex_a64_load_s(");
     decompile_check(d, "copy_d", true, "    __hex_a64_store_d(", 0u, "__hex_a64_store_s(");
     decompile_check(d, "copy_d", true, "#ifndef HEX_A64_LOAD_D", 0u, "static inline double __hex_a64_load_d(");
     decompile_check(d, "copy_d", true, "#define __hex_a64_load_d(p) (*(double *)__builtin_memcpy(&(double){0}, (p), 8))");
-    decompile_check(d, "copy_d", true, "#define __hex_a64_store_d(p, v) ((void)__builtin_memcpy((p), &(double){(v)}, 8))");
+    decompile_check(d, "copy_d", true, "__hex_args.out[__hex_i] = (unsigned char)", 0u, "__builtin_memcpy((p), &(double)");
   }
 
   // An ordinary scalar FP function has no SIMD copy prelude.

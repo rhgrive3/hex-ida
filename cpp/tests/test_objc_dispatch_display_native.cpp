@@ -695,6 +695,17 @@ void renames() {
   assert(c.find("return a1 + self;") != std::string::npos);
 }
 
+// #10308 / 5120583448: check the exact discarded lvalue read. Generated
+// standalone C may qualify that same load with its unaligned alias typedef.
+bool sole_void_index_read(const std::string& code, const std::string& operand) {
+  const auto i = code.find("[1]");
+  if (i == std::string::npos || i != code.rfind("[1]") || code.find("return ") != std::string::npos)
+    return false;
+  return code.find("\n    " + operand + ";\n") != std::string::npos ||
+         (code.find("typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;") != std::string::npos &&
+          code.find("\n    (*(__hex_alias_u64*)&" + operand + ");\n") != std::string::npos);
+}
+
 void verified_void() {
   hex_engine_user_ctx_reset();
   bind(0x4100, "_objc_msgSend$removeAllObjects", 1);
@@ -709,26 +720,25 @@ void verified_void() {
   assert(local.find(" removeAllObjects];") == local.rfind(" removeAllObjects];"));
   // #10212: void suppresses the result, not the read feeding X0.
   const auto load = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0});
-  assert(load.find("[1];") != std::string::npos && load.find("return ") == std::string::npos);
-  assert(load.find("[1]") == load.rfind("[1]"));
+  assert(sole_void_index_read(load, "a1[1]"));
   const auto used = emit("-[Bag clear]", {0xf9400400, 0xf9000040, 0xd65f03c0});
   assert(used.find("[1]") != std::string::npos && used.find("[1]") == used.rfind("[1]"));
   const auto adjusted = emit("-[Bag clear]", {0xf9400400, 0x91000400, 0xd65f03c0});
-  assert(adjusted.find("[1];") != std::string::npos && adjusted.find("return ") == std::string::npos);
+  assert(sole_void_index_read(adjusted, "a1[1]"));
   assert(hex_engine_user_ctx_set_flags(HEX_USER_CTX_FLAG_OBJC_VOID_RECEIVER, nullptr, 0) == HEX_OK);
   const auto typed = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0});
   assert(typed.find("void __Bag_clear_(id self, SEL _cmd)") != std::string::npos);
-  assert(typed.find("((uint64_t*)self)[1];") != std::string::npos);
+  assert(sole_void_index_read(typed, "((uint64_t*)self)[1]"));
   assert(hex_engine_user_ctx_add_var_rename("a1", 2, "customer", 8) == HEX_OK);
   const auto renamed = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0});
-  assert(renamed.find("customer[1];") != std::string::npos);
+  assert(sole_void_index_read(renamed, "customer[1]"));
 #if __has_include("decompiler/ir/ir_objc_display.hpp")
   // #10208 has its own AST projection. It needs unsynthesized parameter names.
   hex_engine_user_ctx_reset();
   const auto projected = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0}, display | HEX_EMIT_FLAG_OBJC_VOID_METHOD);
   assert(projected.find("void __Bag_clear_(id self, SEL _cmd)") != std::string::npos);
   assert(projected.find("return ") == std::string::npos);
-  assert(projected.find("((uint64_t*)self)[1];") != std::string::npos);
+  assert(sole_void_index_read(projected, "((uint64_t*)self)[1]"));
   // #10212: the final #10208 AST projection declines opaque message
   // text, so the BL result at RET must already have been treated as void.
   bind(0x4100, "_objc_msgSend$removeAllObjects", 1);
@@ -752,23 +762,22 @@ void void_aliases() {
   auto check = [](const char* params, const char* read) {
     const auto c = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0});
     assert(c.find(std::string("void __Bag_clear_(") + params + ")") != std::string::npos);
-    assert(c.find(read) != std::string::npos && c.find("[1]") == c.rfind("[1]"));
-    assert(c.find("return ") == std::string::npos);
+    assert(sole_void_index_read(c, read));
   };
   reset();
   rename("self", "customer");
-  check("id customer, SEL _cmd", "((uint64_t*)customer)[1];");
+  check("id customer, SEL _cmd", "((uint64_t*)customer)[1]");
   rename("_cmd", "customer");
-  check("id customer, SEL customer_1", "((uint64_t*)customer)[1];");
+  check("id customer, SEL customer_1", "((uint64_t*)customer)[1]");
   rename("a2", "action");
-  check("id customer, SEL action", "((uint64_t*)customer)[1];");
+  check("id customer, SEL action", "((uint64_t*)customer)[1]");
   rename("a1", "buyer");
-  check("uint64_t* buyer, SEL action", "buyer[1];");
+  check("uint64_t* buyer, SEL action", "buyer[1]");
   reset();
   rename("_cmd", "customer");
-  check("id self, SEL customer", "((uint64_t*)self)[1];");
+  check("id self, SEL customer", "((uint64_t*)self)[1]");
   rename("self", "while");
-  check("id while_1, SEL customer", "((uint64_t*)while_1)[1];");
+  check("id while_1, SEL customer", "((uint64_t*)while_1)[1]");
 
   // #10212: the address and load also get names. Neither three user
   // renames nor three keyword collisions can hide a verified selector.
@@ -777,18 +786,18 @@ void void_aliases() {
   rename("a2", "action");
   rename("v1", "amount");
   rename("v2", "cost");
-  check("uint64_t* buyer, SEL action", "buyer[1];");
+  check("uint64_t* buyer, SEL action", "buyer[1]");
   reset();
   rename("a1", "while");
   rename("a2", "action");
   rename("v1", "while");
   rename("v2", "while");
-  check("uint64_t* while_1, SEL action", "while_1[1];");
+  check("uint64_t* while_1, SEL action", "while_1[1]");
   const auto c = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0});
   assert(c.find("uint64_t* while_2;") != std::string::npos);
   reset();
   rename("self", "a1");
-  check("id a1, SEL _cmd", "((uint64_t*)a1)[1];");
+  check("id a1, SEL _cmd", "((uint64_t*)a1)[1]");
 }
 
 void anonymous_call() {
@@ -928,7 +937,9 @@ void message_result_used_twice() {
   const auto c = emit("-[Page update]", {0xaa0003f3, 0x9400003f, 0xf9000a60, 0x9400007d, 0xd65f03c0});
   assert(c.find("uint64_t v1;") != std::string::npos);
   assert(c.find("v1 = [self init];") != std::string::npos);
-  assert(c.find("self[2] = v1;") != std::string::npos);
+  assert(c.find("\n    self[2] = v1;\n") != std::string::npos ||
+         c.find("\n    (*(__hex_alias_u64*)&self[2]) = v1;\n") != std::string::npos);
+  assert(c.find("self[2]") == c.rfind("self[2]"));
   assert(c.find("[v1 update]") != std::string::npos);
   assert(c.find("[self init]") == c.rfind("[self init]"));
 }

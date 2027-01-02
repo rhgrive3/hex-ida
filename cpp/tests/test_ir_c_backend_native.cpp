@@ -1,3 +1,4 @@
+#include "native_exec_workspace.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2085,8 +2086,8 @@ static void emit_repeated_frint(std::ofstream& source, const char* name, unsigne
 // including quiet payloads, signed zeros, infinities and the cleared .2S top.
 static void test_neon_frint_nan_bits() {
   namespace fs = std::filesystem;
-  char dir[] = "/tmp/hex-frint-nan-XXXXXX";
-  CHECK(mkdtemp(dir));
+  const auto dir = native_exec::make_workspace("hex-frint-nan-");
+  CHECK(!dir.empty());
   std::ofstream source(fs::path(dir) / "round.c");
   source << R"(
 #include <stdint.h>
@@ -2167,14 +2168,17 @@ int main(void) {
 )" << calls << "}\n";
   source.close();
   CHECK(source.good());
-  const std::string cmd = std::string("cd ") + dir +
-      " && (if command -v clang-18 >/dev/null; then cc=clang-18; else cc=clang; fi; "
+  const auto old = fs::current_path();
+  fs::current_path(dir);
+  const std::string cmd =
+      "(if command -v clang-18 >/dev/null; then cc=clang-18; else cc=clang; fi; "
       "aarch64-linux-gnu-gcc -static -O2 -DORACLE round.c -o oracle && "
       "qemu-aarch64 ./oracle > expected && test -s expected && "
       "gcc -O2 round.c -o g -lm && ./g > gcc.out && "
       "$cc -O2 round.c -o c -lm && ./c > clang.out && "
       "diff -U0 expected gcc.out && diff -U0 expected clang.out)";
   const int status = std::system(cmd.c_str());
+  fs::current_path(old);
   fs::remove_all(dir);
   CHECK(status == 0);
 }

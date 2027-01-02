@@ -95,7 +95,10 @@ int main() {
     CHECK(w.size() > 8192u && r.status == HEX_OK && r.validate.ok);
     // The last pair: x0 + 399 + 9 * 16 and the word 8 bytes later.
     CHECK(last.find("a1 + 0x21F)") != std::string::npos && last.find("a1 + 0x227)") != std::string::npos);
-    CHECK(count("*(uint64_t*)((uint8_t*)a2 + ") >= 7000u);
+    // #10308: unaligned word stores remain visible without 8,000 nested
+    // memcpy/memmove expansions. Keep the original store-count floor.
+    CHECK(last.find("aligned(1), may_alias") != std::string::npos);
+    CHECK(count("*(__hex_alias_u64*)((uint8_t*)a2 + ") >= 7000u);
   }
   // The limit itself stays closed.
   CHECK(run(std::vector<uint32_t>(kMaxSsaWords + 1u, 0xd503201fu)).status == HEX_ERR_RESOURCE_LIMIT);
