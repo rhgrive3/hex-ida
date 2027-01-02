@@ -488,6 +488,77 @@ static bool run_real_aarch64_oracle(
   return true;
 }
 
+// REG-W-RETURN-CARRIER: a signed Display hypothesis and a raw W carrier
+// are different contracts. The former must retain its signed interpretation;
+// inspect actual X0 after BL on AArch64, not a signed C-to-uint64 conversion.
+static bool verify_display_sdiv32(const std::filesystem::path& tmp_dir,
+                                  const char* cc, bool has_real_aarch64) {
+  const uint32_t words[] = {0x1ac10c00u, 0xd65f03c0u};
+  hex::Arena out, scr;
+  out.init_fixed(g_out_arena, sizeof(g_out_arena));
+  scr.init_fixed(g_scr_arena, sizeof(g_scr_arena));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = 2u;
+  in.base_addr = 0x1000u;
+  in.name = "display_sdiv32";
+  in.output_intent = IrV2OutputIntent::Display;
+  IrV2Result r{};
+  if (decompile_arm64_ir_v2(out, scr, in, &r) != HEX_OK || !r.text ||
+      !r.validate.ok || r.loss_flags != 0u) return false;
+  const auto src = tmp_dir / "display_sdiv32.c";
+  const auto bin = tmp_dir / "display_sdiv32";
+  std::ofstream file(src);
+  file << "#include <stdint.h>\n#include <stdbool.h>\n"
+       << std::string(r.text, r.text_len) << R"C(
+_Static_assert(_Generic(display_sdiv32(0,0), int32_t: 1, default: 0), "signed Display");
+#if defined(HEX_TEST_AARCH64_RAW)
+extern uint64_t raw_generated(uint64_t, uint64_t);
+extern uint64_t raw_original(uint64_t, uint64_t);
+__asm__(".text\n.global raw_generated\nraw_generated:\n"
+        "stp x29,x30,[sp,#-16]!\nbl display_sdiv32\n"
+        "ldp x29,x30,[sp],#16\nret\n"
+        ".global raw_original\nraw_original:\nsdiv w0,w0,w1\nret\n");
+#endif
+int main(void) {
+  static const uint64_t a[] = {0x1fffffff6ULL, 0x100000006ULL,
+                               0x580000000ULL, 0x100000007ULL};
+  static const uint64_t b[] = {0x200000002ULL, 0x2fffffffeULL,
+                               0x3ffffffffULL, 0x100000000ULL};
+  static const int32_t want[] = {-5,-3,INT32_MIN,0};
+  for (unsigned i=0; i<4; ++i) {
+    if ((int64_t)display_sdiv32(a[i], b[i]) != want[i]) return 1;
+#if defined(HEX_TEST_AARCH64_RAW)
+    if (raw_generated(a[i], b[i]) != raw_original(a[i], b[i])) return 2;
+#endif
+  }
+  return 0;
+}
+)C";
+  file.close();
+  if (!file) return false;
+  const std::string flags = " -std=c11 -fsanitize=undefined -fno-sanitize-recover=all ";
+  if (std::system((std::string(cc) + flags + "-O0 " + src.string() +
+                   " -o " + bin.string()).c_str()) != 0 ||
+      run_exec_binary(bin.string(), nullptr, nullptr, nullptr) != Verdict::PASS) return false;
+  std::puts("[display-w-return] host typed PASS (4 inputs)");
+  if (!has_real_aarch64) {
+    std::puts("[display-w-return] actual raw X0 UNVERIFIED (no AArch64 toolchain)");
+    return true;
+  }
+  // Static link to avoid reliance on the target runtime's dynamic loader.
+  for (const char* optimization : {"-O0", "-O2"}) {
+    const std::string build = std::string("aarch64-linux-gnu-gcc") + flags + optimization +
+                              " -DHEX_TEST_AARCH64_RAW -static " + src.string() + " -o " + bin.string();
+    if (std::system(build.c_str()) != 0) return false;
+    char* argv[] = {const_cast<char*>("qemu-aarch64"),
+                    const_cast<char*>(bin.c_str()), nullptr};
+    if (run_exec_argv("qemu-aarch64", argv, nullptr, nullptr, nullptr) != Verdict::PASS) return false;
+    std::printf("[display-w-return] %s typed + actual X0 PASS (4 inputs)\n", optimization);
+  }
+  return true;
+}
+
 static std::vector<Arm64DiffCase> build_cases() {
   std::vector<Arm64DiffCase> cs;
   // 1. 64-bit add
@@ -898,6 +969,10 @@ int main() {
     in.base_addr = 0x10000ULL + idx * 0x100ULL;
     in.name = c.name;
     in.abi_variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+    // This oracle measures register bits, not nominal C interpretation.
+    // Request raw carriers uniformly without changing Display validation
+    // (the original recursion fixture's strict ABI remains unresolved).
+    in.raw_gp_return_carrier = true;
 
     IrV2Result r{};
     const HexStatus st = decompile_arm64_ir_v2(out_arena, scr_arena, in, &r);
@@ -994,9 +1069,11 @@ int main() {
     }
   }
 
+  const bool display_w_return = verify_display_sdiv32(tmp_dir, cc, has_real_aarch64);
+  if (!display_w_return) std::puts("[display-w-return] FAIL");
   std::error_code ec;
   fs::remove_all(tmp_dir, ec);
   std::printf("[diff-summary] total=%zu pass_real_aarch64=%u pass_emu_only=%u unsupported=%u unverifiable=%u fail=%u\n",
               all_cases.size(), pass_real_aarch64, pass_emu_only, unsupported, unverifiable, failed);
-  return failed == 0u ? 0 : 1;
+  return failed == 0u && display_w_return ? 0 : 1;
 }

@@ -1682,11 +1682,38 @@ void TidyCtx::run_narrowing_passes() {
       if (use_head[vid] == kNoNode) continue;
       uint32_t signed_reads = 0u;
       bool ok = true;
+      EnvOverride promoted_env{static_cast<int32_t>(vid), make_int(cur.w, true), nullptr, kUnknown};
       for (uint32_t ui = use_head[vid]; ui != kNoNode && ok; ui = use_next[ui]) {
         const UseEntry& u = all_uses[ui];
         const uint32_t* p = path_nodes.data + u.path_off;
+        // REG-SIGN-PROMOTE-WRAP: a later equality or width cut cannot
+        // legitimize signed overflow in an unsigned-origin operation.
+        // E.g. uint32_t x = a; if (x + 1 == 0) ...; (int32_t)x / b
+        // must remain unsigned at the addition for a == INT32_MAX.
+        // Check actual expression types under the proposed sign change.
+        for (uint32_t j = 0u; reexecutable && j + 1u < u.path_len; ++j) {
+          const ExprNode& node = pool.nodes[p[j]];
+          const bool risky = (node.kind == NK_BIN && (node.text.eq_c("+") ||
+              node.text.eq_c("-") || node.text.eq_c("*") || node.text.eq_c("<<"))) ||
+              (node.kind == NK_UN && node.text.eq_c("-"));
+          if (!risky) continue;
+          const Type before = type_of(p[j], nullptr);
+          const Type after = type_of(p[j], &promoted_env);
+          if (is_int(before) && !before.s && (!is_int(after) || after.s)) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) break;
         if (is_lhs(p, u.path_len)) {
           const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
+          if (reexecutable && ((parent.kind == NK_ASG && (parent.text.eq_c("+=") ||
+                parent.text.eq_c("-=") || parent.text.eq_c("*=") || parent.text.eq_c("<<="))) ||
+              ((parent.kind == NK_UN || parent.kind == NK_POST) &&
+                (parent.text.eq_c("++") || parent.text.eq_c("--"))))) {
+            ok = false;
+            break;
+          }
           if (parent.kind == NK_ASG) {
             if (!can_narrow_assignment(parent)) ok = false;
           } else if (!((parent.kind == NK_UN || parent.kind == NK_POST) &&

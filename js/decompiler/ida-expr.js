@@ -1746,11 +1746,27 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         const W = cur.w;
         const list = uses.get(name) ?? [];
         const env0 = envWith([]);
+        const promotedEnv = envWith([[name, intT(W, true)]]);
         let signedReads = 0;
         let ok = list.length > 0;
         for (const { path, it } of list) {
           const parent0 = path[path.length - 2];
+          // Keep modulo register arithmetic unsigned when sign promotion would
+          // change its evaluation type. A later equality, cast or narrow sink
+          // cannot undo signed-overflow UB.
+          if (reexecutable && path.slice(0, -1).some(node => {
+            const risky = (node.k === 'bin' && ['+', '-', '*', '<<'].includes(node.op)) ||
+              (node.k === 'un' && node.op === '-');
+            if (!risky) return false;
+            const before = typeOf(node, env0);
+            const after = typeOf(node, promotedEnv);
+            return isInt(before) && !before.s && (!isInt(after) || after.s);
+          })) { ok = false; break; }
           if (isLhs(path)) {
+            if (reexecutable && ((parent0.k === 'asg' && ['+=', '-=', '*=', '<<='].includes(parent0.op)) ||
+                ((parent0.k === 'un' || parent0.k === 'post') && ['++', '--'].includes(parent0.op)))) {
+              ok = false; break;
+            }
             if (parent0.k === 'asg' && ['=', '+=', '-=', '*=', '&=', '|=', '^=', '<<='].includes(parent0.op)) continue;
             if ((parent0.k === 'un' || parent0.k === 'post') && (parent0.op === '++' || parent0.op === '--')) continue;
             ok = false;

@@ -1773,3 +1773,61 @@ test('JS display and re-executable cast passes match 12a004e0 for the same input
     assert.deepEqual(liftReexecutableText(source, opts), { code: reexecutable, applied: true });
   }
 });
+
+
+// REG-IDA-FORWARD-CONVERSION: an assignment is a conversion, not textual
+// substitution. In particular u32 -> u64 before a shift changes definedness.
+test('REG-IDA-FORWARD-CONVERSION: preserve integer assignment types across forward substitution', () => {
+  const fixtures = [
+    ['u8', 'uint32_t', 'uint32_t', 'uint8_t', 'a1 + 1', 'x'],
+    ['u8cast', 'uint32_t', 'uint32_t', 'uint8_t', '(uint8_t)a1 + 1', 'x'],
+    ['u16', 'uint32_t', 'uint32_t', 'uint16_t', 'a1 + 1', 'x >> 8'],
+    ['widen', 'uint64_t', 'uint32_t', 'uint64_t', 'a1 + 1', 'x << 34'],
+    ['signshift', 'uint32_t', 'int32_t', 'uint32_t', 'a1 | 1', 'x >> 1'],
+    ['signextend', 'int64_t', 'uint32_t', 'int32_t', 'a1 | 1', 'x'],
+    ['u8multiply', 'uint32_t', 'uint32_t', 'uint8_t', 'a1 + 1', '(uint32_t)x * 3'],
+    ['u8cond', 'uint32_t', 'uint32_t', 'uint8_t', 'a1 + 1', 'x == 0'],
+    ['cast', 'uint64_t', 'uint64_t', 'uint32_t', '(uint32_t)a1', 'x + 1'],
+    ['u32', 'uint64_t', 'uint64_t', 'uint32_t', 'a1 + 1', 'x'],
+    ['same', 'uint32_t', 'uint32_t', 'uint32_t', 'a1', 'x + 1'],
+  ];
+  const cc = ['clang', 'gcc'].find(bin => spawnSync(bin, ['--version'], {timeout:3000}).status === 0);
+  assert.ok(cc, 'a C compiler is required to verify actual results');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-forward-conversion-'));
+  try {
+    for (const [mode, options] of [['js', {_engine:'js', useWasm:false}], ['native', {autoWasm:true}]]) {
+      const sources = [], checks = [];
+      for (const [name, ret, src, dst, init, expr] of fixtures) {
+        const raw = `${ret} raw_${name}(${src} a1)
+{
+    ${dst} x;
+    x = ${init};
+    return ${expr};
+}`;
+        const styled = liftReexecutableText(raw.replace('raw_', 'styled_'), options).code;
+        sources.push(raw, styled);
+        checks.push(`if (raw_${name}((${src})n) != styled_${name}((${src})n)) { fprintf(stderr, "${name}: %llu\\n", (unsigned long long)n); return 1; }`);
+      }
+      const source = `#include <stdint.h>
+#include <stdio.h>
+${sources.join('\n')}
+int main(void) {
+  const uint64_t edges[] = {0, 1, 127, 128, 254, 255, 256, 65534, 65535, 65536, 0x7fffffff, 0x80000000, 0xffffffff, 0x100000000ULL, UINT64_MAX};
+  uint64_t state = 0x12345678;
+  for (unsigned i=0; i<10015; ++i) {
+    state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+    uint64_t n = i<15 ? edges[i] : state;
+    ${checks.join('\n')}
+  }
+  return 0;
+}`;
+      for (const opt of ['-O0', '-O2']) {
+        const exe = path.join(dir, mode + opt);
+        const built = spawnSync(cc, ['-std=gnu11', opt, '-fsanitize=undefined', '-fno-sanitize-recover=undefined', '-x', 'c', '-', '-o', exe], {input:source, encoding:'utf8'});
+        assert.equal(built.status, 0, built.stderr);
+        const run = spawnSync(exe, [], {encoding:'utf8'});
+        assert.equal(run.status, 0, mode + opt + ': ' + run.stderr);
+      }
+    }
+  } finally { fs.rmSync(dir, {recursive:true, force:true}); }
+});

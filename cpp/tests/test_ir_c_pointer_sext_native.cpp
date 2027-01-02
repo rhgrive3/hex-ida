@@ -14,7 +14,10 @@ using namespace hex::decompiler::ir;
 alignas(64) uint8_t scratch[8u * 1024u * 1024u];
 alignas(64) uint8_t output[4u * 1024u * 1024u];
 
-void emit_words(std::ostream& generated, const char* name, const uint32_t* words, uint32_t count) {
+void emit_words(std::ostream& generated, const char* name, const uint32_t* words, uint32_t count,
+                IrV2OutputIntent intent = IrV2OutputIntent::Display,
+                const char* explicit_ret = nullptr,
+                bool raw_gp_carrier = false) {
   hex::Arena sa, oa;
   sa.init_fixed(scratch, sizeof(scratch));
   oa.init_fixed(output, sizeof(output));
@@ -25,6 +28,15 @@ void emit_words(std::ostream& generated, const char* name, const uint32_t* words
   in.name = name;
   in.name_len = std::strlen(name);
   in.emit_stdint_header = true;
+  in.output_intent = intent;
+  in.raw_gp_return_carrier = raw_gp_carrier;
+  hex::decompiler::UserDecompileContext user{};
+  if (explicit_ret) {
+    user.reset();
+    std::strcpy(user.ret_type, explicit_ret);
+    user.ret_type_len = std::strlen(explicit_ret);
+    in.user_ctx = &user;
+  }
   IrV2Result res{};
   const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
   if (status != HEX_OK || !res.validate.ok || res.loss_flags || !res.text || !res.text_len) {
@@ -182,6 +194,27 @@ int main() {
   emit(generated, "signed_word_x", 0x93407c00u);
   emit(generated, "signed_byte_w", 0x13001c00u);
   emit(generated, "signed_half_w", 0x13003c00u);
+  // REG-FUSED-NARROW-RETURN: loading a signed byte/half into W0 must
+  // express the same 32-bit result as an unsigned load followed by SXTB/H.
+  // A source declaration may still be narrower; do not shrink the ABI carrier.
+  const uint32_t fused8[] = {0x39c00000u, 0xd65f03c0u};
+  const uint32_t split8[] = {0x39400000u, 0x13001c00u, 0xd65f03c0u};
+  const uint32_t fused16[] = {0x79c00000u, 0xd65f03c0u};
+  const uint32_t split16[] = {0x79400000u, 0x13003c00u, 0xd65f03c0u};
+  const uint32_t unsigned8[] = {0x39400000u, 0xd65f03c0u};
+  emit_words(generated, "load_signed_byte", fused8, 2u);
+  emit_words(generated, "load_then_sxtb", split8, 3u);
+  emit_words(generated, "load_signed_half", fused16, 2u);
+  emit_words(generated, "load_then_sxth", split16, 3u);
+  emit_words(generated, "load_unsigned_byte", unsigned8, 2u);
+  emit_words(generated, "raw_signed_byte", fused8, 2u, IrV2OutputIntent::Recompile);
+  emit_words(generated, "raw_then_sxtb", split8, 3u, IrV2OutputIntent::Recompile);
+  emit_words(generated, "raw_signed_half", fused16, 2u, IrV2OutputIntent::Recompile);
+  emit_words(generated, "raw_then_sxth", split16, 3u, IrV2OutputIntent::Recompile);
+  emit_words(generated, "declared_signed_byte", fused8, 2u, IrV2OutputIntent::Recompile, "int32_t");
+  emit_words(generated, "declared_unsigned_byte", fused8, 2u, IrV2OutputIntent::Display, "uint32_t");
+  emit_words(generated, "display_raw_byte", fused8, 2u, IrV2OutputIntent::Display, nullptr, true);
+  emit_words(generated, "display_declared_byte", fused8, 2u, IrV2OutputIntent::Display, "int32_t", true);
   emit_cross_width_fmov(generated);
   emit_atomic_cases(generated);
   generated << R"C(
@@ -195,6 +228,37 @@ static int64_t expected(const void *p, unsigned bits) {
 }
 
 int main(void) {
+  for (int32_t i = INT16_MIN; i <= INT16_MAX; ++i) {
+    int16_t sh = (int16_t)i;
+    uint16_t uh = (uint16_t)i;
+    if ((int64_t)load_signed_half(&sh) != i || (int64_t)load_then_sxth(&uh) != i)
+      return 12;
+    if ((uint64_t)raw_signed_half(&sh) != (uint64_t)(uint32_t)i ||
+        (uint64_t)raw_then_sxth(&uh) != (uint64_t)(uint32_t)i) return 14;
+    if (i < INT8_MIN || i > INT8_MAX) continue;
+    int8_t sb = (int8_t)i;
+    uint8_t ub = (uint8_t)i;
+    if ((int64_t)load_signed_byte(&sb) != i || (int64_t)load_then_sxtb(&ub) != i ||
+        (uint32_t)load_unsigned_byte(&ub) != ub) return 13;
+    if ((uint64_t)raw_signed_byte(&sb) != (uint64_t)(uint32_t)i ||
+        (uint64_t)raw_then_sxtb(&ub) != (uint64_t)(uint32_t)i ||
+        (int64_t)declared_signed_byte(&sb) != i ||
+        (uint64_t)display_raw_byte(&sb) != (uint64_t)(uint32_t)i ||
+        (int64_t)display_declared_byte(&sb) != i ||
+        (uint64_t)declared_unsigned_byte(&sb) != (uint64_t)(uint32_t)i) return 15;
+  }
+  _Static_assert(_Generic(load_signed_byte((int8_t*)0), int32_t: 1, default: 0) &&
+                 _Generic(load_signed_half((int16_t*)0), int32_t: 1, default: 0),
+                 "Display hypothesizes a signed W result");
+  _Static_assert(_Generic(raw_signed_byte((int8_t*)0), uint32_t: 1, default: 0) &&
+                 _Generic(raw_signed_half((int16_t*)0), uint32_t: 1, default: 0) &&
+                 _Generic(raw_then_sxtb((uint8_t*)0), uint32_t: 1, default: 0) &&
+                 _Generic(raw_then_sxth((uint16_t*)0), uint32_t: 1, default: 0) &&
+                 _Generic(display_raw_byte((int8_t*)0), uint32_t: 1, default: 0) &&
+                 _Generic(display_declared_byte((int8_t*)0), int32_t: 1, default: 0) &&
+                 _Generic(declared_signed_byte((int8_t*)0), int32_t: 1, default: 0) &&
+                 _Generic(declared_unsigned_byte((int8_t*)0), uint32_t: 1, default: 0),
+                 "Recompile preserves the raw W carrier unless explicitly typed");
   const uintptr_t high = (uintptr_t)UINT64_C(0x0000123400000000);
   for (unsigned bits = 8; bits <= 32; bits *= 2) {
     const uint64_t sign = UINT64_C(1) << (bits - 1);

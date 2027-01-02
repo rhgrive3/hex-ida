@@ -5322,12 +5322,16 @@ function idaStyleCore(lines, options, plan = null) {
       const v = a.lhs;
       const vType = types.get(v);
       const vInfo = vType ? intInfo(vType) : null;
-      if (vInfo && vInfo.w < 64) {
+      if (vInfo && (vInfo.w < 64 || reexecutable)) {
+        // REG-IDA-FORWARD-CONVERSION: widening a uint32_t expression to
+        // uint64_t before a left shift changes definedness, not just value.
+        // In re-executable mode require the expression itself to have the
+        // assigned type. The existing literal propagation applies typed casts.
         const rhsTrim = a.rhs.trim();
         let preservesNarrowing = false;
         if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(rhsTrim)) {
           const rInfo = intInfo(types.get(rhsTrim) ?? '');
-          if (rInfo && ((rInfo.w === vInfo.w && rInfo.s === vInfo.s) || (rInfo.w < vInfo.w && (!rInfo.s || vInfo.s)))) {
+          if (rInfo && ((rInfo.w === vInfo.w && rInfo.s === vInfo.s) || (!reexecutable && rInfo.w < vInfo.w && (!rInfo.s || vInfo.s)))) {
             preservesNarrowing = true;
           }
         } else if (/^-?(?:0x[0-9A-Fa-f]+|\d+)$/.test(rhsTrim)) {
@@ -5335,7 +5339,7 @@ function idaStyleCore(lines, options, plan = null) {
           const litVal = rhsTrim.startsWith('-') ? -BigInt(rhsTrim.slice(1)) : BigInt(rhsTrim);
           const minV = vInfo.s ? -(1n << BigInt(vInfo.w - 1)) : 0n;
           const maxV = vInfo.s ? (1n << BigInt(vInfo.w - 1)) - 1n : (1n << BigInt(vInfo.w)) - 1n;
-          if (litVal >= minV && litVal <= maxV) preservesNarrowing = true;
+          if (!reexecutable && litVal >= minV && litVal <= maxV) preservesNarrowing = true;
         } else {
           // Check if rhs is an explicit cast to the exact same integer width & signedness wrapping the whole expr
           const cm = /^\(\s*([^()]+?)\s*\)\s*(.+)$/.exec(rhsTrim);

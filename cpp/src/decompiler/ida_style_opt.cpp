@@ -2633,6 +2633,26 @@ struct OptState {
       AssignPair a = c_parse_assign(r.code);
       if (!a.valid || !(is_local(a.lhs) || sig.params.has(a.lhs)) || protected_local(a.lhs)) continue;
       Str v = a.lhs;
+      // REG-IDA-FORWARD-CONVERSION (ida-style.test.mjs), extends
+      // REG-SIGN-PROMOTE-WRAP. For uint8_t x = a1 + 1, a1 == 255,
+      // a later read must see 0, not 256. Even an exact widening (u32
+      // to u64) before x << 34 changes the operator's type and definedness.
+      // Only substitute integer expressions with a proved matching type;
+      // literal copies are separately converted by typed_constant below.
+      if (ctx.reexecutable() && c_int_info(types.get(v)) && !is_const_rhs_re(a.rhs)) {
+        bool same = is_ident_only(a.rhs) && c_same_type(types.get(v), types.get(a.rhs));
+        Str rhs = a.rhs.trim();
+        if (!same && rhs.n > 0u && rhs.p[0] == '(') {
+          const int32_t cl = match_paren(rhs, 0u);
+          if (cl > 1 && c_same_type(types.get(v), rhs.slice(1u, static_cast<uint32_t>(cl)))) {
+            Str operand = rhs.slice(static_cast<uint32_t>(cl) + 1u, rhs.n).trim();
+            same = is_ident_only(operand) ||
+                (operand.n > 0u && operand.p[0] == '(' &&
+                 match_paren(operand, 0u) == static_cast<int32_t>(operand.n - 1u));
+          }
+        }
+        if (!same) continue;
+      }
       if (is_const_rhs_re(a.rhs)) {
         a.rhs = typed_constant(v, a.rhs);
         if (!a.rhs.n) continue;
