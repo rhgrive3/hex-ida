@@ -505,7 +505,7 @@ function abiBindingRecord(event, cap) {
   }) };
 }
 
-export function buildRenderProvenance({ result, snapshotId = null, budget = null, shouldAbort = null } = {}) {
+export function buildRenderProvenance({ result = undefined, snapshotId = null, budget = null, shouldAbort = null } = {}) {
   if (!result || typeof result !== 'object' || Array.isArray(result)) fail('phase8-render-provenance-result-required');
   if (!Array.isArray(result.lines)) fail('phase8-render-provenance-result-required');
   if (snapshotId != null && (typeof snapshotId !== 'string' || snapshotId.length === 0)) fail('phase8-render-provenance-snapshot-required');

@@ -182,8 +182,16 @@ int main() {
       assert(code.find("extern uint64_t __hex_entry_register(uint32_t);") < body);
       assert(code.find("in_x29 = __hex_entry_register(29)", body) != std::string::npos);
       assert(code.find("in_x30 = __hex_entry_register(30)", body) != std::string::npos);
-      assert(code.find("= in_x29;", body) != std::string::npos);
-      assert(code.find("= in_x30;", body) != std::string::npos);
+      // With SP + 0 escaping as v1, the first word is a byte array and its
+      // store a strict-aliasing-safe copy. Require both exact stores, next
+      // to each other, at offsets 0 and 8 of the frame, and only once.
+      const bool bytes = code.find("struct stack_frame {\n        uint8_t local_50[8];\n        uint64_t local_48;\n", body) != std::string::npos;
+      assert(bytes || code.find("struct stack_frame {\n        uint64_t saved_x29, saved_x30;\n", body) != std::string::npos);
+      const std::string record = bytes ? "\n    v1 = frame.local_50;\n    __builtin_memcpy(v1, &(uint64_t){in_x29}, sizeof(uint64_t));\n    frame.local_48 = in_x30;\n"
+                                       : "\n    frame.saved_x29 = in_x29;\n    frame.saved_x30 = in_x30;\n";
+      const auto stored = code.find(record, body);
+      assert(stored != std::string::npos && code.find(record, stored + 1u) == std::string::npos);
+      assert(stored < code.find("sub_F60", body) && stored < code.find("sub_F90", body));
     };
     assert_observable_frame(c_fr);
     decompile_unsupported(fr_fn, "__hex_entry_register");

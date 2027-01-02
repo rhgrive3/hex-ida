@@ -570,7 +570,7 @@ bool register_only_neon(uint8_t op) {
          (op >= IR_NEON_MOVI && op <= IR_NEON_UMOV_PROVEN_GP) ||
          (op >= IR_NEON_MVN && op <= IR_NEON_ADDV) ||
          (op >= IR_NEON_LANE_INS_ELEM && op <= IR_NEON_TBL_STEP) ||
-         (op >= IR_NEON_FSUB && op <= IR_NEON_FP_ELEM) ||
+         (op >= IR_NEON_FABD && op <= IR_NEON_FP_ELEM) ||
          (op >= IR_NEON_TAIL_BINOP && op <= IR_NEON_TAIL_SHIFT_ACC);
 }
 
@@ -2351,7 +2351,7 @@ bool is_full_vec_overwrite(const SsaFunction& fn, uint32_t id, uint32_t call_id,
           v.subop == IR_NEON_UXTL || v.subop == IR_NEON_SXTL ||
           v.subop == IR_NEON_UADDLV || v.subop == IR_NEON_ADDV ||
           v.subop == IR_NEON_DUP_SCALAR || v.subop == IR_NEON_TBL ||
-          (v.subop >= IR_NEON_FSUB && v.subop <= IR_NEON_FP_ELEM) ||
+          (v.subop >= IR_NEON_FABD && v.subop <= IR_NEON_FP_ELEM) ||
           (v.subop >= IR_NEON_TAIL_BINOP && v.subop <= IR_NEON_TAIL_SHIFT_ACC)) {
         return true;
       }

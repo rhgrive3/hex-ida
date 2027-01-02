@@ -95,6 +95,16 @@ export function checkPhaseStatusConsistency(data) {
   const errors = [];
   const byId = new Map((data?.phases || []).map((p) => [p.id, p]));
   for (const phase of data?.phases || []) {
+    // REG-WO1-C-G15 (#10308): two ordinary green CI runs can satisfy the
+    // generic ledger, but do not establish WO1 §7.2–7.4. Until a trusted
+    // per-kind corpus/re-execution and retirement-proof verifier is wired,
+    // no ledger value may attest C completion. In-progress work is allowed;
+    // neither a phase override nor a self-authored receipt can waive G15.
+    // The reviewed G15 verifier integration must replace this blocker, not
+    // merely delete it. See tests/validation/wo2-gates.test.mjs.
+    if (phase.id === 'WO1-C' && phase.status === 'done') {
+      errors.push('Phase WO1-C cannot be "done": G15 exact-SHA corpus and retirement evidence verifier is not integrated (WO1 §7.2–7.4)');
+    }
     for (const reqId of phase.requires || []) {
       const req = byId.get(reqId);
       if (!req) {

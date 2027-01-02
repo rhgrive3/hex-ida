@@ -1,4 +1,4 @@
-import { openProduct } from './product-host.mjs';
+import { openEngineOnlyProduct } from './product-host.mjs';
 import { classifySubjectResult, SUBJECT_RESULT_SCHEMA } from './outcome.mjs';
 
 const binary = process.argv[2];
@@ -13,7 +13,7 @@ const progress = process.argv[3] === '--progress';
 let product;
 try {
   if (progress) console.error('[subject] opening product');
-  product = await openProduct(binary);
+  product = await openEngineOnlyProduct(binary);
   if (product.unsupported) {
     console.log(JSON.stringify(classifySubjectResult({
       schema: SUBJECT_RESULT_SCHEMA,
@@ -48,6 +48,7 @@ try {
           end: fn.end == null ? null : String(fn.end),
           state: value ? (completeness === 'complete' ? 'PASS' : String(completeness).toUpperCase()) : 'UNSUPPORTED',
           completeness,
+          ...(response?.status?.reason ? { reason:response.status.reason } : {}),
           pseudocode: value?.pseudocode ?? value?.code ?? null,
         });
       } catch (error) {
@@ -66,6 +67,7 @@ try {
       state: 'PASS',
       inputSha256: product.sha,
       productRoute: product.app.backend.analysisRouteInfo(),
+      productEngineOnly: product.productEngineOnly,
       functionDiscoveryComplete: product.app.symbols.functionStartsComplete === true,
       functions,
     });

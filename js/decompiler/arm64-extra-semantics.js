@@ -302,16 +302,45 @@ function lowerPermuteCExpr(mnemonic, src1Name, src2Name, arrangement) {
   return `(${parts.join(' | ')})`;
 }
 
-function lowerAddvCExpr(srcName, srcArrangement) {
+// REG-FMOV-PACKED-BITS (arm64-scalar-entry-bits.test.mjs). ADDV S0,V1.4S
+// writes a word, but UADDLV D0,V1.4S keeps the carry, so 0xffffffff + 1
+// must produce 0x100000000. Neither operation has a 2S or 2D encoding.
+export function integerSumReduction(insn) {
+  if (insn.data || insn.parseError || insn.unknownMnemonic) return null;
+  const widen = insn.mnemonic === 'uaddlv';
+  if ((!widen && insn.mnemonic !== 'addv') || !Array.isArray(insn.ops) || insn.ops.length !== 2) return null;
+  const [dst, src] = insn.ops;
+  if (dst?.cls !== 'fp' || src?.cls !== 'vec' || dst.k !== 'reg' || src.k !== 'reg') return null;
+  if (typeof src.arr !== 'string' || src.bits !== 128) return null;
+  const bits = ADDV_DESTINATION_ELEMENT_BITS[src.arr];
+  if (!bits || dst.bits !== (widen ? bits * 2 : bits) ||
+      typeof dst.text !== 'string' || typeof src.text !== 'string') return null;
+  const d = scalarFpRegister(dst.text), s = vectorRegister(src.text);
+  if (!d || !s || d.number !== dst.num || s.number !== src.num || d.elementBits !== dst.bits ||
+      s.arrangement !== src.arr || !Array.isArray(insn.reads) || !Array.isArray(insn.writes) ||
+      insn.reads.length !== 1 || insn.reads[0] !== s.name ||
+      insn.writes.length !== 1 || insn.writes[0] !== d.name) return null;
+  const size = bits === 32 ? 2 : bits === 16 ? 1 : 0;
+  const word = (widen ? 0x2e303800 : 0x0e31b800) + (s.widthBits === 128 ? 0x40000000 : 0)
+    + (size << 22) + (src.num << 5) + dst.num;
+  if (insn.word != null && insn.word !== word) return null;
+  return { source:s.name, destination:d.name, arrangement:s.arrangement, width:s.widthBits, widen };
+}
+
+export function lowerAddvCExpr(srcName, srcArrangement, widen = false) {
   const layout = ARRANGEMENT_LAYOUT[srcArrangement];
-  if (!layout) return null;
+  if (!layout || !ADDV_DESTINATION_ELEMENT_BITS[srcArrangement]) return null;
   const elemType = `uint${layout.elemBits}_t`;
   const terms = [];
   for (let i = 0; i < layout.lanes; i++) {
     const bit = i * layout.elemBits;
     terms.push(bit === 0 ? `(${elemType})(${srcName})` : `(${elemType})((${srcName}) >> ${bit})`);
   }
-  return `(unsigned __int128)(${elemType})(${terms.join(' + ')})`;
+  // Widen before the first addition. All partial sums then fit in
+  // uint64_t (at most 4 * UINT32_MAX), including the 4S form above.
+  if (widen) terms[0] = '(uint64_t)' + terms[0];
+  const resultType = widen ? `uint${layout.elemBits * 2}_t` : elemType;
+  return `(unsigned __int128)(${resultType})(${terms.join(' + ')})`;
 }
 
 function lowerRbitStatement(dstName, srcExpr, bits) {
@@ -1034,6 +1063,9 @@ export function lowerArm64RawAssembly(result, options = {}) {
   // Lowering can introduce new names (register destinations, intrinsic calls).
   // Close the C output again so the newly visible storage is declared too.
   return closeFunctionOutput(result, {
+    _engine: options?._engine,
+    autoWasm: options?.autoWasm,
+    engineOnly: options?.engineOnly,
     ...(options?.context !== undefined ? { context: options.context } : {}),
     ...(options?.binary !== undefined ? { binary: options.binary } : {}),
     ...(options?.image !== undefined ? { image: options.image } : {}),

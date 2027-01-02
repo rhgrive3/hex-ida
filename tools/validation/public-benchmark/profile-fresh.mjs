@@ -12,7 +12,7 @@
  */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openProduct } from './product-host.mjs';
+import { openEngineOnlyProduct } from './product-host.mjs';
 import { percentile } from './fresh-state.mjs';
 
 function optionValue(args, name, fallback = null) {
@@ -20,7 +20,7 @@ function optionValue(args, name, fallback = null) {
   return index < 0 ? fallback : args[index + 1];
 }
 
-export async function profileBinary(binary, { functionLimit = 0, functionTimeoutMs = 30000, openProductFn = openProduct } = {}) {
+export async function profileBinary(binary, { functionLimit = 0, functionTimeoutMs = 30000, openProductFn = openEngineOnlyProduct } = {}) {
   const started = performance.now();
   const product = await openProductFn(binary);
   try {
@@ -64,6 +64,7 @@ export async function profileBinary(binary, { functionLimit = 0, functionTimeout
       state:'PASS',
       inputSha256:product.sha,
       architecture:product.architecture,
+      ...(typeof product.productEngineOnly === 'boolean' ? { productEngineOnly:product.productEngineOnly } : {}),
       endianness:product.endianness,
       setup:product.profile ?? {},
       discoveryQueryMs,

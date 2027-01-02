@@ -1,6 +1,7 @@
 // #10201: Run node scripts/build-wasm.mjs before local tests. The bundled WASM may lag this source revision.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { callAbi, objcStubAbi } from '../fixtures/call-abi.mjs';
 import { classifyInsn, decodeRegUsage, INSN_CLASS } from '../../js/analysis/arm64-insn-bits.js';
 import { getHexEngineExports } from '../../js/core/hex-engine-wasm.js';
 import {
@@ -20,6 +21,25 @@ function both(run) {
     assert.equal(getWasmCallCount('analysis'), before + 1);
     globalThis.HEX_ENGINE = 'js';
     assert.deepEqual(run(), result);
+    return result;
+  } finally {
+    if (prev === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = prev;
+  }
+}
+
+// The register scans and ABI lookup have no JS implementation. Check every
+// fixture against its expected result below and verify disabled mode separately.
+function registerScan(run) {
+  const prev = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'wasm';
+    const before = getWasmCallCount('analysis');
+    const result = run();
+    assert.equal(getWasmCallCount('analysis'), before + 1);
+    globalThis.HEX_ENGINE = 'js';
+    assert.equal(run(), null);
+    assert.equal(getWasmCallCount('analysis'), before + 1);
     return result;
   } finally {
     if (prev === undefined) delete globalThis.HEX_ENGINE;
@@ -48,13 +68,13 @@ function scan(words, gp, fp = 0) {
     assert.equal(ex.hex_scan_arm64_entry_arg_regs(ptr, code.length) >>> 0,
       0x80000000 + (fp << 8) + gp, words.map(w => w.toString(16)).join(' '));
   });
-  assert.deepEqual(both(() => scanArm64EntryArgRegs(code)),
+  assert.deepEqual(registerScan(() => scanArm64EntryArgRegs(code)),
     { intCount: 32 - Math.clz32(gp), fpCount: 32 - Math.clz32(fp), isTailThunk: false });
 }
 
 test('C2-001 single-source opcodes and conditional compare immediates are not Rm or Rd', () => {
   for (const w of [0xdac00c41, 0x5ac01041, 0xdac00041]) scan([w], 4); // REV, CLZ, RBIT
-  scan([0xdac00d01], 0); // REV X1,X8 must also have zero arguments in JS.
+  scan([0xdac00d01], 0); // REV X1,X8 must also have zero arguments in the bridge.
   for (const w of [0xfa430820, 0x3a430820]) {
     scan([w], 2); // CCMP/CCMN R1, #3, #0, eq
     scan([w, 0x91000400], 3); // NZCV=0 must not kill x0
@@ -100,7 +120,7 @@ test('C2-003 literal loads kill only their own bank and prefetch only reads its 
   scan([0xf8e10040, readX0], 6); // LDADDAL X1,X0,[X2] reads X1 and writes X0
 });
 
-test('#10201 LDR literal and LSE decode agree with both ARM64 entry scanners', () => {
+test('#10201 LDR literal and LSE decode agree with the ARM64 entry scanner', () => {
   // Route both banks through a later read so missing destination kills
   // are visible even when the load itself has no register inputs.
   const check = (w, gpRead, gpWrite, fpWrite) => {
@@ -141,8 +161,9 @@ test('REG-AUTH-WB LDRAA/B pre-index and LDAPR post-index update the X0 base', ()
   assert.equal(decodeRegUsage(0xf8201401).retWriteKind, 0);
 });
 
-function abi(name, expected) {
-  const result = both(() => lookupCallAbiWasm(name));
+function abi(name, expected, descriptor = callAbi.get(name)) {
+  const result = registerScan(() => lookupCallAbiWasm(name));
+  assert.deepEqual(result, expected === null ? null : descriptor, name);
   assert.deepEqual(result && [result.retKind, result.fixedIntArgs, result.fixedFpArgs,
     result.flags, result.formatArgIdx], expected, name);
 }
@@ -154,7 +175,7 @@ test('C2-004 AAPCS64 complex HFA arguments and first FP return register', () => 
   for (const name of ['cacos', 'cacosh', 'casin', 'casinh', 'catan', 'catanh', 'ccosh', 'csinh', 'ctanh']) {
     for (const suffix of ['f', 'l']) {
       abi(name + suffix, [3, 0, 2, 8, -1]);
-      abi('_' + name + suffix, [3, 0, 2, 8, -1]);
+      abi('_' + name + suffix, [3, 0, 2, 8, -1], callAbi.get(name + suffix));
     }
     abi(name, [3, 0, 2, 8, -1]);
   }
@@ -162,8 +183,8 @@ test('C2-004 AAPCS64 complex HFA arguments and first FP return register', () => 
 });
 
 test('C2-005 printf-like functions and fixed argument counts', () => {
-  abi('_asprintf', [2, 2, 0, 11, 1]);
-  abi('syslog@GLIBC_2.17', [1, 2, 0, 19, 1]);
+  abi('_asprintf', [2, 2, 0, 11, 1], callAbi.get('asprintf'));
+  abi('syslog@GLIBC_2.17', [1, 2, 0, 19, 1], callAbi.get('syslog'));
   abi('srandom', [1, 1, 0, 16, -1]);
   abi('openlog', [1, 3, 0, 16, -1]);
   abi('vasprintf', [2, 3, 0, 8, -1]);
@@ -184,13 +205,30 @@ test('C2-006 scanf positional slots, suppression, widths, scansets and status', 
       assert.deepEqual([...buf.subarray(64, 64 + n)], kinds);
     });
   }
-  assert.deepEqual(both(() => parseFormatSpecifiers('%1$d %1$d', 'scanf', 0)).regs, ['x1']);
+  const before = getWasmCallCount('analysis');
+  assert.deepEqual(parseFormatSpecifiers('%1$d %1$d', 'scanf', 0), {
+    regs: ['x1'], args: ['(void *)(uintptr_t)x1'], needUintptr: true,
+  });
+  assert.equal(getWasmCallCount('analysis'), before + 1);
 });
 
 test('C2-007 ELF data requires SHF_ALLOC', () => {
-  for (const [name, flags, expected] of [['.debug_info', 0n, false], ['.comment', 0n, false],
-    ['.custom', 2n, true], ['.custom', 3n, false], ['.text', 6n, false]]) {
-    assert.equal(Boolean(both(() => classifySectionWasm({ name, type: 1, flags }, true)) & HEX_SEC_CLASS_RODATA), expected);
+  const prev = globalThis.HEX_ENGINE;
+  try {
+    for (const mode of ['wasm', 'js', 'auto']) {
+      globalThis.HEX_ENGINE = mode;
+      for (const [name, flags, expected, mask] of [['.debug_info', 0n, false, 0], ['.comment', 0n, false, 0],
+        ['.custom', 2n, true, 2], ['.custom', 3n, false, 4], ['.text', 6n, false, 0]]) {
+        const before = getWasmCallCount('analysis');
+        const cls = classifySectionWasm({ name, type: 1, flags }, true);
+        assert.equal(Boolean(cls & HEX_SEC_CLASS_RODATA), expected, name);
+        assert.equal(cls, mask, name);
+        assert.equal(getWasmCallCount('analysis'), before + 1, mode);
+      }
+    }
+  } finally {
+    if (prev === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = prev;
   }
 });
 
@@ -203,7 +241,7 @@ test('C2-008 inline statement boundaries ignore quoted braces, semicolons and co
     ['x7 = 7; bar("{;"); x0 = 1; foo();', 1],
     ['x7 = 7; bar(); x0 = "{"; foo();', 1],
   ]) {
-    assert.deepEqual(both(() => inferCallerDefinedArgRegs([line], 0, 'foo()')),
+    assert.deepEqual(registerScan(() => inferCallerDefinedArgRegs([line], 0, 'foo()')),
       { intCount, fpCount: 0, found: true }, line);
   }
 });
@@ -213,7 +251,9 @@ test('#10201 raw ABI lookup rejects punctuation before dropping x1', () => {
     ['a\u0301:', true], ['\u0301a:', false], ['𐐀:', true], ['foo:１:', false], ['foo:bar', false], ['foo:2bar:', false],
     ['foo2:', true], ['foo::', true], ['foo', true], ['日本語:', true]]) {
     const symbol = '_objc_msgSend$' + sel;
-    assert.equal(Boolean(both(() => lookupCallAbiWasm(symbol))?.isObjcMsgSendStub), stub, symbol);
+    const result = registerScan(() => lookupCallAbiWasm(symbol));
+    assert.deepEqual(result, stub ? objcStubAbi : null, symbol);
+    assert.equal(Boolean(result?.isObjcMsgSendStub), stub, symbol);
     scratch((ptr, buf) => {
       const len = buf.write(symbol);
       assert.equal(ex.hex_lookup_call_abi(ptr, len, ptr + 512), Number(stub), symbol);
@@ -231,10 +271,10 @@ test('#10201 raw ABI lookup rejects punctuation before dropping x1', () => {
 
 test('C2-CAND-001 selector stub supplies x1, caller supplies receiver x0', () => {
   for (const prefix of ['', 'imp___stubs__']) {
-    abi(prefix + '_objc_msgSend$foo:', [2, 1, 0, 64, -1]);
+    abi(prefix + '_objc_msgSend$foo:', [2, 1, 0, 64, -1], objcStubAbi);
     abi(prefix + '_objc_msgSend$', null);
     abi(prefix + '_objc_msgSend$foo@GLIBC_2.17', null);
-    abi(prefix + '_objc_msgSend', [2, 2, 0, 33, -1]);
+    abi(prefix + '_objc_msgSend', [2, 2, 0, 33, -1], callAbi.get('objc_msgSend'));
   }
 });
 
@@ -287,7 +327,11 @@ test('C2-CAND-004 multiline void tail return and empty replacement tail', () => 
     ['  return foo();\n', '', '  bar();\n'],
     ['if (a) return\r\n foo();', 'return;', 'if (a) {\n  bar();\n  return;\n}'],
     ['// return foo();\n  return foo();', 'return;', '// return foo();\n  bar();\n  return;'],
-  ]) assert.equal(both(() => replaceVoidTailReturn(src, 'foo()', 'bar()', tail)), expected);
+  ]) {
+    const before = getWasmCallCount('analysis');
+    assert.equal(replaceVoidTailReturn(src, 'foo()', 'bar()', tail), expected);
+    assert.equal(getWasmCallCount('analysis'), before + 1);
+  }
 });
 
 test('#10201 C2-CAND-001: selector stubs supply x1 without removing other caller uses', () => {
@@ -305,8 +349,11 @@ test('#10201 C2-CAND-001: selector stubs supply x1 without removing other caller
       ['imp___stubs___objc_msgSend$fo\u00a0o:', false],
       ['imp___stubs___objc_msgSend$日本語:', true],
     ]) {
-      assert.equal(!!both(() => lookupCallAbiWasm(symbol))?.isObjcMsgSendStub, stub);
-      for (const mode of ['wasm', 'js']) {
+      const result = registerScan(() => lookupCallAbiWasm(symbol));
+      const plain = symbol === 'imp___stubs___objc_msgSend';
+      assert.deepEqual(result, stub ? objcStubAbi : plain ? callAbi.get('objc_msgSend') : null, symbol);
+      assert.equal(!!result?.isObjcMsgSendStub, stub);
+      for (const mode of ['wasm', 'auto']) {
         globalThis.HEX_ENGINE = mode;
         for (const setup of ['x1 = 2;\n  x2 = 3;', 'x2 = x1;', 'x1 += 2;\n  x2 = 3;']) {
           const source = [
@@ -336,7 +383,7 @@ test('#10201 multiline comments preserve ordinary call arguments without contrib
     ['/* notes', ...Array(15).fill('x7 = 7;'), '*/ x0 = a1;'],
   ]) {
     const lines = [...prefix, 'worker_fn();'];
-    const actual = both(() => inferCallerDefinedArgRegs(lines, lines.length - 1, 'worker_fn()'));
+    const actual = registerScan(() => inferCallerDefinedArgRegs(lines, lines.length - 1, 'worker_fn()'));
     assert.deepEqual(actual, { intCount: 1, fpCount: 0, found: true });
   }
 });
@@ -428,7 +475,7 @@ test('#10201 only completed register writes precede a call, never its own result
     ['x0 = getObject(); // prior result\n  x0 = ', 1, true],
   ]) {
     const lines = (prefix + 'foo();').split('\n');
-    const actual = both(() => inferCallerDefinedArgRegs(lines, lines.length - 1, 'foo()', true));
+    const actual = registerScan(() => inferCallerDefinedArgRegs(lines, lines.length - 1, 'foo()', true));
     assert.deepEqual(actual, { intCount, fpCount: 0, found: !!intCount, contiguous: true, receiverWritten }, prefix);
   }
 });
@@ -646,9 +693,9 @@ test('#10201 propagate statement expression writes only on guaranteed paths', ()
       ['x2 = a1 ? ({\n  x0 = a1;\n  3;\n}) : 0;', false],
     ]) {
       const lines = [...setup.split('\n'), 'x0 = sub_10100(/* arguments unknown */);'];
-      const written = both(() => inferCallerDefinedArgRegs(lines, lines.length - 1, 'sub_10100(', true).receiverWritten);
+      const written = registerScan(() => inferCallerDefinedArgRegs(lines, lines.length - 1, 'sub_10100(', true)).receiverWritten;
       assert.equal(written, direct, setup);
-      for (const mode of ['wasm', 'js']) {
+      for (const mode of ['wasm', 'auto']) {
         globalThis.HEX_ENGINE = mode;
         const out = postprocessWasmGeneralC(['uint64 f(uint64 a1)', '{', ...lines, 'return x0;', '}'].join('\n'),
           { symbolFor: () => 'imp___stubs___objc_msgSend$title' });
@@ -684,7 +731,7 @@ test('#10201 grouped register writes survive through a selector with arguments',
       ['x0 = (a1, x2 = 7, __hex_u32_to_f32(consume()) + 1);', 'foo:', null],
       ['x0 = (a1, x2 = 7, (uint64_t)(a1) + 1);', 'foo:', 'x0, x2'],
       // Exercise the scalar spellings emitted by CPrinter, including
-      // half precision and the size alias, in both scanner modes.
+      // half precision and the size alias, in both enabled modes.
       ...['_Float16', '__fp16', 'float', 'double', 'bool', 'int', 'unsigned int',
         'int8_t', 'int16_t', 'int32_t', 'int64_t', '__int128', 'unsigned __int128',
         'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t', '__SIZE_TYPE__', 'uintptr_t',
@@ -721,10 +768,10 @@ test('#10201 grouped register writes survive through a selector with arguments',
       ['x0 = (a1,\n  getObject(a1, x2 = 7));', 'foo:', null],
     ]) {
       const lines = [...setup.split('\n'), 'x0 = sub_10100(/* arguments unknown */);'];
-      const info = both(() => inferCallerDefinedArgRegs(lines, lines.length - 1, 'sub_10100(', true));
+      const info = registerScan(() => inferCallerDefinedArgRegs(lines, lines.length - 1, 'sub_10100(', true));
       assert.equal(info.receiverWritten, true, setup);
       assert.equal(info.intCount, args ? args.split(', ').length + 1 : 1, setup);
-      for (const mode of ['wasm', 'js']) {
+      for (const mode of ['wasm', 'auto']) {
         globalThis.HEX_ENGINE = mode;
         const out = postprocessWasmGeneralC(['uint64 f(uint64 a1)', '{', ...lines, 'return x0;', '}'].join('\n'),
           { symbolFor: () => 'imp___stubs___objc_msgSend$' + selector });
@@ -741,7 +788,7 @@ test('#10201 grouped register writes survive through a selector with arguments',
 test('#10201 selector stubs retain forwarded parameter copies and never infer zero receivers', () => {
   const previous = globalThis.HEX_ENGINE;
   try {
-    for (const mode of ['wasm', 'js']) {
+    for (const mode of ['wasm', 'auto']) {
       globalThis.HEX_ENGINE = mode;
       const render = (setup, selector = 'foo:', preamble = '') => postprocessWasmGeneralC([
         preamble + 'uint64 f(uint64 a1, uint64 a2, uint64 a3)', '{',

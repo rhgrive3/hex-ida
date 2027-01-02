@@ -13,6 +13,7 @@
 #include "../src/analysis/til_engine.hpp"
 #include "../src/decompiler/ir/arm64_decode.hpp"
 #include "../src/decompiler/ir/ir_core.hpp"
+#include "../src/decompiler/ir/ir_decompile.hpp"
 #include "../src/decompiler/ir/ir_ssa.hpp"
 #include "../src/decompiler/ir/ir_ssa_types.hpp"
 #include "../src/decompiler/ir/ir_type_env.hpp"
@@ -2338,6 +2339,290 @@ void test_narrow_signed_spills() {
   ++g_checks;
 }
 
+
+// REG-SSA-INDEXED-PARAM. HumanEval-Decompile he-000 compiled with AArch64
+// GCC 14.2.0. At O2 X0 and X0-4 both feed LDR S,[base,index,LSL #2].
+// At O0 X0 reaches both ADDs via the same entry block spill and two reloads.
+void test_indexed_param_layout() {
+  const uint32_t optimized[] = {
+      0x7100003fu, 0x5400022du, 0xd1001004u, 0xd2800023u, 0x6b03003fu, 0x540001adu,
+      0xbc63789fu, 0xaa0303e2u, 0xbc62781eu, 0x91000442u, 0x7ebed7feu, 0x1e2023d0u,
+      0x54000104u, 0x6b02003fu, 0x54ffff4cu, 0x91000463u, 0x6b03003fu, 0x54fffeacu,
+      0x52800000u, 0xd65f03c0u, 0x52800020u, 0xd65f03c0u,
+  };
+  const uint32_t signed_index[] = {
+      0x7100003fu, 0x540002cdu, 0x93407c25u, 0xd2800023u, 0xd1001004u, 0x6b03003fu,
+      0x5400026du, 0xbc63789eu, 0xaa0303e2u, 0xbc62781fu, 0x7ebfd7dfu, 0x1e2023f0u,
+      0x540001e4u, 0x91000442u, 0x6b02003fu, 0x54ffff4cu, 0x91000462u, 0xeb05007fu,
+      0x54000060u, 0xaa0203e3u, 0x17fffff1u, 0x52800000u, 0x14000006u, 0x52800000u,
+      0x14000004u, 0x52800000u, 0x14000002u, 0x52800020u, 0xd65f03c0u,
+  };
+  const uint32_t spilled[] = {
+      0xd10083ffu, 0xf90007e0u, 0xb90007e1u, 0xbd0003e0u, 0xb9001fffu, 0x14000021u,
+      0xb9401fe0u, 0x11000400u, 0xb9001be0u, 0x14000016u, 0xb9801fe0u, 0xd37ef400u,
+      0xf94007e1u, 0x8b000020u, 0xbd40001eu, 0xb9801be0u, 0xd37ef400u, 0xf94007e1u,
+      0x8b000020u, 0xbd40001fu, 0x1e3f3bdfu, 0x1e20c3ffu, 0xbd4003feu, 0x1e3f23d0u,
+      0x5400004cu, 0x14000003u, 0x52800020u, 0x14000010u, 0xb9401be0u, 0x11000400u,
+      0xb9001be0u, 0xb9401be1u, 0xb94007e0u, 0x6b00003fu, 0x54fffd0bu, 0xb9401fe0u,
+      0x11000400u, 0xb9001fe0u, 0xb9401fe1u, 0xb94007e0u, 0x6b00003fu, 0x54fffbabu,
+      0x52800000u, 0x910083ffu, 0xd65f03c0u,
+  };
+  auto inspect = [](const uint32_t* words, uint32_t count, bool expect_float) {
+    SsaHarness h;
+    h.build(words, count);
+    TypeEnv env;
+    env.reset();
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+    const uint32_t param = h.gp_param(0);
+    if (expect_float) {
+      assert(map.type_of(param).equals(IrType::ptr(1u, "float", 5u)));
+      assert(map.source_of(param) == TypeSource::INFERRED);
+      assert(env.resolve("a1").equals(map.type_of(param)));
+      assert(map.type_of(h.gp_param(1)).kind != TypeKind::PTR);
+    } else {
+      assert(map.type_of(param).kind != TypeKind::PTR);
+    }
+    ++g_checks;
+  };
+  inspect(optimized, sizeof(optimized) / 4u, true);
+  inspect(spilled, sizeof(spilled) / 4u, true);
+  inspect(signed_index, sizeof(signed_index) / 4u, true);
+
+  // Keep both stores live even for the rejected mixed-width case.
+  constexpr uint32_t str_s = 0xbc217800u;  // str s0,[x0,x1,lsl #2]
+  const uint32_t tagged[] = {str_s, 0xb2400000u, enc_ret()};  // orr x0,x0,#1
+  const uint32_t integer[] = {str_s, enc_add_x_reg(0, 0, 2), enc_ret()};
+  const uint32_t mixed[] = {str_s, 0xfc227800u, enc_ret()};  // str d0,[x0,x2,lsl #3]
+  const uint32_t unaligned[] = {enc_add_x_imm(0, 0, 2), str_s, enc_ret()};
+  const uint32_t wrong_scale[] = {0x8b010c02u, enc_str_s(0, 2), enc_ret()}; // x0+(x1<<3)
+  const uint32_t narrow[] = {0x0b010802u, enc_str_s(0, 2), enc_ret()}; // w0+(w1<<2)
+  const uint32_t escape[] = {str_s, enc_bl(64), enc_ret()};
+  for (auto words : {tagged, integer, mixed, unaligned, wrong_scale, narrow, escape})
+    inspect(words, 3u, false);
+  uint32_t overlap[sizeof(spilled) / 4u];
+  memcpy(overlap, spilled, sizeof(spilled));
+  overlap[2] = enc_str_w(1, 31, 12);  // overwrite high half of saved X0
+  inspect(overlap, sizeof(overlap) / 4u, false);
+
+  SsaHarness h;
+  h.build(optimized, sizeof(optimized) / 4u);
+  TypeEnv env;
+  env.reset();
+  assert(env.add_dwarf_hint_cstr("a1", "uint64_t"));
+  IrTypeMap map{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+  assert(map.source_of(h.gp_param(0)) == TypeSource::DWARF && map.indexed_gp_mask == 0u);
+  assert(map.type_of(h.gp_param(0)).kind == TypeKind::UINT_N);
+
+  // A full X1 with only bit 62 set has byte displacement 0, not
+  // 2^62 float elements. Exercise the production solver AND printer.
+  const uint32_t shifted[] = {0xbc617800u, enc_ret()};  // ldr s0,[x0,x1,lsl #2]
+  for (auto mode : {sir::IrV2OutputIntent::Display, sir::IrV2OutputIntent::Recompile}) {
+    SsaHarness render;
+    sir::IrV2Inputs in{};
+    in.words = shifted;
+    in.word_count = 2;
+    in.base_addr = kBase;
+    in.name = "indexed";
+    in.name_len = 7;
+    in.output_intent = mode;
+    sir::IrV2Result result{};
+    assert(sir::decompile_arm64_ir_v2(render.result, render.ssa_arena, in, &result) == HEX_OK);
+    assert(strstr(result.text, "indexed(float* a1, uint64_t a2)") != nullptr);
+    assert(strstr(result.text, "(uint64_t)a1 + (a2 << 2)") != nullptr);
+    assert(strstr(result.text, "a1[") == nullptr);
+    ++g_checks;
+
+    // One recovered pointer, two independent index domains. The SXTW
+    // access can use a signed subscript. The full X1 access must still
+    // wrap to zero displacement for X1 = 1<<61 (REG-SSA-INDEXED-PARAM).
+    const uint32_t mixed_indices[] = {
+        0xf861d802u,  // ldr x2,[x0,w1,sxtw #3]
+        0xf8617803u,  // ldr x3,[x0,x1,lsl #3]
+        enc_add_x_reg(0, 2, 3), enc_ret(),
+    };
+    in.words = mixed_indices;
+    in.word_count = 4;
+    assert(sir::decompile_arm64_ir_v2(render.result, render.ssa_arena, in, &result) == HEX_OK);
+    assert(strstr(result.text, "uint64_t* a1") != nullptr);
+    assert(strstr(result.text, "a1[(int32_t)a2]") != nullptr);
+    assert(strstr(result.text, "(uint64_t)a1 + ((uint64_t)a2 << 3)") != nullptr);
+    ++g_checks;
+  }
+}
+
+// REG-SSA-LAYOUT-LINK. AArch64 GCC 14.2 O2 linked-lists.c. Keep the five
+// distinct loads and the +40 backedge observation, without inferring a
+// five-element array, a final struct size or a cross-image type identity.
+void test_linked_layout() {
+  const uint32_t sum[] = {
+      0xa9400801u, 0x8b020021u, 0xa9410c02u, 0x8b020021u, 0xf9401002u, 0x8b030020u,
+      0x8b020000u, 0xd65f03c0u,
+  };
+  const uint32_t compute[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xa90153f3u, 0xb40001c0u, 0xaa0003f3u, 0xd2800014u,
+      0xd503201fu, 0xd503201fu, 0xaa1303e0u, 0x97ffffefu, 0xf9401673u, 0x8b000294u,
+      0xb5ffff93u, 0xaa1403e0u, 0xa94153f3u, 0xa8c27bfdu, 0xd65f03c0u, 0xd2800014u,
+      0xaa1403e0u, 0xa94153f3u, 0xa8c27bfdu, 0xd65f03c0u,
+  };
+  auto collect = [](const uint32_t* words, uint32_t count, uint64_t base,
+                    const sir::SsaDataLayout* callee = nullptr) {
+    SsaHarness h;
+    assert(build_and_optimize_arm64_ssa(h.ssa_arena, words, count, base, nullptr, &h.fn) == HEX_OK);
+    TypeEnv env;
+    env.reset();
+    sir::SsaLayoutAnalysis layouts{};
+    layouts.callees = callee;
+    layouts.callee_count = callee ? 1u : 0u;
+    env.layouts = &layouts;
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+    assert(layouts.result.complete);
+    return layouts.result;
+  };
+  auto fields = collect(sum, sizeof(sum) / 4u, 0x860u);
+  assert(fields.count == 5);
+  const auto linked = collect(compute, sizeof(compute) / 4u, 0x880u, &fields);
+  assert(linked.count == 6);
+  uint32_t offsets = 0;
+  for (uint32_t i = 0; i < linked.count; ++i) {
+    const auto& f = linked.accesses[i];
+    assert(!f.write && !f.stride && f.bytes == 8u && f.gp == 0u);
+    assert(f.offset >= 0 && f.offset <= 40 && f.offset % 8 == 0);
+    assert(f.self_link == (f.offset == 40));
+    if (f.self_link) assert(f.function == 0x880u && f.pc == 0x8a8u);
+    else assert(f.function == 0x860u && f.call_pc == 0x8a4u);
+    offsets |= 1u << (f.offset / 8);
+  }
+  assert(offsets == 63u);
+  fields.abi = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+  assert(collect(compute, sizeof(compute) / 4u, 0x880u, &fields).count == 1u);
+  fields.abi = hex::abi::Arm64AbiVariant::AAPCS64;
+  fields.function += 4;
+  assert(collect(compute, sizeof(compute) / 4u, 0x880u, &fields).count == 1u);
+  const uint32_t store[] = {0xbc217800u, enc_ret()};
+  const auto writes = collect(store, 2u, kBase);
+  assert(writes.count == 1u && writes.accesses[0].write && writes.accesses[0].stride == 4u);
+  ++g_checks;
+}
+
+// REG-SSA-LOOP-INDEX. cbz x2,exit / strb w3,[x0,w1,uxtw] / add w1,w1,#1
+// / subs x2,x2,#1 / b.ne loop / exit: ret. X0 is used only as a byte base.
+void test_loop_index() {
+  const uint32_t words[] = {
+      enc_cbz_x(2, 5), 0x38214803u, 0x11000421u, 0xf1000442u, 0x54ffffa1u, enc_ret(),
+  };
+  SsaHarness h;
+  h.build(words, 6);
+  TypeEnv env{};
+  IrTypeMap map{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+  assert(map.type_of(h.gp_param(0)).equals(IrType::ptr(1u, "uint8_t", 7u)));
+  ++g_checks;
+}
+
+// REG-SSA-LOOP-INDEX. Compare actual A64 SSA before and after the read-only
+// analysis, including memory tokens and branches that skip all iterations.
+void test_loop_index_layout() {
+  using Ext = sir::SsaLoopIndex::Extension;
+  auto inspect = [](const uint32_t* words, uint32_t count, bool byte_base, bool complete = true) {
+    SsaHarness h;
+    h.build(words, count);
+    auto& fn = h.fn;
+    if (!complete) fn.loops.complete = 0;
+    std::vector<uint8_t> insts(fn.num_insts * sizeof(IrInst));
+    std::vector<uint8_t> terms(fn.num_blocks * sizeof(sir::BlockTerm));
+    memcpy(insts.data(), fn.insts, insts.size());
+    memcpy(terms.data(), fn.terms, terms.size());
+    TypeEnv env{};
+    sir::SsaLayoutAnalysis layouts{};
+    env.layouts = &layouts;
+    IrTypeMap map{};
+    assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+    assert(map.type_of(h.gp_param(0)).equals(IrType::ptr(1u, "uint8_t", 7u)) == byte_base);
+    assert(memcmp(insts.data(), fn.insts, insts.size()) == 0);
+    assert(memcmp(terms.data(), fn.terms, terms.size()) == 0);
+    const auto& out = layouts.result;
+    assert(out.complete);
+    for (uint32_t i = 0; i < out.count; ++i) {
+      const auto& index = out.accesses[i].index;
+      assert(index.header == 1u && index.initial == h.gp_param(1));
+      assert(h.live(index.phi) && fn.insts[index.phi].op == sir::OP_PHI);
+      assert(fn.insts[index.phi].slot == 1u && fn.insts[index.phi].block == index.header);
+    }
+    ++g_checks;
+    return out;
+  };
+  // LDRB then STRB. UINT32_MAX + 1 wraps before UXTW on the next access.
+  const uint32_t copy[] = {enc_cbz_x(2, 6), 0x38614804u, 0x38214804u, 0x11000421u,
+                           0xf1000442u, 0x54ffff81u, enc_ret()};
+  const auto pair = inspect(copy, 7, true);
+  assert(pair.count == 2u);
+  for (uint32_t i = 0; i < 2; ++i) {
+    const auto& f = pair.accesses[i];
+    assert(f.index.extension == Ext::Uxtw && f.index.bits == 32u && f.index.step == 1);
+    assert(f.bytes == 1 && f.stride == 1 && f.nominal_step_bytes() == 1);
+    assert(f.pc == kBase + (f.write ? 8u : 4u));
+  }
+  assert(pair.accesses[0].write != pair.accesses[1].write);
+  // SXTW with a second exit before SUB W1,W1,#1.
+  const uint32_t reverse[] = {enc_cbz_x(2, 6), 0x3821c803u, 0x34000083u, 0x51000421u,
+                              0xf1000442u, 0x54ffff81u, enc_ret()};
+  const auto desc = inspect(reverse, 7, true);
+  assert(desc.count == 1 && desc.accesses[0].index.extension == Ext::Sxtw);
+  assert(desc.accesses[0].index.bits == 32u && desc.accesses[0].nominal_step_bytes() == -1);
+  // X1 advances by three. The byte scale, storage width and step are independent.
+  uint32_t words[] = {enc_cbz_x(2, 5), 0xb8217803u, enc_add_x_imm(1, 1, 3),
+                      0xf1000442u, 0x54ffffa1u, enc_ret(), enc_ret()};
+  const auto scaled = inspect(words, 6, false);
+  assert(scaled.count == 1 && scaled.accesses[0].index.extension == Ext::None);
+  const auto& f = scaled.accesses[0];
+  assert(f.index.bits == 64 && f.index.step == 3 && f.bytes == 4 && f.stride == 4);
+  assert(f.nominal_step_bytes() == 12);
+  words[1] = 0x38216803u;  // STRB [X0,X1] with gaps
+  assert(inspect(words, 6, false).accesses[0].index.step == 3);
+  words[2] = enc_add_x_imm(1, 1, 1);
+  assert(inspect(words, 6, true).count == 1);
+  assert(inspect(words, 6, false, false).count == 0);  // incomplete loop discovery
+  for (auto mode : {sir::IrV2OutputIntent::Display, sir::IrV2OutputIntent::Recompile}) {
+    SsaHarness render;
+    sir::IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 6;
+    in.base_addr = kBase;
+    in.name = "walk";
+    in.name_len = 4;
+    in.output_intent = mode;
+    sir::IrV2Result result{};
+    assert(sir::decompile_arm64_ir_v2(render.result, render.ssa_arena, in, &result) == HEX_OK);
+    assert(strstr(result.text, "walk(uint8_t* a1, uint64_t a2") != nullptr);
+    assert(strstr(result.text, "(uint64_t)a1 + ") != nullptr);
+    assert(strstr(result.text, "a1[") == nullptr);
+    const uint32_t uxtw[] = {enc_cbz_x(2, 5), 0x38214803u, 0x11000421u,
+                             0xf1000442u, 0x54ffffa1u, enc_ret()};
+    in.words = uxtw;
+    SsaHarness wrender;
+    assert(sir::decompile_arm64_ir_v2(wrender.result, wrender.ssa_arena, in, &result) == HEX_OK);
+    assert(strstr(result.text, "walk(uint8_t* a1, uint32_t a2") != nullptr);
+    assert(strstr(result.text, "a1[") != nullptr);
+  }
+  words[2] = 0x11000421u;  // W update cannot describe a first full X access.
+  assert(inspect(words, 6, false).count == 0);
+  words[1] = 0xb8214803u;  // STR W3,[X0,W1,UXTW] overlaps successive words.
+  const auto overlap = inspect(words, 6, false);
+  assert(overlap.count == 1 && overlap.accesses[0].bytes == 4);
+  assert(overlap.accesses[0].nominal_step_bytes() == 1);
+  words[1] = 0x38214803u;
+  words[2] = 0x0b030021u;  // ADD W1,W1,W3 has a variable step.
+  assert(inspect(words, 6, false).count == 0);
+  words[2] = 0x11000441u;  // ADD W1,W2,#1 updates from a different PHI.
+  assert(inspect(words, 6, false).count == 0);
+  words[2] = 0x11000421u;
+  words[5] = enc_bl(64);  // X0 escapes in a call snapshot.
+  assert(inspect(words, 7, false).count == 0);
+}
+
 void test_invalid_and_empty() {
   TypeEnv env;
   env.reset();
@@ -2387,6 +2672,10 @@ int main(void) {
   test_implicit_vec_param_names();
   test_mixed_integer_pointees();
   test_pr2_uniform_pointees_and_cmp_signedness();
+  test_indexed_param_layout();
+  test_linked_layout();
+  test_loop_index();
+  test_loop_index_layout();
   test_invalid_and_empty();
   test_narrow_signed_spills();
   test_spill_sign_budget_conflict();

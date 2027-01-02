@@ -60,6 +60,7 @@
  * would publish render-provenance loss.
  */
 
+import { verifiedElfStackFailure, wasmElfLocalBssSizes } from '../core/hex-engine-bridge.js';
 import { sectionHasMappedAddress } from '../binary/model.js';
 import { isUnmappedFileRegion } from '../binary/region-lookup.js';
 import { sourceOf, mergeSource } from './ast/nodes.js';
@@ -140,6 +141,7 @@ const GLIBC_CHK_PROTOTYPES = Object.freeze(new Map([
   ['__stack_chk_fail', { header: null, proto: 'extern void __stack_chk_fail(void);', guardFortify: false }],
 ]));
 
+const VERIFIED_STACK_FAILURE_PROTO = 'extern _Noreturn void __stack_chk_fail(void);';
 const GLIBC_CHK_PROTO_SET = new Set([...GLIBC_CHK_PROTOTYPES.values()].map((v) => v.proto));
 
 const GLIBC_STRIPPED_ALIAS_MAP = Object.freeze(new Map([
@@ -375,8 +377,149 @@ const NAMED_GLOBAL_PRELUDE_RE = /^extern\s+(uint8|uint16|uint32|uint64|uint128)\
 // value is declared as an incomplete byte array, whose name evaluates to it.
 const NAMED_GLOBAL_ADDRESS_PRELUDE_RE = /^extern\s+uint8\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\]\s*;\s*\/\* hex: named global address (?:0x[0-9A-F]+|\(ambiguous\)) \*\/$/;
 
-function namedGlobalAddressPreludeText(name, address) {
+// REG-ELF-LOCAL-BSS: a local symbol may be shared, even when the only
+// visible access here returns its address. Preserve its live VA binding.
+const LIVE_SCALAR_PRELUDE_RE = /^extern uint(?:8|16|32|64|128) ([A-Za-z_]\w*) __asm__\("unk_[0-9a-f]{1,16}"\) __attribute__\(\(aligned\(1\)\)\); \/\* hex: unverified live scalar \*\/$/;
+const LOCAL_BSS_PRELUDE_RE = /^extern uint8 ([A-Za-z_]\w*)\[(?:[1-9]\d{0,4})?\] __asm__\("unk_[0-9a-f]+"\); \/\* hex: live zero-fill at 0x[0-9A-F]+(?:, conflicting extent)? \*\/$/;
+
+// REG-ELF-OVERLAP-EFFECTS: linker aliases can overlap even though
+// their independent C declarations appear disjoint. Load the address
+// through a volatile pointer, leaving the image bytes non-volatile.
+// Keep the exact lvalue type (including array decay for addresses).
+export function liveReferenceLines(name, scalar = false, overlap = false) {
+  const type = scalar ? `__hex_live_type_${name}` : `__typeof__(${name})`;
+  const declarations = scalar
+    ? [`typedef __typeof__(${name}) __attribute__((aligned(1), may_alias)) ${type}; /* hex: live access type */`]
+    : [];
+  // REG-ELF-LTO-OVERLAP: a volatile pointer alone still lets LTO
+  // cache the provider's byte across a store to a different asm label.
+  // Tie the single evaluated address to an opaque output. The empty
+  // GNU asm clobbers compiler memory state, emitting no CPU fence.
+  const pointer = `__hex_live_ptr_${name}`;
+  const address = overlap
+    ? `__extension__ ({ ${type} *${pointer} = &${name}; __asm__ __volatile__("" : "+r"(${pointer}) : : "memory"); ${pointer}; })`
+    : `((${type} *volatile){&${name}})`;
+  declarations.push(`#define ${name} (*${address}) /* hex: live reference */`);
+  return { declarations, undef:`#undef ${name} /* hex: live reference end */` };
+}
+
+const LIVE_TYPE_RE = /^typedef __typeof__\(([A-Za-z_]\w*)\) __attribute__\(\(aligned\(1\), may_alias\)\) __hex_live_type_\1; \/\* hex: live access type \*\/$/;
+function isLiveReference(text) {
+  if (!text.endsWith('/* hex: live reference */')) return false;
+  const name = /^#define ([A-Za-z_]\w*) \(\*/.exec(text)?.[1];
+  if (!name) return false;
+  const scalar = text.includes(`__hex_live_type_${name} *`);
+  return liveReferenceLines(name, scalar, text.includes('__extension__')).declarations.at(-1) === text;
+}
+
+// Both the base and its independently imported interiors need the
+// barrier, including when the final operation is a write to the base.
+export function overlappingLiveReferences(spans, imports) {
+  const names = new Set();
+  for (const {name, start, end} of spans) {
+    for (const ref of imports) {
+      // REG-ELF-LEADING-EDGE (wasm-ir-v2-unk-globals.test.mjs): a
+      // 32-bit access at base-1 also shares three bytes with the owner.
+      // Unknown widths do not establish an overlap before the base.
+      if (ref.address >= end || ref.name === name) continue;
+      if (ref.address < start && (!ref.width || ref.address + BigInt(ref.width) <= start)) continue;
+      // REG-ELF-EXACT-EDGE: a distinct import may lie entirely
+      // inside the same live object (for example an unaligned uint128).
+      // Direct owner-relative accesses are absent from imports.
+      names.add(name);
+      names.add(ref.name);
+    }
+  }
+  return names;
+}
+
+// REG-ELF-BSS-COMMON (wasm-ir-v2-unk-globals.test.mjs). A standalone
+// writer returning a local NOBITS array used to have an unresolved VA.
+// A private static would split the same buffer between callers. GNU ELF
+// common storage merges across objects. With an archive or DSO, define
+// HEX_EXTERNAL_BSS to require the live owner (lld may prefer a common).
+// The TU packager strips this line and applies its image-wide checks.
+const BSS_COMMON_RE = /^__asm__\("\.comm unk_[0-9a-f]{1,16},[1-9]\d{0,4},[1-9]\d{0,4}"\); \/\* hex: shared zero-fill output \*\/$/;
+function standaloneBssOutput(binding, body, evidence, lines) {
+  const {name, address, size, extentConflict} = binding;
+  if (!size || extentConflict || binding.interior || !/^[A-Za-z_]\w{0,127}$/.test(name)) return null;
+  const end = address + BigInt(size);
+  for (const row of globalEvidenceItems(evidence)) {
+    const va = toBigIntAddr(row?.address);
+    const scalar = row?.provenance === 'closure-binary-data' && /^u?int(8|16|32|64|128)_t$/.exec(row.type);
+    const extent = row?.size ?? (scalar ? Number(scalar[1]) / 8 : null);
+    if (row?.name === name || va == null || (va < end &&
+        (va >= address || !Number.isSafeInteger(extent) || extent <= 0 || va + BigInt(extent) > address))) return null;
+  }
+  const label = 'unk_' + address.toString(16);
+  if (lines.some(l => String(l.text).includes(label))) return null;
+  // Accept only a single output object with explicit indexed writes.
+  // Getters and functions reading the prior value still require an owner.
+  let writes = false;
+  const use = new RegExp('\\b' + name + '\\b');
+  const store = new RegExp('^\\(\\(u?int(8|16|32|64)_t \\*\\)\\(uintptr_t\\)\\(?' + name +
+    '\\)?\\)\\[(?:\\(u?int(?:32|64)_t\\))*\\w+\\] = (\\w+);$');
+  // The closure sees the body before dead phi copies are removed. Track
+  // address copies even across backedges. An observable use other than
+  // forwarding or returning the value requires the original live storage.
+  const copies = new Map();
+  const declared = new Set();
+  const observed = new Set();
+  for (const text of body.split('\n')) {
+    const line = text.trim();
+    if (!use.test(text)) {
+      if (!line.includes('phi_')) continue;
+      const decl = /^(?:u?int64(?:_t)?\s+|(?:uint8(?:_t)?|void)\s*\*\s*)(phi_\d+);$/.exec(line);
+      if (decl) { declared.add(decl[1]); continue; }
+      if (/^return phi_\d+;$/.test(line)) continue;
+      const copy = /^(phi_\d+) = (\w+);$/.exec(line);
+      if (copy) {
+        if (!copies.has(copy[2])) copies.set(copy[2], []);
+        copies.get(copy[2]).push(copy[1]);
+        continue;
+      }
+      for (const token of line.matchAll(/\bphi_\d+\b/g)) observed.add(token[0]);
+      continue;
+    }
+    if (line === 'return ' + name + ';') continue;
+    const forward = /^(phi_\d+) = (\w+);$/.exec(line);
+    if (forward && forward[2] === name) {
+      if (!copies.has(name)) copies.set(name, []);
+      copies.get(name).push(forward[1]);
+      continue;
+    }
+    for (const token of line.matchAll(/\bphi_\d+\b/g)) observed.add(token[0]);
+    const match = store.exec(line);
+    // The index and payload cannot themselves mention the output address.
+    if (!match || use.test(line.slice(line.indexOf('[')))) return null;
+    const width = Number(match[1]) / 8;
+    if (size % width || address % BigInt(width)) return null;
+    writes = true;
+  }
+  if (!writes) return null;
+  const aliases = new Set([name]);
+  for (const src of aliases) {
+    for (const dst of copies.get(src) ?? []) {
+      if (!declared.has(dst) || observed.has(dst)) return null;
+      aliases.add(dst);
+    }
+  }
+  return bssCommonDeclaration(address, size);
+}
+
+export function bssCommonDeclaration(address, size) {
+  const label = 'unk_' + address.toString(16);
+  const lowBit = -address & address;
+  const alignment = lowBit > 65536n ? 65536n : lowBit;
+  return `__asm__(".comm ${label},${size},${alignment}"); /* hex: shared zero-fill output */`;
+}
+
+export function namedGlobalAddressPreludeText(name, address, localSize, liveAddress) {
   const tag = address != null ? `0x${address.toString(16).toUpperCase()}` : '(ambiguous)';
+  if (liveAddress) {
+    const conflict = localSize ? '' : ', conflicting extent';
+    return `extern uint8 ${name}[${localSize ?? ''}] __asm__("unk_${address.toString(16)}"); /* hex: live zero-fill at ${tag}${conflict} */`;
+  }
   return `extern uint8 ${name}[]; /* hex: named global address ${tag} */`;
 }
 
@@ -400,6 +543,7 @@ function namedGlobalAddressPreludeText(name, address) {
  * Regression: tests/reg-named-global-storage.test.mjs (window alias cases).
  */
 const GLOBAL_WINDOW_BYTES = 4096;
+const LIVE_ACCESS_PRELUDE_RE = /^extern unsigned char __hex_live_access_([0-9a-f]{1,16})\[\] __asm__\("unk_\1"\); \/\* hex: unverified live span \*\/$/;
 const GLOBAL_WINDOW_ALIAS_RE = /^#define\s+(global_[0-9A-F]+)\s+\(\*\(\s*(uint8|uint16|uint32|uint64|__hex_alias_u(?:16|32|64))\s*\*\s*\)\s*\(\s*\(\s*uint8_t\s*\*\s*\)\s*&?[A-Za-z_][A-Za-z0-9_]*\s*\+\s*0x[0-9A-F]+\s*\)\s*\)\s*\/\* hex: global window alias of [A-Za-z_][A-Za-z0-9_]* \*\/$/;
 const GLOBAL_WINDOW_ALIAS_TYPE_RE = /^typedef\s+(uint16|uint32|uint64)\s+__attribute__\(\(aligned\(1\),\s*may_alias\)\)\s+__hex_alias_u(?:16|32|64)\s*;\s*\/\* hex: global window alias type \*\/$/;
 const GLOBAL_WINDOW_ALIAS_UNDEF_RE = /^#undef\s+(global_[0-9A-F]+)\s*\/\* hex: global window alias end \*\/$/;
@@ -415,7 +559,7 @@ function renderedGlobalAccessWidths(result) {
   const out = new Map();
   for (const entry of result?.ctx?.renderedGlobals || []) {
     if (typeof entry?.name !== 'string' || !/^global_[0-9A-F]+$/.test(entry.name)) continue;
-    if ([1, 2, 4, 8].includes(entry.size) && typeof entry.address === 'bigint' && entry.address >= 0n) out.set(entry.name, entry.size);
+    if (!entry.mixedSize && [1, 2, 4, 8, 16].includes(entry.size) && typeof entry.address === 'bigint' && entry.address >= 0n) out.set(entry.name, entry.size);
   }
   return out;
 }
@@ -645,9 +789,12 @@ function globalWindowAliasText(name, address, width, anchors, irBaseProvenance =
   };
 }
 
-function namedGlobalPreludeText(name, address, size, maxSize = null) {
+function namedGlobalPreludeText(name, address, size, maxSize = null, live = false) {
   const effectiveSize = size ?? (maxSize != null ? mixedWidthStorageBytes(maxSize) : null);
   const type = ({ 1: 'uint8', 2: 'uint16', 4: 'uint32', 8: 'uint64', 16: 'uint128' })[effectiveSize] ?? 'uint64';
+  if (live) {
+    return `extern ${type} ${name} __asm__("unk_${address.toString(16)}") __attribute__((aligned(1))); /* hex: unverified live scalar */`;
+  }
   const tag = address != null ? `at 0x${address.toString(16).toUpperCase()}` : '(ambiguous)';
   return `extern ${type} ${name}; /* hex: named global storage ${tag} */`;
 }
@@ -698,6 +845,14 @@ export function isStandaloneGlobalPreludeDeclaration(text) {
   if (
     NAMED_GLOBAL_PRELUDE_RE.test(trimmed)
     || NAMED_GLOBAL_ADDRESS_PRELUDE_RE.test(trimmed)
+    || LOCAL_BSS_PRELUDE_RE.test(trimmed)
+    || BSS_COMMON_RE.test(trimmed)
+    || trimmed === '#ifndef HEX_EXTERNAL_BSS /* hex: shared output */'
+    || trimmed === '#endif /* hex: shared output */'
+    || LIVE_SCALAR_PRELUDE_RE.test(trimmed)
+    || LIVE_TYPE_RE.test(trimmed)
+    || isLiveReference(trimmed)
+    || LIVE_ACCESS_PRELUDE_RE.test(trimmed)
     || GLOBAL_WINDOW_ALIAS_RE.test(trimmed)
     || GLOBAL_WINDOW_ALIAS_TYPE_RE.test(trimmed)
     || GLOBAL_WINDOW_ALIAS_UNDEF_RE.test(trimmed)
@@ -818,7 +973,7 @@ export function isHelperPreludeLine(text) {
   if (ATOMIC_COMPAT_LINES.has(trimmed)) return true;
   if (trimmed === '#if defined(__GLIBC__)'
     || trimmed === '#if !defined(__USE_FORTIFY_LEVEL) || __USE_FORTIFY_LEVEL == 0') return true;
-  if (GLIBC_CHK_PROTO_SET.has(trimmed)) return true;
+  if (trimmed === VERIFIED_STACK_FAILURE_PROTO || GLIBC_CHK_PROTO_SET.has(trimmed)) return true;
   const helperGuard = /^#(?:ifndef|define)\s+__hex_helper_([A-Za-z0-9_]+)_defined$/.exec(trimmed);
   if (helperGuard && isHexIntrinsicHelper(helperGuard[1])) return true;
   const staticInline = /^static\s+inline\s+[A-Za-z0-9_\s*]+?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(trimmed);
@@ -1526,6 +1681,8 @@ function declaredNamesFromLines(lines) {
         const rawLine = String(item?.text ?? '');
         const defineGlobal = /^\s*#define\s+(global_[A-Za-z0-9_]+)\s+(?:\(\s*(?:\*\s*\(\s*uint128\s*\*\s*\)\s*&\s*)?__hex_global_[A-Za-z0-9_]+_buf\s*\[\s*0\s*\]\s*\)|__hex_global_[A-Za-z0-9_]+_buf)\s*$/.exec(rawLine);
         if (defineGlobal) declared.add(defineGlobal[1]);
+        const localBss = LOCAL_BSS_PRELUDE_RE.exec(rawLine.trim()) ?? LIVE_SCALAR_PRELUDE_RE.exec(rawLine.trim());
+        if (localBss) declared.add(localBss[1]);
         const aliasGlobal = GLOBAL_WINDOW_ALIAS_RE.exec(rawLine.trim());
         if (aliasGlobal) declared.add(aliasGlobal[1]);
         extractDeclaredNamesFromDeclText(cleanedRaw, declared);
@@ -4305,6 +4462,28 @@ function isRelativeRelocation(rel) {
   return rel.kind === 'relative';
 }
 
+// REG-ELF-NORETURN-DECL. A stripped alias can also name ordinary
+// returning code. Bind one standalone direct call to its verified PLT
+// target before changing the control-flow contract of the declaration.
+function verifiedStackFailureCall(result, lines, options) {
+  if (options.autoWasm || options.engineOnly || !Array.isArray(result.ir?.instructions)) return false;
+  const refs = lines.filter(l => /\b(?:__)?stack_chk_fail\b/.test(l.text));
+  if (refs.length !== 1 || !Number.isInteger(refs[0].row) ||
+      !/^(?:__)?stack_chk_fail\(\);$/.test(refs[0].text.trim())) return false;
+  const calls = result.ir.instructions.filter(i => i.op === 'call' && i.row === refs[0].row);
+  return calls.length === 1 && calls[0].extra?.indirect === false &&
+    verifiedElfStackFailure(globalFileBytes(result, options), calls[0].extra.target);
+}
+
+function globalFileBytes(result, options) {
+  const ctx = options?.context;
+  const bin = options?.binary ?? options?.image ?? ctx?.binary ?? ctx?.image ?? result?.binary ?? null;
+  return options?.fileBytes ?? options?.bytes
+    ?? bin?.bytes ?? bin?.raw
+    ?? ctx?.fileBytes ?? ctx?.bytes
+    ?? result?.fileBytes ?? null;
+}
+
 export function createGlobalDataResolver(result, options) {
   const ctx = options?.context;
   const bin = options?.binary ?? options?.image ?? ctx?.binary ?? ctx?.image ?? result?.binary ?? null;
@@ -4324,10 +4503,7 @@ export function createGlobalDataResolver(result, options) {
       if (bounds) sections.push({ sec, start: bounds.start, end: bounds.end });
     }
   }
-  const fileBytes = options?.fileBytes ?? options?.bytes
-    ?? bin?.bytes ?? bin?.raw
-    ?? ctx?.fileBytes ?? ctx?.bytes
-    ?? result?.fileBytes ?? null;
+  const fileBytes = globalFileBytes(result, options);
   const directReadBytes = options?.readBytes ?? bin?.readBytes ?? ctx?.readBytes ?? null;
   const directReadByte = options?.readByte ?? options?.byteAt ?? bin?.readByte ?? ctx?.readByte ?? null;
   const stringFor = options?.stringFor ?? ctx?.stringFor ?? null;
@@ -4892,6 +5068,27 @@ export function closeFunctionOutput(result, options = {}) {
   for (const info of namedAddressGlobals.values()) if (info.address != null) knownNamedGlobalAddresses.push(info.address);
   const symbolBounds = collectKnownSymbolBounds(result, safeOptions, knownNamedGlobalAddresses);
   const irBaseProvenance = collectIrGlobalBaseProvenance(result, safeOptions);
+  // REG-ELF-LOCAL-BSS (wasm-ir-v2-unk-globals). A named address
+  // always references live storage. ELF proves a byte extent, never
+  // exclusive ownership. Another function can still mutate those bytes.
+  const liveEvidence = [];
+  const liveRefs = new Map();
+  // REG-ELF-ORPHAN-INTERIOR: the owner need not be referenced by the
+  // body. Each independent import carries its own VA, never an extent.
+  const recordInterior = (name, address, scalar, width = 0) => {
+    liveRefs.set(name, {name, address, scalar, width});
+    liveEvidence.push({ name, address, size:null, interior:true, scalar, provenance:'elf-local-live-binding' });
+  };
+  const candidates = [...namedAddressGlobals.values()].map(info => info.address).filter(a => a != null);
+  const localSizes = candidates.length
+    ? wasmElfLocalBssSizes(globalFileBytes(result, safeOptions), candidates, safeOptions) : null;
+  const liveSpans = Array.from(localSizes || [], ([address, size]) => ({address, end:address + BigInt(size)}));
+  const liveSpanAt = address => address == null ? null : liveSpans.find(span => span.address <= address && address < span.end);
+  // REG-ELF-OVERLAP-WIDTH: the emitted scalar can straddle the first
+  // byte even when the renderer did not prove the source access width.
+  // Use that spelling for overlap only, never to prove an array bound.
+  const liveAccessAt = (address, width) => liveSpanAt(address) || (address != null && width > 1 &&
+    liveSpans.find(s => address < s.address && address + BigInt(width) > s.address));
   for (const [name, info] of namedValueGlobals) {
     if (name === sigFuncNameEarly) continue;
     if (!isNamedGlobalDeclarationCandidate(uses.get(name), declared, existingTypes)) continue;
@@ -4901,22 +5098,37 @@ export function closeFunctionOutput(result, options = {}) {
     if (info.address != null && declaredWidth != null) {
       globalWindowAnchors.push({ address: info.address, size: declaredWidth, base: `&${name}`, label: name, requiresProvenanceForOffset: false });
     }
+    const live = liveAccessAt(info.address, declaredWidth ?? 8);
+    if (live) recordInterior(name, info.address, true, declaredWidth ?? 8);
     namedGlobalPreludeLines.push({
-      kind: 'decl', indent: 0, text: namedGlobalPreludeText(name, info.address, info.size, info.maxSize),
+      kind: 'decl', indent: 0, text: namedGlobalPreludeText(name, info.address, info.size, info.maxSize, live),
       row: null, addr: null, note: null, source: entrySource,
     });
   }
-  // A name the emitter rendered only as an address value (never as the
-  // global's value) denotes that address: an incomplete array evaluates to it.
   for (const [name, info] of namedAddressGlobals) {
     if (name === sigFuncNameEarly || namedValueGlobals.has(name) || namedFunctionAddressNames.has(name)) continue;
     if (!isNamedGlobalDeclarationCandidate(uses.get(name), declared, existingTypes)) continue;
     declared.add(name);
     namedAddressGlobalNames.add(name);
+    const elfExtent = localSizes?.get(info.address);
+    let localSize = elfExtent;
     if (info.address != null) {
-      const explicitSize = symbolBounds.sizeAt(info.address);
-      let maxWindow = explicitSize != null ? Math.min(explicitSize, GLOBAL_WINDOW_BYTES) : GLOBAL_WINDOW_BYTES;
+      const symbolSize = symbolBounds.sizeAt(info.address);
       const nextSym = symbolBounds.nextAddressAfter(info.address);
+      if (localSize && ((symbolSize != null && symbolSize !== localSize) ||
+          (nextSym != null && nextSym - info.address < BigInt(localSize)) ||
+          knownNamedGlobalAddresses.indexOf(info.address) !== knownNamedGlobalAddresses.lastIndexOf(info.address))) {
+        localSize = null;
+      }
+      // REG-ELF-LIVE-IDENTITY: conflicting bounds invalidate the array
+      // size only. Keep the original VA even for an incomplete array.
+      if (!elfExtent && liveSpanAt(info.address)) recordInterior(name, info.address, false);
+      if (elfExtent) liveEvidence.push({ name, address:info.address, size:elfExtent,
+        extentConflict:!localSize, type:`uint8_t[${localSize ?? ''}]`, provenance:'elf-local-live-binding' });
+      const explicitSize = localSize ?? symbolSize;
+      // REG-ELF-LIVE-BOUNDS: even when contradictory evidence rules
+      // out an exact declaration, it cannot enlarge the ELF extent.
+      let maxWindow = Math.min(explicitSize ?? GLOBAL_WINDOW_BYTES, elfExtent ?? GLOBAL_WINDOW_BYTES, GLOBAL_WINDOW_BYTES);
       if (nextSym != null) {
         const gap = nextSym - info.address;
         if (gap < BigInt(maxWindow)) maxWindow = Number(gap);
@@ -4934,7 +5146,7 @@ export function closeFunctionOutput(result, options = {}) {
       }
     }
     namedGlobalPreludeLines.push({
-      kind: 'decl', indent: 0, text: namedGlobalAddressPreludeText(name, info.address),
+      kind: 'decl', indent: 0, text: namedGlobalAddressPreludeText(name, info.address, localSize, liveSpanAt(info.address)),
       row: null, addr: null, note: null, source: entrySource,
     });
   }
@@ -5375,6 +5587,12 @@ export function closeFunctionOutput(result, options = {}) {
       const access = memberBaseAccesses.get(entry.name);
       const globalAddr = parseGlobalHexAddress(entry.name);
       const usedAsUint128 = isGlobalUsedAsUint128(entry.name);
+      // REG-ELF-LEADING-EDGE: keep the complete word at its own VA when
+      // its last bytes intersect live storage. A private zero initializer
+      // would hide writes to the first bytes of the array.
+      const accessWidth = globalAccessWidths.get(entry.name) || 0;
+      const storageWidth = usedAsUint128 ? 16 : accessWidth || 8;
+      const span = liveAccessAt(globalAddr, storageWidth);
       if (access?.hasAddrOfArrow && access.fields.size && hasOnlyAddressOfUses(entry.name)) {
         let maxFieldOffset = 0;
         for (const field of access.fields) {
@@ -5386,15 +5604,16 @@ export function closeFunctionOutput(result, options = {}) {
         }
         const byteSize = Math.min(65536, Math.max(64, align16(Math.max(maxFieldOffset + 8, access.fields.size * 8))));
         arrayGlobalNames.add(entry.name);
+        if (span) recordInterior(entry.name, globalAddr, false);
         unresolvedPreludeLines.push({
-          kind: 'decl', indent: 0, text: `static uint8_t ${entry.name}[${byteSize}] = {0};`,
+          kind: 'decl', indent: 0, text: span ? namedGlobalAddressPreludeText(entry.name, globalAddr, null, span)
+            : `static uint8_t ${entry.name}[${byteSize}] = {0};`,
           row: null, addr: null, note: null, source: entrySource,
         });
         continue;
       }
       const targetSection = globalData.hasData && globalAddr != null ? globalData.sectionAt(globalAddr) : null;
       const isBinaryBacked = targetSection !== null;
-      const accessWidth = globalAccessWidths.get(entry.name) || 0;
       const eligibleAnchors = globalData.hasData
         ? globalWindowAnchors.filter((anchor) => {
           const anchorSection = globalData.sectionAt(anchor.address);
@@ -5415,9 +5634,35 @@ export function closeFunctionOutput(result, options = {}) {
           return true;
         })
         : globalWindowAnchors;
-      const aliasInfo = !usedAsUint128 && !isGlobalAddressTaken(entry.name) && !isGlobalDereferenced(entry.name)
-        ? globalWindowAliasText(entry.name, globalAddr, accessWidth, eligibleAnchors, irBaseProvenance)
-        : null;
+      const scalar = !usedAsUint128 && accessWidth !== 16 && !isGlobalAddressTaken(entry.name) && !isGlobalDereferenced(entry.name);
+      // REG-ELF-DISPUTED-INTERIOR: never project through a disputed
+      // array, even if a competing shorter size would fit this access.
+      // An in-image reference without a proven alias is still a live
+      // address. A private fallback would lose the bytes at that VA.
+      const owner = span && liveEvidence.find(b => b.address === span.address && b.size && !b.extentConflict);
+      const anchors = span ? eligibleAnchors.filter(a => a.label === owner?.name && a.address === span.address) : eligibleAnchors;
+      let aliasInfo = scalar ? globalWindowAliasText(entry.name, globalAddr, accessWidth, anchors, irBaseProvenance) : null;
+      if (span && !aliasInfo && (storageWidth === 16 || !accessWidth)) {
+        // Keep the standalone spelling for an unknown-width scalar,
+        // but never turn that fallback type into an aliasing proof.
+        recordInterior(entry.name, globalAddr, true, storageWidth);
+        unresolvedPreludeLines.push({
+          kind:'decl', indent:0, row:null, addr:null, note:null, source:entrySource,
+          text:namedGlobalPreludeText(entry.name, globalAddr, storageWidth === 16 ? 16 : null, null, true),
+        });
+        continue;
+      }
+      if (span && !aliasInfo) {
+        const va = globalAddr.toString(16);
+        const label = `__hex_live_access_${va}`;
+        liveRefs.set(label, {name:label, address:globalAddr, width:accessWidth, scalar:false});
+        aliasInfo = globalWindowAliasText(entry.name, globalAddr, accessWidth,
+          [{ address:globalAddr, size:accessWidth, base:label, label }]);
+        unresolvedPreludeLines.push({
+          kind:'decl', indent:0, row:null, addr:null, note:null, source:entrySource,
+          text:`extern unsigned char ${label}[] __asm__("unk_${va}"); /* hex: unverified live span */`,
+        });
+      }
       if (aliasInfo) {
         globalWindowAliasTypes.add('uint8_t');
         globalWindowAliasTypes.add(aliasInfo.baseType);
@@ -5534,6 +5779,14 @@ export function closeFunctionOutput(result, options = {}) {
       row: null, addr: null, note: null, source: entrySource,
     });
   }
+  if (liveEvidence.length === 1 && !liveRefs.size && liveSpans.length === 1) {
+    const text = standaloneBssOutput(liveEvidence[0], cleanBody, result.globalEvidence, lines);
+    if (text) {
+      for (const line of ['#ifndef HEX_EXTERNAL_BSS /* hex: shared output */', text, '#endif /* hex: shared output */']) {
+        namedGlobalPreludeLines.push({kind:'decl', indent:0, text:line, row:null, addr:null, note:null, source:entrySource});
+      }
+    }
+  }
   if (namedGlobalPreludeLines.length > 0 || bodyAliasTypedefLines.length > 0) {
     // Append inside the stripped standalone-globals section (it is the last
     // block of `globalPrelude` when present).
@@ -5544,6 +5797,22 @@ export function closeFunctionOutput(result, options = {}) {
       globalPrelude.push({ kind: 'decl', indent: 0, text: STANDALONE_GLOBALS_COMMENT, row: null, addr: null, note: null, source: entrySource });
     }
     globalPrelude.push(...bodyAliasTypedefLines, ...namedGlobalPreludeLines);
+  }
+
+  // REG-ELF-LIVE-EVIDENCE: the type-evidence mergers intentionally
+  // prefer the existing DWARF entry. Preserve linker identity in the
+  // renderer context, which the query adapter carries independently.
+  if (liveEvidence.length) result.ctx = { ...result.ctx, liveGlobalBindings:liveEvidence };
+  const spans = liveEvidence.filter(b => b.size).map(b => ({
+    name:b.name, start:b.address, end:b.address + BigInt(b.size),
+  }));
+  const overlap = overlappingLiveReferences(spans, [...liveRefs.values()]);
+  for (const name of overlap) if (!liveRefs.has(name)) liveRefs.set(name, {name, scalar:false});
+  for (const {name, scalar} of liveRefs.values()) {
+    const ref = liveReferenceLines(name, scalar, overlap.has(name));
+    const line = { kind:'decl', indent:0, row:null, addr:null, note:null, source:entrySource };
+    for (const text of ref.declarations) globalPrelude.push({ ...line, text });
+    globalWindowAliasUndefs.push({ ...line, text:ref.undef });
   }
 
   const idUsedAsType = sigTypes.has('id')
@@ -5750,7 +6019,10 @@ export function closeFunctionOutput(result, options = {}) {
     if (header && !existingIncludes.has(header)) neededStdlibHeaders.add(header);
     const aliasInfo = GLIBC_STRIPPED_ALIAS_MAP.get(entry.name);
     const chkTarget = aliasInfo ? aliasInfo.target : entry.name;
-    const chkInfo = GLIBC_CHK_PROTOTYPES.get(chkTarget);
+    let chkInfo = GLIBC_CHK_PROTOTYPES.get(chkTarget);
+    if (chkTarget === '__stack_chk_fail' && verifiedStackFailureCall(result, lines, safeOptions)) {
+      chkInfo = { ...chkInfo, proto: VERIFIED_STACK_FAILURE_PROTO };
+    }
     if (chkInfo) {
       if (chkInfo.header && !existingIncludes.has(chkInfo.header)) neededStdlibHeaders.add(chkInfo.header);
       for (const extraH of chkInfo.extraHeaders || []) {

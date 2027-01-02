@@ -48,6 +48,8 @@ struct CPrinterOptions {
   bool compact_zero_tests = false;
   bool group_scalar_locals = false;
   bool display_forwarded_tail_inputs = false;
+  // Ordered scalar FP operations. Only ambiguous_return enables the two standalone views.
+  uint8_t reduction_display_width = 0u;
   const UserDecompileContext* objc_slots = nullptr;
   bool ambiguous_return = false;
   bool forward_stack_receiver = false;  // Materialize X20 at the original SP.

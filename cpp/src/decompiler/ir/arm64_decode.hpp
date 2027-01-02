@@ -90,7 +90,7 @@ enum DecKind : uint8_t {
   DEC_FP_CSEL,      // FCSEL
 
   // SIMD basic (typed vector)
-  DEC_SIMD_BINOP,   // ADD / SUB / AND / ORR / EOR / FADD / FMUL / FSUB / FDIV / FMAX* / FMIN* / FCM* / FAC* / FMLA / FMLS
+  DEC_SIMD_BINOP,   // ADD / SUB / AND / ORR / EOR / FADD / FMUL / FSUB / FABD / FDIV / FMAX* / FMIN* / FCM* / FAC* / FMLA / FMLS
   DEC_SIMD_DUP,     // DUP (general / element)
   DEC_SIMD_MOVI,    // MOVI / FMOV (vector imm)
   DEC_SIMD_FP_UNOP, // FNEG / FABS / FSQRT / SCVTF / UCVTF / FCVTZS / FCVTZU / FCVTN* / FCVTL* / FCMEQ#0 / FCM*#0
@@ -324,6 +324,11 @@ enum DecSimdBinOp : uint8_t {
   SIMD_FACGE = 35,
   SIMD_FMLA = 36,
   SIMD_FMLS = 37,
+  SIMD_FABD = 38,
+  SIMD_SADDW = 39,  // aux = high half of Vm, aux2 = narrow element width
+  SIMD_UADDW = 40,
+  SIMD_SSUBW = 41,
+  SIMD_USUBW = 42,
 };
 
 enum DecSimdUnOp : uint8_t {
@@ -372,7 +377,16 @@ enum DecSimdFpUnOp : uint8_t {
   SIMD_FP_FCMGE0 = 13,
   SIMD_FP_FCMLE0 = 14,
   SIMD_FP_FCMLT0 = 15,
+  SIMD_FP_FRINTN = 16,
+  SIMD_FP_FRINTP = 17,
+  SIMD_FP_FRINTM = 18,
+  SIMD_FP_FRINTZ = 19,
+  SIMD_FP_FRINTA = 20,
 };
+
+inline bool is_simd_fp_round(uint8_t op) {
+  return op >= SIMD_FP_FRINTN && op <= SIMD_FP_FRINTA;
+}
 
 enum DecSimdFpElemOp : uint8_t {
   SIMD_ELEM_FMUL = 0,

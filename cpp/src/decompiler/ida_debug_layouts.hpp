@@ -410,8 +410,27 @@ bool debugLayouts(Arena& a,Row* rows,U n) {
     U width=0;
     if (!reexec && star<arg.n && eq(str_trim(sub(arg,star+1,arg.n)),name) &&
         !any(scalar,"float double")) width=typeBytes(scalar);
-    const Str spill=display && width && !constant && open+1<close
+    Str spill=display && width && !constant && open+1<close
       ?debugSpill(rows[open+1].text,scalar,name):Str{};
+    // PR #10308 / REG-DEVICE-DWARF: the native C projection may
+    // use a void* entry and unsigned int *sv_8 = p as its sole use.
+    // The already verified DWARF binding establishes the record; the
+    // exact declared spill supplies the access width/sign, not a guessed
+    // pointee for void*. Never apply to re-executable output. Keep the
+    // existing all-use, escape, shadow, const and field checks below.
+    if (display && !width && !constant && eq(scalar,"void") && open+1<close &&
+        star<arg.n && eq(str_trim(sub(arg,star+1,arg.n)),name)) {
+      const Str first=str_trim(rows[open+1].text);
+      const U at=findChar(first,'*');
+      if (at<first.n) {
+        const Str localScalar=str_trim(sub(first,0,at));
+        const U localWidth=typeBytes(localScalar);
+        if (localWidth && !any(localScalar,"float double") && safeMember(localScalar,localWidth)) {
+          const Str local=debugSpill(first,localScalar,name);
+          if (local.n) { scalar=localScalar;width=localWidth;spill=local; }
+        }
+      }
+    }
     const Str access=spill.n?spill:name;
     bool view=reexec && def.synthetic;
     U mark=a.pos;

@@ -160,7 +160,23 @@ enum class CallExternState : uint8_t {
   Conflict,
 };
 
+// REG-WORD-ALIAS, test_word_alias_access. A recovered uint64_t* can
+// describe other eight-byte objects (including pointers). Keep prototypes
+// and value types unchanged and qualify only the actual word access.
+static constexpr hex::StringView kAliasWord("__hex_alias_u64");
+struct VarDeclIndex;
+static bool raw_word_access(const CExpr*, const VarDeclIndex*);
+static void record_frame_use(VarDeclIndex*, const CExpr*, const CExpr*, bool);
+
 struct CallExternSet {
+  bool uses_frame = false;
+  VarDeclIndex* vars = nullptr;
+  bool uses_word_access = false;
+  // Share a compact byte-copy spelling across repeated raw word accesses.
+  static constexpr unsigned kCompactWordMin = 16;
+  unsigned raw_word_candidates = 0;
+  bool alias_conflict = false;
+  uint32_t alias_type_budget = 4096u;
   static constexpr uint32_t kCap = 256u;
   static constexpr uint32_t kArenaCap = 1024u;
   static constexpr uint32_t kMaxDepth = kMaxPrintDepth;
@@ -353,6 +369,15 @@ static bool sv_starts_with(hex::StringView sv, const char* pfx) {
   size_t n = 0u;
   while (pfx[n] != '\0') ++n;
   return sv.size() >= n && hex::StringView(sv.data(), n) == hex::StringView(pfx, n);
+}
+
+// C11 7.1.4 lets <ctype.h> define each of these functions as a macro too.
+static bool is_ctype_macro_name(hex::StringView name) {
+  static constexpr const char* kNames[] = {
+      "isalnum", "isalpha", "isblank", "iscntrl", "isdigit", "isgraph", "islower", "isprint",
+      "ispunct", "isspace", "isupper", "isxdigit", "tolower", "toupper"};
+  for (const char* n : kNames) if (sv_equals_cstr(name, n)) return true;
+  return false;
 }
 
 // Functions and type-generic macros guaranteed by C99/C11 <math.h>.
@@ -654,6 +679,29 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
   }
 }
 
+// A callback parameter or return type may name a user typedef even
+// when the enclosing declaration does not. Bound shared and cyclic
+// signatures across the function and decline the alias on exhaustion.
+static bool word_type_conflict(const CType& type, uint32_t& budget, uint32_t depth = 0u);
+
+static bool word_signature_conflict(const CFuncSig* sig, uint32_t& budget, uint32_t depth = 0u) {
+  if (!sig) return false;
+  if (!budget || depth >= 16u) return true;
+  --budget;
+  if (word_type_conflict(sig->ret_type, budget, depth + 1u)) return true;
+  if (sig->param_count > budget) return true;
+  for (uint32_t i = 0; sig->param_types && i < sig->param_count; ++i) {
+    --budget;
+    if (word_type_conflict(sig->param_types[i], budget, depth + 1u) || !budget) return true;
+  }
+  return false;
+}
+
+static bool word_type_conflict(const CType& type, uint32_t& budget, uint32_t depth) {
+  return type.custom_name == kAliasWord ||
+         (type.kind == CTYPE_FUNC_PTR && word_signature_conflict(type.func_sig, budget, depth));
+}
+
 static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
                                      hex::Vec<const CExpr*>& stack, const CFuncAst& func,
                                      const CExpr* root, uint32_t /*depth*/, bool cast_targets_only) {
@@ -673,6 +721,19 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
     if (!guard.enter(e)) {
       if (guard.steps > ExprVisitGuard::kMaxSteps) set.incomplete = true;
       continue;
+    }
+    if (e->kind == CEXPR_ASSIGN) record_frame_use(set.vars, e->lhs, e->rhs, cast_targets_only);
+    if (e->kind == CEXPR_VAR && e->text == "stack_frame") set.uses_frame = true;
+    if (!cast_targets_only) {
+      if (!set.uses_word_access && raw_word_access(e, set.vars)) set.uses_word_access = true;
+      if (set.raw_word_candidates < CallExternSet::kCompactWordMin &&
+          (e->kind == CEXPR_DEREF || e->kind == CEXPR_INDEX) && e->type.equals(CType::u(64)) &&
+          e->lhs && e->lhs->kind == CEXPR_CAST && e->lhs->type.equals(CType::ptr_to(e->type)))
+        ++set.raw_word_candidates;
+      if (!set.alias_conflict &&
+          (e->text == kAliasWord || word_type_conflict(e->type, set.alias_type_budget) ||
+           (e->kind == CEXPR_CALL && word_signature_conflict(e->call_sig, set.alias_type_budget))))
+        set.alias_conflict = true;
     }
     // #10016, test_indirect_stack_window. A BLR needs the same
     // helper as a direct BL, even when no named callee is declared.
@@ -719,6 +780,7 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
       }
     };
     for (uint32_t i = e->args ? e->arg_count : 0u; i > 0u; --i) {
+      if (set.uses_frame && !cast_targets_only) record_frame_use(set.vars, nullptr, e->args[i - 1u], false);
       push_child(e->args[i - 1u]);
     }
     push_child(e->third);
@@ -746,6 +808,7 @@ static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard,
                                      const CStmt* s, uint32_t depth, bool cast_targets_only) {
   if (!s || set.incomplete) return;
   if (depth >= CallExternSet::kMaxDepth) { set.incomplete = true; return; }
+  if (s->kind == CSTMT_ASSIGN) record_frame_use(set.vars, s->expr, s->rhs, cast_targets_only);
   collect_call_extern_expr(set, guard, stack, func, s->cond, 0u, cast_targets_only);
   collect_call_extern_expr(set, guard, stack, func, s->expr, 0u, cast_targets_only);
   collect_call_extern_expr(set, guard, stack, func, s->rhs, 0u, cast_targets_only);
@@ -772,6 +835,7 @@ static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard,
         if (init->kind == CSTMT_ASSIGN || init->kind == CSTMT_EXPR) {
           collect_call_extern_expr(set, guard, stack, func, init->expr, 0u, cast_targets_only);
           if (init->kind == CSTMT_ASSIGN) {
+            record_frame_use(set.vars, init->expr, init->rhs, cast_targets_only);
             collect_call_extern_expr(set, guard, stack, func, init->rhs, 0u, cast_targets_only);
           }
         }
@@ -1028,6 +1092,29 @@ static inline const char* cmp_op_str(CCmpOp op) {
   return " == ";
 }
 
+// REG-FRAME-LVALUE (test_frame_lvalues). For p->hi and (*p).hi,
+// copy only hi. A whole-struct temporary loses writes and can read
+// bytes outside the accessed member.
+static const CExpr* member_pointer(const CExpr* field) {
+  const auto* base = field->lhs;
+  if (!base || (field->flags & kCExprFlagArrow)) return base;
+  return base->kind == CEXPR_DEREF ? base->lhs : nullptr;
+}
+
+// p->s in p->s.hi, or p[i].hi itself. At most 16 levels: a deeper
+// chain yields no root and keeps the ordinary lvalue spelling.
+static const CExpr* outer_member(const CExpr* e) {
+  for (unsigned i = 0; e && i < 16u && e->kind == CEXPR_FIELD; ++i) {
+    if ((e->flags & kCExprFlagArrow) || !e->lhs || e->lhs->kind != CEXPR_FIELD) return e;
+    e = e->lhs;
+  }
+  return nullptr;
+}
+
+static const CExpr* indexed_element(const CExpr* field) {
+  return !(field->flags & kCExprFlagArrow) && field->lhs->kind == CEXPR_INDEX ? field->lhs : nullptr;
+}
+
 // Per-function O(1) name -> CDecl* lookup index (PR #10060 HeyDeer/Cubic review).
 // Uses a 2048-slot stack table for <= 1024 decls (zero arena cost) and only
 // spills to an arena-allocated power-of-2 table when the arena has sufficient
@@ -1145,7 +1232,7 @@ struct VarDeclIndex {
     ready = true;
   }
 
-  bool find(hex::StringView name, CType* out) const {
+  bool find(hex::StringView name, CType* out, uint32_t* index = nullptr) const {
     if (!func || name.empty() || !ready || !slots) return false;
     uint32_t pos = fnv1a(name) & mask;
     for (uint32_t probe = 0u; probe <= mask; ++probe) {
@@ -1153,6 +1240,7 @@ struct VarDeclIndex {
       if (cur == kEmpty) return false;
       const CDecl* d = decl_at(cur);
       if (d && d->name == name) {
+        if (index) *index = cur;
         if (out) *out = d->type;
         return true;
       }
@@ -1160,7 +1248,125 @@ struct VarDeclIndex {
     }
     return false;
   }
+
+  // REG-SPILL-BYTES, test_byte_frame_accesses. ADD X8,SP,#24 can be
+  // materialized as a local before a store through X8. Keep its definition
+  // during the existing declaration walk, independent of block print order.
+  const CExpr** frame_defs = nullptr;
+  bool frame_defs_oom = false;
+
+  void prepare_frame_defs(hex::Arena& arena) {
+    if (!slots || !func->locals) return;
+    for (uint32_t i = 0; i < func->local_count; ++i) {
+      if (!func->locals[i].name.starts_with("stack_frame[")) continue;
+      frame_defs = arena.alloc<const CExpr*>(func->param_count + func->local_count);
+      frame_defs_oom = !frame_defs;
+      if (frame_defs) {
+        for (uint32_t j = 0; j < func->param_count; ++j) frame_defs[j] = nullptr;
+        for (uint32_t j = 0; j < func->local_count; ++j) frame_defs[func->param_count + j] = func->locals[j].init;
+      }
+      return;
+    }
+  }
+
+  bool frame_escapes = false;
+
+  // REG-SPILL-BYTES (test_byte_frame_accesses, test_byte_frame_expressions).
+  // STR X0,[SP,#24]; STR WZR,[SP,#28] must clear the upper half. The
+  // address may survive casts, arithmetic, copies or a spill/reload (DUP
+  // V0.2D,X9; STR Q0,[SP,#16]; LDR X9,[SP,#24]). Follow definitions with
+  // one shared budget per access. Cycles, missing scratch and exhausted
+  // budgets conservatively select a byte transfer, never a typed access.
+  bool may_address_frame(const CExpr* e, unsigned& budget) const {
+    if (!e) return false;
+    // REG-FRAME-LVALUE (test_frame_lvalues). Even a parameter can
+    // have been reassigned to SP+4 when frame_defs did not fit.
+    if (!ready || frame_defs_oom || !budget) return true;
+    --budget;
+    if (e->kind == CEXPR_VAR) {
+      if (e->text == "stack_frame") return true;
+      uint32_t index;
+      // #10016, test_vector_entry_x8_local_view and test_x8_capture_join.
+      // Incoming X8 and the private GP bank are separate from this frame.
+      if (!find(e->text, nullptr, &index))
+        return frame_escapes && !(e->flags & kCExprFlagEntryX8) && e->text != func->arm64_x8_gp_name;
+      // test_r16_role_d_fixes: resume bridges can pass the frame as
+      // a parameter, with no local byte array or definition table.
+      if (!frame_defs) return index >= func->param_count;
+      const auto* def = frame_defs[index];
+      return (def && def->kind == CEXPR_VAR && def->text == e->text) || may_address_frame(def, budget);
+    }
+    // REG-FRAME-ADDRESS (test_frame_lvalues). &*p, &p[i] and &p->hi
+    // retain the base address without loading the stored value.
+    if (e->kind == CEXPR_ADDR_OF && e->lhs) {
+      const auto* target = e->lhs;
+      if (target->kind == CEXPR_DEREF || target->kind == CEXPR_INDEX)
+        return may_address_frame(target->lhs, budget);
+      if (target->kind == CEXPR_FIELD) {
+        // &p->s.hi and &p[i].hi address the object p points to. Looking
+        // at the inner lvalue alone would classify them as plain loads.
+        const auto* root = outer_member(target);
+        if (!root || !root->lhs) return true;
+        if (const auto* element = indexed_element(root)) return may_address_frame(element->lhs, budget);
+        const auto* base = member_pointer(root);
+        return may_address_frame(base ? base : root->lhs, budget);
+      }
+    }
+    // REG-FRAME-ESCAPE (test_escaped_frame_accesses). After *heap = SP
+    // or publish(SP), a reload or getter() can recover SP independently
+    // of the heap address or call arguments. Without publication keep
+    // malloc reloads independent (REG-SPILL-RESIZE).
+    // h->p = stack_frame; q = h->p also reloads a published address.
+    if (e->kind == CEXPR_DEREF || e->kind == CEXPR_INDEX || e->kind == CEXPR_FIELD)
+      return frame_escapes;
+    if (e->kind == CEXPR_CALL) {
+      // #10016, test_x8_store_only_status. X8 can point at the frame
+      // while X0 returns an independent address for STR X19,[X0].
+      const uint32_t first = e->call_sig && e->call_sig->indirect_result_x8 ? 1u : 0u;
+      if (frame_escapes && !first && !(e->flags & kCExprFlagEntryX8)) return true;
+      for (uint32_t i = first; e->args && i < e->arg_count; ++i) {
+        if (!budget || !e->args[i] || may_address_frame(e->args[i], budget)) return true;
+      }
+      return false;
+    }
+    return may_address_frame(e->lhs, budget) || may_address_frame(e->rhs, budget) ||
+           may_address_frame(e->third, budget);
+  }
 };
+
+// The two existing declaration passes collect definitions first and check
+// escaping values second. A call argument or non-local store can publish a
+// frame address even when the corresponding reload uses a different type.
+static void record_frame_use(VarDeclIndex* vars, const CExpr* lhs, const CExpr* rhs, bool definitions) {
+  if (!vars || !vars->frame_defs) return;
+  // REG-FRAME-ESCAPE (test_escaped_frame_accesses). A store such as
+  // gp = stack_frame publishes SP when gp has no local declaration.
+  uint32_t index;
+  if (!lhs || lhs->kind != CEXPR_VAR || !vars->find(lhs->text, nullptr, &index)) {
+    if (!definitions && !vars->frame_escapes) {
+      unsigned budget = 32;
+      vars->frame_escapes = vars->may_address_frame(rhs, budget);
+    }
+    return;
+  }
+  if (!definitions) return;
+  auto& def = vars->frame_defs[index];
+  // Mark multiple definitions with the variable itself. Even one arm of
+  // a conditional assignment can carry the frame address.
+  def = def ? lhs : rhs;
+}
+
+static bool raw_word_access(const CExpr* e, const VarDeclIndex* vars) {
+  if (!e || (e->kind != CEXPR_DEREF && e->kind != CEXPR_INDEX) || !e->lhs) return false;
+  const CType& t = e->type;
+  CType p = e->lhs->type;
+  if (e->lhs->kind == CEXPR_VAR && (!vars || !vars->find(e->lhs->text, &p))) return false;
+  return t.kind == CTYPE_UINT && t.width_bits == 64u && !t.ptr_depth && t.custom_name.empty() &&
+         p.kind == CTYPE_UINT && p.width_bits == 64u && p.ptr_depth == 1u && p.custom_name.empty() &&
+         (e->lhs->kind == CEXPR_VAR ||
+          (e->lhs->kind == CEXPR_FIELD && (e->lhs->flags & kCExprFlagFrameMember)) ||
+          (e->kind == CEXPR_INDEX && e->lhs->kind == CEXPR_CAST));
+}
 
 class CPrinter {
  public:
@@ -1520,6 +1726,25 @@ class CPrinter {
         emit_c("extern void __hex_save_entry_registers(uint64_t *slots, const char *registers); "
                "// stores the listed registers' values at entry\n");
       }
+      // REG-TPIDR-EL0 (test_ir_c_semantics_native). Read this exact
+      // register even with a different compiler TLS model. A foreign
+      // host's thread pointer cannot supply the program's TLS layout.
+      // REG-TPIDR-C-BODY (test_display_unmodeled_effects_native).
+      // A statement expression scopes the temporary to each read without
+      // putting another function definition ahead of the recovered one.
+      if (func.arm64_tpidr_el0_helper) {
+        emit_c(
+            "#ifndef HEX_A64_TPIDR_EL0\n"
+            "#define HEX_A64_TPIDR_EL0\n"
+            "#if defined(__aarch64__)\n"
+            "#define __hex_read_tpidr_el0() __extension__ ({ uint64_t __hex_tp; "
+            "__asm__ volatile(\"mrs %0, tpidr_el0\" : \"=r\"(__hex_tp) :: \"memory\"); __hex_tp; })\n"
+            "#else\n"
+            "/* Supply this thread's AArch64 TLS image base, with the original layout. */\n"
+            "extern uint64_t __hex_read_tpidr_el0(void);\n"
+            "#endif\n"
+            "#endif\n");
+      }
       if (func.arm64_svc_helper) {
         emit_c(
             "#ifndef HEX_A64_SVC_DECL\n"
@@ -1536,6 +1761,46 @@ class CPrinter {
             "static inline float __hex_a64_fminf(float a, float b) { if (a != a || b != b) return a + b; return (a < b || (a == b && __builtin_signbitf(a))) ? a : b; }\n"
             "static inline double __hex_a64_fmin(double a, double b) { if (a != a || b != b) return a + b; return (a < b || (a == b && __builtin_signbit(a))) ? a : b; }\n"
             "#endif\n");
+      }
+      // REG-NEON-SCALAR-COPY (test_arm64_neon_fp_struct_ldst_native).
+      // Keep standalone C a single function definition. A typed C99 compound
+      // literal gives memcpy aligned private storage without a guest lvalue
+      // of the wrong effective type. Evaluate the address and value once.
+      if (func.arm64_neon_helper_mask & kNeonLoadS) {
+        emit_c("#ifndef HEX_A64_LOAD_S\n#define HEX_A64_LOAD_S\n"
+               "#define __hex_a64_load_s(p) (*(float *)__builtin_memcpy(&(float){0}, (p), 4))\n#endif\n");
+      }
+      if (func.arm64_neon_helper_mask & kNeonStoreS) emit_scalar_store_prelude(false);
+      if (func.arm64_neon_helper_mask & kNeonLoadD) {
+        emit_c("#ifndef HEX_A64_LOAD_D\n#define HEX_A64_LOAD_D\n"
+               "#define __hex_a64_load_d(p) (*(double *)__builtin_memcpy(&(double){0}, (p), 8))\n#endif\n");
+      }
+      if (func.arm64_neon_helper_mask & kNeonStoreD) emit_scalar_store_prelude(true);
+      // REG-NEON-FRINT-SNAN (test_neon_frint_nan_bits): for 0ea18800 GCC
+      // -O2 can leave 0x7f800001 signaling instead of 0x7fc00001. Only NaNs
+      // have magnitude above infinity. #10308: a signaling input must also
+      // set FE_INVALID. Evaluate one volatile FP addition for that effect,
+      // but use the original bits for the sign and payload, even on hosts
+      // that canonicalize NaNs. Quiet inputs must not raise invalid.
+      // REG-NEON-FRINT-SCALAR (emit_repeated_frint): bind the lane once
+      // per statement expression. The rounding argument reads its local view.
+      if (func.arm64_neon_helper_mask & kNeonFrintS) {
+        emit_c("#ifndef HEX_A64_FRINT_S\n#define HEX_A64_FRINT_S\n"
+               "#define __hex_frint_arg_s() (__hex_lane_s.f)\n"
+               "#define __hex_frint_s(x, r) __extension__ ({ union { uint32_t u; float f; } __hex_lane_s = { .u = (x) }; "
+               "if ((__hex_lane_s.u & 0x7FFFFFFFu) > 0x7F800000u) { "
+               "if (!(__hex_lane_s.u & 0x00400000u)) { volatile float __hex_snan = __hex_lane_s.f; __hex_snan += 1; } "
+               "__hex_lane_s.u |= 0x00400000u; } "
+               "else __hex_lane_s.f = (r); __hex_lane_s.u; })\n#endif\n");
+      }
+      if (func.arm64_neon_helper_mask & kNeonFrintD) {
+        emit_c("#ifndef HEX_A64_FRINT_D\n#define HEX_A64_FRINT_D\n"
+               "#define __hex_frint_arg_d() (__hex_lane_d.f)\n"
+               "#define __hex_frint_d(x, r) __extension__ ({ union { uint64_t u; double f; } __hex_lane_d = { .u = (x) }; "
+               "if ((__hex_lane_d.u & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) { "
+               "if (!(__hex_lane_d.u & 0x0008000000000000ULL)) { volatile double __hex_snan = __hex_lane_d.f; __hex_snan += 1; } "
+               "__hex_lane_d.u |= 0x0008000000000000ULL; } "
+               "else __hex_lane_d.f = (r); __hex_lane_d.u; })\n#endif\n");
       }
       if (func.arm64_neon_helper_mask & kNeonHelperArith) {
         emit_c(
@@ -1662,6 +1927,47 @@ class CPrinter {
             "            v = (uint64_t)(src >> (idx * esize)) & mask;\n"
             "        }\n"
             "        out |= ((unsigned __int128)v) << (i * esize);\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "#endif\n");
+      }
+      // REG-NEON-FABD (test_ir_c_semantics_native). For default FPCR, a
+      // signaling NaN takes precedence even over a left quiet NaN. Host
+      // subtraction can choose the other payload. Keep the lane-width
+      // subtraction observable even if its result bits are replaced. The
+      // caller can see invalid from signaling NaNs and same-sign infinities.
+      if (func.arm64_neon_helper_mask & kNeonHelperFabd) {
+        emit_c(
+            "#ifndef HEX_A64_NEON_FABD\n"
+            "#define HEX_A64_NEON_FABD\n"
+            "static inline unsigned __int128 __hex_neon_fabd(unsigned sz, unsigned lanes, unsigned __int128 a, unsigned __int128 b) {\n"
+            "    const uint64_t mag = sz == 32u ? 0x7FFFFFFFu : 0x7FFFFFFFFFFFFFFFULL;\n"
+            "    const uint64_t inf = sz == 32u ? 0x7F800000u : 0x7FF0000000000000ULL;\n"
+            "    const uint64_t quiet = sz == 32u ? 0x00400000u : 0x0008000000000000ULL;\n"
+            "    unsigned __int128 out = 0;\n"
+            "    for (unsigned i = 0; i < lanes; ++i) {\n"
+            "        uint64_t ua = (uint64_t)(a >> (i * sz)), ub = (uint64_t)(b >> (i * sz));\n"
+            "        if (sz == 32u) { ua = (uint32_t)ua; ub = (uint32_t)ub; }\n"
+            "        uint64_t ma = ua & mag, mb = ub & mag, r;\n"
+            "        if (sz == 32u) {\n"
+            "            uint32_t x = (uint32_t)ua, y = (uint32_t)ub;\n"
+            "            float fa, fb, fr;\n"
+            "            __builtin_memcpy(&fa, &x, 4); __builtin_memcpy(&fb, &y, 4);\n"
+            "            volatile float lhs = fa, rhs = fb, diff = lhs - rhs;\n"
+            "            fr = diff; __builtin_memcpy(&x, &fr, 4); r = x;\n"
+            "        } else {\n"
+            "            double da, db, dr;\n"
+            "            __builtin_memcpy(&da, &ua, 8); __builtin_memcpy(&db, &ub, 8);\n"
+            "            volatile double lhs = da, rhs = db, diff = lhs - rhs;\n"
+            "            dr = diff; __builtin_memcpy(&r, &dr, 8);\n"
+            "        }\n"
+            "        if (ma > inf && !(ma & quiet)) r = ma | quiet;\n"
+            "        else if (mb > inf && !(mb & quiet)) r = mb | quiet;\n"
+            "        else if (ma > inf) r = ma;\n"
+            "        else if (mb > inf) r = mb;\n"
+            "        else if (ma == inf && ua == ub) r = inf | quiet;\n"
+            "        out |= ((unsigned __int128)(r & mag)) << (i * sz);\n"
             "    }\n"
             "    return out;\n"
             "}\n"
@@ -2140,6 +2446,8 @@ class CPrinter {
       if (opts_.emit_unk_extern_decls || opts_.emit_g_extern_decls) {
         emit_unk_extern_decls(func);
       }
+      var_index.prepare_frame_defs(work_arena_ ? *work_arena_ : arena_);
+      call_decls.vars = &var_index;
       emit_call_extern_decls(func, call_decls);
       // #10014: a failed extern worklist allocation must terminate printing
       // before a strict signed-narrow initializer can mask OOM as unsupported.
@@ -2150,6 +2458,34 @@ class CPrinter {
         var_decl_index_ = nullptr;
         return;
       }
+      // Reuse the translation-unit packager's fixed-width alias contract.
+      // Do not shadow a user type, external object or call target. Headerless
+      // snippets use the embedding application's type environment.
+      // #10308 / test_ir_large_function_native: spelling 8,000 raw
+      // byte-safe loads/stores as nested memcpy/memmove exhausted the fixed
+      // output arena. Emit 8-byte memmoves for same-width raw transfers,
+      // without dereferencing a misaligned pointer or overlapping scalar
+      // assignments. Frame/qualifiers/pointer slots keep their own paths.
+      const bool repeated_words = call_decls.raw_word_candidates >= CallExternSet::kCompactWordMin &&
+                                  !call_decls.uses_frame && !func.arm64_frame_steps && !func.resume_sites;
+      if (((opts_.emit_stdint_header && call_decls.uses_word_access) || repeated_words) &&
+          !call_decls.alias_conflict &&
+          func.name != kAliasWord &&
+          !func_declares_name(func, kAliasWord)) {
+        uint32_t budget = call_decls.alias_type_budget;
+        bool conflict = word_type_conflict(func.ret_type, budget);
+        for (uint32_t i = 0; func.locals && i < func.local_count; ++i)
+          conflict |= word_type_conflict(func.locals[i].type, budget);
+        for (uint32_t i = 0; func.params && i < func.param_count; ++i)
+          conflict |= word_type_conflict(func.params[i].type, budget);
+        if (!conflict) {
+          compact_words_ = repeated_words;
+          if (opts_.emit_stdint_header) {
+            word_alias_ = kAliasWord;
+            emit_c("typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;\n");
+          }
+        }
+      }
       record_line(func.entry_addr, func.entry_block);
       const hex::StringView emitted_name = resolve_emitted_func_name(func);
       if (emitted_name == func.arm64_frame_tail) declaration_conflict_ = true;
@@ -2158,6 +2494,64 @@ class CPrinter {
         renamed_main_ = emitted_name;
       } else {
         renamed_main_ = hex::StringView{};
+      }
+      // REG-FP-REDUCTION-VIEWS (test_fp_reduction_views). Neither interface
+      // establishes a prototype for callers. Keep the unresolved prefix on
+      // both declarations and expose the two views of one body.
+      if (opts_.reduction_display_width) {
+        // REG-DECLARED-FP-EFFECTS (test_fp_reduction_views). Ordered
+        // arithmetic is shared. Only an unresolved return has two views.
+        if (opts_.ambiguous_return) reduction_value_ = private_name("hex_fp_result");
+        // REG-FP-REDUCTION-VIEWS. FADD is commutative for finite operands
+        // but swapping 0x7fc00202 and 0x7fc00101 changes the NaN payload.
+        // Keep the machine's operand order, including inside an add tree.
+        // Constant 0/0 otherwise loses FE_INVALID under Clang -O2.
+        const bool single = opts_.reduction_display_width == 32u;
+        auto ordered = [&](hex::StringView prefix, const char* opcode, char symbol) {
+          const auto name = private_name(prefix, emitted_name);
+          emit_c(single ? "static inline float " : "static inline double ");
+          emit_sv(name);
+          emit_c(single ? "(float a, float b) {\n" : "(double a, double b) {\n");
+          emit_c("#if defined(__aarch64__)\n");
+          emit_c(single ? "    float r;\n" : "    double r;\n");
+          emit_c("    __asm__ volatile(\""); emit_c(opcode);
+          emit_c(single ? " %s0, %s1, %s2\"" : " %d0, %d1, %d2\"");
+          emit_c(" : \"=w\"(r) : \"w\"(a), \"w\"(b));\n"
+                 "    return r;\n#else\n");
+          emit_c(single ? "    volatile float " : "    volatile double ");
+          emit_c(opts_.ambiguous_return ? "x = a, y = b;\n    return x " : "x = a, y = b, r = x ");
+          emit_ch(symbol);
+          emit_c(opts_.ambiguous_return ? " y;" : " y;\n    return r;");
+          emit_c(" /* Host NaN priority is target-specific. */\n#endif\n}\n");
+          return name;
+        };
+        // REG-FP-REDUCTION-VIEWS. Folding (float)-16777217 would drop
+        // FE_INEXACT. The SSA guard requires an unscaled signed W input.
+        reduction_cvt_ = private_name("hex_ordered_scvtf_", emitted_name);
+        emit_c(single ? "static inline float " : "static inline double ");
+        emit_sv(reduction_cvt_);
+        emit_c("(int32_t a) {\n#if defined(__aarch64__)\n");
+        emit_c(single ? "    float r;\n" : "    double r;\n");
+        emit_c(single ? "    __asm__ volatile(\"scvtf %s0, %w1\"" :
+                        "    __asm__ volatile(\"scvtf %d0, %w1\"");
+        emit_c(" : \"=w\"(r) : \"r\"(a));\n    return r;\n#else\n    volatile int32_t x = a;\n");
+        // REG-DECLARED-FP-EFFECTS (test_fp_reduction_views). A discarded
+        // SCVTF S31,W0 of 16777217 must still raise FE_INEXACT. Protect
+        // the conversion itself in the host fallback, even at -O2.
+        if (opts_.ambiguous_return) emit_c(single ? "    return (float)x;\n" : "    return (double)x;\n");
+        else emit_c(single ? "    volatile float r = (float)x;\n    return r;\n"
+                           : "    volatile double r = (double)x;\n    return r;\n");
+        emit_c("#endif\n}\n");
+        reduction_add_ = ordered("hex_ordered_fadd_", "fadd", '+');
+        reduction_sub_ = ordered("hex_ordered_fsub_", "fsub", '-');
+        reduction_div_ = ordered("hex_ordered_fdiv_", "fdiv", '/');
+        if (!opts_.ambiguous_return) reduction_mul_ = ordered("hex_ordered_fmul_", "fmul", '*');
+      }
+      if (!reduction_value_.empty()) {
+        emit_c("/* Select HEX_A64_RETURN_FP or HEX_A64_RETURN_X0 to export a result. */\n"
+               "#if defined(HEX_A64_RETURN_FP) && defined(HEX_A64_RETURN_X0)\n"
+               "#error Select only one return bank\n#endif\n"
+               "#ifdef HEX_A64_RETURN_X0\n");
       }
       if (opts_.ambiguous_return) emit_c("/* unresolved GP/FP return */ ");
       const bool entry_stub = call_decls.needs_entry_stub() || func.arm64_stack_saved_gp ||
@@ -2184,8 +2578,9 @@ class CPrinter {
       }
       const uint32_t saved_count = __builtin_popcount(func.arm64_stack_saved_gp) +
                                    __builtin_popcount(func.arm64_stack_saved_fp);
-      auto signature = [&](bool body) {
-        if (body && func.arm64_frame_bytes) emit_c("void");
+      auto signature = [&](bool body, bool fp_view = false) {
+        if (fp_view) emit_c(opts_.reduction_display_width == 32u ? "float" : "double");
+        else if (body && func.arm64_frame_bytes) emit_c("void");
         else emit_type(func.ret_type);
         emit_ch(' ');
         emit_sv(body ? body_name_ : emitted_name);
@@ -2278,7 +2673,17 @@ class CPrinter {
           }
         } else signature(true);
       }
-      emit_c(")\n{\n");
+      if (!reduction_value_.empty()) {
+        emit_c(")\n#else\n#ifndef HEX_A64_RETURN_FP\n"
+               "#pragma message(\"Unresolved GP/FP return. Using a file-local FP projection.\")\n"
+               "static\n#endif\n/* unresolved GP/FP return */ ");
+        signature(false, true);
+        emit_c(")\n#endif\n{\n");
+        emit_indent(1u);
+        emit_c(opts_.reduction_display_width == 32u ? "volatile float " : "volatile double ");
+        emit_sv(reduction_value_);
+        emit_c(";\n");
+      } else emit_c(")\n{\n");
     }
 
     const uint32_t body_indent = opts_.emit_function_header ? 1u : 0u;
@@ -2711,6 +3116,57 @@ class CPrinter {
       return true;
     }
     return false;
+  }
+
+  // #10308 / REG-NEON-SCALAR-COPY. memcpy from a float into malloc
+  // storage establishes float effective type (C11 6.5p6). A later
+  // integer access would then be undefined. Snapshot the local FP
+  // representation, but write the guest as independently computed octets
+  // through character lvalues, not a typed object copied as an array.
+  void emit_scalar_store_prelude(bool wide) {
+    emit_c(wide ? "#ifndef HEX_A64_STORE_D\n#define HEX_A64_STORE_D\n#define __hex_a64_store_d(p, v) "
+                : "#ifndef HEX_A64_STORE_S\n#define HEX_A64_STORE_S\n#define __hex_a64_store_s(p, v) ");
+    emit_c("__extension__ ({ __auto_type __hex_args = (struct { unsigned char *out; ");
+    emit_c(wide ? "double" : "float");
+    emit_c(" value; }){(unsigned char *)(p), (v)}; ");
+    emit_c(wide ? "uint64_t" : "uint32_t");
+    emit_c(" __hex_bits; __builtin_memcpy(&__hex_bits, &__hex_args.value, sizeof(__hex_bits)); "
+           "for (unsigned __hex_i = 0; __hex_i < sizeof(__hex_bits); ++__hex_i) "
+           "__hex_args.out[__hex_i] = (unsigned char)(__hex_bits >> (8u * "
+           "(__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ ? sizeof(__hex_bits) - 1u - __hex_i : __hex_i))); "
+           "(void)0; })\n#endif\n");
+  }
+
+  CType word_access_pointer(const CExpr* e, const CExpr* base) const {
+    if (word_alias_.empty() || !raw_word_access(e, var_decl_index_)) return {};
+    // A foreign struct member or external declaration can have qualifiers
+    // absent from the inferred CType. Only known local declarations qualify.
+    CType p{};
+    if (base && base->kind == CEXPR_VAR) {
+      if (!var_decl_index_ || !var_decl_index_->find(base->text, &p)) return {};
+    } else if (base && ((base->kind == CEXPR_FIELD && (base->flags & kCExprFlagFrameMember)) ||
+                        base->kind == CEXPR_CAST)) {
+      p = base->type;
+    } else return {};
+    if (p.kind != CTYPE_UINT || p.width_bits != 64u || p.ptr_depth != 1u || !p.custom_name.empty()) return {};
+    return p;
+  }
+
+  // A mutation yields the same word value but must still operate on the
+  // original storage. Recognize only the alias path used for that lvalue.
+  bool alias_word_lvalue(const CExpr* e, uint32_t depth) const {
+    if (!e || byte_frame_address(e)) return false;
+    const auto* base = e->kind == CEXPR_INDEX ? unwrap_base_cast(e->lhs, depth + 1u) :
+                       e->kind == CEXPR_DEREF ? unwrap_cast(e->lhs, depth + 1u) : nullptr;
+    return base && word_access_pointer(e, base).is_known();
+  }
+
+  void emit_word_access_cast(const CExpr* e, const CType& p) {
+    if (!p.is_known()) return;
+    if (e->kind == CEXPR_INDEX) emit_c("(*");
+    emit_c(p.is_const ? "(const " : "(");
+    emit_sv(word_alias_); emit_c("*)");
+    if (e->kind == CEXPR_INDEX) emit_ch('&');
   }
 
   void emit_uintptr_cast_prefix() {
@@ -6801,6 +7257,7 @@ typedef struct {
         declaration_conflict_ = true;
         return;
       }
+      if (opts_.reduction_display_width && set.names[i] == "__possible_fp_return") continue;
       const MathExtGuard guard = func.arm64_math_header ? math_ext_guard(set.names[i]) : MathExtGuard::None;
       switch (guard) {
         case MathExtGuard::None:
@@ -6831,7 +7288,12 @@ typedef struct {
         if (sig->indirect_result_x8 || sig->swift_context_last) emit_c("__attribute__((swiftcall)) ");
         emit_type(sig->ret_type);
         emit_ch(' ');
+        // REG-CTYPE-DECL: glibc defines tolower(c) and isalpha(c) as macros.
+        // Parentheses keep this declaration valid after <ctype.h>.
+        const bool macro_name = is_ctype_macro_name(set.names[i]);
+        if (macro_name) emit_ch('(');
         emit_sv(set.names[i]);
+        if (macro_name) emit_ch(')');
         emit_ch('(');
         if (sig->param_count == 0u || !sig->param_types) {
           if (!sig->is_variadic) emit_c("void");
@@ -6857,7 +7319,12 @@ typedef struct {
           emit_c("uint64_t");
         }
         emit_ch(' ');
+        // REG-CTYPE-UNPROTOTYPED (test_ctype_declarations). Even
+        // isblank() expands after <ctype.h>. Declare (isblank)() instead.
+        const bool macro_name = is_ctype_macro_name(set.names[i]);
+        if (macro_name) emit_ch('(');
         emit_sv(set.names[i]);
+        if (macro_name) emit_ch(')');
         emit_c("();\n");
       }
       if (guard != MathExtGuard::None) {
@@ -6948,7 +7415,8 @@ typedef struct {
     if (const CStmt* s = folded_line_) {
       folded_line_ = nullptr;
       record_line(addr, block_id);
-      for (uint32_t i = 0u; i < s->folded_count; ++i) record_line(s->folded_addrs[i], block_id);
+      const uint32_t folded_block = s->folded_block_plus_one ? s->folded_block_plus_one - 1u : block_id;
+      for (uint32_t i = 0u; i < s->folded_count; ++i) record_line(s->folded_addrs[i], folded_block);
       return;
     }
     if (oom_ || truncated_ || addr == 0ULL) return;
@@ -7248,6 +7716,11 @@ typedef struct {
   void emit_decl(const CDecl& d, uint32_t indent) {
     record_line(d.source_addr, d.source_block);
     emit_indent(indent);
+    // REG-FRAME-LVALUE, test_frame_lvalues and test_private_gp_save_area.
+    // Preserve the AAPCS64 SP alignment for pointers formed by &* and
+    // for the GP slots shared with the bridge.
+    if (d.name.starts_with("stack_frame[") && d.type.equals(CType::u(8)))
+      emit_c("_Alignas(16) ");
     emit_type(d.type);
     emit_ch(' ');
     emit_sv(d.name);
@@ -7400,6 +7873,336 @@ typedef struct {
   bool declared_var_type(const CExpr* e, CType* out) const {
     if (!e || e->kind != CEXPR_VAR || !var_decl_index_) return false;
     return var_decl_index_->find(e->text, out);
+  }
+
+  // #10016, test_resume_spilled_entry_sp_x8 and test_private_gp_save_area.
+  // Bridge code shares aligned, full GP slots with assembly. Preserve those
+  // accesses only at known multiples of eight from the bridge frame base.
+  bool bridge_word(const CExpr* e) const {
+    if (!cur_func_->resume_bytes && !cur_func_->arm64_frame_bytes &&
+        !call_decls_->stack_bridges && !call_decls_->x8_bridges) return false;
+    for (unsigned n = 0; e && n < 32; ++n) {
+      if (e->kind == CEXPR_VAR) return e->text == "stack_frame";
+      if (e->kind != CEXPR_CAST &&
+          !(e->kind == CEXPR_BINARY && (e->op == CBIN_ADD || e->op == CBIN_SUB) &&
+            e->rhs && e->rhs->kind == CEXPR_CONST_INT && !(e->rhs->int_val & 7u))) return false;
+      e = e->lhs;
+    }
+    return false;
+  }
+
+  const CExpr* byte_frame_address(const CExpr* e) const {
+    if (!call_decls_ || !call_decls_->uses_frame || !e || !e->lhs ||
+        !e->type.is_known() || e->type.kind == CTYPE_FUNC_PTR || e->type.kind == CTYPE_ARRAY)
+      return nullptr;
+    const auto* ptr = e->lhs;
+    if (e->kind == CEXPR_FIELD) {
+      // #10308 / 5120583437, test_frame_lvalues: p->s.hi and p[i].hi
+      // must transfer only the final field, never the containing object.
+      if (const auto* root = member_root(e)) {
+        const auto* element = indexed_element(root);
+        return element ? element->lhs : member_pointer(root);
+      }
+      ptr = member_pointer(e);
+      if (!ptr || ptr->type.ptr_depth != 1u ||
+          (ptr->type.kind != CTYPE_STRUCT && ptr->type.kind != CTYPE_CUSTOM)) return nullptr;
+    } else {
+      if (e->kind != CEXPR_DEREF && e->kind != CEXPR_INDEX) return nullptr;
+      // #10016, test_shared_byte_cursor. STRB W0,[X21],#1 already
+      // accesses the byte array in its declared type, at alignment one.
+      if (e->type.equals(CType::u(8))) return nullptr;
+    }
+    unsigned budget = 32;
+    if (!var_decl_index_->may_address_frame(ptr, budget)) return nullptr;
+    if (e->kind == CEXPR_DEREF && e->type.equals(CType::u(64)) && bridge_word(ptr)) return nullptr;
+    return ptr->kind == CEXPR_CAST ? ptr->lhs : ptr;
+  }
+
+  // REG-TRANSFER-CASTS (test_transfer_address_casts). Every conversion
+  // between data pointers, or through a 64-bit integer, is dropped by
+  // the final (void*) anyway. Print (void*)(p + 4) instead of
+  // (void*)((uint64_t*)(p + 4)). Keep integer casts around integers,
+  // since these can truncate or extend the address.
+  const CExpr* peel_address_casts(const CExpr* e) const {
+    for (unsigned i = 0; i < 32u && e->kind == CEXPR_CAST && e->lhs; ++i) {
+      CType inner{};
+      const bool from_pointer = (e->lhs->kind == CEXPR_CAST && is_data_ptr(e->lhs->type)) ||
+                                (declared_var_type(e->lhs, &inner) && is_data_ptr(inner));
+      if (!is_data_ptr(e->type) && !(from_pointer && is_gp_int64_or_intptr(e->type))) break;
+      e = e->lhs;
+    }
+    return e;
+  }
+
+  void emit_transfer_address(const CExpr* access, const CExpr* address, uint32_t depth, bool read = false) {
+    if (access->kind == CEXPR_FIELD) {
+      if (const auto* root = member_root(access)) {
+        emit_member_address(access, root, depth);
+        return;
+      }
+      auto object = member_pointer(access)->type;
+      --object.ptr_depth;
+      emit_c(read ? "(const void*)((uintptr_t)(" : "(void*)((uintptr_t)(");
+      emit_expr(address, depth + 1u);
+      emit_c(") + __builtin_offsetof("); emit_type(object); emit_c(", ");
+      emit_sv(access->text); emit_c("))");
+    } else if (access->kind == CEXPR_INDEX) {
+      emit_c(read ? "(const void*)((uintptr_t)(" : "(void*)((uintptr_t)(");
+      emit_expr(address, depth + 1u);
+      emit_c(") + ("); emit_expr(access->rhs, depth + 1u);
+      emit_c(") * sizeof("); emit_type(access->type); emit_c("))");
+    } else {
+      // REG-FRAME-ADDRESS (test_frame_lvalues). q + 4 and c ? q : q
+      // can be integers or const pointers despite a mutable pointer annotation.
+      address = peel_address_casts(address);
+      CType declared{};
+      if (declared_var_type(address, &declared) && is_data_ptr(declared) && !declared.is_const) {
+        emit_expr(address, depth + 1u);
+      } else {
+        emit_c(read ? "(const void*)(" : "(void*)(");
+        emit_expr(address, depth + 1u);
+        emit_ch(')');
+      }
+    }
+  }
+
+  // REG-FRAME-ADDRESS (test_frame_lvalues). &p->s.hi and &p[i].hi
+  // name a member behind another member or element. Spelling them as an
+  // lvalue takes the address of a packed temporary's member. Add the
+  // complete designator to the address of the outermost object instead.
+  // Plain &p->hi remains with byte_frame_address.
+  const CExpr* member_root(const CExpr* e) const {
+    const auto* root = outer_member(e);
+    if (!call_decls_ || !call_decls_->uses_frame || !root || !root->lhs) return nullptr;
+    const auto* element = indexed_element(root);
+    if (root == e && !element) return nullptr;
+    const auto* ptr = element ? element->lhs : member_pointer(root);
+    unsigned budget = 32;
+    return ptr && (element ? record(element->type, 0u) : record(ptr->type, 1u)) &&
+           var_decl_index_->may_address_frame(ptr, budget) ? root : nullptr;
+  }
+
+  static bool record(const CType& t, uint8_t depth) {
+    return t.ptr_depth == depth && (t.kind == CTYPE_STRUCT || t.kind == CTYPE_CUSTOM);
+  }
+
+  void emit_designator(const CExpr* e, const CExpr* root) {
+    if (e != root) { emit_designator(e->lhs, root); emit_ch('.'); }
+    emit_sv(e->text);
+  }
+
+  void emit_member_address(const CExpr* e, const CExpr* root, uint32_t depth) {
+    const auto* element = indexed_element(root);
+    const auto* ptr = element ? element->lhs : member_pointer(root);
+    auto object = element ? element->type : ptr->type;
+    object.ptr_depth = 0u;
+    emit_c("(void*)((uintptr_t)(");
+    emit_expr(ptr->kind == CEXPR_CAST ? ptr->lhs : ptr, depth + 1u);
+    emit_ch(')');
+    if (element) {
+      emit_c(" + ("); emit_expr(element->rhs, depth + 1u);
+      emit_c(") * sizeof("); emit_type(object); emit_ch(')');
+    }
+    emit_c(" + __builtin_offsetof("); emit_type(object); emit_c(", ");
+    emit_designator(e, root);
+    emit_c("))");
+  }
+
+  // #10308 / 5120583443, test_external_slot_after_frame_publication:
+  // *box->slot may inherit volatile from the external member declaration.
+  // The inferred pointer does not carry that information. Do not copy away
+  // the access (or lose the byte frame's alignment and alias guarantees).
+  static bool external_slot(const CExpr* e) {
+    if (!e) return false;
+    // PR10308-EXTERNAL-FRAME-MEMBER: after box = (Box*)stack_frame,
+    // discarding box->s.hi (volatile uint32_t in the C declaration)
+    // must still read those four bytes. Generated frame members have
+    // known types; external member declarations may carry qualifiers.
+    if (e->kind == CEXPR_FIELD) return !(e->flags & kCExprFlagFrameMember);
+    return (e->kind == CEXPR_DEREF || e->kind == CEXPR_INDEX) && e->lhs &&
+           e->lhs->kind == CEXPR_FIELD && !(e->lhs->flags & kCExprFlagFrameMember);
+  }
+
+  // Use the same complete designator as emit_member_address; the probe
+  // names the actual C member without reading the guest or constructing
+  // a containing-object value. byte_frame_address proved this root.
+  void emit_member_qualifier_operand(const CExpr* e) {
+    const auto* root = member_root(e);
+    if (!root) root = e;
+    const auto* element = indexed_element(root);
+    const auto* ptr = element ? element->lhs : member_pointer(root);
+    auto object = element ? element->type : ptr->type;
+    object.ptr_depth = 0u;
+    emit_c("((");
+    emit_type(CType::ptr_to(object));
+    emit_c(")0)->");
+    emit_designator(e, root);
+  }
+
+  // Pointer compatibility (unlike scalar compatibility) distinguishes
+  // qualifications on its pointee. Select a pointer to the *IR type*
+  // carrying just q, never the size or arithmetic of an external char/void
+  // pointee. All expressions involving the field are unevaluated.
+  void emit_qualified_slot_pointer(const CExpr* e, const char* q, uint32_t depth) {
+    emit_c("__builtin_choose_expr(__builtin_types_compatible_p(__typeof__(");
+    if (e->kind == CEXPR_FIELD) {
+      emit_c("&("); emit_member_qualifier_operand(e); emit_c(")), ");
+      emit_c(q); emit_c(" __typeof__("); emit_member_qualifier_operand(e); emit_c(") *), (");
+    } else {
+      // A field loaded *from* the byte frame may itself be a pointer.
+      // The packed value access has the IR pointer type, so its typeof
+      // cannot witness the external pointee's qualifiers. The complete
+      // member designator still can.
+      const bool frame_member = byte_frame_address(e->lhs) != nullptr && e->lhs->kind == CEXPR_FIELD;
+      const auto operand = [&]() {
+        if (frame_member) emit_member_qualifier_operand(e->lhs);
+        else emit_expr(e->lhs, depth + 1u);
+      };
+      operand(); emit_c("), "); emit_c(q); emit_c(" __typeof__(*(");
+      operand(); emit_c(")) *), (");
+    }
+    emit_c(q);
+    emit_c(" __typeof__("); emit_type(e->type); emit_c(")*)0, (");
+    emit_type(CType::ptr_to(e->type)); emit_c(")0)");
+  }
+
+  // Keep an lvalue for compound assignments and increment/decrement. The
+  // single packed member has alignment one and may alias any byte of the
+  // frame. Never evaluate a read-modify-write address twice.
+  void emit_frame_lvalue(const CExpr* e, const CExpr* addr, uint32_t depth) {
+    emit_c("((struct __attribute__((packed, may_alias)) { ");
+    if (external_slot(e)) {
+      // A struct pointer field is not variably modified: typeof does not
+      // evaluate its operand. The runtime address is evaluated exactly once.
+      // The conditional combines const and volatile on the pointed-to
+      // type (C11 6.5.15p6), without dropping the modeled access width.
+      emit_c("__typeof__(*(0 ? "); emit_qualified_slot_pointer(e, "const", depth);
+      emit_c(" : "); emit_qualified_slot_pointer(e, "volatile", depth); emit_c("))");
+    } else {
+      emit_type(e->type);
+    }
+    emit_c(" value; }*)");
+    emit_transfer_address(e, addr, depth);
+    emit_c(")->value");
+  }
+
+  static bool byte_pointer(const CType& t) {
+    return t.ptr_depth == 1u &&
+           (((t.kind == CTYPE_INT || t.kind == CTYPE_UINT) && t.width_bits == 8u) ||
+            (t.kind == CTYPE_CUSTOM && t.custom_name == "char"));
+  }
+
+  static bool integer_word(const CType& t, unsigned pointer_depth) {
+    return t.ptr_depth == pointer_depth && t.width_bits == 64u && (t.kind == CTYPE_INT || t.kind == CTYPE_UINT);
+  }
+
+  // REG-RAW-SLOTS (test_constant_table_offsets, test_indexed_pointer_alias).
+  // LDR X8,[X0,#8] can address the second int* as (uint8_t*)X0 + 8,
+  // while indexed loads use (uintptr_t)X0 + i*8. Peel casts only for
+  // classification. The transfer evaluates the original address once.
+  static const CExpr* peel_slot_casts(const CExpr* base, bool allow_word_pointer) {
+    for (unsigned i = 0; i < 8 && base && base->kind == CEXPR_CAST; ++i) {
+      const auto& t = base->type;
+      if (!is_gp_int64_or_intptr(t) && !byte_pointer(t) && !(t.ptr_depth == 1u && t.kind == CTYPE_VOID) &&
+          !(allow_word_pointer && integer_word(t, 1u))) return nullptr;
+      base = base->lhs;
+    }
+    return base;
+  }
+
+  bool slot_table_type(const CExpr* base, CType& table) const {
+    // REG-SPILL-RESIZE (test_nullable_allocator_returns). A uint64_t*
+    // cast on the base itself can type a reloaded allocation (sv_32)
+    // receiving char* elements. Do not look through it to the spill word.
+    base = peel_slot_casts(base, false);
+    return declared_var_type(base, &table) && (is_data_ptr(table) || is_gp_int64_or_intptr(table));
+  }
+
+  const CExpr* raw_slot_address(const CExpr* e, const CExpr* stored = nullptr) const {
+    if (!e || (e->kind != CEXPR_DEREF && e->kind != CEXPR_INDEX) ||
+        !e->lhs || e->lhs->kind != CEXPR_CAST || !e->lhs->lhs ||
+        (!is_data_ptr(e->type) && !is_gp_int64_or_intptr(e->type)) ||
+        !e->lhs->type.equals(CType::ptr_to(e->type))) return nullptr;
+    // REG-UXTW-SLOTS (test_uxtw_slots). (T**)(void*)(base + (i << 3))
+    // hides the indexed address behind a second cast. Emit it unchanged.
+    const auto* original = e->lhs->lhs;
+    const auto* addr = peel_slot_casts(original, true);
+    if (!addr) return nullptr;
+    CType table{};
+    if (addr->kind == CEXPR_BINARY && (addr->op == CBIN_ADD || addr->op == CBIN_SUB) &&
+        addr->lhs && addr->rhs && (is_gp_int64_or_intptr(addr->type) || byte_pointer(addr->type))) {
+      if (!slot_table_type(addr->lhs, table) &&
+          !(addr->op == CBIN_ADD && slot_table_type(addr->rhs, table))) return nullptr;
+    } else if (addr->kind != CEXPR_VAR || !slot_table_type(original, table)) {
+      return nullptr;
+    }
+    // REG-INDEXED-POINTER-ALIAS (test_mixed_pointer_table). GCC -O2
+    // discards rows[] stores if a void** slot is read through uint32_t**.
+    // A matching T** still warrants ordinary T* element accesses.
+    if (table.ptr_depth >= 2u) return table.equals(e->lhs->type) ? nullptr : original;
+    if (byte_pointer(table) || (table.ptr_depth == 1u && table.kind == CTYPE_VOID)) return original;
+    // REG-COMPUTED-WORD-SLOTS (test_computed_word_slots,
+    // test_scalar_table_computed_word_slots). Swapping rows[0] and
+    // rows[i] (or rows[i] and rows[3-i] when the base is typed as
+    // uint64_t) leaves slots typed as words. Plain *rows uses the alias
+    // typedef. Computed addresses need byte copies.
+    if (!is_data_ptr(e->type))
+      return addr->kind == CEXPR_BINARY && integer_word(e->type, 0u) &&
+             (integer_word(table, 1u) || is_gp_int64_or_intptr(table))
+                 ? original : nullptr;
+    if (is_gp_int64_or_intptr(table)) return original;
+    // REG-RETURN-POINTER-JOIN (test_joined_library_pointers,
+    // test_nullable_allocator_returns). A verified strdup result store
+    // has an explicit element conversion and a matching char** return.
+    // Preserve that typed assignment into the allocated word buffer.
+    if (stored && stored->kind == CEXPR_CAST && (stored->flags & kCExprFlagKeepCast) &&
+        stored->type.equals(e->type) && e->type.equals(CType::custom("char", 8u, 1u)) &&
+        table.equals(CType::ptr_to(CType::u(64))) && cur_func_ && cur_func_->ret_type.equals(e->lhs->type))
+      return nullptr;
+    return table.ptr_depth == 1u && (table.kind == CTYPE_INT || table.kind == CTYPE_UINT) &&
+           (table.width_bits == 32u || table.width_bits == 64u) ? original : nullptr;
+  }
+
+  bool compact_slot(const CExpr* e) const {
+    return compact_words_ && e && e->type.equals(CType::u(64)) && !external_slot(e);
+  }
+
+  // The exact validated slot address is evaluated once. Do not introduce
+  // a naturally aligned word pointer solely to pass a byte address to C.
+  void emit_compact_address(const CExpr* e, const CExpr* address, uint32_t depth, bool read) {
+    const auto* addr = peel_address_casts(address);
+    if (e->kind == CEXPR_INDEX) { emit_transfer_address(e, addr, depth, read); return; }
+    const auto printed = printed_type(addr);
+    const bool cast = !is_data_ptr(printed) || (!read && printed.is_const);
+    if (cast) emit_c(read ? "(const void*)(" : "(void*)(");
+    emit_child_expr(addr, !cast && expr_precedence(addr) < 2u, depth);
+    if (cast) emit_ch(')');
+  }
+
+  // Copy directly to a matching destination or to a typed compound
+  // literal at the original evaluation point. memmove returns the aligned
+  // destination, so the only typed dereference is of the new object.
+  void emit_slot_load(const CExpr* access, const CExpr* address, const CExpr* dst, uint32_t depth) {
+    if (dst && compact_slot(access)) {
+      emit_c("__builtin_memmove(&"); emit_expr(dst, depth + 1u); emit_c(", ");
+      emit_compact_address(access, address, depth, true); emit_c(", 8)");
+      return;
+    }
+    if (dst) {
+      emit_c("__builtin_memmove(&"); emit_expr(dst, depth + 1u);
+    } else {
+      auto value = access->type;
+      if (!value.ptr_depth) value.is_const = false;
+      emit_c("(*("); emit_type(CType::ptr_to(value));
+      emit_c(")__builtin_memmove(&("); emit_type(value); emit_c("){0}");
+    }
+    emit_c(", ");
+    emit_transfer_address(access, address, depth, true);
+    emit_c(", sizeof(");
+    if (dst) emit_expr(dst, depth + 1u);
+    else emit_type(access->type);
+    emit_c("))");
+    if (!dst) emit_ch(')');
   }
 
   // REG-PRINT-NEG-MIN (test_integer_grouping_and_literals): NEG X
@@ -7803,17 +8606,17 @@ typedef struct {
     return e;
   }
 
-  void emit_child_expr(const CExpr* child, bool need_parens, uint32_t depth) {
+  void emit_child_expr(const CExpr* child, bool need_parens, uint32_t depth, bool lvalue = false) {
     if (!child) {
       emit_ch('0');
       return;
     }
     if (need_parens) emit_ch('(');
-    emit_expr(child, depth + 1u);
+    emit_expr(child, depth + 1u, lvalue);
     if (need_parens) emit_ch(')');
   }
 
-  void emit_expr(const CExpr* raw_e, uint32_t depth) {
+  void emit_expr(const CExpr* raw_e, uint32_t depth, bool lvalue = false) {
     if (truncated_) return;
     if (!raw_e) {
       emit_ch('0');
@@ -7835,6 +8638,17 @@ typedef struct {
     }
 
     record_operand(e);
+    // REG-INDEXED-POINTER-ALIAS, test_indexed_pointer_alias. For
+    // &*p, assignment and ++, a copy would lose the slot's identity.
+    if (e->kind == CEXPR_DEREF || e->kind == CEXPR_INDEX || e->kind == CEXPR_FIELD) {
+      const auto* address = byte_frame_address(e);
+      if (!lvalue && !address) address = raw_slot_address(e);
+      if (address) {
+        if (lvalue || external_slot(e)) emit_frame_lvalue(e, address, depth);
+        else emit_slot_load(e, address, nullptr, depth);
+        return;
+      }
+    }
     switch (e->kind) {
       case CEXPR_CONST_INT: {
         const bool is_signed = (e->flags & kCExprFlagSigned) != 0u;
@@ -7975,8 +8789,12 @@ typedef struct {
           }
         }
 
+        const bool mutates = postfix || uop == CUN_PRE_INC || uop == CUN_PRE_DEC;
+        const bool snapshot = in_call_argument_ && !lvalue && mutates &&
+            e->type.equals(CType::u(64)) && alias_word_lvalue(inner, depth);
+        if (snapshot) emit_c("((uint64_t){");
         if (postfix) {
-          emit_child_expr(inner, need_p, depth);
+          emit_child_expr(inner, need_p, depth, true);
           emit_c(uop == CUN_POST_INC ? "++" : "--");
         } else {
           switch (uop) {
@@ -7987,8 +8805,9 @@ typedef struct {
             case CUN_PRE_DEC: emit_c("--"); break;
             default: break;
           }
-          emit_child_expr(inner, need_p, depth);
+          emit_child_expr(inner, need_p, depth, uop == CUN_PRE_INC || uop == CUN_PRE_DEC);
         }
+        if (snapshot) emit_c("})");
         break;
       }
 
@@ -7996,8 +8815,18 @@ typedef struct {
         const CExpr* inner = unwrap_cast(e->lhs, depth + 1u);
         const uint8_t iprec = expr_precedence(inner);
         const bool need_p = opts_.minimal_parens ? (iprec < 14u) : (iprec < 15u);
+        const CType alias = word_access_pointer(e, inner);
+        // PR #10308 / REG-ALIAS-ARG-ABI: GCC 14 AArch64 -O0 rejects
+        // a function argument carrying the aligned(1) typedef itself
+        // (aarch64_function_arg_alignment ICE). An ordinary uint64_t
+        // compound literal snapshots the 64-bit value exactly once;
+        // preserve the unaligned alias lvalue and all address evaluation.
+        const bool snapshot = in_call_argument_ && !lvalue && alias.is_known();
+        if (snapshot) emit_c("((uint64_t){");
         emit_ch('*');
+        emit_word_access_cast(e, alias);
         emit_child_expr(inner, need_p, depth);
+        if (snapshot) emit_c("})");
         if (!e->text.empty()) {
           emit_c(" /* at "); emit_sv(e->text); emit_c(" */");
         }
@@ -8006,10 +8835,26 @@ typedef struct {
 
       case CEXPR_ADDR_OF: {
         const CExpr* inner = unwrap_cast(e->lhs, depth + 1u);
+        // REG-FRAME-ADDRESS (test_frame_lvalues). &*q must have pointer
+        // type even for an integer declaration. Compute &p[i] and &p->hi
+        // directly to avoid taking the address of a packed member.
+        if (const auto* addr = byte_frame_address(inner)) {
+          emit_ch('('); emit_type(e->type); emit_ch(')');
+          if (inner->kind == CEXPR_DEREF)
+            emit_child_expr(inner->lhs, expr_precedence(inner->lhs) < 14u, depth);
+          else
+            emit_transfer_address(inner, addr, depth);
+          break;
+        }
+        if (const auto* root = inner && inner->kind == CEXPR_FIELD ? member_root(inner) : nullptr) {
+          emit_ch('('); emit_type(e->type); emit_ch(')');
+          emit_member_address(inner, root, depth);
+          break;
+        }
         const uint8_t iprec = expr_precedence(inner);
         const bool need_p = opts_.minimal_parens ? (iprec < 14u) : (iprec < 15u);
         emit_ch('&');
-        emit_child_expr(inner, need_p, depth);
+        emit_child_expr(inner, need_p, depth, true);
         break;
       }
 
@@ -8049,6 +8894,15 @@ typedef struct {
       }
 
       case CEXPR_CAST: {
+        if (!reduction_cvt_.empty() && e->type.kind == CTYPE_FLOAT && !e->type.ptr_depth &&
+            e->type.width_bits == opts_.reduction_display_width && e->lhs &&
+            e->lhs->type.kind == CTYPE_INT && !e->lhs->type.ptr_depth && e->lhs->type.width_bits == 32u) {
+          emit_sv(reduction_cvt_);
+          emit_ch('(');
+          emit_expr(e->lhs, depth + 1u);
+          emit_ch(')');
+          break;
+        }
         const CExpr* inner = collapse_cast_operand(e->type, e->lhs, depth + 1u);
         const uint8_t iprec = expr_precedence(inner);
         const bool need_p = opts_.minimal_parens ? (iprec < 14u) : (iprec < 15u);
@@ -8063,6 +8917,19 @@ typedef struct {
       }
 
       case CEXPR_BINARY: {
+        if (!reduction_add_.empty() && e->type.kind == CTYPE_FLOAT &&
+            !e->type.ptr_depth && e->type.width_bits == opts_.reduction_display_width &&
+            (e->op == CBIN_ADD || e->op == CBIN_SUB || e->op == CBIN_DIV ||
+             (e->op == CBIN_MUL && !reduction_mul_.empty()))) {
+          emit_sv(e->op == CBIN_ADD ? reduction_add_ : e->op == CBIN_SUB ? reduction_sub_ :
+                  e->op == CBIN_MUL ? reduction_mul_ : reduction_div_);
+          emit_ch('(');
+          emit_expr(e->lhs, depth + 1u);
+          emit_c(", ");
+          emit_expr(e->rhs, depth + 1u);
+          emit_ch(')');
+          break;
+        }
         const uint8_t pprec = expr_precedence(e);
         // Keep a shift operand's cast only when it is not redundant: it fixes
         // the logical-shift width/signedness. An identity cast is elided.
@@ -8187,7 +9054,10 @@ typedef struct {
         for (uint32_t i = 0u; i < e->arg_count; ++i) {
           if (i > 0u) emit_c(", ");
           const CExpr* arg = unwrap_cast(e->args[i], depth + 1u);
+          const bool outer_argument = in_call_argument_;
+          in_call_argument_ = true;
           emit_call_arg(e, i, arg, depth);
+          in_call_argument_ = outer_argument;
         }
         if (e->printf_inputs_unproven) emit_c(" /* variadic arguments not fully verified */");
         if (e->flags & kCExprFlagUnknownIndirectResult) emit_c(" /* unresolved X8 indirect result */");
@@ -8203,18 +9073,25 @@ typedef struct {
       case CEXPR_INDEX: {
         const CExpr* base = unwrap_base_cast(e->lhs, depth + 1u);
         const bool need_p = expr_precedence(base) < 15u;
+        const CType alias = word_access_pointer(e, base);
+        const bool snapshot = in_call_argument_ && !lvalue && alias.is_known();
+        if (snapshot) emit_c("((uint64_t){");
+        emit_word_access_cast(e, alias);
         emit_child_expr(base, need_p, depth);
         emit_ch('[');
         emit_expr(e->rhs, depth + 1u);
         emit_ch(']');
+        if (alias.is_known()) emit_ch(')');
+        if (snapshot) emit_c("})");
         break;
       }
 
       case CEXPR_FIELD: {
         const CExpr* base = unwrap_base_cast(e->lhs, depth + 1u);
         const bool need_p = expr_precedence(base) < 15u;
-        emit_child_expr(base, need_p, depth);
-        emit_c((e->flags & kCExprFlagArrow) != 0u ? "->" : ".");
+        const bool arrow = (e->flags & kCExprFlagArrow) != 0u;
+        emit_child_expr(base, need_p, depth, lvalue && !arrow);
+        emit_c(arrow ? "->" : ".");
         emit_sv(e->text);
         break;
       }
@@ -8237,13 +9114,21 @@ typedef struct {
       case CEXPR_ASSIGN: {
         const CExpr* l = unwrap_cast(e->lhs, depth + 1u);
         const CExpr* r = unwrap_cast(e->rhs, depth + 1u);
-        emit_child_expr(l, expr_precedence(l) < 14u, depth);
+        // REG-ALIAS-ARG-ABI: assignment results retain the aligned(1)
+        // lvalue type on GCC14/AArch64 at -O0 (call(*p += 2) and *p = x).
+        // Use a normal uint64_t result only for a proven exact word
+        // assignment; never replace its lvalue or guess a different type.
+        const bool snapshot = in_call_argument_ && !lvalue &&
+            e->type.equals(CType::u(64)) && alias_word_lvalue(l, depth);
+        if (snapshot) emit_c("((uint64_t){");
+        emit_child_expr(l, expr_precedence(l) < 14u, depth, true);
         emit_c(assign_op_str(static_cast<CAssignOp>(e->op)));
         if (l && e->op == CASSIGN_EQ) {
           emit_assigned_value(printed_type(l), r, depth);
         } else {
           emit_child_expr(r, expr_precedence(r) < 2u, depth);
         }
+        if (snapshot) emit_c("})");
         break;
       }
     }
@@ -8290,7 +9175,7 @@ typedef struct {
     if (init->kind == CSTMT_ASSIGN) {
       const CExpr* l = unwrap_cast(init->expr, depth + 1u);
       const CExpr* r = unwrap_cast(init->rhs, depth + 1u);
-      emit_child_expr(l, expr_precedence(l) < 14u, depth);
+      emit_child_expr(l, expr_precedence(l) < 14u, depth, true);
       emit_c(assign_op_str(static_cast<CAssignOp>(init->assign_op)));
       if (l && init->assign_op == CASSIGN_EQ) {
         emit_assigned_value(printed_type(l), r, depth);
@@ -8309,7 +9194,12 @@ typedef struct {
   void emit_discarded_expr(const CExpr* e, uint32_t depth) {
     const auto* saved = suppress_call_site_cast_expr_;
     suppress_call_site_cast_expr_ = e;
+    // Same generated expression must compile with plain or volatile field
+    // declarations; explicitly discarding it preserves the volatile load.
+    const bool slot = external_slot(e) && byte_frame_address(e);
+    if (slot) emit_c("(void)(");
     emit_expr(e, depth);
+    if (slot) emit_ch(')');
     suppress_call_site_cast_expr_ = saved;
   }
 
@@ -8465,6 +9355,7 @@ typedef struct {
         break;
 
       case CSTMT_RETURN:
+        if (!reduction_value_.empty()) emit_c("#ifdef HEX_A64_RETURN_X0\n");
         record_line(s->source_addr, s->source_block);
         emit_indent(indent);
         if (s->expr) {
@@ -8481,6 +9372,12 @@ typedef struct {
         }
         emit_trailing_comment(s);
         emit_ch('\n');
+        if (!reduction_value_.empty()) {
+          emit_c("#else\n");
+          record_line(s->source_addr, s->source_block);
+          emit_indent(indent);
+          emit_c("return "); emit_sv(reduction_value_); emit_c(";\n#endif\n");
+        }
         break;
 
       case CSTMT_GOTO:
@@ -8533,7 +9430,44 @@ typedef struct {
         // Copy into the unsigned destination without an unaligned lvalue.
         const CExpr* addr = opts_.joined_tagged_x0 && r && r->kind == CEXPR_DEREF &&
             r->lhs && r->lhs->kind == CEXPR_CAST ? r->lhs->lhs : nullptr;
-        if (addr && addr->kind == CEXPR_BINARY && addr->op == CBIN_ADD &&
+        // REG-WORD-ALIAS: a pointer slot reached through an untyped cursor
+        // need not be aligned or have the inferred pointee's effective type.
+        // Copy its representation once, even when the slot overlaps dst.
+        CType dst{};
+        const bool plain = s->assign_op == CASSIGN_EQ && l && l == s->expr && r && r == s->rhs;
+        // REG-SPILL-BYTES (test_overlapping_spill_bytes). Snapshot the
+        // converted RHS before writing, even when the two slots overlap.
+        const auto* frame_store = s->assign_op == CASSIGN_EQ && !external_slot(l) ? byte_frame_address(l) : nullptr;
+        const auto* store = frame_store;
+        if (!store && s->assign_op == CASSIGN_EQ) store = raw_slot_address(l, r);
+        const auto* load = plain && !external_slot(r) ? byte_frame_address(r) : nullptr;
+        if (plain && !load) load = raw_slot_address(r);
+        if (store && !frame_store && compact_slot(l)) {
+          // #10308 / test_compact_raw_words: aligned(1),may_alias does not
+          // legalize assignment between partly overlapping scalar objects
+          // (C11 6.5.16.1p3). Use memmove's as-if temporary for raw-to-raw;
+          // all other values are converted into a fresh compound literal.
+          const bool transfer = load && compact_slot(r);
+          emit_c(transfer ? "__builtin_memmove(" : "__builtin_memcpy(");
+          emit_compact_address(l, store, depth, false); emit_c(", ");
+          if (transfer) {
+            emit_compact_address(r, load, depth, true);
+          } else {
+            emit_c("&(uint64_t){"); emit_assigned_value(l->type, r, depth); emit_ch('}');
+          }
+          emit_c(", 8)");
+        } else if (store) {
+          emit_c("__builtin_memcpy(");
+          emit_transfer_address(l, store, depth);
+          // REG-RAW-SLOTS (test_raw_table_stores). For rows[i] = rows[0],
+          // emit_assigned_value loads the source via emit_slot_load before
+          // memcpy writes the destination, including when i == 0.
+          emit_c(frame_store ? ", (" : ", &(");
+          emit_type(l->type);
+          emit_c(frame_store ? "[]){" : "){");
+          emit_assigned_value(l->type, r, depth);
+          emit_c("}, sizeof("); emit_type(l->type); emit_c("))");
+        } else if (addr && addr->kind == CEXPR_BINARY && addr->op == CBIN_ADD &&
             addr->rhs && addr->rhs->kind == CEXPR_CONST_INT && (addr->rhs->int_val & 7u) &&
             s->assign_op == CASSIGN_EQ && l && l->kind == CEXPR_VAR &&
             !l->type.ptr_depth && l->type.kind == CTYPE_UINT && l->type.width_bits == 64u &&
@@ -8543,6 +9477,8 @@ typedef struct {
           emit_c(", (const void*)(uintptr_t)(");
           emit_expr(addr, depth + 1u);
           emit_c("), 8)");
+        } else if (load && declared_var_type(l, &dst) && dst.equals(r->type)) {
+          emit_slot_load(r, load, l, depth);
         // #10016 (3654), test_saved_double_results. At -O2 the compiler
         // can exchange the two FADD operands, changing which NaN payload
         // reaches D0. Keep this final addition in architectural order.
@@ -8554,7 +9490,7 @@ typedef struct {
           emit_c("((double)("); emit_expr(r->lhs, depth + 1u);
           emit_c("), (double)("); emit_expr(r->rhs, depth + 1u); emit_c("))");
         } else {
-          emit_child_expr(l, expr_precedence(l) < 14u, depth);
+          emit_child_expr(l, expr_precedence(l) < 14u, depth, true);
           emit_c(assign_op_str(static_cast<CAssignOp>(s->assign_op)));
           if (l && s->assign_op == CASSIGN_EQ) {
             emit_assigned_value(printed_type(l), r, depth);
@@ -8621,7 +9557,13 @@ typedef struct {
         if (cur_func_ && cur_func_->arm64_frame_bytes && s->expr && s->expr->kind == CEXPR_CALL &&
             s->expr->call_sig && s->expr->call_sig->x8_vector_inout && s->expr->outgoing_stack_bytes)
           emit_frame_arguments(s->expr, indent, depth + 1u);
-        else if (s->expr) emit_discarded_expr(s->expr, depth + 1u);
+        else if (!reduction_value_.empty() && s->expr && s->expr->kind == CEXPR_CALL &&
+                 s->expr->text == "__possible_fp_return" && s->expr->arg_count == 1u) {
+          // The volatile store evaluates the original division even when
+          // the caller requests X0. Never turn the FP path into dead code.
+          emit_sv(reduction_value_); emit_c(" = ");
+          emit_expr(s->expr->args[0], depth + 1u);
+        } else if (s->expr) emit_discarded_expr(s->expr, depth + 1u);
         emit_ch(';');
         emit_trailing_comment(s);
         emit_ch('\n');
@@ -8751,11 +9693,16 @@ typedef struct {
   uint64_t resume_error_pcs_[16]{};
   uint32_t resume_emit_seq_ = 0u;
   const CExpr** resume_remat_expr_ = nullptr;
+  hex::StringView word_alias_{};
+  bool compact_words_ = false;
+  bool in_call_argument_ = false;
   hex::StringView body_name_{};
   hex::StringView step_base_name_{};
   hex::StringView epilogue_name_{};
   hex::StringView epilogue_x0_name_{};
   hex::StringView ordered_add_name_{};
+  hex::StringView reduction_value_{};
+  hex::StringView reduction_cvt_{}, reduction_add_{}, reduction_sub_{}, reduction_mul_{}, reduction_div_{};
   const CallExternSet* call_decls_ = nullptr;
   const CExpr* suppress_call_site_cast_expr_ = nullptr;
   const CFuncAst* cur_func_ = nullptr;

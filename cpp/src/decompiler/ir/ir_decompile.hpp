@@ -70,6 +70,7 @@ struct IrV2Inputs {
   // results, independently of Display/Recompile validation. Verified
   // prototypes and explicit declarations still take precedence.
   bool raw_gp_return_carrier = false;
+  const CalleeCode* callee_code = nullptr;  // Same image and lifetime as callee_reads.
 };
 
 struct IrV2Result {

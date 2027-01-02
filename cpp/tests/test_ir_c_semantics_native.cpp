@@ -1961,6 +1961,23 @@ int main(void) {
   // FP non-associativity, NEON FCVTZS trunc-toward-zero, NEON SSHR sign-fill,
   // NEON 64-bit TBX upper-64 zeroing, and NEON FMAX sNaN quieting.
   {
+    // REG-TPIDR-EL0. Preserve the complete read and the word-pointer
+    // consumer. Non-AArch64 execution supplies its own target TLS image.
+    const uint32_t tp_read[] = {0xd53bd040u, 0xd65f03c0u};
+    const uint32_t tp_load[] = {0xd53bd048u, 0xb9401100u, 0xd65f03c0u};
+    // REG-NEON-FABD. Overlap the destination with each input in turn,
+    // then read back all 128 bits, including the cleared high half of 2S.
+    const uint32_t fabd_2s[] = {0x3dc00000u, 0x3dc00021u, 0x2ea1d400u, 0x3d800040u, 0xd65f03c0u};
+    const uint32_t fabd_4s[] = {0x3dc00000u, 0x3dc00021u, 0x6ea1d401u, 0x3d800041u, 0xd65f03c0u};
+    const uint32_t fabd_2d[] = {0x3dc00000u, 0x3dc00021u, 0x6ee1d400u, 0x3d800040u, 0xd65f03c0u};
+    // #10308: the result of FABD V2.4S,V0.4S,V1.4S is discarded. The
+    // invalid exception for same-sign infinities must survive both sweeps.
+    const uint32_t fabd_discard[] = {0x3dc00000u, 0x3dc00021u, 0x6ea1d402u, 0x52800020u, 0xd65f03c0u};
+    // FABD V1.4S,V1.4S,V5.4S followed by ordered scalar additions of
+    // lanes 0,1,2,3. Pairwise addition would give 2^24 + 2 instead of 2^24.
+    const uint32_t fabd_sum[] = {
+        0x3dc00001u, 0x3dc00025u, 0x0f000400u, 0x6ea5d421u, 0x1e212800u, 0x5e0c0422u,
+        0x5e140424u, 0x5e1c0421u, 0x1e202842u, 0x1e242842u, 0x1e212840u, 0xbd000040u, 0xd65f03c0u};
     static const uint32_t aud001_fadd_words[] = {0x1E222821u, 0x1E212800u, 0xD65F03C0u};
     static const uint32_t aud001_fmul_words[] = {0x1E220821u, 0x1E210800u, 0xD65F03C0u};
     static const uint32_t aud002_4s_words[]   = {0x4EA1B800u, 0x0E043C00u, 0xD65F03C0u};
@@ -1981,7 +1998,20 @@ int main(void) {
     const std::string b1bin = std::string(b1dir) + "/run";
     {
       std::ofstream f(b1c);
-      f << "#include <assert.h>\n#include <stdint.h>\n#include <string.h>\n"
+      f << "#include <assert.h>\n#include <fenv.h>\n#include <stdint.h>\n#include <string.h>\n"
+        << decompile(tp_read, "tp_read", true, nullptr, nullptr, IrV2OutputIntent::Recompile) << "\n"
+        << decompile(tp_load, "tp_load", true, nullptr, nullptr, IrV2OutputIntent::Recompile) << "\n"
+        << R"c(
+#if !defined(__aarch64__)
+static _Thread_local uint32_t target_tls[5];
+uint64_t __hex_read_tpidr_el0(void) { return (uintptr_t)target_tls; }
+#endif
+)c"
+        << decompile(fabd_2s, "fabd_2s") << "\n"
+        << decompile(fabd_4s, "fabd_4s") << "\n"
+        << decompile(fabd_2d, "fabd_2d") << "\n"
+        << decompile(fabd_discard, "fabd_discard", true, nullptr, nullptr, IrV2OutputIntent::Recompile) << "\n"
+        << decompile(fabd_sum, "fabd_sum", true, nullptr, nullptr, IrV2OutputIntent::Recompile) << "\n"
         << decompile(aud001_fadd_words, "aud001_fadd") << "\n"
         << decompile(aud001_fmul_words, "aud001_fmul") << "\n"
         << decompile(aud002_4s_words, "aud002_4s") << "\n"
@@ -1999,6 +2029,77 @@ int main(void) {
         << "  hex_vec128_t v; memcpy(&v, &u, 16); return v;\n"
         << "}\n"
         << "int main(void) {\n"
+        << R"c(
+#if defined(__aarch64__)
+  uint64_t tp;
+  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+  assert((uint64_t)tp_read() == tp);
+#else
+  assert((uint64_t)tp_read() == (uintptr_t)target_tls);
+  target_tls[4] = 0xabcd1234u;
+  assert((uint32_t)tp_load() == target_tls[4]);
+  target_tls[4] = 17u;
+  assert((uint32_t)tp_load() == 17u);
+#endif
+  float fa[4] = {-5.25f, -0.0f, 0x1p-149f, 2.5f}, fb[4] = {1.25f, 0.0f, 0.0f, -4.5f};
+  float fr[4], expected[4] = {6.5f, 0.0f, 0x1p-149f, 7.0f};
+  uint32_t inf_a[4] = {0,0,0,0x7f800000u}, inf_b[4] = {0,0,0,0x7f800000u};
+  assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+  assert(fabd_discard(inf_a, inf_b) == 1);
+  assert(fetestexcept(FE_ALL_EXCEPT) == FE_INVALID);
+  inf_b[3] = 0xff800000u;
+  assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+  assert(fabd_discard(inf_a, inf_b) == 1);
+  assert(!fetestexcept(FE_ALL_EXCEPT));
+  fabd_4s(fa, fb, fr);
+  assert(memcmp(fr, expected, sizeof fr) == 0);
+  fabd_2s(fa, fb, fr);
+  expected[2] = expected[3] = 0.0f;
+  assert(memcmp(fr, expected, sizeof fr) == 0);
+  double da[2] = {1.0, -3.75}, db[2] = {0x1.0000000000001p0, 2.5}, dr[2];
+  fabd_2d(da, db, dr);
+  assert(dr[0] == 0x1p-52 && dr[1] == 6.25);
+  // Default FPCR selects the first signaling NaN before either quiet
+  // NaN. Verify payload, quieting and sign removal as raw lane bits.
+  uint32_t fabd_a[] = {0xffc12345u, 0xff812345u, 0xffc12345u, 0xff800000u};
+  uint32_t fabd_b[] = {0xff823456u, 0x7fc23456u, 0x7fc23456u, 0xff800000u};
+  uint32_t fabd_want[] = {0x7fc23456u, 0x7fc12345u, 0x7fc12345u, 0x7fc00000u}, fabd_got[4];
+  // REG-NEON-FABD. Signaling NaNs and same-sign infinity subtraction
+  // accrue invalid even though the result payload is chosen by bit rules.
+  assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+  fabd_4s(fabd_a, fabd_b, fabd_got);
+  assert(fetestexcept(FE_ALL_EXCEPT) == FE_INVALID);
+  assert(memcmp(fabd_got, fabd_want, sizeof fabd_got) == 0);
+  assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+  fabd_2s(fabd_a, fabd_b, fabd_got);
+  assert(fetestexcept(FE_ALL_EXCEPT) == FE_INVALID);
+  fabd_want[2] = fabd_want[3] = 0;
+  assert(memcmp(fabd_got, fabd_want, sizeof fabd_got) == 0);
+  uint64_t fabd_ad[] = {0x7ff8123456789abcULL, 0xfff0123456789abcULL};
+  uint64_t fabd_bd[] = {0xfff0123456789abdULL, 0x7ff0123456789abdULL}, fabd_rd[2];
+  assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+  fabd_2d(fabd_ad, fabd_bd, fabd_rd);
+  assert(fetestexcept(FE_ALL_EXCEPT) == FE_INVALID);
+  assert(fabd_rd[0] == 0x7ff8123456789abdULL && fabd_rd[1] == 0x7ff8123456789abcULL);
+  // Quiet NaNs and opposite infinities leave the caller's status alone.
+  // Only the high half contains equal infinities, so 2S must ignore them.
+  fabd_b[0] = 0x7fc23456u;
+  fabd_a[1] = 0x7f800000u;
+  fabd_b[1] = 0xff800000u;
+  assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+  assert(feraiseexcept(FE_DIVBYZERO) == 0);
+  fabd_2s(fabd_a, fabd_b, fabd_got);
+  assert(fetestexcept(FE_ALL_EXCEPT) == FE_DIVBYZERO);
+  assert(fabd_got[0] == 0x7fc12345u && fabd_got[1] == 0x7f800000u);
+  assert(fabd_got[2] == 0 && fabd_got[3] == 0);
+  fabd_4s(fabd_a, fabd_b, fabd_got);
+  assert(fetestexcept(FE_ALL_EXCEPT) == (FE_DIVBYZERO | FE_INVALID));
+  assert(fabd_got[2] == 0x7fc12345u && fabd_got[3] == 0x7fc00000u);
+  assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+  float large[4] = {-0x1p24f, 1, -1, 1}, zero[4] = {0}, ordered;
+  fabd_sum(large, zero, &ordered);
+  assert(ordered == 0x1p24f);
+)c"
         << "  assert(aud001_fadd(1.0f, 1e20f, -1e20f) == 1.0f);\n"
         << "  float r_mul = aud001_fmul(1e-30f, 1e30f, 1e30f);\n"
         << "  uint32_t r_mul_bits = 0; memcpy(&r_mul_bits, &r_mul, 4);\n"
@@ -2113,6 +2214,21 @@ int main(void) {
   // W-register zero-ext across ir_expr_simplify, 32-bit scaled load wrap,
   // 64-bit diamond & rotating loop PHI width preservation, and magic-div Case E width guards.
   {
+    // REG-SCCP-EDGE: a live predecessor has an infeasible edge to the join.
+    // In the control, both values must remain selectable at run time.
+    const uint32_t known_edge[] = {0xd2800028, 0xd2800c60, 0xb4000048, 0xd2800540, 0xd65f03c0};
+    const uint32_t both_edges[] = {0xb4000060, 0xd2800540, 0x14000002, 0xd2800c60, 0xd65f03c0};
+    const auto known_c = decompile(known_edge, "known_edge", true, nullptr, nullptr, IrV2OutputIntent::Recompile);
+    const auto both_c = decompile(both_edges, "both_edges", true, nullptr, nullptr, IrV2OutputIntent::Recompile);
+    assert(known_c.find("return 42;") != std::string::npos && known_c.find("99") == std::string::npos);
+    // REG-DEMANDED-GP: ORR W8,W0,#0xff00; AND W0,W8,#255; RET
+    // Only the low byte is observed. Preserve W conversion and execute both modes.
+    const uint32_t mask_w[] = {0x32181c08u, 0x12001d00u, 0xd65f03c0u};
+    const uint32_t mask_x[] = {0xb2781c08u, 0x92401d00u, 0xd65f03c0u};
+    const auto low_w = decompile(mask_w, "low_w", true, nullptr, nullptr, IrV2OutputIntent::Recompile);
+    const auto low_x = decompile(mask_x, "low_x");
+    assert(low_w.find("return (uint32_t)a1 & 255;") != std::string::npos);
+    assert(low_x.find("return a1 & 255;") != std::string::npos);
     static const uint32_t aud010_dblnot_words[]  = {0x2A2003E0u, 0x2A2003E0u, 0x8B010000u, 0xD65F03C0u};
     static const uint32_t aud010_mba_words[]     = {0x0A010008u, 0x0A210009u, 0x2A090100u, 0x8B020000u, 0xD65F03C0u};
     static const uint32_t aud010_csel_al_words[] = {0x7100001Fu, 0x1A82E020u, 0x8B030000u, 0xD65F03C0u};
@@ -2128,6 +2244,8 @@ int main(void) {
     {
       std::ofstream f(b2c);
       f << "#include <assert.h>\n#include <stdint.h>\n"
+        << known_c << "\n" << both_c << "\n"
+        << low_w << "\n" << low_x << "\n"
         << decompile(aud010_dblnot_words, "aud010_dblnot") << "\n"
         << decompile(aud010_mba_words, "aud010_mba") << "\n"
         << decompile(aud010_csel_al_words, "aud010_csel_al") << "\n"
@@ -2136,6 +2254,8 @@ int main(void) {
         << decompile(aud015_add32_words, "aud015_add32") << "\n"
         << decompile(aud015_cmp32_words, "aud015_cmp32") << "\n"
         << "int main(void) {\n"
+        << "  assert(known_edge() == 42 && both_edges(0) == 99 && both_edges(1ULL << 32) == 42);\n"
+        << "  assert(low_w(0x12345678000000ffULL) == 255u && low_x(0x8000ff80ULL) == 128);\n"
         << "  assert((uint64_t)aud010_dblnot(0x1234567800000005ULL, 1ULL) == 6ULL);\n"
         << "  assert((uint64_t)aud010_mba(0x1234567800000005ULL, 0xFFULL, 1ULL) == 6ULL);\n"
         << "  assert((uint64_t)aud010_csel_al(0ULL, 0x1122334455667788ULL, 0ULL, 1ULL) == 0x55667789ULL);\n"

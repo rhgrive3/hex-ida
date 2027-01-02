@@ -10,6 +10,8 @@
 
 #include "abi/arm64_abi_classifier.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/ir/ir_fresh_return.hpp"
+#include "decompiler/ir/ir_nullable_allocator_return.hpp"
 #include "decompiler/decomp_session.hpp"
 #include "decompiler/passes/arm64_ir_pipeline.hpp"
 #include "decompiler/known_call_sigs_table.hpp"
@@ -964,6 +966,10 @@ static void test_import_tail_returns() {
       {"memcmp", verified, "int32_t wrapper(", "return memcmp(", false},
       {"strlen", verified, "uint64_t wrapper(", "return strlen(", false},
       {"malloc", verified, "void* wrapper(", "return malloc(", false},
+      {"strdup", verified, "char* wrapper(const char* a1)", "return strdup(", false},
+      {"strchr", verified, "char* wrapper(", "return strchr(", false, "char*"},
+      {"strdup", fallback, "void wrapper(", "strdup(", true},
+      {"strchr", no_entry, "void wrapper(", "strchr(", true},
       {"j0f", verified, "float wrapper(", "return j0f(", false},
       {"lgammaf_r", verified, "float wrapper(", "return lgammaf_r(", false},
       {"free", verified, "void wrapper(", "free(", false},
@@ -1730,6 +1736,12 @@ static void test_mixed_tail_returns() {
   const uint32_t widen[] = {0xb40000c3u, save, enc_bl(62), 0x93407c00u, restore, ret, 0x1400007au};
   const uint32_t three[] = {0xb40000a3u, save, enc_bl(62), restore, ret, 0xb4000044u, 0x1400007au, 0x140000b9u};
   const uint32_t discard[] = {0xb4000043u, 0x1400003fu, 0x1400007eu};
+  // REG-ALLOCATOR-EXITS: BL malloc; STR WZR,[X0]; CBNZ X0,restore;
+  // NOP; restore; RET, or B malloc. The local result survives the store.
+  const uint32_t init[] = {0xb4000103u, save, enc_bl(62), 0xb900001fu, 0xb5000040u,
+                           0xd503201fu, restore, ret, 0x14000078u};
+  // Changing X0 to a tagged pointer must keep the integer return carrier.
+  const uint32_t tag[] = {0xb40000c3u, save, enc_bl(62), 0xb2400000u, restore, ret, 0x1400007au};
   constexpr uint8_t inferred = 2u, verified = inferred | 4u;
   const struct {
     const uint32_t* words;
@@ -1744,6 +1756,11 @@ static void test_mixed_tail_returns() {
       {mixed, 6u, "memcmp", "strcmp", verified, verified, "int32_t wrapper(", false},
       {mixed, 6u, "strlen", "strlen", verified, verified, "uint64_t wrapper(", false},
       {mixed, 6u, "malloc", "malloc", verified, verified, "void* wrapper(", false},
+      {init, 9u, "malloc", "malloc", verified, verified, "void* wrapper(", false},
+      {init, 9u, "malloc", "strlen", verified, verified, "int64_t wrapper(", true},
+      {init, 9u, "malloc", "malloc", verified, inferred, "int64_t wrapper(", true},
+      {init, 9u, "malloc", "malloc", inferred, verified, "int64_t wrapper(", true},
+      {tag, 7u, "malloc", "malloc", verified, verified, "int64_t wrapper(", true},
       {mixed, 6u, "memcmp", "strlen", verified, verified, "int64_t wrapper(", true},
       {mixed, 6u, "memcmp", "strcmp", inferred, verified, "int64_t wrapper(", true},
       {mixed, 6u, "memcmp", "strcmp", verified, inferred, "int64_t wrapper(", true},
@@ -4629,10 +4646,1119 @@ static void test_memory_phi_does_not_merge_call_results() {
   }
 }
 
+static void check_hosted_library_output(const char* text, uint32_t len) {
+  for (const auto* cmd : {
+      "gcc -std=gnu11 -Werror=int-conversion -Werror=incompatible-pointer-types -fsyntax-only -x c -",
+      "clang -std=gnu11 -Werror=int-conversion -Werror=incompatible-pointer-types -fsyntax-only -x c -"}) {
+    auto* pipe = popen(cmd, "w");
+    CHECK(pipe != nullptr);
+    std::fputs("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <ctype.h>\n", pipe);
+    const auto n = std::fwrite(text, 1u, len, pipe);
+    const int status = pclose(pipe);
+    CHECK(n == len && status == 0);
+  }
+}
+
+// REG-ADDRESS-INPUT. A verified pointer argument is still an address
+// when the caller also indexes it. A cursor's first dereference similarly
+// constrains its entry value, even if different latches advance it.
+static void test_address_inputs() {
+  struct Lookup { bool verified; TypeDesc args[3]; } lookup{true, {}};
+  SsaCallProtoLookup protos{};
+  protos.user = &lookup;
+  protos.resolve = [](void* u, uint64_t target, uint32_t, CallPrototype* proto) {
+    auto& state = *static_cast<Lookup*>(u);
+    return hex::decompiler::passes::resolve_known_library_call_proto(
+        target == kBase + 512u ? "malloc" : "strlen", proto, state.args, 3u, state.verified);
+  };
+  auto check = [&](const auto& words, const char* signature, bool locked = false) {
+    for (auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+      hex::Arena out, scratch;
+      out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      TypeEnv env{};
+      if (locked) CHECK(env.add_dwarf_hint("a1", 2u, IrType::int_n(64)));
+      IrV2Inputs in{};
+      in.type_env = &env;
+      in.words = words;
+      in.word_count = sizeof(words) / sizeof(words[0]);
+      in.base_addr = kBase;
+      in.name = "probe";
+      in.name_len = 5u;
+      in.output_intent = intent;
+      in.abi_variant = Arm64AbiVariant::AAPCS64;
+      in.emit_stdint_header = true;
+      in.protos = &protos;
+      in.callee_name = [](void*, uint64_t target, uint32_t* len) {
+        *len = 6u;
+        return target == kBase + 512u ? "malloc" : "strlen";
+      };
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+      CHECK(res.validate.ok && res.text);
+      CHECK(str_contains(res.text, res.text_len, signature));
+      if (lookup.verified) check_hosted_library_output(res.text, res.text_len);
+      else CHECK(str_contains(res.text, res.text_len, "extern uint64_t strlen();"));
+    }
+  };
+  uint32_t forwarded[] = {
+      0xa9bf7bfdu, 0xaa0003f3u, enc_bl(64),      // save x0 in x19, strlen(x0)
+      0x8b000260u, 0xa8c17bfdu, enc_ret()};      // return x19 + x0
+  check(forwarded, "probe(void* a1)");
+  lookup.verified = false;
+  check(forwarded, "probe(uint64_t a1)");
+  lookup.verified = true;
+  check(forwarded, "probe(int64_t a1)", true);
+  forwarded[3] = 0xb2400260u; // orr x0,x19,#1, integer use of the saved input
+  check(forwarded, "probe(uint64_t a1)");
+  forwarded[1] = 0x2a0003e0u; // mov w0,w0 loses the high half
+  forwarded[3] = 0x91000400u;
+  check(forwarded, "probe(uint32_t a1)");
+
+  // REG-ADDRESS-INPUT. The saved X19 is also a scalar, even when
+  // the conflicting operand is a descendant or lives in a side table.
+  const uint32_t arithmetic[] = {
+      0xa9bf7bfdu, 0xaa0003f3u, enc_bl(62), 0xd1000668u, 0xca080000u, 0xa8c17bfdu, enc_ret()};
+  check(arithmetic, "probe(uint64_t a1)"); // eor x0,x0,(x19 - 1)
+  const uint32_t join[] = {
+      0xa9bf7bfdu, 0xaa0003f3u, enc_bl(62), 0xb4000040u, 0x91001273u, 0x92400a60u,
+      0x91000400u, 0xa8c17bfdu, enc_ret()}; // (phi(x19, x19 + 4) & 7) + 1
+  check(join, "probe(uint64_t a1)");
+  const uint32_t select[] = {
+      0xa9bf7bfdu, 0xaa0003f3u, enc_bl(62), 0xf100001fu, 0x9a800268u, 0x92400900u,
+      0xa8c17bfdu, enc_ret()}; // and x0,csel(x19,x0,eq),#7
+  check(select, "probe(uint64_t a1)");
+  const uint32_t integer_call[] = {
+      0xa9bf7bfdu, 0xaa0003f3u, enc_bl(62), 0x91000660u, enc_bl(124), 0xa8c17bfdu, enc_ret()};
+  check(integer_call, "probe(uint64_t a1)"); // malloc(x19 + 1)
+  uint32_t memory[] = {
+      0xa9bf7bfdu, 0xaa0003f3u, 0xaa0103f4u, enc_bl(61), 0xf9000293u, 0xa8c17bfdu, enc_ret()};
+  check(memory, "probe(uint64_t a1,"); // str x19,[x20]
+  memory[4] = 0x38736a80u; // ldrb w0,[x20,x19]
+  check(memory, "probe(uint64_t a1,");
+
+  uint32_t spilled[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000fe0u, 0xd503201fu, 0xf9400fe0u, enc_bl(64),
+      0xf9400fe1u, 0x8b000020u, 0xa8c27bfdu, enc_ret()}; // two reloads, one before BL
+  check(spilled, "probe(void* a1)");
+  spilled[3] = 0xb9001fffu; // str wzr,[sp,#28] overlaps the high half
+  check(spilled, "probe(uint64_t a1)");
+
+  uint32_t spill_integer[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000fe0u, 0xf9400fe0u, enc_bl(60), 0xf9400fe1u,
+      0x91000428u, 0x92400908u, 0x8b080000u, 0xa8c27bfdu, enc_ret()};
+  check(spill_integer, "probe(uint64_t a1)"); // strlen(saved) + ((saved + 1) & 7)
+  spill_integer[5] = 0xf9400fa1u; // same reload through x29
+  check(spill_integer, "probe(uint64_t a1)");
+  const uint32_t competing[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000fe0u, enc_bl(61), 0xf9400fe0u, enc_bl(123),
+      0xa8c27bfdu, enc_ret()}; // strlen(x0), malloc(saved)
+  check(competing, "probe(uint64_t a1)");
+
+  uint32_t pair[] = {
+      0xa9bc7bfdu, 0x910003fdu, 0xf9000fe0u, 0xf9000be1u, 0xf9400fe0u, enc_bl(64),
+      0xb9002be0u, 0xf9400be0u, enc_bl(61), 0xf9400fe1u, 0xf9400be2u, 0xf100001fu, 0x9a820020u,
+      0xa8c47bfdu, enc_ret()}; // two saved addresses, two reads and additional uses
+  check(pair, "probe(void* a1, void* a2)");
+  pair[6] = 0xb90017e0u; // first result overlaps the second saved address
+  check(pair, "probe(void* a1, uint64_t a2)");
+
+  uint32_t scan[] = {
+      0x7100003fu, 0x5400016du, 0x8b21c803u, 0x14000003u, // limit = x0 + (w1 << 2)
+      0xeb03001fu, 0x540000e0u, 0xb9400001u, 0x91001000u, // ldr w1,[x0]; add x0,x0,#4
+      0x6b02003fu, 0x54ffff6bu, 0x52800000u, enc_ret(), 0x52800020u, enc_ret()};
+  check(scan, "probe(void* a1, int32_t a2, uint32_t a3)");
+  scan[6] = 0xb8627801u; // [x0,x2,lsl #2] has no proven zero index
+  check(scan, "probe(int64_t a1, int32_t a2, int64_t a3)");
+
+  uint32_t indexed[] = {
+      0x8b21c801u, enc_movz_x(2, 0), 0xb8627803u, 0x91000442u, 0x8b020804u,
+      0xeb04003fu, 0x54ffff81u, 0x2a0303e0u, enc_ret()}; // ldr w3,[x0,x2,lsl #2]
+  check(indexed, "probe(void* a1,");
+  indexed[1] = 0xaa0103e2u; // index now carries another possible base
+  check(indexed, "probe(int64_t a1,");
+}
+
+// REG-SPILL-REACHING-ALIAS. Failure to allocate either MemorySSA
+// work array must decline recovery and restore the original arena mark.
+static void test_spill_walk_scratch() {
+  IrInst insts[2]{};
+  insts[0].op = OP_MEM_STORE;
+  insts[1].op = OP_MEM_LOAD;
+  insts[1].mem_token = 0u;
+  SsaFunction fn{};
+  fn.insts = insts;
+  fn.num_insts = 2u;
+  alignas(uint32_t) uint8_t bytes[64]{};
+  for (const auto capacity : {4u, 12u, 64u}) {
+    hex::Arena scratch;
+    scratch.init_fixed(bytes, capacity);
+    CHECK(scratch.alloc<uint32_t>(1u) != nullptr);
+    const auto before = scratch.used();
+    CHECK(detail::reaches_fresh_spill(fn, insts[1], 0u, nullptr, 3u, scratch) == (capacity == 64u));
+    CHECK(scratch.used() == before);
+  }
+}
+
+// REG-NULLABLE-ALLOCATOR. The empty path is null and every nonempty
+// result comes from the same verified allocator, possibly via a loop.
+static void test_nullable_allocator_returns() {
+  const uint32_t split[] = {
+      0xb40000e0u, 0xa9bf7bfdu, enc_bl(64 - 2),   // cbz X0, empty; save; bl malloc
+      0xaa0003e9u, 0xaa0903e0u,                   // X9 = X0; X0 = X9
+      0xa8c17bfdu, enc_ret(), enc_movz_x(0u, 0u), enc_ret(),
+  };
+  const uint32_t loop[] = {
+      0xa9be7bfdu, 0xa90153f3u, 0xaa0003f3u,      // save frame, X19:X20; X19 = count
+      enc_movz_x(20u, 0u), 0xb40000f3u,           // X20 = NULL; cbz X19, done
+      0xaa1403e0u, enc_movz_x(1u, 64u), enc_bl(64 - 7),
+      0xaa0003f4u, 0xd1000673u, 0x17fffffau,      // X20 = X0; --X19; b loop
+      0xaa1403e0u, 0xa94153f3u, 0xa8c27bfdu, enc_ret(),
+  };
+  // REG-ALLOCATOR-SPILL. The empty arm reloads the zero initializer.
+  const uint32_t spill[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000fffu,  // frame of 32 bytes; [SP+24] = NULL
+      0xb4000080u, enc_bl(64 - 4), 0xf9000fe0u, 0xd503201fu,
+      0xf9400fe0u, 0xa8c27bfdu, enc_ret(),   // reload [SP+24] into X0
+  };
+  hex::decompiler::AbiProfile abi{};
+  const auto check = [&](const auto& code, const char* callee, const char* expected,
+                         uint32_t patch = kNoVal, uint32_t word = 0u, uint8_t evidence = 6u,
+                         const char* declared = nullptr, const char* other = nullptr,
+                         uint64_t target = kBase + 512u, uint8_t buffer_proof = 0u,
+                         uint8_t release_proof = 6u) {
+    uint32_t words[sizeof(code) / sizeof(uint32_t)];
+    std::memcpy(words, code, sizeof(code));
+    if (patch != kNoVal) words[patch] = word;
+    for (const auto flags : {HEX_EMIT_FLAG_NONE, HEX_EMIT_FLAG_RECOMPILE_C}) {
+      hex::Arena out, scratch;
+      out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+      user->reset();
+      CHECK(user->add_name(kBase + 256u, callee, std::strlen(callee)) == HEX_OK);
+      CHECK(user->add_call_proto(kBase + 256u, 0u, 9u, evidence, nullptr, 0u) == HEX_OK);
+      if (other) {
+        CHECK(user->add_name(target, other, std::strlen(other)) == HEX_OK);
+        CHECK(user->add_call_proto(target, 0u, 9u, 6u, nullptr, 0u) == HEX_OK);
+      }
+      if (buffer_proof) {
+        CHECK(user->add_name(kBase + 768u, "strdup", 6u) == HEX_OK);
+        CHECK(user->add_call_proto(kBase + 768u, 0u, 9u, buffer_proof, nullptr, 0u) == HEX_OK);
+        CHECK(user->add_name(kBase + 896u, "free", 4u) == HEX_OK);
+        CHECK(user->add_call_proto(kBase + 896u, 0u, 9u, release_proof, nullptr, 0u) == HEX_OK);
+      }
+      if (declared) CHECK(user->set_func("wrapper", 7u, declared, std::strlen(declared)) == HEX_OK);
+      hex::decompiler::DecompSession session{};
+      session.abi = &abi;
+      session.emit = &out;
+      session.scratch = &scratch;
+      session.uctx = user.get();
+      session.emit_flags = flags;
+      CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+          session, words, sizeof(words) / sizeof(*words), kBase, "wrapper", 7u) == HEX_OK);
+      const auto& result = session.result;
+      CHECK(scratch.used() == 0u);
+      CHECK(str_contains(result.text, result.text_len, expected));
+      const bool strings = std::strcmp(expected, "\nchar** wrapper(") == 0;
+      if (strings) CHECK(str_contains(result.text, result.text_len, "*(char**)"));
+      const bool verified_malloc = evidence == 6u && !other && !declared &&
+          std::strcmp(callee, "malloc") == 0 && std::strcmp(expected, "\nint64_t wrapper(") == 0;
+      const bool verified_release = other && std::strcmp(other, "free") == 0 && evidence == 6u;
+      if (strings || verified_malloc || verified_release || std::strcmp(expected, "\nvoid* wrapper(") == 0) {
+        CHECK(result.loss_flags == HEX_DECOMP_LOSS_NONE);
+        check_hosted_library_output(result.text, result.text_len);
+      }
+    }
+  };
+  // REG-FRESH-RETURN. A branch on X0 leaves the verified BL
+  // result intact at both exits. A W move or writeback changes it.
+  const uint32_t exits[] = {
+      0xa9bf7bfdu, enc_bl(64 - 1), 0xb4000080u, 0xd503201fu,
+      0xa8c17bfdu, enc_ret(), 0xa8c17bfdu, enc_ret(),
+  };
+  check(exits, "malloc", "\nvoid* wrapper(");
+  check(exits, "calloc", "\nvoid* wrapper(");
+  check(exits, "malloc", "\nint64_t wrapper(", 3u, 0x2a0003e0u); // MOV W0,W0
+  check(exits, "malloc", "\nuint32_t* wrapper(", 3u, 0xb800441fu); // STR WZR,[X0],#4
+  check(exits, "malloc", "\nint64_t wrapper(", kNoVal, 0u, 2u);
+  check(exits, "malloc", "\nuint64_t wrapper(", kNoVal, 0u, 6u, "uint64_t");
+  check(exits, "strlen", "\nint64_t wrapper(");
+
+  // REG-FRESH-RETURN. The second allocation is independent of the
+  // returned X19. Freeing X19 itself invalidates this proof.
+  const uint32_t saved[] = {
+      0xa9be7bfdu, 0xf9000bf3u, enc_bl(64 - 2), 0xaa0003f3u,
+      enc_bl(64 - 4), 0xd503201fu, enc_movz_x(1u, 64u), enc_bl(128 - 7), 0xaa1303e0u,
+      0xf9400bf3u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(saved, "malloc", "\nvoid* wrapper(", kNoVal, 0u, 6u, nullptr, "free");
+  check(saved, "malloc", "\nint64_t wrapper(", 5u, 0xaa1303e0u, 6u, nullptr, "free");
+  check(saved, "malloc", "\nuint32_t wrapper(", 3u, 0x2a0003f3u, 6u, nullptr, "free");
+  check(saved, "malloc", "\nint64_t wrapper(", 5u, 0xaa1303e0u, 6u, nullptr, "realloc");
+
+  // REG-NULLABLE-RELEASE. An alternate return of literal zero
+  // cannot make the other arm's free(X19) or realloc(X19, n) safe.
+  const uint32_t released[] = {
+      0xa9be7bfdu, 0xf9000bf3u, 0xb4000100u, enc_bl(64 - 3), 0xaa0003f3u,
+      enc_bl(128 - 5), 0xaa1303e0u, 0xf9400bf3u, 0xa8c27bfdu, enc_ret(),
+      enc_movz_x(0u, 0u), 0xf9400bf3u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(released, "malloc", "\nint64_t wrapper(", kNoVal, 0u, 6u, nullptr, "free");
+  check(released, "malloc", "\nvoid* wrapper(", kNoVal, 0u, 6u, nullptr, "strlen");
+  check(released, "malloc", "\nint64_t wrapper(", kNoVal, 0u, 6u, nullptr, "unknown_call");
+  const uint32_t nullable_saved[] = {
+      0xa9be7bfdu, 0xf9000bf3u, 0xb4000120u, enc_bl(64 - 3), 0xaa0003f3u,
+      enc_movz_x(0u, 64u), enc_bl(64 - 6), enc_movz_x(1u, 64u),
+      enc_bl(128 - 8), 0xaa1303e0u, 0x14000002u, enc_movz_x(0u, 0u),
+      0xf9400bf3u, 0xa8c27bfdu, enc_ret(),
+  };
+  for (const char* consumer : {"free", "realloc"}) {
+    check(nullable_saved, "malloc", "\nvoid* wrapper(", kNoVal, 0u, 6u, nullptr, consumer);
+    check(nullable_saved, "malloc", "\nint64_t wrapper(", 6u, 0xaa1303e0u, 6u, nullptr, consumer);
+    check(nullable_saved, "malloc", "\nint64_t wrapper(", 6u, 0x2a1303e0u, 6u, nullptr, consumer);
+  }
+  // The returned realloc may consume the loop's NULL seed or its own
+  // previous result. A free of that result still invalidates recovery.
+  const uint32_t loop_release[] = {
+      0xa9be7bfdu, 0xa90153f3u, 0xaa0003f3u, enc_movz_x(20u, 0u), 0xb4000113u,
+      0xaa1403e0u, enc_movz_x(1u, 64u), enc_bl(64 - 7), 0xaa0003f4u,
+      enc_bl(128 - 9), 0xd1000673u, 0x17fffff9u, 0xaa1403e0u, 0xa94153f3u,
+      0xa8c27bfdu, enc_ret(),
+  };
+  check(loop_release, "realloc", "\nint64_t wrapper(", kNoVal, 0u, 6u, nullptr, "free");
+  check(loop_release, "realloc", "\nvoid* wrapper(", 9u, 0xd503201fu);
+  check(loop, "realloc", "\nint64_t wrapper(", 5u, 0xaa1303e0u); // resize the counter
+  check(loop, "realloc", "\nint64_t wrapper(", 5u, 0x2a1403e0u); // W20 truncates
+
+  // REG-ALLOCATOR-STACK-FAIL. he-148-O1..O3 end the failure path
+  // with a verified __stack_chk_fail. An inferred name is insufficient.
+  const uint32_t guarded[] = {
+      0xa9bf7bfdu, 0xb4000060u, enc_bl(128 - 2), 0x14000002u, enc_movz_x(0u, 0u),
+      0xb4000060u, 0xa8c17bfdu, enc_ret(), enc_bl(64 - 8),
+  };
+  check(guarded, "__stack_chk_fail", "\nvoid* wrapper(", kNoVal, 0u, 6u, nullptr, "malloc");
+  check(guarded, "__stack_chk_fail", "\nint64_t wrapper(", kNoVal, 0u, 2u, nullptr, "malloc");
+
+  // he-014-O2. The temporary in X20 can be resized repeatedly
+  // before free. Its non-loop seed must be independent of returned X19.
+  const uint32_t temp_loop[] = {
+      0xa9be7bfdu, 0xa90153f3u, enc_bl(64 - 2), 0xaa0003f3u, enc_movz_x(0u, 16u),
+      enc_bl(64 - 5), 0xaa0003f4u, 0xaa1403e0u, enc_movz_x(1u, 32u), enc_bl(128 - 9),
+      0xaa0003f4u, 0xb4ffff94u, 0xaa1403e0u, enc_bl(224 - 13), 0xaa1303e0u,
+      0xa94153f3u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(temp_loop, "malloc", "\nvoid* wrapper(", kNoVal, 0u, 6u, nullptr, "realloc", kBase + 512u, 6u);
+  check(temp_loop, "malloc", "\nint64_t wrapper(", 5u, 0xaa1303e0u, 6u, nullptr, "realloc", kBase + 512u, 6u);
+
+  // REG-FRESH-COPY (he-079-O2). stpcpy returns an interior pointer,
+  // but it cannot free the saved X19. Only the temporary X20 is freed.
+  const uint32_t copy[] = {
+      0xa9be7bfdu, 0xa90153f3u, enc_movz_x(0u, 64u), enc_bl(128 - 3), 0xaa0003f3u,
+      enc_movz_x(0u, 16u), enc_bl(128 - 6), 0xaa0003f4u, 0x3900029fu,
+      0xaa1403e1u, 0xaa1303e0u, enc_movz_x(2u, 1u), enc_bl(64 - 12),
+      0xaa1403e0u, enc_bl(224 - 14), 0xaa1303e0u, 0xa94153f3u, 0xa8c27bfdu, enc_ret(),
+  };
+  for (const char* routine : {"stpcpy", "memmove"})
+    check(copy, routine, "\nvoid* wrapper(", kNoVal, 0u, 6u, nullptr, "malloc", kBase + 512u, 6u);
+  check(copy, "memset", "\nvoid* wrapper(", 9u, enc_movz_w(1u, 0u), 6u, nullptr, "malloc", kBase + 512u, 6u);
+  check(copy, "strndup", "\nvoid* wrapper(", 9u, enc_movz_x(1u, 0u), 6u, nullptr, "malloc", kBase + 512u, 6u);
+  check(copy, "stpcpy", "\nint64_t wrapper(", kNoVal, 0u, 2u, nullptr, "malloc", kBase + 512u, 6u);
+  check(copy, "stpcpy", "\nint64_t wrapper(", 13u, 0xaa1303e0u, 6u, nullptr, "malloc", kBase + 512u, 6u);
+
+  // REG-RESIZE-LIVE-OUT (he-007-O2). The branch carries X20 around
+  // the loop, while the fallthrough passes X0 to realloc.
+  const uint32_t conditional_resize[] = {
+      0xa9be7bfdu, 0xa90153f3u, 0xaa0003f3u, enc_movz_x(20u, 0u),
+      0xb4000133u, 0xd1000673u, 0xaa1303e1u, // cbz X19,done; X1 = --X19
+      0xaa1403e0u, 0xb4ffff81u,              // mov X0,X20; cbz X1,loop
+      enc_movz_x(1u, 64u), enc_bl(64 - 10), 0xaa0003f4u, 0x17fffff8u,
+      0xaa1403e0u, 0xa94153f3u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(conditional_resize, "realloc", "\nvoid* wrapper(");
+  check(conditional_resize, "realloc", "\nint64_t wrapper(", 7u, 0x2a1403e0u); // truncated input
+  check(conditional_resize, "realloc", "\nint64_t wrapper(", 7u, 0xaa1303e0u); // counter
+
+  // REG-RESIZE-CONSUMERS. In-place shrink can return the original X19.
+  // Even a second shrink cannot make a later free(X19) independent.
+  uint32_t shrink[] = {
+      0xa9be7bfdu, 0xa90153f3u, 0xb40001c0u, // cbz X0,empty
+      enc_movz_x(0u, 64u), enc_bl(64 - 4), 0xaa0003f3u, // X19 = malloc(64)
+      enc_movz_x(1u, 32u), enc_bl(128 - 7),             // realloc(X19,32)
+      enc_movz_x(1u, 24u), 0xd503201fu, 0xaa0003f4u,    // optional shrink, save result
+      0xaa1303e0u, enc_movz_x(1u, 16u), 0xd503201fu,    // optional consumer of X19
+      0xaa1403e0u, 0x14000002u, enc_movz_x(0u, 0u),
+      0xa94153f3u, 0xa8c27bfdu, enc_ret(),
+  };
+  for (const bool twice : {false, true}) {
+    if (twice) shrink[9] = enc_bl(128 - 9);
+    check(shrink, "malloc", "\nvoid* wrapper(", kNoVal, 0u, 6u, nullptr, "realloc");
+    check(shrink, "malloc", "\nint64_t wrapper(", 13u, enc_bl(224 - 13), 6u, nullptr, "realloc", kBase + 512u, 6u);
+    check(shrink, "malloc", "\nint64_t wrapper(", 13u, enc_bl(128 - 13), 6u, nullptr, "realloc");
+  }
+
+  // Both consumers are in the return chain. The second realloc can
+  // receive either the first result or the stale original after success.
+  const uint32_t shared[] = {
+      0xa9be7bfdu, 0xf9000bf3u, 0xb4000160u, enc_movz_x(0u, 64u),
+      enc_bl(64 - 4), 0xaa0003f3u, enc_movz_x(1u, 32u), enc_bl(128 - 7),
+      0xb4000040u, 0xaa1303e0u, enc_movz_x(1u, 24u), enc_bl(128 - 11),
+      0x14000002u, enc_movz_x(0u, 0u), 0xf9400bf3u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(shared, "malloc", "\nint64_t wrapper(", kNoVal, 0u, 6u, nullptr, "realloc");
+  check(shared, "malloc", "\nvoid* wrapper(", 9u, 0xd503201fu, 6u, nullptr, "realloc");
+
+  // A temporary released before the loop is independent of all resizes.
+  const uint32_t separate[] = {
+      0xa9be7bfdu, 0xa90153f3u, 0xaa0003f3u, enc_movz_x(0u, 64u),
+      enc_bl(64 - 4), enc_bl(224 - 5), enc_movz_x(20u, 0u), 0xb40000f3u,
+      0xaa1403e0u, enc_movz_x(1u, 64u), enc_bl(128 - 10), 0xaa0003f4u,
+      0xd1000673u, 0x17fffffau, 0xaa1403e0u, 0xa94153f3u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(separate, "malloc", "\nvoid* wrapper(", kNoVal, 0u, 6u, nullptr, "realloc", kBase + 512u, 6u);
+
+  // REG-FRESH-SPILL. The return PHI joins NULL with the original
+  // allocation. The MemorySSA PHI joins disjoint writes to SP+16 and
+  // SP+20. An overlapping write on either edge kills the evidence.
+  const uint32_t joined[] = {
+      0xa9be7bfdu, 0x910003fdu, enc_bl(64 - 2), 0xf9000fe0u,
+      0xb4000100u, 0x1b007c02u, 0x34000062u, 0xb90013e2u, 0x14000002u,
+      0xb90017e2u, 0xf9400fe0u, 0x14000002u, enc_movz_x(0u, 0u),
+      0xa8c27bfdu, enc_ret(),
+  };
+  check(joined, "malloc", "\nvoid* wrapper(");
+  check(joined, "malloc", "\nint64_t wrapper(", 7u, 0xb9001fe2u); // upper half
+  check(joined, "malloc", "\nint64_t wrapper(", 9u, 0x390063e2u); // low byte
+  check(joined, "malloc", "\nint64_t wrapper(", 7u, 0x910063e1u); // slot address escapes
+  check(joined, "malloc", "\nint64_t wrapper(", 9u, 0xf9000042u); // unknown destination
+  check(joined, "malloc", "\nint64_t wrapper(", 12u, enc_movz_x(0u, 1u));
+  check(joined, "malloc", "\nint64_t wrapper(", 3u, 0xf9000fffu); // saved zero
+  // REG-AAPCS64-PRIVATE-FRAME. An out parameter designating entry SP - 8
+  // would rely on a red zone that AAPCS64 §6.2.2 does not provide. Use
+  // actual overlapping SP writes as controls for both MUL and MOV counts.
+  const uint32_t alias[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000be1u, enc_movz_x(0u, 64u),
+      enc_bl(64 - 4), 0xf9000fe0u, enc_movz_w(8u, 3u), 0x1b087d08u,
+      0xf9400be9u, 0xf9000128u, 0xf9400fe0u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(alias, "malloc", "\nvoid* wrapper(");
+  check(alias, "malloc", "\nint64_t wrapper(", 9u, 0xf9000fe8u); // SP+24
+  check(alias, "malloc", "\nint64_t wrapper(", 9u, 0xb9000528u); // X9+4
+  check(alias, "malloc", "\nvoid* wrapper(", 9u, 0xf9000be8u);   // SP+16
+
+  const uint32_t straight[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000be1u, enc_movz_x(0u, 64u),
+      enc_bl(64 - 4), 0xf9000fe0u, enc_movz_x(8u, 9u), 0xf9400be9u,
+      0xf9000128u, 0xf9400fe0u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(straight, "malloc", "\nvoid* wrapper(");
+  abi.variant = Arm64AbiVariant::DARWIN_ARM64;
+  check(straight, "malloc", "\nint64_t wrapper(");
+  abi.variant = Arm64AbiVariant::AAPCS64;
+  check(straight, "malloc", "\nint64_t wrapper(", 8u, 0xf9000fe8u); // STR X8,[SP,#24]
+  check(straight, "malloc", "\nint64_t wrapper(", 8u, 0xb9001fffu); // STR WZR,[SP,#28]
+  check(straight, "malloc", "\nint64_t wrapper(", 8u, 0x79003fffu); // STRH WZR,[SP,#30]
+  check(straight, "malloc", "\nint64_t wrapper(", 8u, 0x39007fffu); // STRB WZR,[SP,#31]
+  check(straight, "malloc", "\nvoid* wrapper(", 8u, 0xf9000be8u); // disjoint SP+16
+  check(straight, "malloc", "\nvoid* wrapper(", 6u, 0xaa0003e8u); // MOV X8,X0
+  check(straight, "malloc", "\nvoid* wrapper(", 6u, 0x2a0003e8u); // MOV W8,W0
+  check(straight, "malloc", "\nvoid* wrapper(", 8u, 0xb9000120u); // STR W0,[X9]
+  const uint32_t nullable[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000be1u, 0xf9000fffu, 0xb40000c0u,
+      enc_bl(64 - 5), 0xf9000fe0u, enc_movz_x(8u, 9u), 0xf9400be9u,
+      0xf9000128u, 0xf9400fe0u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(nullable, "malloc", "\nvoid* wrapper(");
+  check(nullable, "malloc", "\nint64_t wrapper(", 9u, 0xb9001fffu); // overlaps SP+24
+  check(nullable, "malloc", "\nvoid* wrapper(", 9u, 0xb900013fu); // STR WZR,[X9]
+  check(nullable, "malloc", "\nvoid* wrapper(", 9u, 0xf9000120u); // STR X0,[X9]
+  // The store runs only on the NULL arm. Checking just paths through
+  // the allocation would miss the clobber of the zero initializer.
+  const uint32_t null_arm[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000be1u, 0xf9000fffu, 0xb4000080u,
+      enc_bl(64 - 5), 0xf9000fe0u, 0x14000004u, enc_movz_x(8u, 9u),
+      0xf9400be9u, 0xf9000128u, 0xf9400fe0u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(null_arm, "malloc", "\nvoid* wrapper(");
+  check(null_arm, "malloc", "\nint64_t wrapper(", 10u, 0xf9000fe8u); // replaces NULL with 9
+  check(null_arm, "malloc", "\nint64_t wrapper(", 3u, 0xd503201fu); // uninitialized
+  check(null_arm, "malloc", "\nvoid* wrapper(", 10u, 0xf9000be8u);
+
+  // A write through saved X1 preserves the spill even at the loop latch.
+  // A direct SP+24 store there reaches the next iteration.
+  const uint32_t killed[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000be1u, 0xf9400be9u, 0xf900013fu,
+      enc_bl(64 - 5), 0xf9000fe0u, 0xf9400fe0u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(killed, "malloc", "\nvoid* wrapper(");
+  const uint32_t latch[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000be1u, enc_bl(64 - 3), 0xf9000fe0u,
+      0xf9400be9u, 0xf9400fe0u, 0xb4000060u, 0xf900013fu, 0x17fffffdu,
+      0xa8c27bfdu, enc_ret(),
+  };
+  check(latch, "malloc", "\nvoid* wrapper(");
+  check(latch, "malloc", "\nint64_t wrapper(", 8u, 0xf9000fffu); // loop-carried SP+24
+  check(latch, "malloc", "\nvoid* wrapper(", 8u, 0xf9000bffu);
+  const uint32_t resize_alias[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000be1u, enc_bl(64 - 3), 0xf9000fe0u,
+      0xf9400be9u, 0xf900013fu, enc_movz_x(1u, 96u), 0xf9400fe0u,
+      enc_bl(128 - 9), 0xf9000fe0u, 0xf9400fe0u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(resize_alias, "malloc", "\nvoid* wrapper(", kNoVal, 0u, 6u, nullptr, "realloc");
+  check(resize_alias, "malloc", "\nint64_t wrapper(", 6u, 0xf9000fffu, 6u, nullptr, "realloc");
+  check(resize_alias, "malloc", "\nvoid* wrapper(", 6u, 0xf9000bffu, 6u, nullptr, "realloc");
+
+  check(spill, "malloc", "\nvoid* wrapper(");
+  check(spill, "malloc", "\nint64_t wrapper(", 2u, 0xd503201fu); // no initializer
+  check(spill, "malloc", "\nint64_t wrapper(", 6u, 0xb9001fffu); // STR WZR, [SP,#28]
+  check(spill, "malloc", "\nint64_t wrapper(", 6u, 0xf9000fffu); // STR XZR, [SP,#24]
+  check(spill, "malloc", "\nint64_t wrapper(", 6u, 0x910063a2u); // ADD X2, X29, #24
+  check(spill, "malloc", "\nint64_t wrapper(", 6u, 0x910063e2u); // ADD X2, SP, #24
+  check(spill, "malloc", "\nint64_t wrapper(", 6u, 0xf9000000u); // base not reloaded from a known slot
+  check(spill, "malloc", "\nint64_t wrapper(", kNoVal, 0u, 2u); // no prototype
+  check(spill, "malloc", "\nint64_t wrapper(", 6u, 0x39007fffu); // STRB WZR, [SP,#31]
+  check(spill, "malloc", "\nint64_t wrapper(", 6u, 0x79003fffu); // STRH WZR, [SP,#30]
+  check(spill, "malloc", "\nint64_t wrapper(", 6u, 0xf9000bfdu); // STR X29, [SP,#16]
+  check(spill, "malloc", "\nint64_t wrapper(", 6u, 0xaa1d03e2u); // MOV X2, X29
+  check(spill, "malloc", "\nint64_t wrapper(", 6u, 0xb10063e2u); // ADDS X2, SP, #24
+  check(spill, "malloc", "\nint64_t wrapper(", 6u, 0x9100001fu); // ADD SP, X0, #0
+  // An untouched incoming pointer spill can be used as an output argument.
+  const uint32_t incoming[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000be1u, 0xf9000fffu, 0xd503201fu,
+      0xb40000a0u, enc_bl(64 - 6), 0xf9000fe0u, 0xf9400be8u, 0xf9000100u,
+      0xf9400fe0u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(incoming, "malloc", "\nvoid* wrapper(");
+  check(incoming, "malloc", "\nint64_t wrapper(", 4u, 0xb90017e2u); // STR W2, [SP,#20]
+  check(incoming, "malloc", "\nint64_t wrapper(", 4u, 0xf9000be8u); // STR X8, [SP,#16]
+  // X8 = saved allocation + (saved X1 << 3). Both operations must be
+  // full-width, even if the final store itself uses a 64-bit register.
+  const uint32_t indexed[] = {
+      0xa9bd7bfdu, 0x910003fdu, 0xf9000be1u, 0xf9000fe2u, 0xf90013ffu,
+      0xb4000120u, enc_bl(64 - 6), 0xf90013e0u, 0xf94013e8u, 0xf9400be9u,
+      0xd37df129u, enc_add_x(8u, 8u, 9u), 0xf9400feau, 0xf900010au,
+      0xf94013e0u, 0xa8c37bfdu, enc_ret(),
+  };
+  check(indexed, "malloc", "\nvoid* wrapper(");
+  check(indexed, "malloc", "\nvoid* wrapper(", 11u, enc_add_x(8u, 9u, 8u)); // commuted X operands
+  check(indexed, "malloc", "\nint64_t wrapper(", 11u, 0x0b090108u); // ADD W8, W8, W9
+  check(indexed, "malloc", "\nint64_t wrapper(", 10u, 0x531d7129u); // LSL W9, W9, #3
+  check(indexed, "malloc", "\nint64_t wrapper(", 8u, 0xf9400fe8u); // indexed incoming X2
+  // The allocation is in the opposite arm. The zero initial value can
+  // reach the return, but is no evidence for an external store address.
+  const uint32_t bypass[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000fffu, 0xb4000080u, enc_bl(64 - 4),
+      0xf9000fe0u, 0x14000005u, 0xf9400fe8u, 0xd37df029u, enc_add_x(8u, 8u, 9u),
+      0xf9000102u, 0xf9400fe0u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(bypass, "malloc", "\nint64_t wrapper(");
+  const uint32_t early[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000fffu, 0xf9400fe8u, 0xd37df029u,
+      enc_add_x(8u, 8u, 9u), 0xf9000102u, enc_bl(64 - 7), 0xf9000fe0u,
+      0xf9400fe0u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(early, "malloc", "\nint64_t wrapper(");
+  const uint32_t two_calls[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000fffu, 0xb40000a0u, enc_bl(128 - 4),
+      0x91000400u, enc_bl(64 - 6), 0xf9000fe0u, 0xf9400fe0u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(two_calls, "malloc", "\nvoid* wrapper(", kNoVal, 0u, 6u, nullptr, "strlen");
+  check(two_calls, "malloc", "\nint64_t wrapper(", 4u, enc_bl(-4), 6u, nullptr, "strlen", kBase);
+  check(two_calls, "strlen", "\nint64_t wrapper(", kNoVal, 0u, 6u, nullptr, "malloc");
+  check(spill, "malloc", "\nint64_t wrapper(", 6u, enc_bl(128 - 6), 6u, nullptr, "free");
+  // REG-SPILL-RESIZE. Only realloc of the current contents can replace
+  // this allocation in the same slot. A different slot owns the temporary.
+  const uint32_t resize[] = {
+      0xa9be7bfdu, 0x910003fdu, enc_bl(64 - 2), 0xf9000fe0u,
+      enc_movz_x(1u, 96u), 0xf9400fe0u, enc_bl(128 - 6), 0xf9000fe0u,
+      0xf9400fe0u, 0xa8c27bfdu, enc_ret(),
+  };
+  check(resize, "malloc", "\nvoid* wrapper(", kNoVal, 0u, 6u, nullptr, "realloc");
+  check(resize, "malloc", "\nint64_t wrapper(", 5u, 0xb9401be0u, 6u, nullptr, "realloc");
+  check(resize, "malloc", "\nint64_t wrapper(", 5u, 0xf9400be0u, 6u, nullptr, "realloc");
+  check(resize, "malloc", "\nint64_t wrapper(", kNoVal, 0u, 6u, nullptr, "malloc");
+  check(resize, "malloc", "\nint64_t wrapper(", 7u, 0xb9001be0u, 6u, nullptr, "realloc");
+  const uint32_t stale[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000bf3u, enc_bl(64 - 3), 0xf9000fe0u,
+      0xf9400ff3u, enc_movz_x(1u, 96u), 0xf9400fe0u, enc_bl(128 - 8), 0xf9000fe0u,
+      0xd503201fu, 0xf900027fu, 0xf9400fe0u, 0xf9400bf3u, 0xa8c27bfdu, enc_ret(),
+  };
+  // X19 loaded before a resize cannot address the new object.
+  check(stale, "malloc", "\nint64_t wrapper(", kNoVal, 0u, 6u, nullptr, "realloc");
+  check(stale, "malloc", "\nvoid* wrapper(", 10u, 0xf9400ff3u, 6u, nullptr, "realloc");
+  // REG-SPILL-RESIZE. Buffer at SP+40, result at SP+32. The typed
+  // element store, realloc argument and return reload all use SP+32.
+  const uint32_t buffers[] = {
+      0xa9bd7bfdu, 0x910003fdu, 0xf9000bf3u, 0xf9000fe1u,
+      enc_bl(64 - 4), 0xf90013e0u, enc_movz_x(0u, 16u), enc_bl(64 - 7),
+      0xf90017e0u, 0xb9801be9u, 0xf94017e8u, enc_add_x(8u, 8u, 9u),
+      0x3900011fu, 0xf9400fe9u, 0xd37df129u, 0xf94013e8u,
+      enc_add_x(19u, 8u, 9u), 0xf94017e0u, enc_bl(192 - 18), 0xf9000260u,
+      enc_movz_x(1u, 96u), 0xf94013e0u, enc_bl(128 - 22), 0xf90013e0u,
+      0xf94017e0u, enc_bl(224 - 25), 0xf94013e0u, 0xf9400bf3u,
+      0xa8c37bfdu, enc_ret(),
+  };
+  const auto buffer_check = [&](const char* want, uint32_t patch = kNoVal, uint32_t word = 0u,
+                                uint8_t proof = 6u) {
+    check(buffers, "malloc", want, patch, word, 6u, nullptr, "realloc", kBase + 512u, proof);
+  };
+  buffer_check("\nchar** wrapper(");
+  buffer_check("\nint64_t wrapper(", 24u, 0xf94013e0u); // free(result)
+  buffer_check("\nint64_t wrapper(", 21u, 0xf94017e0u); // realloc(temporary)
+  buffer_check("\nint64_t wrapper(", 13u, 0xb9002fffu); // overwrite upper half of temporary
+  buffer_check("\nint64_t wrapper(", 11u, 0x0b090108u); // truncated temporary address
+  buffer_check("\nint64_t wrapper(", 16u, 0x0b090113u); // truncated result address
+  buffer_check("\nint64_t wrapper(", kNoVal, 0u, 2u);  // inferred duplicate
+  buffer_check("\nint64_t wrapper(", 19u, 0xb9000260u); // conflicting narrow producer
+  buffer_check("\nvoid* wrapper(", 14u, 0xd37ef529u); // stride four
+  buffer_check("\nvoid* wrapper(", 17u, 0xaa0803e0u); // strdup consumes the same base
+  buffer_check("\nvoid* wrapper(", 13u, 0xf94013e9u); // extra reload used as index
+  // he-001-O0. Write *out_size after resizing the result, before
+  // freeing the separate temporary. Only the element store types char**.
+  const uint32_t counted[] = {
+      0xa9bc7bfdu, 0x910003fdu, 0xf9000bf3u, 0xf9000fe1u, 0xf9001be2u,
+      enc_bl(64 - 5), 0xf90013e0u, enc_movz_x(0u, 16u), enc_bl(64 - 8),
+      0xf90017e0u, 0xf94017e0u, 0x3900001fu, 0xf9401be9u, 0xd37df129u, 0xf94013e8u,
+      enc_add_x(19u, 8u, 9u), 0xf94017e0u, enc_bl(192 - 17), 0xf9000260u,
+      enc_movz_x(1u, 96u), 0xf94013e0u, enc_bl(128 - 21), 0xf90013e0u,
+      0xf9400fe9u, enc_movz_w(8u, 1u), 0xb9000128u, // *out_size = 1
+      0xf94017e0u, enc_bl(224 - 27), 0xf94013e0u, 0xf9400bf3u, 0xa8c47bfdu, enc_ret(),
+  };
+  check(counted, "malloc", "\nchar** wrapper(", kNoVal, 0u, 6u, nullptr, "realloc", kBase + 512u, 6u);
+
+  // he-007-O0. X2 supplies the needle. A later count store through
+  // saved X3 cannot reach that reload or change the returned allocation.
+  const uint32_t filtered[] = {
+      0xa9bd7bfdu, 0x910003fdu, 0xf9000fe2u, 0xf9000be3u, 0xb90023e1u,
+      0xf9400fe1u, enc_bl(128 - 6), enc_movz_x(0u, 64u), enc_bl(64 - 8),
+      0xf90017e0u, 0xf9400be9u, 0xb94023e8u, 0xb9000128u,
+      0xf94017e0u, 0xa8c37bfdu, enc_ret(),
+  };
+  check(filtered, "malloc", "\nvoid* wrapper(", kNoVal, 0u, 6u, nullptr, "strstr");
+  check(filtered, "malloc", "const char* a3", kNoVal, 0u, 6u, nullptr, "strstr");
+  // REG-SPILL-LIFETIME: X19 still holds the temporary after free.
+  // Neither an old alias nor a new load of its slot proves a live object.
+  const uint32_t lifetime[] = {
+      0xa9bd7bfdu, 0x910003fdu, 0xf9000bf3u, enc_bl(64 - 3), 0xf90013e0u,
+      enc_movz_x(0u, 16u), enc_bl(64 - 6), 0xf90017e0u, 0xf94017f3u,
+      0x3900027fu, enc_movz_x(1u, 96u), 0xf94013e0u, enc_bl(128 - 12),
+      0xf90013e0u, 0xf94017e0u, enc_bl(224 - 15), 0xf94013e0u, 0xd503201fu,
+      0xf9400bf3u, 0xa8c37bfdu, enc_ret(),
+  };
+  const auto lifetime_check = [&](const char* want, uint32_t word, uint8_t release = 6u) {
+    check(lifetime, "malloc", want, 17u, word, 6u, nullptr, "realloc", kBase + 512u, 6u, release);
+  };
+  lifetime_check("\nvoid* wrapper(", 0xd503201fu);
+  lifetime_check("\nint64_t wrapper(", 0x3900027fu); // STRB WZR, [X19] after free
+  lifetime_check("\nint64_t wrapper(", 0xf94017e9u); // LDR X9, [SP,#40] after free
+  lifetime_check("\nint64_t wrapper(", 0xd503201fu, 2u); // inferred free
+  // REG-SPILL-BASE-USE: a single slot load may feed multiple consumers.
+  // X1 is in the call snapshot but is not an argument of strdup(X0).
+  uint32_t uses[32];
+  std::memcpy(uses, buffers, 16u * sizeof(uint32_t));
+  uses[15] = 0xf94013e1u; // LDR X1, [SP,#32]
+  uses[16] = 0xb9401beau; // LDR W10, [SP,#24]
+  uses[17] = 0xb9001beau; // STR W10, [SP,#24] keeps the read live
+  std::memcpy(uses + 18, buffers + 16, 14u * sizeof(uint32_t));
+  uses[18] = enc_add_x(19u, 1u, 9u);
+  uses[20] = enc_bl(192 - 20);
+  uses[24] = enc_bl(128 - 24);
+  uses[27] = enc_bl(224 - 27);
+  check(uses, "malloc", "\nchar** wrapper(", kNoVal, 0u, 6u, nullptr, "realloc", kBase + 512u, 6u);
+  check(uses, "malloc", "\nvoid* wrapper(", 16u, 0xb940002au, 6u, nullptr, "realloc", kBase + 512u, 6u);
+  check(uses, "malloc", "\nvoid* wrapper(", 17u, 0xf9000fe1u, 6u, nullptr, "realloc", kBase + 512u, 6u);
+  // DCE can erase a contradictory load if its result is unused.
+  uses[17] = 0xd503201fu;
+  check(uses, "malloc", "\nvoid* wrapper(", 16u, 0xb940002au, 6u, nullptr, "realloc", kBase + 512u, 6u);
+  check(split, "malloc", "\nvoid* wrapper(");
+  check(loop, "realloc", "\nvoid* wrapper(");
+  check(loop, "realloc", "\nint64_t wrapper(", 3u, enc_movz_x(20u, 1u));  // non-null integer
+  check(loop, "realloc", "\nint64_t wrapper(", 3u, 0xaa0103f4u);           // unknown X1
+  check(loop, "realloc", "\nint64_t wrapper(", 8u, 0x2a0003f4u);           // truncated W0
+  check(loop, "realloc", "\nint64_t wrapper(", 8u, 0x91002014u);           // X0 + 8
+  check(split, "malloc", "\nint64_t wrapper(", 7u, enc_movz_x(0u, 42u));
+  check(split, "malloc", "\nint64_t wrapper(", kNoVal, 0u, 2u);           // inferred only
+  check(split, "strlen", "\nint64_t wrapper(");
+  check(split, "strdup", "\nint64_t wrapper("); // pointer, but no allocator contract here
+  check(split, "malloc", "\nint64_t wrapper(", 3u, 0x2a0003e9u); // MOV W9, W0 truncates X0
+  check(loop, "realloc", "\nuint64_t wrapper(", kNoVal, 0u, 6u, "uint64_t");
+}
+
+// REG-POINTER-FLOW (Round 6). GCC -O0 keeps every pointer in a private
+// stack slot, so the returned object survives array stores, sprintf and
+// strcat. Each positive below has controls which invalidate that slot.
+struct FlowPatch { uint32_t at, word; };
+struct FlowCase {
+  const uint32_t* words;
+  uint32_t count;
+  std::initializer_list<const char*> names;  // targets of BL placeholders 0, 1, ...
+};
+
+static void check_pointer_flow(const FlowCase& code, const char* expected, std::initializer_list<FlowPatch> patches = {},
+                               uint8_t evidence = 6u, hex::decompiler::AbiProfile abi = {}) {
+  std::vector<uint32_t> words(code.words, code.words + code.count);
+  const auto target = [&](uint32_t i) { return (code.count + 64u + 4u * i) * 4ull; };
+  for (const auto& p : patches) words[p.at] = p.word;
+  for (uint32_t k = 0; k < code.count; ++k)
+    if (words[k] >> 8u == 0x940000u)
+      words[k] = enc_bl(static_cast<int32_t>(target(words[k] & 255u) / 4u - k));
+  const bool pointer = std::strncmp(expected, "\nvoid* ", 7u) == 0;
+  for (const auto flags : {HEX_EMIT_FLAG_NONE, HEX_EMIT_FLAG_RECOMPILE_C}) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    uint32_t i = 0;
+    for (const char* name : code.names) {
+      CHECK(user->add_name(kBase + target(i), name, std::strlen(name)) == HEX_OK);
+      CHECK(user->add_call_proto(kBase + target(i++), 0u, 9u, evidence, nullptr, 0u) == HEX_OK);
+    }
+    hex::decompiler::DecompSession session{};
+    session.abi = &abi;
+    session.emit = &out;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    session.emit_flags = flags;
+    CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, words.data(), code.count, kBase, "wrapper", 7u) == HEX_OK);
+    const auto& result = session.result;
+    CHECK(scratch.used() == 0u);
+    if (!str_contains(result.text, result.text_len, expected))
+      std::fprintf(stderr, "expected %s in\n%.*s\n", expected + 1, static_cast<int>(result.text_len), result.text);
+    CHECK(str_contains(result.text, result.text_len, expected));
+    if (pointer) {
+      CHECK(result.loss_flags == HEX_DECOMP_LOSS_NONE);
+      check_hosted_library_output(result.text, result.text_len);
+    }
+  }
+}
+
+// REG-SAVED-ALLOCATOR-EXIT (he-162-O2/O3). A sibling B strdup
+// returns a pointer, as does the local RET through a saved X20.
+static void test_saved_allocator_exit() {
+  const uint32_t words[] = {
+      0xb40001c3u, 0xa9be7bfdu, 0xa90153f3u,  // CBZ X3,tail; save FP/LR and X19/X20
+      enc_movz_x(0u, 16u), enc_bl(0), 0xaa0003f4u,  // X20 = malloc(16)
+      0xb4000080u, 0x90000001u, enc_movz_w(2u, 42u), enc_bl(1),  // CBZ X0,done; sprintf
+      0xaa1403e0u, 0xa94153f3u, 0xa8c27bfdu,  // done: MOV X0,X20; restore
+      enc_ret(), 0x14000049u,  // B to the third import
+  };
+  const FlowCase saved{words, 15u, {"malloc", "sprintf", "strdup"}};
+  check_pointer_flow(saved, "\nvoid* wrapper(");
+  // REG-SAVED-ALLOCATOR-TEMP. Only the 64-bit null test, fixed pointer
+  // parameter and pointer return can share the allocator's declaration.
+  check_pointer_flow(saved, "    void* v");
+  check_pointer_flow(saved, " = malloc(16);");
+  check_pointer_flow(saved, "    return v");
+  check_pointer_flow(saved, " = ((uint64_t)malloc(16));", {{6u, 0x34000080u}}); // CBZ W0
+  check_pointer_flow(saved, " = ((uint64_t)malloc(16));", {{8u, 0xaa1403e2u}}); // variadic X2 = X20
+  check_pointer_flow(saved, " = ((uint64_t)malloc(16));", {{8u, 0x91000682u}}); // X2 = X20 + 1
+  check_pointer_flow(saved, "\nuint32_t wrapper(", {{5u, 0x2a0003f4u}});  // MOV W20,W0 truncates
+  check_pointer_flow(saved, "\nint64_t wrapper(", {}, 2u);  // names alone
+  const FlowCase scalar{words, 15u, {"malloc", "sprintf", "strlen"}};
+  check_pointer_flow(scalar, "\nint64_t wrapper(");
+  const FlowCase released{words, 15u, {"malloc", "free", "strdup"}};
+  check_pointer_flow(released, "\nint64_t wrapper(");
+}
+
+static void test_pointer_flow() {
+  // REG-BOUNDED-SPILL-INPUT (he-016-O0). The zero-based scan uses
+  // [SP+8,SP+16) for the saved address and [SP+36,SP+40) for i.
+  // memset and table[(unsigned char)s[i]] touch only [SP+40,SP+1064).
+  static constexpr uint32_t scan[] = {
+      0xa9bf7bfdu, 0x910003fdu, 0xd110c3ffu, 0xf90007e0u,  // allocate, save X0
+      0xd503201fu, 0x9100a3e0u, 0x52800001u, 0xd2808002u, 0x94000000u,  // memset(SP+40, 0, 1024)
+      0xb90027ffu, 0xb98027e0u, 0xf94007e1u, 0x8b000020u,  // i = 0; loop: s + i
+      0x39400000u, 0x93407c03u, 0xd37ef463u, 0x9100a3e1u,  // c = s[i]; c << 2
+      0xb8236820u, 0xb94027e2u, 0x11000442u, 0xb90027e2u,  // table[c] = c; ++i
+      0x35fffea0u, 0x9110c3ffu, 0xa8c17bfdu, 0xd65f03c0u}; // while (c)
+  const FlowCase bounded{scan, sizeof(scan) / 4u, {"memset"}};
+  check_pointer_flow(bounded, "wrapper(void* a1)");
+  check_pointer_flow(bounded, "wrapper(uint64_t a1", {{5u, 0x91003fe0u}, {7u, 0xd2800022u}}); // byte 15
+  check_pointer_flow(bounded, "wrapper(uint64_t a1", {{16u, 0x91009fe1u}}); // table reaches byte 39
+  check_pointer_flow(bounded, "wrapper(uint64_t a1", {{4u, 0xf9000083u}}); // STR X3,[X4]
+  check_pointer_flow(bounded, "wrapper(uint64_t a1", {}, 2u); // unverified memset
+
+  const char* const object = "\nvoid* wrapper(";
+  const char* const integer = "\nint64_t wrapper(";
+  const char* const word = "\nuint32_t wrapper(";
+  hex::decompiler::AbiProfile darwin{}, swift{};
+  darwin.variant = Arm64AbiVariant::DARWIN_ARM64;
+  swift.swift_abi = true;
+  // Every ABI without the private-frame contract keeps the fallback.
+  const auto guarded = [&](const FlowCase& code, bool calls) {
+    check_pointer_flow(code, object);
+    if (calls) check_pointer_flow(code, integer, {}, 2u);
+    check_pointer_flow(code, integer, {}, 6u, darwin);
+    check_pointer_flow(code, integer, {}, 6u, swift);
+  };
+
+  // he-014-O0. [SP+64] = malloc(8 * n) holds strdup-like prefixes, and
+  // [SP+56] is a temporary which realloc and free consume.
+  static constexpr uint32_t split_words[] = {
+      0xa9bb7bfdu, 0x910003fdu, 0xf9000bf3u, 0xf90017e0u, 0xf90013e1u, 0xf94017e0u,
+      0x94000000u + 0u, 0xb90037e0u, 0xb98037e0u, 0xd37df000u, 0x94000000u + 1u, 0xf90023e0u,
+      0xb94037e0u, 0x11000400u, 0x93407c00u, 0x94000000u + 1u, 0xf9001fe0u, 0xf9401fe0u,
+      0x3900001fu, 0xb90033ffu, 0x1400002bu, 0xf9401fe0u, 0x94000000u + 0u, 0xf90027e0u,
+      0xf94027e0u, 0x91000800u, 0xaa0003e1u, 0xf9401fe0u, 0x94000000u + 2u, 0xf9001fe0u,
+      0xb98033e0u, 0xf94017e1u, 0x8b000021u, 0xf9401fe2u, 0xf94027e0u, 0x8b000040u, 0x39400021u,
+      0x39000001u, 0xf94027e0u, 0x91000400u, 0xf9401fe1u, 0x8b000020u, 0x3900001fu, 0xf9401fe0u,
+      0x94000000u + 0u, 0x91000402u, 0xb98033e0u, 0xd37df000u, 0xf94023e1u, 0x8b000033u,
+      0xaa0203e0u, 0x94000000u + 1u, 0xf9000260u, 0xb98033e0u, 0xd37df000u, 0xf94023e1u,
+      0x8b000020u, 0xf9400000u, 0xf9401fe1u, 0x94000000u + 3u, 0xb94033e0u, 0x11000400u,
+      0xb90033e0u, 0xb94033e1u, 0xb94037e0u, 0x6b00003fu, 0x54fffa6bu, 0xf9401fe0u,
+      0x94000000u + 4u, 0xf94013e0u, 0xb94037e1u, 0xb9000001u, 0xf94023e0u, 0xf9400bf3u,
+      0xa8c57bfdu, 0xd65f03c0u};
+  const FlowCase split{split_words, sizeof(split_words) / 4u, {"strlen", "malloc", "realloc", "strcpy", "free"}};
+  guarded(split, true);
+  check_pointer_flow(split, integer, {{67u, 0xf94023e0u}}); // free([SP+64]), the returned array
+  check_pointer_flow(split, integer, {{67u, 0xf94017e0u}}); // free(incoming text)
+  check_pointer_flow(split, integer, {{27u, 0xf94017e0u}}); // realloc(incoming text, n)
+  check_pointer_flow(split, integer, {{27u, 0xf94023e0u}}); // realloc([SP+64], n), result unused
+  check_pointer_flow(split, integer, {{19u, 0xb90047ffu}}); // str wzr,[sp,#68] overwrites the upper half
+  check_pointer_flow(split, integer, {{19u, 0xf9000be0u}, {72u, 0xf9400be0u}}); // returns the temporary instead
+  check_pointer_flow(split, integer, {{69u, 0x910103e0u}}); // add x0,sp,#64; str w1,[x0]
+  check_pointer_flow(split, integer, {{33u, 0xf94017e2u}}); // strb w1,[incoming, x0] may reach any slot
+  check_pointer_flow(split, integer, {{71u, 0xb9000020u}}); // str w0,[x1]: store through an integer
+  check_pointer_flow(split, word, {{72u, 0xb94043e0u}}); // ldr w0,[sp,#64] truncates the result
+
+  // he-015-O0. snprintf(NULL, 0, ...) only measures; sprintf writes
+  // through a cursor derived from the returned allocation.
+  static constexpr uint32_t join_digits[] = {
+      0xa9bc7bfdu, 0x910003fdu, 0xb9001fe0u, 0x52800040u, 0xb90027e0u, 0x52800020u, 0xb9002be0u,
+      0x1400000eu, 0xb9402be3u, 0x90000000u, 0x912bc002u, 0xd2800001u, 0xd2800000u,
+      0x94000000u + 0u, 0x2a0003e1u, 0xb94027e0u, 0x0b010000u, 0xb90027e0u, 0xb9402be0u,
+      0x11000400u, 0xb9002be0u, 0xb9402be1u, 0xb9401fe0u, 0x6b00003fu, 0x54fffe0du, 0xb98027e0u,
+      0x94000000u + 1u, 0xf9001fe0u, 0xf9401fe0u, 0xf100001fu, 0x54000061u, 0xd2800000u,
+      0x1400001fu, 0xf9401fe0u, 0xf9001be0u, 0x90000000u, 0x912be001u, 0xf9401be0u,
+      0x94000000u + 2u, 0x93407c00u, 0xf9401be1u, 0x8b000020u, 0xf9001be0u, 0x52800020u,
+      0xb9002fe0u, 0x1400000du, 0xb9402fe2u, 0x90000000u, 0x912bc001u, 0xf9401be0u,
+      0x94000000u + 2u, 0x93407c00u, 0xf9401be1u, 0x8b000020u, 0xf9001be0u, 0xb9402fe0u,
+      0x11000400u, 0xb9002fe0u, 0xb9402fe1u, 0xb9401fe0u, 0x6b00003fu, 0x54fffe2du, 0xf9401fe0u,
+      0xa8c47bfdu, 0xd65f03c0u};
+  const FlowCase digits{join_digits, sizeof(join_digits) / 4u, {"snprintf", "malloc", "sprintf"}};
+  check_pointer_flow(digits, object);
+  check_pointer_flow({join_digits, sizeof(join_digits) / 4u, {"snprintf", "malloc", "unknown_call"}}, integer);
+  check_pointer_flow(digits, integer, {{62u, 0xf9401be0u}}); // returns the cursor [SP+48]
+  check_pointer_flow(digits, integer, {{44u, 0xb9003fe0u}}); // str w0,[sp,#60], upper half of the result
+  check_pointer_flow(digits, integer, {{44u, 0xf9001fffu}}); // str xzr,[sp,#56] clobbers it with NULL
+
+  // he-028-O0. strcat returns its first argument and cannot release it.
+  static constexpr uint32_t concat[] = {
+      0xa9bc7bfdu, 0x910003fdu, 0xf9000fe0u, 0xb90017e1u, 0xb9002fffu, 0xb90033ffu, 0x1400000eu,
+      0xb98033e0u, 0xd37df000u, 0xf9400fe1u, 0x8b000020u, 0xf9400000u, 0x94000000u + 0u,
+      0x2a0003e1u, 0xb9402fe0u, 0x0b000020u, 0xb9002fe0u, 0xb94033e0u, 0x11000400u, 0xb90033e0u,
+      0xb94033e1u, 0xb94017e0u, 0x6b00003fu, 0x54fffe0bu, 0xb9402fe0u, 0x11000400u, 0x93407c00u,
+      0x94000000u + 1u, 0xf9001fe0u, 0xf9401fe0u, 0xf100001fu, 0x54000061u, 0xd2800000u,
+      0x14000015u, 0xf9401fe0u, 0x3900001fu, 0xb90037ffu, 0x1400000cu, 0xb98037e0u, 0xd37df000u,
+      0xf9400fe1u, 0x8b000020u, 0xf9400000u, 0xaa0003e1u, 0xf9401fe0u, 0x94000000u + 2u,
+      0xb94037e0u, 0x11000400u, 0xb90037e0u, 0xb94037e1u, 0xb94017e0u, 0x6b00003fu, 0x54fffe4bu,
+      0xf9401fe0u, 0xa8c47bfdu, 0xd65f03c0u};
+  const FlowCase joined{concat, sizeof(concat) / 4u, {"strlen", "malloc", "strcat"}};
+  guarded(joined, true);
+  check_pointer_flow({concat, sizeof(concat) / 4u, {"strlen", "malloc", "unknown_call"}}, integer);
+  check_pointer_flow(joined, integer, {{36u, 0xf9001fffu}});
+  check_pointer_flow(joined, integer, {{44u, 0x910103e0u}}); // strcat(SP + 64, s): a frame address
+
+  // he-068-O0. The out parameter is returned after [X0] and [X0,#4]
+  // have been stored. Skipping [X0] leaves X0 + 4 unconstrained.
+  static constexpr uint32_t min_even[] = {
+      0xd100c3ffu, 0xf9000fe0u, 0xb90017e1u, 0xf90007e2u, 0x12b00000u, 0xb90027e0u, 0x12800000u,
+      0xb9002be0u, 0xb9002fffu, 0x1400001fu, 0xb9802fe0u, 0xd37ef400u, 0xf9400fe1u, 0x8b000020u,
+      0xb9400000u, 0x12000000u, 0x7100001fu, 0x54000281u, 0xb9802fe0u, 0xd37ef400u, 0xf9400fe1u,
+      0x8b000020u, 0xb9400000u, 0xb94027e1u, 0x6b00003fu, 0x5400008cu, 0xb9402be0u, 0x3100041fu,
+      0x54000121u, 0xb9802fe0u, 0xd37ef400u, 0xf9400fe1u, 0x8b000020u, 0xb9400000u, 0xb90027e0u,
+      0xb9402fe0u, 0xb9002be0u, 0xb9402fe0u, 0x11000400u, 0xb9002fe0u, 0xb9402fe1u, 0xb94017e0u,
+      0x6b00003fu, 0x54fffbebu, 0xb9402be0u, 0x3100041fu, 0x54000061u, 0xd2800000u, 0x14000009u,
+      0xf94007e0u, 0xb94027e1u, 0xb9000001u, 0xf94007e0u, 0x91001000u, 0xb9402be1u, 0xb9000001u,
+      0xf94007e0u, 0x9100c3ffu, 0xd65f03c0u};
+  const FlowCase out_pair{min_even, sizeof(min_even) / 4u, {}};
+  guarded(out_pair, false);
+  check_pointer_flow(out_pair, integer, {{51u, 0xb9000401u}});  // str w1,[x0,#4]
+  check_pointer_flow(out_pair, integer, {{51u, 0xd503201fu}});
+  check_pointer_flow(out_pair, integer, {{4u, 0xb9000fe1u}});   // str w1,[sp,#12] over the saved X2
+  check_pointer_flow(out_pair, integer, {{51u, 0xb8215801u}});  // str w1,[x0,w1,uxtw #2]
+  check_pointer_flow(out_pair, integer, {{56u, 0xb9400be0u}});  // ldr w0,[sp,#8]
+
+  // he-012-O0. Either a literal or an element of the input array is
+  // returned. The element is an address because strlen reads it.
+  static constexpr uint32_t longest[] = {
+      0xa9bc7bfdu, 0x910003fdu, 0xf9000fe0u, 0xb90017e1u, 0x90000000u, 0x912ee000u, 0xf9001fe0u,
+      0xb9002fffu, 0xb90033ffu, 0x14000017u, 0xb98033e0u, 0xd37df000u, 0xf9400fe1u, 0x8b000020u,
+      0xf9400000u, 0x94000000u + 0u, 0xb90037e0u, 0xb94037e1u, 0xb9402fe0u, 0x6b00003fu,
+      0x5400012du, 0xb98033e0u, 0xd37df000u, 0xf9400fe1u, 0x8b000020u, 0xf9400000u, 0xf9001fe0u,
+      0xb94037e0u, 0xb9002fe0u, 0xb94033e0u, 0x11000400u, 0xb90033e0u, 0xb94033e1u, 0xb94017e0u,
+      0x6b00003fu, 0x54fffcebu, 0xf9401fe0u, 0xa8c47bfdu, 0xd65f03c0u};
+  const FlowCase element{longest, sizeof(longest) / 4u, {"strlen"}};
+  guarded(element, true);
+  check_pointer_flow(element, integer, {{28u, 0xb9003fe0u}});  // str w0,[sp,#60] over the saved element
+  check_pointer_flow(element, integer, {{15u, 0xd503201fu}});  // never dereferenced
+
+  // The flow also covers functions above the 64-block limit of the
+  // specialized proofs. A single free on one of 50 paths refutes it.
+  std::vector<uint32_t> wide{0xa9be7bfdu, 0x910003fdu, 0xb90017e0u, enc_movz_x(0u, 64u), 0x94000000u, 0xf9000fe0u};
+  for (uint32_t i = 0; i < 50u; ++i)
+    wide.insert(wide.end(), {0xb94017e0u, 0x34000060u, 0xf9400fe0u, 0x3900001fu | (i << 10u)}); // cbz w0,+3; strb wzr,[x0,#i]
+  wide.insert(wide.end(), {0xf9400fe0u, 0xa8c27bfdu, enc_ret()});
+  const FlowCase long_case{wide.data(), static_cast<uint32_t>(wide.size()), {"malloc", "free"}};
+  check_pointer_flow(long_case, object);
+  check_pointer_flow(long_case, integer, {{6u + 4u * 25u + 3u, 0x94000001u}});
+
+  // REG-ELEMENT-OVERWRITE. {42} or a second input replaces the element
+  // which LDR W9,[X8] dereferenced. The function returns an integer.
+  static constexpr uint32_t overwrite[] = {
+      0xf9400008u, 0xb9400109u, 0xd503201fu, 0xd280054au, 0xf900000au, 0xf9400000u, 0xd65f03c0u};
+  const FlowCase replaced{overwrite, sizeof(overwrite) / 4u, {"unknown_call"}};
+  check_pointer_flow(replaced, integer);
+  check_pointer_flow(replaced, integer, {{4u, 0xf900002au}});  // str x10,[x1], possibly the same array
+  check_pointer_flow(replaced, integer, {{4u, 0xf8216802u}});  // str x2,[x0,x1]
+  check_pointer_flow(replaced, integer, {{4u, 0x3900002au}});  // strb w10,[x1]
+  check_pointer_flow(replaced, object, {{4u, 0xd503201fu}});
+
+  // REG-ELEMENT-UNIFORM. struct { char* name; int64_t id; }: the use of
+  // [X0] proves nothing about [X0, W1, SXTW #3].
+  static constexpr uint32_t pair_words[] = {0xf9400008u, 0xb9400109u, 0xf861d800u, 0xd65f03c0u};
+  const FlowCase hetero{pair_words, sizeof(pair_words) / 4u, {}};
+  check_pointer_flow(hetero, integer);
+  check_pointer_flow(hetero, integer, {{0u, 0xf861d808u}, {2u, 0xf9400000u}});  // the other way round
+  check_pointer_flow(hetero, integer, {{0u, 0xf861d808u}, {2u, 0xf862d800u}});  // a[w1] and a[w2]
+  check_pointer_flow(hetero, integer, {{1u, 0xf861d809u}, {2u, 0xf9400000u}});  // a[w1] is no address
+  check_pointer_flow(hetero, object, {{0u, 0xf861d808u}});                      // a[w1] twice
+  check_pointer_flow(element, integer, {{21u, 0xb9802fe0u}});  // he-012-O0 returning a[best], not a[i]
+
+  // REG-RELEASED-INPUT. Free or realloc may end the lifetime of the
+  // result, including copies in callee-saved registers and private slots.
+  static constexpr uint32_t saved[] = {
+      0xa9bf7bf3u, 0xaa0003f3u, 0x94000000u, 0xaa1303e0u, 0xa8c17bf3u, 0xd65f03c0u};
+  check_pointer_flow({saved, sizeof(saved) / 4u, {"free"}}, "\nint64_t wrapper(void* a1)");
+  static constexpr uint32_t spilled[] = {
+      0xf81e0ffeu, 0xf90007e0u, 0x94000000u, 0xf94007e0u, 0xf84207feu, 0xd65f03c0u};
+  check_pointer_flow({spilled, sizeof(spilled) / 4u, {"free"}}, integer);
+  static constexpr uint32_t conditional[] = {
+      0xa9bf7bf3u, 0xaa0003f3u, 0x34000041u, 0x94000000u, 0xaa1303e0u, 0xa8c17bf3u, 0xd65f03c0u};
+  check_pointer_flow({conditional, sizeof(conditional) / 4u, {"free"}}, integer);
+  check_pointer_flow({conditional, sizeof(conditional) / 4u, {"realloc"}}, integer, {{2u, 0xd2800101u}});
+  static constexpr uint32_t alias[] = {
+      0xa9bf7bf3u, 0xaa0103f3u, 0xb9400028u, 0x94000000u, 0xaa1303e0u, 0xa8c17bf3u, 0xd65f03c0u};
+  check_pointer_flow({alias, sizeof(alias) / 4u, {"free"}}, integer);  // q may alias p
+  static constexpr uint32_t separate[] = {
+      0xa9bf7bf3u, 0xaa0003f3u, 0x340000a1u, 0x94000000u, 0xd2800000u, 0xa8c17bf3u, 0xd65f03c0u,
+      0xaa1303e0u, 0xa8c17bf3u, 0xd65f03c0u};
+  check_pointer_flow({separate, sizeof(separate) / 4u, {"free"}}, object);  // free path returns NULL
+  static constexpr uint32_t local[] = {
+      0xa9bf7bf3u, 0xaa0003f3u, 0xb9400008u, 0xd2800100u, 0x94000000u, 0x94000001u, 0xaa1303e0u,
+      0xa8c17bf3u, 0xd65f03c0u};
+  check_pointer_flow({local, sizeof(local) / 4u, {"malloc", "free"}}, object);
+  static constexpr uint32_t store_after[] = {
+      0xa9bf7bf3u, 0xaa0103f3u, 0x94000000u, 0x52800028u, 0xb9000268u, 0xd2800000u, 0xa8c17bf3u, 0xd65f03c0u};
+  check_pointer_flow({store_after, sizeof(store_after) / 4u, {"free"}}, "wrapper(void* a1, uint32_t* a2)");
+
+  // REG-RESIZE-LOOP. Each iteration replaces the private slot with
+  // realloc([SP+16], 8). The last result has the same site as the first.
+  static constexpr uint32_t resize[] = {
+      0xa9be7bf3u, 0xd2800073u, 0xf9000bffu, 0xf9400be0u, 0xd2800101u, 0x94000000u,
+      0xf9000be0u, 0xf1000673u, 0x54ffff61u, 0xf9400be0u, 0xa8c27bf3u, 0xd65f03c0u};
+  check_pointer_flow({resize, sizeof(resize) / 4u, {"realloc"}}, object);
+
+  // REG-ELEMENT-RELOAD. Both copies of LDR X11,[SP,#8]; LDR W9,[SP]
+  // compute a[i]. A write to i between them invalidates the dereference
+  // of the first element as evidence about the second.
+  static constexpr uint32_t reload[] = {
+      0xd10043ffu, 0xf90007e0u, 0xb90003ffu, 0xf94007ebu, 0xb94003e9u, 0xf869d968u, 0xb940010au,
+      0x5280002cu, 0xb90003ecu, 0xf94007ebu, 0xb94003e9u, 0xf869d960u, 0x910043ffu, 0xd65f03c0u};
+  const FlowCase indexed{reload, sizeof(reload) / 4u, {}};
+  check_pointer_flow(indexed, integer);  // mov w12,1; str w12,[sp]
+  check_pointer_flow(indexed, integer, {{7u, 0xd503201fu}, {8u, 0xb90003eau}});  // str w10,[sp]
+  check_pointer_flow(indexed, integer, {{7u, 0x34000041u}});  // cbz w1 skips the write
+  check_pointer_flow(indexed, integer, {{7u, 0x910043ffu}, {8u, 0xd10043ffu}});  // drop and reuse frame
+  check_pointer_flow(indexed, integer, {{8u, 0x39000fecu}});  // strb w12,[sp,#3] overlaps i
+  check_pointer_flow(indexed, object, {{8u, 0xb90007ecu}});   // str w12,[sp,#4] is adjacent
+  check_pointer_flow(indexed, object, {{8u, 0xd503201fu}});
+  // REG-ELEMENT-BACKEDGE. First dereference a[0]. In a two-iteration
+  // loop read a[i], store the countdown at SP, then SUBS and B.PL.
+  // The next iteration can return a[1], for which we have no evidence.
+  // Writing the adjacent word at SP+4 instead keeps both reads at a[0].
+  static constexpr uint32_t reload_loop[] = {
+    0xd10043ffu, 0xf90007e0u, 0xb90003ffu, 0xf94007ebu, 0xb94003e9u, 0xf869d968u, 0xb940010au,
+    0x5280002cu, 0xf94007ebu, 0xb94003e9u, 0xf869d960u, 0xb90003ecu, 0x7100058cu, 0x54ffff65u,
+    0x910043ffu, 0xd65f03c0u};
+  const FlowCase indexed_loop{reload_loop, sizeof(reload_loop) / 4u, {}};
+  check_pointer_flow(indexed_loop, object, {{11u, 0xb90007ecu}});
+  check_pointer_flow(indexed_loop, integer);
+
+  // The two loads occur in disjoint arms. Neither dominates the other.
+  static constexpr uint32_t arms[] = {
+      0xd10043ffu, 0xf90007e0u, 0xb90003ffu, 0x34000101u, 0xf94007ebu, 0xb94003e9u, 0xf869d968u,
+      0xb940010au, 0xd2800000u, 0x910043ffu, 0xd65f03c0u, 0xf94007ebu, 0xb94003e9u, 0xf869d960u,
+      0x910043ffu, 0xd65f03c0u};
+  check_pointer_flow({arms, sizeof(arms) / 4u, {}}, integer);
+
+  // REG-FRAME-STORE-ANY. X9 is X0 or SP + W1. The store reaches the
+  // array or the frame, and neither can be ignored.
+  static constexpr uint32_t either_words[] = {
+      0xd10083ffu, 0xf9400008u, 0xb9400109u, 0xaa0003e9u, 0x35000041u, 0x8b2143e9u, 0xd280054au,
+      0xf900012au, 0xf9400000u, 0x910083ffu, 0xd65f03c0u};
+  const FlowCase either{either_words, sizeof(either_words) / 4u, {}};
+  check_pointer_flow(either, integer);
+
+  // REG-ABSOLUTE-CONSTANT. W1 != 0 returns 0x10000 or 0xdeadbeef.
+  static constexpr uint32_t constant[] = {
+      0x35000061u, 0xb9400009u, 0xd65f03c0u, 0xd2a00020u, 0xd503201fu, 0xd65f03c0u};
+  const FlowCase absolute{constant, sizeof(constant) / 4u, {}};
+  check_pointer_flow(absolute, integer);
+  check_pointer_flow(absolute, integer, {{3u, 0xd297dde0u}, {4u, 0xf2bbd5a0u}});
+  check_pointer_flow(absolute, integer, {{3u, 0xb26003e0u}});  // orr x0,xzr,#0x100000000
+  check_pointer_flow(absolute, integer, {{3u, 0x92a00020u}});  // movn x0,#1,lsl #16
+  check_pointer_flow(absolute, object, {{3u, 0xd2800000u}});
+}
+
+// REG-FRESH-CALL-PC. The call instruction and the decoded BL must be the
+// same instruction. A PC of base + 6 or base - 4 cannot certify one.
+static void test_fresh_return_call_pc() {
+  const uint32_t words[] = {0xa9bf7bfdu, enc_bl(63), 0xa8c17bfdu, enc_ret()};
+  const uint64_t target = kBase + 256u;
+  DecInsn dec[4]{};
+  for (uint32_t k = 0; k < 4u; ++k) dec[k].pc = kBase + 4u * k;
+  dec[1].kind = DEC_BL;
+  dec[1].target_addr = target;
+  IrInst insts[1]{};
+  insts[0].op = OP_CALL;
+  insts[0].imm = target;
+  uint8_t reachable[1]{1u};
+  uint32_t blocks[4]{},  starts[1]{0u}, ends[1]{4u}, preds[2]{0u, 0u};
+  SsaFunction fn{};
+  fn.base_addr = kBase;
+  fn.word_count = 4u;
+  fn.num_blocks = 1u;
+  fn.num_insts = 1u;
+  fn.insts = insts;
+  fn.dec = dec;
+  fn.insn_to_blk = blocks;
+  fn.blk_start = starts;
+  fn.blk_end = ends;
+  fn.pred_off = preds;
+  fn.cfg.reachable_mask = reachable;
+  SsaCallSite site{};
+  site.target = target;
+  site.has_proto = site.library_proto = true;
+  site.ret_value_count = 1u;
+  site.abi.call_target = target;
+  site.abi.ret.kind = hex::decomp::ir::CallReturnKind::GPR1;
+  site.abi.gp_ret_mask = 1u;
+  SsaCallAbiTable table{};
+  table.sites = &site;
+  table.count = 1u;
+  const char* name = "malloc";
+  const uint32_t len = 6u;
+  const auto verified = [](const SsaCallSite&, hex::StringView) { return true; };
+  const auto fresh = [&](uint64_t pc) {
+    insts[0].pc = pc;
+    return detail::fresh_register_return(fn, words, table, &name, &len, verified, 0u, false);
+  };
+  CHECK(fresh(kBase + 4u));
+  CHECK(!fresh(kBase + 5u));
+  CHECK(!fresh(kBase + 6u));
+  CHECK(!fresh(kBase));
+  CHECK(!fresh(kBase - 4u));
+  dec[1].pc += 8u; // a decoded BL belonging to another address
+  CHECK(!fresh(kBase + 4u));
+}
+
+// REG-RETURN-POINTER-JOIN. A resize loop carries X19 through a header
+// PHI. The elements are mutable char pointers only if both allocator
+// results and every indexed store have compatible, verified evidence.
+static void test_joined_library_pointers() {
+  constexpr uint8_t verified = 6u;
+  enum class Variant { Loop, TypedRegister, SplitOrigins };
+  const auto check = [](uint32_t store, uint32_t result, uint8_t producer_flags,
+                        const char* resize, const char* declared, const char* want,
+                        uint32_t flags = HEX_EMIT_FLAG_NONE, uint32_t extra = 0xb4ffff74u,
+                        Variant variant = Variant::Loop) {
+    uint32_t words[] = {
+        0xa9bd7bfdu, 0xa90153f3u, 0xf90013f5u,  // save frame and X19..21
+        0xaa0003f5u, 0xaa0103f4u,                // X21 = string, X20 = count
+        enc_movz_x(0u, 64u), enc_bl(64 - 6), 0xaa0003f3u,  // X19 = malloc(64)
+        0xb4000174u, 0xd1000694u,                // if (!X20) goto done; --X20
+        0xaa1503e0u, enc_bl(68 - 11), store,    // X0 = strdup(X21); store X0
+        extra,                                   // normally cbz X20, loop
+        0xaa1303e0u, enc_movz_x(1u, 64u), enc_bl(72 - 16),
+        0xaa0003f3u, 0x17fffff6u,                // X19 = realloc(X19, 64); b loop
+        result, 0xf94013f5u, 0xa94153f3u, 0xa8c37bfdu, enc_ret(),
+    };
+    if (variant == Variant::SplitOrigins) {
+      // The empty arm returns a second malloc, never written through.
+      words[8] = 0xb40000d4u;   // cbz X20, second
+      words[13] = 0x14000006u; // b done
+      words[14] = enc_movz_x(0u, 64u);
+      words[15] = 0xd503201fu;
+      words[16] = enc_bl(64 - 16);
+      words[18] = 0xd503201fu;
+    }
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    const char* names[] = {"malloc", "strdup", resize};
+    for (uint32_t i = 0u; i < 3u; ++i) {
+      const uint64_t target = kBase + 256u + i * 16u;
+      CHECK(user->add_name(target, names[i], std::strlen(names[i])) == HEX_OK);
+      CHECK(user->add_call_proto(target, 0u, 9u, i == 1u ? producer_flags : verified,
+                                 nullptr, 0u) == HEX_OK);
+    }
+    if (variant == Variant::TypedRegister) CHECK(user->add_var_type("x19", 3u, "uint64_t", 8u) == HEX_OK);
+    if (declared) CHECK(user->set_func("wrapper", 7u, declared, std::strlen(declared)) == HEX_OK);
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    session.emit_flags = flags;
+    CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, words, sizeof(words) / sizeof(*words), kBase, "wrapper", 7u) == HEX_OK);
+    CHECK(str_contains(session.result.text, session.result.text_len, want));
+    if (std::strcmp(want, "\nchar** wrapper(") == 0) {
+      const auto& output = session.result;
+      check_hosted_library_output(output.text, output.text_len);
+      // A caller reading char* must not alias a uint64_t store, even
+      // when both types share the same machine representation.
+      CHECK(str_contains(output.text, output.text_len, "*(char**)"));
+      CHECK(str_contains(output.text, output.text_len, " = (char*)"));
+      CHECK(str_contains(output.text, output.text_len, "return (char**)"));
+    }
+  };
+  constexpr uint32_t store = 0xf8347a60u;  // str X0, [X19, X20, lsl #3]
+  constexpr uint32_t result = 0xaa1303e0u; // mov X0, X19
+  check(store, result, verified, "realloc", nullptr, "\nchar** wrapper(");
+  check(store, result, verified, "realloc", nullptr, "\nchar** wrapper(", HEX_EMIT_FLAG_RECOMPILE_C);
+  check(store, result, verified, "realloc", "uint64_t", "\nuint64_t wrapper(");
+  check(store, result, 2u, "realloc", nullptr, "\nint64_t wrapper(");
+  check(store, result, verified, "strlen", nullptr, "\nint64_t wrapper(");
+  check(store, result, verified, "opaque", nullptr, "\nint64_t wrapper(");
+  check(0xb8347a60u, result, verified, "realloc", nullptr, "\nint64_t wrapper(");
+  // A saved alias or an additional non-pointer element invalidates the observation.
+  check(store, result, verified, "realloc", nullptr, "\nint64_t wrapper(",
+        HEX_EMIT_FLAG_NONE, 0xf90002b3u);  // str X19, [X21]
+  check(store, result, verified, "realloc", nullptr, "\nint64_t wrapper(",
+        HEX_EMIT_FLAG_NONE, 0xf8347a74u);  // str X20, [X19, X20, lsl #3]
+  check(store, result, verified, "realloc", nullptr, "\nint64_t wrapper(",
+        HEX_EMIT_FLAG_NONE, 0xb4ffff74u, Variant::TypedRegister);
+  check(store, result, verified, "realloc", nullptr, "\nint64_t wrapper(",
+        HEX_EMIT_FLAG_NONE, 0xb8347a60u);  // mixed STR X0 and STR W0
+  check(store, result, verified, "realloc", nullptr, "\nint64_t wrapper(",
+        HEX_EMIT_FLAG_NONE, 0xaa1303f5u);  // X21 keeps a stale alias across realloc
+  check(store, result, verified, "realloc", nullptr, "\nint64_t wrapper(",
+        HEX_EMIT_FLAG_NONE, 0xb4ffff14u);  // cbz X20, fresh allocation
+  check(store, result, verified, "realloc", nullptr, "\nint64_t wrapper(",
+        HEX_EMIT_FLAG_NONE, 0xd503201fu, Variant::SplitOrigins);
+  check(store, 0x2a1303e0u, verified, "realloc", nullptr, "\nuint32_t wrapper(");
+}
+
 // REG-IR-LIBC-PROTOTYPES: BL malloc used to emit "extern uint64_t malloc();"
 // and BL printf "extern uint32_t printf(void*, ...);", both conflicting with
 // the hosted C headers. User declarations with identical names take priority.
 static void test_known_c_library_declarations() {
+  test_joined_library_pointers();
   struct Input {
     const char* name;
     const char* declaration;
@@ -4647,6 +5773,21 @@ static void test_known_c_library_declarations() {
       {"puts", "extern int32_t puts(const char*);"},
       {"memcmp", "extern int32_t memcmp(const void*, const void*, __SIZE_TYPE__);"},
       {"memcpy", "extern void* memcpy(void*, const void*, __SIZE_TYPE__);"},
+      // REG-ELF-LIBC-SIGNATURES. Compare the real declarations against
+      // hosted C headers and the unverified same-name controls below.
+      {"strdup", "extern char* strdup(const char*);"},
+      {"strndup", "extern char* strndup(const char*, __SIZE_TYPE__);"},
+      {"strchr", "extern char* strchr(const char*, int32_t);"},
+      {"strrchr", "extern char* strrchr(const char*, int32_t);"},
+      {"strstr", "extern char* strstr(const char*, const char*);"},
+      {"strcat", "extern char* strcat(char*, const char*);"},
+      {"stpcpy", "extern char* stpcpy(char*, const char*);"},
+      {"memchr", "extern void* memchr(const void*, int32_t, __SIZE_TYPE__);"},
+      {"sprintf", "extern int32_t sprintf(char*, const char*, ...);"},
+      {"snprintf", "extern int32_t snprintf(char*, __SIZE_TYPE__, const char*, ...);"},
+      {"__ctype_b_loc", "extern const uint16_t** __ctype_b_loc(void);"},
+      {"__ctype_tolower_loc", "extern const int32_t** __ctype_tolower_loc(void);"},
+      {"__ctype_toupper_loc", "extern const int32_t** __ctype_toupper_loc(void);"},
   };
   for (auto& c : cases) {
     const uint32_t words[] = {0xA9BF7BFDu, enc_bl(16), 0xA8C17BFDu, enc_ret()};
@@ -4678,16 +5819,7 @@ static void test_known_c_library_declarations() {
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
     CHECK(res.text && str_contains(res.text, res.text_len, c.declaration));
-    for (const auto* cmd : {
-        "gcc -std=gnu11 -Werror=int-conversion -Werror=incompatible-pointer-types -fsyntax-only -x c -",
-        "clang -std=gnu11 -Werror=int-conversion -Werror=incompatible-pointer-types -fsyntax-only -x c -"}) {
-      auto* pipe = popen(cmd, "w");
-      CHECK(pipe != nullptr);
-      std::fputs("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n", pipe);
-      const auto n = std::fwrite(res.text, 1u, res.text_len, pipe);
-      const int status = pclose(pipe);
-      CHECK(n == res.text_len && status == 0);
-    }
+    check_hosted_library_output(res.text, res.text_len);
     ctx.library = false;
     out.reset();
     scratch.reset();
@@ -11574,8 +12706,14 @@ int main() {
   test_joined_forwarded_fp_survives_store();
   test_split_forwarded_fp_return_widths();
   test_phi_read_skipped_by_correlated_branch_is_not_direct();
+  test_spill_walk_scratch();
+  test_nullable_allocator_returns();
+  test_saved_allocator_exit();
+  test_pointer_flow();
+  test_fresh_return_call_pc();
   test_known_c_library_declarations();
   test_memory_phi_does_not_merge_call_results();
+  test_address_inputs();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { assertFixtureC } from '../tools/decompiler/quality/fixture-c-oracle.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -53,7 +54,23 @@ test('R19-T05-1: SUB SP by -1024 stores at entry SP + 1024 without a wrapped fra
   assert.equal(res.lossFlags, 0);
   assert.doesNotMatch(res.pseudocode, /__hex_stack_frame/);
   assert.match(res.pseudocode, /^void test_overflow_frame\(uint64_t a1, void\* in_sp\)$/m);
-  assert.match(res.pseudocode, /^    \*\(uint64_t\*\)\(\(uint8_t\*\)in_sp \+ 0x400\) = a1;$/m);
+  assert.match(res.pseudocode, /^    __builtin_memcpy\(\(void\*\)\(\(uint8_t\*\)in_sp \+ 0x400\), &\(uint64_t\)\{a1\}, sizeof\(uint64_t\)\);$/m);
+  assertFixtureC(res.pseudocode, `
+int main(int argc, char **argv) {
+  (void)argv;
+  const uint64_t values[] = {0, 1, UINT64_MAX, 0x8000000000000000ULL, 0x1234567890abcdefULL};
+  // Entry SP is 16-byte aligned. Compare the entire modeled caller
+  // buffer, not only the eight bytes expected to change.
+  for (unsigned i = 0; i < sizeof values / sizeof values[0]; ++i) {
+    _Alignas(16) unsigned char actual[1056], expected[1056];
+    memset(actual, 0xa5, sizeof actual); memcpy(expected, actual, sizeof actual);
+    uint64_t want = values[i] ^ (argc > 1 ? 1u : 0u);
+    memcpy(expected + 1024, &want, 8);
+    test_overflow_frame(values[i], actual);
+    if (memcmp(actual, expected, sizeof actual)) return 1;
+  }
+  return 0;
+}`, 'stack store +1024');
 });
 
 test('R19-T01-1 / R19-T03-1 / R19-T01-2 / R19-T03-2 / R19-T03-3: JS Words, WASM decode, and WASM program scan parity', async () => {

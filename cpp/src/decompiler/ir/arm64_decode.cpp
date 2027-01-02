@@ -1633,7 +1633,7 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
-  // SIMD FP 3-same vector ops (FADD/FSUB/FMUL/FDIV/FMAX*/FMIN*/FCM*/FAC*/FMLA/FMLS)
+  // SIMD FP 3-same vector ops (FADD/FSUB/FABD/FMUL/FDIV/FMAX*/FMIN*/FCM*/FAC*/FMLA/FMLS)
   if ((w & 0x9F200400u) == 0x0E200400u && ((w >> 10u) & 1u) == 1u && ((w >> 21u) & 1u) == 1u) {
     const uint32_t Q = (w >> 30u) & 1u;
     const uint32_t U = (w >> 29u) & 1u;
@@ -1644,6 +1644,7 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     bool matched_fp = true;
     if (U == 0u && b23 == 0u && op == 0x1Au) sop = SIMD_FADD;
     else if (U == 0u && b23 == 1u && op == 0x1Au) sop = SIMD_FSUB;
+    else if (U == 1u && b23 == 1u && op == 0x1Au) sop = SIMD_FABD;
     else if (U == 1u && b23 == 0u && op == 0x1Bu) sop = SIMD_FMUL;
     else if (U == 1u && b23 == 0u && op == 0x1Fu) sop = SIMD_FDIV;
     else if (U == 0u && b23 == 0u && op == 0x1Eu) sop = SIMD_FMAX;
@@ -1725,6 +1726,13 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     else if (U == 1u && b23 == 1u && op == 0x0Cu) uop = SIMD_FP_FCMGE0;
     else if (U == 1u && b23 == 1u && op == 0x0Du) uop = SIMD_FP_FCMLE0;
     else if (U == 0u && b23 == 1u && op == 0x0Eu) uop = SIMD_FP_FCMLT0;
+    else if (!U && op == 0x18u) uop = b23 ? SIMD_FP_FRINTP : SIMD_FP_FRINTN;
+    else if (!U && op == 0x19u) uop = b23 ? SIMD_FP_FRINTZ : SIMD_FP_FRINTM;
+    else if (U && !b23 && op == 0x18u) uop = SIMD_FP_FRINTA;
+    // REG-NEON-FRINT (test_vector_rounding): 2e219800 (X) can set
+    // FPSR.IXC for 0.5, while 2ea19800 (I) rounds using FPCR without
+    // raising inexact. Neither effect is represented by a pure vector op.
+    else if (U && op == 0x19u) return false;
     else matched_unop = false;
 
     if (matched_unop) {
@@ -2209,6 +2217,24 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     const uint32_t op = (w >> 12u) & 0xFu;
     uint8_t top = 0u;
     bool ok = true;
+    if (op == 1u || op == 3u) {
+      // REG-NEON-ADDW (test_widen_add_sub): 2e211242 writes eight H
+      // lanes even with Q clear. size=3 would require 128-bit lanes.
+      VecArrangement arr = ARR_NONE;
+      if (!int_vec_arrangement(1u, size + 1u, &arr)) return false;
+      d->kind = DEC_SIMD_BINOP;
+      d->subop = op == 1u ? (U ? SIMD_UADDW : SIMD_SADDW) : (U ? SIMD_USUBW : SIMD_SSUBW);
+      d->width = 128u;
+      d->rd = static_cast<uint8_t>(w & 31u);
+      d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+      d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+      d->aux = static_cast<uint8_t>(Q);
+      d->aux2 = static_cast<uint8_t>(8u << size);
+      d->vec_arrangement = arr;
+      d->vec_subview = VEC_SUB_Q;
+      d->flags |= DEC_FLAG_FP_SIMD;
+      return true;
+    }
     if (op == 0xCu && size < 3u) top = U ? TAIL_UMULL : TAIL_SMULL;
     else if (U == 1u && op == 0x0u && size < 3u) top = TAIL_UADDL;
     else if (U == 1u && op == 0x8u && size < 3u) top = TAIL_UMLAL;

@@ -11,6 +11,7 @@
 // `unk_<hex>` used as an address and starting exactly at a symbol takes the
 // symbol's name; scalars, collisions and non-identifiers keep `unk_`.
 import test from 'node:test';
+import { requireCCompilers } from '../tools/ci/c-compilers.mjs';
 import assert from 'node:assert/strict';
 import {
   applyIrV2UnkSymbolNames,
@@ -18,6 +19,10 @@ import {
   nameIrV2UnkGlobals,
   wasmDecompileArm64Function,
 } from '../js/core/hex-engine-bridge.js';
+
+// #10308: compiler-dependent oracles must not prevent the independent
+// symbol and translation-unit checks in this file from registering.
+function cCompiler() { return requireCCompilers()[0]; }
 
 // Minimal ELF64 with one writable PT_LOAD so the IR v2 globals materialize.
 function elfWithData(vaddr, bytes) {
@@ -214,3 +219,140 @@ test('REG-IR-V2-UNK-SYMBOL-NAME / A-R2-3, A-R2-4, A-R2-7, B->A-1: shared POSIX/m
   assert.ok(elapsedMs < 200, `relocCtorStartRe took too long (${elapsedMs.toFixed(1)}ms)`);
 });
 
+test('REG-TU-IR-GLOBAL: preserve the WASM global backing, original body and address aliases', async (t) => {
+  const { buildCTranslationUnit } = await import('../js/analysis/query/translation-unit.js');
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'hex-tu-storage-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const exe = join(dir, 'check');
+  await initHexEngineWasmAsync();
+  for (const writable of [false, true]) {
+    const fileBytes = elfWithData(0x220000, 0x1000);
+    if (!writable) fileBytes[68] = 4;
+    fileBytes[120 + 0x368] = 42;
+    const make = (funcName) => wasmDecompileArm64Function({
+      words: Uint32Array.from([0x10080e40, 0xb9400000, 0xd65f03c0]), // adr x0, 0x220368; ldr w0,[x0]; ret
+      baseAddr: 0x2101a0n, funcName, fileBytes,
+    });
+    const first = make('first_read');
+    const second = make('second_read');
+    const unit = buildCTranslationUnit([first, second]);
+    assert.deepEqual(unit.functions.map(f => f.syntaxOnly), [false, false], unit.source);
+    assert.ok(unit.functions.every(fn => fn.originalPseudocode.includes('return *(uint32_t*)unk_220368;')));
+    assert.equal(unit.source.split('return *(__hex_alias_u32*)unk_220368;').length, 3);
+    assert.equal(unit.source.split('#undef unk_220368').length, 3);
+    assert.deepEqual(unit.fallbackDeclarations, []);
+    if (writable) {
+      assert.equal(unit.source.split('extern unsigned char __hex_live_220368[] __asm__("unk_220368");').length, 2);
+      assert.doesNotMatch(unit.source, /static .*uint8_t/);
+      assert.match(unit.source, /requires-live-image-storage/);
+    } else {
+      assert.equal(unit.source.split('_Alignas(16) static const uint8_t __hex_unk_ro_220368[72]').length, 2);
+      assert.match(unit.source, /0x2a/);
+      assert.equal(unit.completeness, 'complete');
+    }
+    assert.equal(unit.globals.length, 1);
+    assert.equal(unit.globals[0].address, '0x220368');
+    assert.equal(unit.globals[0].size, writable ? null : 64);
+    const owner = writable ? 'uint32_t owner __asm__("unk_220368") = 42;' : '';
+    const update = writable ? 'owner = 87;' : '';
+    const driver = `${owner}
+int main(void) {
+    if (first_read() != 42) return 1;
+    ${update}
+    return second_read() != ${writable ? 87 : 42};
+}`;
+    execFileSync(cCompiler(), ['-x', 'c', '-std=gnu11', '-Wall', '-Werror', '-o', exe, '-'],
+      { input:unit.source + driver });
+    execFileSync(exe);
+    const forged = { ...first, pseudocode:first.pseudocode.replace(/ \+ \d+\)/, ' + 1000)') };
+    assert.equal(buildCTranslationUnit([forged]).functions[0].syntaxOnly, true);
+    const extra = { ...first, pseudocode:first.pseudocode.replace('#define', 'int unrelated = 1;\n#define') };
+    assert.equal(buildCTranslationUnit([extra]).functions[0].syntaxOnly, true);
+    if (!writable) {
+      const conflict = { ...second, pseudocode:second.pseudocode.replace('0x2a', '0x2b') };
+      const bad = buildCTranslationUnit([first, conflict]);
+      assert.equal(bad.completeness, 'partial');
+      assert.ok(bad.functions.every(fn => fn.syntaxOnly));
+      assert.equal(bad.globals.length, 0);
+      const shadow = { ...first, pseudocode:first.pseudocode.replace('return *', 'uint8_t unk_220368[4]; return *') };
+      assert.equal(buildCTranslationUnit([shadow]).functions[0].syntaxOnly, true);
+    }
+  }
+});
+
+test('REG-TU-IR-GLOBAL: single-line constants retain byte counts and reject overlapping storage', async () => {
+  const { buildCTranslationUnit } = await import('../js/analysis/query/translation-unit.js');
+  const source = '#include <stdint.h>\n_Alignas(16) static const uint8_t unk_2000[2] = { 0x01, 0x02 };\nint f(void)\n{\n    return unk_2000[1];\n}';
+  const pass = buildCTranslationUnit([{pseudocode:source}]);
+  assert.equal(pass.completeness, 'complete', pass.source);
+  assert.equal(pass.globals[0].size, 2);
+  for (const use of ['unk_2000[2]', '*(uint32_t*)unk_2000', '(uintptr_t)unk_2000']) {
+    const unknown = buildCTranslationUnit([{ pseudocode:source.replace('unk_2000[1]', use) }]);
+    assert.equal(unknown.completeness, 'partial');
+    assert.match(unknown.source, /unverified-immutable-storage-access/);
+    assert.equal(unknown.functions[0].syntaxOnly, false);
+  }
+  const wrongBound = source.replace('[2]', '[3]');
+  assert.equal(buildCTranslationUnit([{pseudocode:wrongBound}]).functions[0].syntaxOnly, true);
+  const overlap = { pseudocode:'int g(void)\n{\n    return global_2001;\n}',
+    ir:{instructions:[{loc:{kind:'global',address:0x2001n}, size:1}]} };
+  const pair = buildCTranslationUnit([{pseudocode:source}, overlap]);
+  assert.match(pair.source, /conflicting-global-backing-storage/);
+});
+
+test('REG-TU-IR-ACCESS: named aliases, helper preludes, uppercase labels and misaligned ELF reads', async (t) => {
+  const { buildCTranslationUnit } = await import('../js/analysis/query/translation-unit.js');
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'hex-ir-access-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  await initHexEngineWasmAsync();
+  const named = decompileGetArr(a => BigInt(a) === 0x220368n ? 'garr' : null);
+  const live = buildCTranslationUnit([named]);
+  assert.equal(live.functions[0].syntaxOnly, false, live.source);
+  assert.match(live.source, /#define garr \(__hex_live_220368 \+ 0\)/);
+  assert.match(live.source, /#undef garr/);
+  assert.deepEqual(live.fallbackDeclarations, []);
+  const helper = [
+    '#ifndef __hex_helper___hex_arm64_x_to_w_defined',
+    '#define __hex_helper___hex_arm64_x_to_w_defined',
+    'static inline uint32_t __hex_arm64_x_to_w(uint64_t x) { return (uint32_t)x; }',
+    '#endif',
+  ].join('\n');
+  const withHelper = named.pseudocode.replace('extern unsigned char', 'typedef __UINT32_TYPE__ uint32;\nextern unsigned char')
+    .replace('uint32_t get_arr', helper + '\nuint32_t get_arr')
+    .replace('return *', 'return __hex_arm64_x_to_w(*').replace('* 3;', '* 3);');
+  const composed = buildCTranslationUnit([{...named,pseudocode:withHelper}]);
+  assert.equal(composed.functions[0].syntaxOnly, false, composed.source);
+  assert.match(composed.source, /static inline uint32_t __hex_arm64_x_to_w/);
+  const fileBytes = elfWithData(0x220000, 0x1000);
+  fileBytes[68] = 4;
+  fileBytes[120 + 0x3a0] = 43;
+  fileBytes[120 + 0x365] = 41;
+  const scalar = (baseAddr, adr, funcName) => wasmDecompileArm64Function({
+    words:Uint32Array.from([adr, 0xb9400000, 0xd65f03c0]), baseAddr, funcName, fileBytes,
+  });
+  const upper = scalar(0x2101d8n, 0x10080e40, 'get_upper');
+  const odd = scalar(0x21019cn, 0x30080e40, 'get_odd');
+  for (const [input, label, driver] of [
+    [upper, 'get_upper', 'int main(void) { return get_upper() != 43; }'],
+    [odd, 'get_odd', 'int main(void) { return get_odd() != 41; }'],
+    [{...named,pseudocode:withHelper}, 'get_arr', 'uint32_t owner[16] __asm__("unk_220368"); int main(void) { owner[15] = 9; return get_arr(31) != 27; }'],
+  ]) {
+    const unit = buildCTranslationUnit([input]);
+    assert.equal(unit.functions[0].name, label);
+    assert.equal(unit.functions[0].syntaxOnly, false, unit.source);
+    assert.match(unit.source, /aligned\(1\), may_alias/);
+    const exe = join(dir, label);
+    execFileSync(cCompiler(), ['-x', 'c', '-std=gnu11', '-O2', '-fstrict-aliasing',
+      '-fsanitize=alignment', '-fno-sanitize-recover=alignment', '-Wall', '-Werror', '-o', exe, '-'],
+      {input:unit.source + driver});
+    execFileSync(exe);
+  }
+});

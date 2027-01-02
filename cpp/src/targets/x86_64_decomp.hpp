@@ -36,6 +36,10 @@ HexStatus hex_x86_64_ctx_add_symbol(
     int32_t param_count,
     uint32_t flags);
 
+HEX_WASM_EXPORT("hex_x86_64_ctx_add_data_relocation")
+HexStatus hex_x86_64_ctx_add_data_relocation(
+    uint64_t addr, const char* name_utf8, uint32_t name_len, int64_t addend);
+
 HEX_WASM_EXPORT("hex_x86_64_ctx_add_string")
 HexStatus hex_x86_64_ctx_add_string(
     uint64_t addr,

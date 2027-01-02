@@ -328,6 +328,66 @@ static void test_forwarded_gp_inputs() {
   hex_engine_scratch_reset();
 }
 
+// REG-SSA-MAPPED-LAYOUT. Forward X0 into the linked-list sum leaf. Neither
+// the name nor the call ABI reveals the five 64-bit reads at 0..32.
+static void test_mapped_layout() {
+  constexpr uint32_t ret = 0xd65f03c0u;
+  const std::vector<uint32_t> wrapper = {0xa9bf7bfdu, bl(1, 0x100), 0xa8c17bfdu, ret};
+  const std::vector<uint32_t> sum = {
+      0xa9400801u, 0x8b020021u, 0xa9410c02u, 0x8b020021u, 0xf9401002u, 0x8b030020u,
+      0x8b020000u, ret};
+  CHECK(hex_engine_init() == HEX_OK);
+  auto run = [](const std::vector<uint32_t>& words, const std::vector<uint32_t>& body,
+                uint32_t flags, bool conflict = false, bool declared = false) {
+    hex_engine_scratch_reset();
+    hex_engine_user_ctx_reset();
+    hex_engine_callee_code_clear();
+    if (declared) {
+      const uint8_t kind = hex_known_sigs::PK_UINT64;
+      CHECK(hex_engine_user_ctx_add_call_proto(kVa + 0x400u, 1u, hex_known_sigs::RET_UINT64,
+                                               0u, &kind, 1u) == HEX_OK);
+    }
+    if (!body.empty()) {
+      auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(body.size() * 4u));
+      CHECK(p != nullptr);
+      std::memcpy(p, body.data(), body.size() * 4u);
+      CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, body.size()) == HEX_OK);
+      if (conflict) CHECK(hex_engine_callee_code_map(kVa + 0x404u, 0u, p, 1u) == HEX_OK);
+    }
+    CHECK(hex_engine_decompile_arm64(words.data(), words.size(), kVa, "f", 1, flags) == HEX_OK);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  // #10312 + #10308: the WASM display path binds the mapped GP
+  // contract before the independent leaf-layout proof runs.
+  const uint32_t display = HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS;
+  CHECK(run(wrapper, sum, display).find("f(uint64_t* a1") != std::string::npos);
+  CHECK(run(wrapper, sum, display, true).find("f(uint64_t* a1") == std::string::npos);
+  CHECK(run(wrapper, sum, display, false, true).find("f(uint64_t a1") != std::string::npos);
+  for (const auto flags : {HEX_EMIT_FLAG_NONE, HEX_EMIT_FLAG_RECOMPILE_C}) {
+    const auto plain = run(wrapper, {}, flags);
+    CHECK(plain.find("f(uint64_t a1") != std::string::npos);
+    CHECK(run(wrapper, sum, flags).find("f(uint64_t* a1") != std::string::npos);
+    CHECK(run(wrapper, {0xb9400000u, ret}, flags).find("f(uint32_t* a1") != std::string::npos);
+    CHECK(run(wrapper, sum, flags, true) == plain);
+    for (const auto& invalid : std::vector<std::vector<uint32_t>>{
+             {0xf9400000u},                         // missing RET
+             {0x2a0003e0u, 0xf9400000u, ret},       // MOV W0,W0 truncates the base
+             {0xf9400001u, 0x8b000020u, ret},      // return includes the base
+             {0xf9400001u, 0xb9400000u, 0x8b010000u, ret}, // overlapping widths
+             {0xf9000000u, 0xf9400000u, ret}}) {   // store of the base itself
+      CHECK(run(wrapper, invalid, flags) == plain);
+    }
+    const std::vector<uint32_t> escape = {
+        0xa9bf7bfdu, 0xf9000020u, bl(2, 0x100), 0xa8c17bfdu, ret};
+    CHECK(run(escape, sum, flags) == run(escape, {}, flags));
+    const std::vector<uint32_t> truncate = {
+        0xa9bf7bfdu, 0x2a0003e0u, bl(2, 0x100), 0xa8c17bfdu, ret};
+    CHECK(run(truncate, sum, flags) == run(truncate, {}, flags));
+    CHECK(run(wrapper, sum, flags | HEX_EMIT_FLAG_SWIFT_ABI) == run(wrapper, {}, flags | HEX_EMIT_FLAG_SWIFT_ABI));
+  }
+  hex_engine_scratch_reset();
+}
+
 // REG-DISPLAY-CALLEE-X0: a singleton accessor initializes X0 on either
 // arm before an unmapped call/exit. The previous result must not feed it.
 static void test_overwritten_x0() {
@@ -699,13 +759,20 @@ static void test_trailing_unread_gp_dropped() {
   CHECK(only_x0.find("sub_100400((uint8_t)*in_x20);") != std::string::npos);
   // Negative control 1: reads X0 and X2 (hole at X1): must NOT drop X1 or shift X2.
   const std::string reads_x0_x2 = run({0x8B020000u, ret});
-  CHECK(reads_x0_x2.find("a1[2], a1[3])") != std::string::npos);
+  // #10308 / #10312: the alias lvalues are materialized as ordinary
+  // uint64_t values for the call ABI. Require every argument in order.
+  const std::string prefix = "sub_100400((uint8_t)*in_x20, "
+      "((uint64_t){(*(__hex_alias_u64*)&a1[2])}), "
+      "((uint64_t){(*(__hex_alias_u64*)&a1[3])})";
+  const std::string full = prefix + ", ((uint64_t){(*(__hex_alias_u64*)&a1[4])}));";
+  CHECK(reads_x0_x2.find(prefix + ");") != std::string::npos);
+  CHECK(reads_x0_x2.find("= (*(__hex_alias_u64*)&a1[4]);") != std::string::npos);
   // Negative control 2: reads [SP]: stack unproven, must keep trailing GP args.
   const std::string reads_stack = run({0xF94003E8u, 0x8B080000u, ret});
-  CHECK(reads_stack.find("a1[2], a1[3], a1[4])") != std::string::npos);
+  CHECK(reads_stack.find(full) != std::string::npos);
   // Negative control 3: unmapped callee: must keep all trailing GP args.
   const std::string unmapped = run({});
-  CHECK(unmapped.find("a1[2], a1[3], a1[4])") != std::string::npos);
+  CHECK(unmapped.find(full) != std::string::npos);
   hex_engine_callee_code_clear();
   hex_engine_scratch_reset();
 }
@@ -2392,6 +2459,7 @@ int main() {
   test_missing_and_limits();
   test_callee_reads_resolve_unknown_arguments();
   test_forwarded_gp_inputs();
+  test_mapped_layout();
   test_overwritten_x0();
   test_accessor_contract();
   test_map_validation();

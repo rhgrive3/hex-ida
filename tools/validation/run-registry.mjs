@@ -35,6 +35,7 @@
  *   - a pass is reported as XPASS (remove the knownFailing marker) and does not fail the run;
  *   - once `expires` is in the past (or missing/malformed) the entry fails the run.
  */
+import { availableCCompilers } from '../ci/c-compilers.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -62,7 +63,7 @@ export const ALLOWED_NODE_FLAGS = Object.freeze(['--experimental-vm-modules']);
 // REG-REGISTRY-NEEDS: 'playwrigth' and a bare 'clang' used to silently run the
 // test with no prerequisite checks. Validate the complete list before probing
 // anything: a missing first tool must not mask an invalid later prerequisite.
-const SUPPORTED_NEEDS = new Set(['node', 'fixtures:large', 'clang', 'playwright', 'wasm-build',
+const SUPPORTED_NEEDS = new Set(['node', 'fixtures:large', 'c-compiler', 'clang', 'playwright', 'wasm-build',
   'userscript-build', 'independent-verify-toolchain']);
 export function validateNeeds(needs) {
   if (needs === undefined) return null;
@@ -81,6 +82,11 @@ export function checkNeeds(needs = [], repoRoot = DEFAULT_ROOT) {
     if (need === 'fixtures:large') {
       if (!fs.existsSync(path.join(repoRoot, 'tests/.real-fixtures/battlecats'))) {
         return { ok: false, reason: 'SKIP[needs:fixtures:large]' };
+      }
+    } else if (need === 'c-compiler') {
+      if (!availableCCompilers().length) {
+        if (process.env.CC) throw new Error('Configured C compiler unavailable: ' + process.env.CC);
+        return { ok: false, reason: 'SKIP[needs:c-compiler]' };
       }
     } else if (need === 'clang') {
       if (clangAvailable === null) {

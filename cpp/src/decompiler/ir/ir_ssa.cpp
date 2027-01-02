@@ -1,4 +1,6 @@
 #include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/ir/ir_reduction_display.hpp"
+#include "decompiler/ir/ir_ssa_sccp.hpp"
 #include "decompiler/ir/arm64_callee_reads.hpp"
 
 #include <stddef.h>
@@ -1144,6 +1146,14 @@ static inline uint32_t add_inst(SsaFunction& fn, const IrInst& ins) {
   }
   const uint32_t id = fn.num_insts++;
   fn.insts[id] = ins;
+  // REG-SSA-ARENA-REUSE. GCC may leave the destination's padding
+  // untouched on assignment. Normalize only the live instruction, not
+  // the entire arena reservation (which can be much larger).
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_clear_padding)
+  __builtin_clear_padding(&fn.insts[id]);
+#endif
+#endif
   return id;
 }
 
@@ -3799,7 +3809,11 @@ static HexStatus build_arm64_ssa_sized(
     }
   }
 
-  // The register snapshots are lift-scope temporaries. Copy candidate IDs
+  // REG-NEON-V0-RET: keep the V0 snapshot past the lift scope even when
+  // TERM_RET.val selects X0. The other register snapshots are temporary.
+  out->ret_v0 = arena.alloc<uint32_t>(nb);
+  if (!out->ret_v0) return HEX_ERR_OOM;
+  // Copy display and homogeneous return candidate IDs
   // into function-owned storage before the scope is rewound.
   const bool infer_local_hfa = opts.check_executable_return_abi && !opts.is_swift_abi &&
       opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE;
@@ -4138,10 +4152,10 @@ static HexStatus build_arm64_ssa_sized(
     uint8_t* exit_is_ret = hex::arena_alloc_zeroed<uint8_t>(arena, nb);
     DomFrame* dstack = arena.alloc<DomFrame>(nb + 1u);
     UndoEntry* undo_log = arena.alloc<UndoEntry>(undo_cap);
-    uint32_t* ret_vec = arena.alloc<uint32_t>(nb);
+    uint32_t* ret_vec = out->ret_v0;
     uint32_t* ret_vec_hi = arena.alloc<uint32_t>(nb * 3u);
     uint32_t single_ret_gp_hi[3] = {kNoVal, kNoVal, kNoVal};
-    if (!exit_callee_vals || !exit_is_ret || !dstack || !undo_log || !ret_vec || !ret_vec_hi) {
+    if (!exit_callee_vals || !exit_is_ret || !dstack || !undo_log || !ret_vec_hi) {
       return HEX_ERR_OOM;
     }
     for (size_t idx = 0u; idx < static_cast<size_t>(nb) * kMaxCalleeSlots; ++idx) {
@@ -6170,6 +6184,18 @@ static HexStatus build_arm64_ssa_sized(
               ins.vec_subview = d.vec_subview;
               ins.vec_arrangement = d.vec_arrangement;
               switch (d.subop) {
+                case SIMD_SADDW: case SIMD_UADDW: case SIMD_SSUBW: case SIMD_USUBW: {
+                  // Extend Vm before lane arithmetic. Q selects only its
+                  // half, and either input can alias the destination.
+                  IrInst ext = ins;
+                  ext.subop = (d.subop == SIMD_SADDW || d.subop == SIMD_SSUBW) ? IR_NEON_SXTL : IR_NEON_UXTL;
+                  ext.imm = (uint64_t(d.aux) << 16u) | (uint64_t(d.aux2) << 8u);
+                  ext.src0 = read_vec(d.rm, d.aux ? 128u : 64u);
+                  ins.src1 = add_inst(*out, ext);
+                  if (ins.src1 == kNoVal) return HEX_ERR_OOM;
+                  ins.subop = (d.subop == SIMD_SADDW || d.subop == SIMD_UADDW) ? IR_NEON_ADD : IR_NEON_SUB;
+                  break;
+                }
                 case SIMD_CMGT:   ins.subop = IR_NEON_CMGT; break;
                 case SIMD_CMGE:   ins.subop = IR_NEON_CMGE; break;
                 case SIMD_UZP1:   ins.subop = IR_NEON_UZP1; break;
@@ -6179,6 +6205,9 @@ static HexStatus build_arm64_ssa_sized(
                 case SIMD_TRN1:   ins.subop = IR_NEON_TRN1; break;
                 case SIMD_TRN2:   ins.subop = IR_NEON_TRN2; break;
                 case SIMD_EXT:    ins.subop = IR_NEON_EXT; ins.imm = d.aux; break;
+                // REG-NEON-FABD (test_arm64_neon_fp_struct_ldst_native).
+                // Keep both ordered operands for default-FPCR NaN selection.
+                case SIMD_FABD:   ins.subop = IR_NEON_FABD; break;
                 case SIMD_FSUB:   ins.subop = IR_NEON_FSUB; break;
                 case SIMD_FDIV:   ins.subop = IR_NEON_FDIV; break;
                 case SIMD_FMAX:   ins.subop = IR_NEON_FMAX; break;
@@ -6200,10 +6229,11 @@ static HexStatus build_arm64_ssa_sized(
                 ins.src2 = read_vec(d.rm, d.width);
               } else {
                 ins.src0 = read_vec(d.rn, d.width);
-                ins.src1 = read_vec(d.rm, d.width);
+                if (ins.src1 == kNoVal) ins.src1 = read_vec(d.rm, d.width);
                 if (d.subop == SIMD_FMLA || d.subop == SIMD_FMLS) {
                   ins.src2 = read_vec(d.rd, d.width);
-                }              }
+                }
+              }
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
@@ -6216,6 +6246,13 @@ static HexStatus build_arm64_ssa_sized(
               ins.vec_subview = d.vec_subview;
               ins.vec_arrangement = d.vec_arrangement;
               ins.subop = IR_NEON_FP_UNOP;
+              // REG-NEON-FRINT (test_vector_rounding): frintp v0.2s,v0.2s;
+              // ret must return V0, not disappear as an unused scalar. The
+              // arrangement describes the active lanes, the result defines Q.
+              if (is_simd_fp_round(d.subop)) {
+                ins.width = 128u;
+                ins.vec_subview = VEC_SUB_Q;
+              }
               ins.imm = static_cast<uint64_t>(d.subop) |
                         (static_cast<uint64_t>(d.vec_arrangement) << 8u);
               const uint8_t src_w = (d.subop == SIMD_FP_FCVTN || d.subop == SIMD_FP_FCVTN2 ||
@@ -11085,6 +11122,15 @@ static HexStatus build_arm64_ssa_sized(
     // the generic ambiguous path earlier would remove the load or FCVT.
     if ((display_only_gp_load || ambiguous_cvt_bank) && out->ret_is_fp)
       out->ret_abi_ambiguous = true;
+    // REG-DECLARED-FP-EFFECTS (test_fp_reduction_views). The declared
+    // bank chooses the return, not which FP instructions were executed.
+    // A leaf with both X0 and V0 written can return a cursor while
+    // raising FE_INVALID on the empty path via FDIV S0,S0,S6.
+    using Bank = SsaBuildOptions::ExplicitRetBank;
+    if (leaf && !eff_opts.is_swift_abi && any_x0_written && out->ret_v0_computed &&
+        out->has_ret_val && !out->ret_abi_ambiguous && !out->hfa_count &&
+        eff_opts.explicit_ret_bank == (out->ret_is_fp ? Bank::FP : Bank::GP))
+      out->ordered_fp_width = detail::declared_fp_effect_width(*out);
     }  // Infer a return only when the enclosing function is not explicitly void.
   }
 
@@ -11766,6 +11812,10 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       sn.sp = resolve(sn.sp);
     }
 
+    // Use the DCE work buffer for the conditional constant plan. DCE then
+    // sees the reduced use graph, including unchanged effect and branch roots.
+    if (sccp::propagate(arena, fn, work)) changed = true;
+
     // 3. Side-effect-aware Dead-Code Elimination
     hex::mem_set(live, 0, ni);
     uint32_t wt = 0u;
@@ -11795,7 +11845,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       const IrInst& ins = fn.insts[i];
       if (ins.dead) continue;
       if (!fn.cfg.reachable_mask[ins.block]) continue;
-      if (ir_op_has_side_effect(ins)) {
+      if (ir_op_has_side_effect(ins) || detail::neon_fp_effect(ins) ||
+          detail::ordered_fp_effect(ins, fn.ordered_fp_width)) {
         mark_live(i);
       }
     }

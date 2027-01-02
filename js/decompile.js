@@ -3,11 +3,13 @@
  * Semantic-v2 function results can attach a presentation-only model carrying
  * the already-produced decompiler snapshot; never re-decompile that snapshot
  * through the legacy architecture path. */
+import { declarationBearingSource, namedGlobalAddressPreludeText } from './decompiler/c-output-closure.js';
 import { decompile as baseDecompile } from './decompile-base.js';
 import { markUnprovenArm64WideReturn } from './analysis/arm64-wide-return-publication.js';
 import { withholdUnmodeledArm64SimdConversion } from './analysis/arm64-simd-conversion-publication.js';
 import { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 import {
+  directArm64Targets,
   getEngineMode,
   isObjcMethodSymbol,
   isWasmEngineAvailable,
@@ -166,12 +168,12 @@ function detectModelArchitecture(model, opts) {
 }
 
 // REG-ARM64-SCRIPT-WASM (issues-454-455-script-architecture.mjs): every
-// display entry point should request the same native producer. Explicit
-// manual JS mode and other architectures keep their own engine selection.
+// ARM64 display entry point must request the native producer, including
+// scripts that bypass the query adapter.
 export function arm64DisplayOptions(app, model = null) {
   const arch = String(app?.store?.get?.('architecture') || app?.store?.get?.('capability')?.architecture
     || app?.currentSlice?.()?.capability?.architecture || detectModelArchitecture(model)).trim().toLowerCase();
-  return (arch === 'arm64' || arch === 'aarch64') && getEngineMode() !== 'js'
+  return arch === 'arm64' || arch === 'aarch64' || arch === 'arm64e'
     ? { autoWasm:true, globalDataDisplay:true, allowGeneralObjcWasm:true } : {};
 }
 
@@ -187,6 +189,15 @@ function toBigIntSafe(value) {
     try { return BigInt(trimmed); } catch { return null; }
   }
   return null;
+}
+
+// REG-FRAME-INPUT-RPC. Use the renderer's base and word validation
+// for BigInt, numeric and string addresses before resolving worker names.
+export function* arm64WorkerCallTargets(insns, addr) {
+  const base = toBigIntSafe(addr ?? insns[0]?.address ?? 0n);
+  if (base === null || base < 0n) return;
+  const words = extractArm64Words(insns);
+  if (words) yield* directArm64Targets(words, base);
 }
 
 export function extractArm64Words(insns) {
@@ -452,7 +463,7 @@ function returnsImmediately(code, arch, opts) {
   return classifyTinyFunction({ bytes, size:bytes.length, arch, autoWasm:opts?.autoWasm === true })?.kind === 'ret-only';
 }
 
-function tryWasmDecompile(model, opts) {
+function tryWasmDecompile(model, opts, pointerViewProofOnly = false) {
   const effectiveMode = getEngineMode(opts);
   if (effectiveMode === 'js') {
     recordFallback('decompile:wasm_disabled');
@@ -631,6 +642,7 @@ function tryWasmDecompile(model, opts) {
   const overlayActive = hasOverlayWork(overlay, opts?.objcVoidMethod ? baseAddr : null);
   const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
   const wasmArgs = {
+    signal: opts?.signal,
     autoWasm: !!opts?.autoWasm,
     engineOnly: opts?.engineOnly === true,
     words,
@@ -731,7 +743,7 @@ function tryWasmDecompile(model, opts) {
       const normalizedLines = normalizeStackSlotAliases(inputLines,liftOpts);
       const lifted = liftReexecutableLines(normalizedLines, liftOpts);
       skippedStyle = lifted?.styleSkipped;
-      if (lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
+      if (!pointerViewProofOnly && lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
         try {
           const extracted = liftOpts.autoWasm || liftOpts._nativeLayouts.native ? liftOpts._nativeLayouts : extractInferredParamStructs(lifted.lines, liftOpts._outInferredTypedefs);
           for (const entry of extracted) {
@@ -800,6 +812,18 @@ function tryWasmDecompile(model, opts) {
     ...(returnsImmediately(words, 'arm64', opts) ? { returnsImmediately:true } : {}),
     ...(isArm64Ilp32 ? { arch: 'arm64_32', pointerSizeBytes: 4, abiModel: 'ilp32' } : {}),
   };
+  // The TU adapter requests C syntax even for plain C functions. Keep
+  // the same producer as the individual query when that is its only option.
+  const plainCRequest = overlay?.objcSyntax === 'c' && !model.objcMethod && !opts.objcMethod &&
+    !opts.objcVoidMethod && !model.objcDisplaySlots?.length && !opts.objcDisplaySlots?.length &&
+    !hasOverlayWork({...overlay, objcSyntax:undefined});
+  if ((wasmRes.sharedOutput || opts?.globalDataDisplay === true) && !partial && (!overlayActive || plainCRequest) && !opts.autoWasm && !opts.engineOnly &&
+      !isArm64Ilp32 && !functionPrototype && !opts.functionDwarfTypes && !opts.userTypes &&
+      !opts.preserveRegisterLevel && !model.truncated && words === modelWords && words.length <= 512 &&
+      model.instructions?.length === words.length && wasmArgs.fileBytes) {
+    const view = frameInputView(baseOut);
+    if (view) attachPointerView(baseOut, view);
+  }
   if (overlayActive && !wasmRes.userContextApplied) {
     if (opts?.autoWasm) autoWasmRequired('user_context','native_overlay');
     return {
@@ -823,33 +847,13 @@ function tryWasmDecompile(model, opts) {
  * @param {ArrayLike<number>} words @param {bigint} baseAddr @returns {bigint[]}
  */
 export function arm64CodeBreaks(words, baseAddr, options = {}) {
-  if (words.length && getEngineMode(options)!=='js') {
-    const mask=wasmDiscoveryDecisions(words instanceof Uint32Array ? words : Uint32Array.from(words),19,words.length);
-    if (mask) {
-      const addresses=[];
-      for (let i=0;i<mask.length;++i) if (mask[i]) addresses.push(baseAddr+BigInt(i*4));
-      return addresses;
-    }
-  }
-  if (options.autoWasm && words.length) autoWasmRequired('code_breaks','hex_auto_structure');
-  const out = [];
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i] >>> 0;
-    const ends = (w & 0xfc000000) >>> 0 === 0x14000000 // b
-      || (w & 0xfffffc1f) >>> 0 === 0xd61f0000 // br
-      || (w & 0xfffff800) >>> 0 === 0xd61f0800 // braaz, brabz
-      || (w & 0xfffff800) >>> 0 === 0xd71f0800 // braa, brab
-      || (w & 0xfffffc1f) >>> 0 === 0xd65f0000 // ret
-      // #10170: mirror ARM64 PAC return bounds for manual JS mode.
-      // decompiler-provenance-initial-jump.test.mjs covers immediate and register forms.
-      || (w & 0xfffffbe0) >>> 0 === 0xd65f0be0 // retaa, retab, retaasppcr, retabsppcr
-      || (w & 0xffc0001f) >>> 0 === 0x5500001f // retaasppc, retabsppc
-      || w === 0xd69f03e0 || w === 0xd69f0bff || w === 0xd69f0fff // eret, eretaa, eretab
-      || (w & 0xffe0001f) >>> 0 === 0xd4200000 // brk
-      || (w & 0xffff0000) >>> 0 === 0; // udf
-    if (ends) out.push(baseAddr + BigInt(i * 4));
-  }
-  return out;
+  if (!words.length) return [];
+  options.signal?.throwIfAborted();
+  const mask = wasmDiscoveryDecisions(words instanceof Uint32Array ? words : Uint32Array.from(words), 19, words.length);
+  if (!mask) autoWasmRequired('code_breaks', 'hex_auto_structure');
+  const addresses = [];
+  for (let i = 0; i < mask.length; ++i) if (mask[i]) addresses.push(baseAddr + BigInt(i * 4));
+  return addresses;
 }
 
 /**
@@ -950,7 +954,228 @@ function rebuildLiftedSourceMap(liftedLines, origSourceMap) {
   return rebuilt.length > 0 ? rebuilt : origSourceMap;
 }
 
-function applyFallbackStackFrameLift(res, model, opts) {
+// REG-WASM-FRAME-INPUTS / #10308: the shared native producer owns the
+// pointer-role proof. Only adapt its already typed, complete C signature.
+// None of the helpers below analyze CFG/SSA, spills, calls or pointer roles.
+function nativePointerSignature(output) {
+  if (output?.wasmAccelerated !== true || output.completeness !== 'complete' ||
+      output.partial || output.lossFlags || output.lossReasons?.length || !Array.isArray(output.lines)) return null;
+  const signature = output.lines.findIndex(l =>
+    /^void\* [A-Za-z_]\w*\((?:uint64_t|void\*) a1(?:, (?:uint64_t|void\*) a[2-8])*\)$/.test(l.text));
+  const text = output.lines[signature]?.text;
+  const match = /^void\* ([A-Za-z_]\w*)\((.*)\)$/.exec(text ?? '');
+  if (!match || output.pseudocode?.split('\n')[signature]?.trim() !== text) return null;
+  const params = match[2].split(', ');
+  if (params.some((p,n) => p !== 'uint64_t a' + (n+1) && p !== 'void* a' + (n+1))) return null;
+  return {signature, text, name:match[1], params};
+}
+
+// Keep the producer and its shared TU cache in the original register-word
+// convention for the existing frame-spill display. This is purely an inverse
+// formatting projection: all typed formals must have only the exact
+// full-width cast-to-word saves already emitted by the native C renderer.
+// A typed parameter with any other printed use leaves the native producer
+// intact. Do not discover additional pointer parameters from their uses.
+function frameInputView(output) {
+  const proof = nativePointerSignature(output);
+  const {lines, pseudocode} = output;
+  if (!proof || !pseudocode.includes('struct stack_frame {')) return;
+  const {signature, text, params} = proof;
+  const numeric = params.map((_,n) => 'uint64_t a' + (n+1));
+  const display = params.slice();
+  const edits = new Map(), producerEdits = new Map();
+  for (let n = 0; n < params.length; n++) {
+    if (params[n] === numeric[n]) continue;
+    const name = 'a' + (n+1);
+    const token = new RegExp('\\b' + name + '\\b');
+    const savedValue = '(uint64_t)' + name;
+    const memcpyPrefix = '__builtin_memcpy(';
+    const memcpySuffix = ', &(uint64_t){' + savedValue + '}, sizeof(uint64_t));';
+    let uses = 0;
+    for (let i = signature + 1; i < lines.length; i++) {
+      const l = lines[i];
+      if (!token.test(l.text)) continue;
+      if (typeof l.addr !== 'bigint') return;
+      if (/^(?:frame\.local_[0-9a-f]+|\*\(uint64_t ?\*\)v\d+|s_v\d+->f[0-9a-f]+) = \(uint64_t\)a[1-8];$/.test(l.text) &&
+          l.text.endsWith(' = ' + savedValue + ';')) {
+        producerEdits.set(i, l.text.replace(' = ' + savedValue + ';', ' = ' + name + ';'));
+        edits.set(i, l.text.replace(' = ' + savedValue + ';', ' = (uintptr_t)' + name + ';'));
+        uses++;
+        continue;
+      }
+      if (l.text.startsWith(memcpyPrefix) && l.text.endsWith(memcpySuffix)) {
+        const dst = l.text.slice(memcpyPrefix.length, l.text.length - memcpySuffix.length);
+        if (!token.test(dst) &&
+            /^(?:v\d+|&?frame\.local_[0-9a-f]+|s_v\d+->f[0-9a-f]+|\(void ?\*\)\([\w\s+*()\-]+\))$/.test(dst)) {
+          producerEdits.set(i, l.text.slice(0,-memcpySuffix.length) + ', &(uint64_t){' + name + '}, sizeof(uint64_t));');
+          edits.set(i, l.text.slice(0,-memcpySuffix.length) + ', &(uint64_t){(uintptr_t)' + name + '}, sizeof(uint64_t));');
+          uses++;
+          continue;
+        }
+      }
+      return;
+    }
+    if (!uses || uses > 16) return;
+    display[n] = 'void *' + name;
+  }
+  if (!edits.size) return;
+  edits.set(signature, text.slice(0,text.indexOf('(')+1) + display.join(', ') + ')');
+  producerEdits.set(signature, text.slice(0,text.indexOf('(')+1) + numeric.join(', ') + ')');
+  const raw = pseudocode.split('\n'), producer = raw.slice(), projected = lines.slice();
+  for (const [i,replacement] of edits) {
+    if (raw[i]?.trim() !== lines[i].text) return;
+    producer[i] = raw[i].replace(lines[i].text, producerEdits.get(i));
+    raw[i] = raw[i].replace(lines[i].text, replacement);
+    projected[i] = {...lines[i], text:replacement};
+  }
+  output.lines = lines.map((l,i) => producerEdits.has(i) ? {...l,text:producerEdits.get(i)} : l);
+  output.pseudocode = producer.join('\n');
+  return {lines:projected, pseudocode:raw.join('\n'), signature:edits.get(signature)};
+}
+
+// REG-ELF-LIFTED-POINTERS: a standalone legacy renderer may write integer
+// carrier slots even when the *same function's* complete native linked
+// rendering has typed its formals. Use those native roles only, not a
+// separate textual/IR proof. Exact local binding and syntax checks below
+// ensure that replacing the display type doesn't change the rendered bits.
+function legacyPointerView(result, nativeOutput) {
+  const proof = nativePointerSignature(nativeOutput);
+  const bindings = result.ctx?.liveGlobalBindings;
+  const lines = result.lines;
+  if (!proof || !bindings?.length || !Array.isArray(lines) ||
+      result.ir?.arch !== 'arm64' || result.types?.ret?.type !== 'unknown' ||
+      result.prototype?.variadic || result.prototype?.indirectResult || result.prototype?.arguments?.length ||
+      (result.types.ret.semanticType?.bits && result.types.ret.semanticType.bits !== 64) ||
+      (result.prototype?.returnType && result.prototype.returnType !== 'unknown')) return;
+  const sig = lines.findIndex(l => l.kind === 'sig');
+  const signature = lines[sig]?.text;
+  const m = /^uint64 ([A-Za-z_]\w*)\((uint64 a[1-8](?:, uint64 a[1-8])*)\)$/.exec(signature);
+  if (!m || signature !== result.signature || m[1] !== proof.name) return;
+  const params = m[2].split(', ');
+  if (params.length !== proof.params.length) return;
+  const prelude = new Set(lines.slice(0,sig).map(l=>l.text));
+  const verifiedBindings = bindings.filter(b => b.provenance === 'elf-local-live-binding' &&
+    typeof b.address === 'bigint' && b.size > 0 && !b.interior && !b.extentConflict &&
+    b.type === `uint8_t[${b.size}]` &&
+    prelude.has(namedGlobalAddressPreludeText(b.name,b.address,b.size,true)));
+  if (!verifiedBindings.length) return;
+  const live = new Set(verifiedBindings.map(b=>b.name));
+  // The native linked C must name the same verified live owner, not
+  // merely return some pointer. Check only the renderer's exact existing
+  // linked import and return spelling. No address recovery from names.
+  const nativePrelude = new Set(nativeOutput.lines.slice(0,proof.signature).map(l=>l.text));
+  const nativeReturns = new Set();
+  const nativeCode = declarationBearingSource(nativeOutput.lines.map(l=>l.text).join('\n')).split('\n');
+  if (nativeCode.length !== nativeOutput.lines.length) return;
+  for (let i=proof.signature+1;i<nativeCode.length;i++) {
+    if (!/\breturn\b/.test(nativeCode[i])) continue;
+    const text = nativeOutput.lines[i].text.trim();
+    if (text === 'return 0;' || text === 'return (void *)0;') continue;
+    const ret = /^return \(void \*\)([A-Za-z_]\w*);$/.exec(text);
+    if (!ret || !live.has(ret[1]) || !nativePrelude.has(`extern unsigned char ${ret[1]}[];`)) return;
+    nativeReturns.add(ret[1]);
+  }
+  if (!nativeReturns.size) return;
+  const code = declarationBearingSource(lines.map(l=>l.text).join('\n')).split('\n');
+  if (code.length !== lines.length) return;
+  const next = lines.slice();
+  const returned = new Set();
+  for (let i=sig+1;i<code.length;i++) {
+    if (!/\breturn\b/.test(code[i]) || lines[i].text.trim() === 'return 0;') continue;
+    const ret = /^return \(uintptr_t\)([A-Za-z_]\w*);$/.exec(lines[i].text);
+    if (!ret || !nativeReturns.has(ret[1])) return;
+    next[i] = {...lines[i],text:`return ${ret[1]};`};
+    returned.add(ret[1]);
+  }
+  if (returned.size !== nativeReturns.size) return;
+  const spillText = /^stack_buf\[(\d+)\] = (a[1-8]);$/;
+  const storeText = /^\*\(u?int(?:8|16|32|64)_t \*\)(a[1-8]) = ([A-Za-z_]\w*|\d+);$/;
+  const aliasText = /^u?int(?:8|16|32|64)_t \*([A-Za-z_]\w*) = \(u?int(?:8|16|32|64)_t \*\)(a[1-8]);$/;
+  const grouped = /^u?int(?:8|16|32|64)_t (?:\*[A-Za-z_]\w*, )+\*([A-Za-z_]\w*) = \(u?int(?:8|16|32|64)_t \*\)(a[1-8]);$/;
+  const display = params.map((param,index) => {
+    const name = 'a'+(index+1);
+    // Decline any untyped native position. These raw-type/renderer checks
+    // are only about representing an already proved role in legacy C.
+    if (proof.params[index] !== 'void* ' + name) return param;
+    const arg = result.types.args?.[index];
+    if (param !== 'uint64 ' + name || arg?.reg !== 'x'+index || arg.index !== index ||
+        arg.type !== 'unknown' || (arg.semanticType?.bits && arg.semanticType.bits !== 64)) return param;
+    const token = new RegExp('\\b'+name+'\\b');
+    const stores = [];
+    let uses = 0;
+    for (let i=sig+1;i<code.length;i++) {
+      if (!token.test(code[i])) continue;
+      const text = lines[i].text.trim();
+      const spill = spillText.exec(text);
+      if (spill && spill[2] === name && spill[1].length <= 8) {
+        stores.push(i); uses++; continue;
+      }
+      const store = storeText.exec(text);
+      if (store && store[1] === name && store[2] !== name) { uses++; continue; }
+      const alias = aliasText.exec(text) ?? grouped.exec(text);
+      if (alias && alias[2] === name && lines[i].kind === 'decl' && !/^a[1-8]$/.test(alias[1])) {
+        uses++; continue;
+      }
+      return param;
+    }
+    if (!uses || uses > 16) return param;
+    for (const i of stores) next[i] = {...lines[i],text:lines[i].text.replace('= '+name+';', '= (uintptr_t)'+name+';')};
+    return 'void *' + name;
+  });
+  next[sig] = {...lines[sig],text:`void *${m[1]}(${display.join(', ')})`};
+  return {lines:next, pseudocode:renderLiftedLines(next), signature:next[sig].text};
+}
+
+// The raw producer owns the attestation. Full worker RPC clones the lines
+// and internal reference together; reduced presentation DTOs omit it.
+// In-place edits, stale row/source identity, and re-projection all fail closed.
+function attachPointerView(output, view) {
+  const rows = output.lines.map(({text,addr,row,source}) =>
+    ({text,addr,row,addresses:source?.addresses?.slice()}));
+  output.ctx = {...output.ctx, frameInputs:{lines:output.lines, rows, original:output.pseudocode, view}};
+}
+
+export function standalonePointerView(result) {
+  if (result?.engine !== 'wasm' && result?.engine !== 'js') return result;
+  const projection = result.ctx?.frameInputs;
+  if (!projection || !Array.isArray(result.lines) || projection.lines !== result.lines ||
+      typeof result.pseudocode !== 'string' || projection.original !== result.pseudocode) return result;
+  if (!Array.isArray(projection.rows) || result.lines.length !== projection.rows.length ||
+      projection.rows.some((saved,i) => {
+        if (!saved || (saved.addresses !== undefined && !Array.isArray(saved.addresses))) return true;
+        const {text,addr,row,addresses} = saved;
+        const current = result.lines[i];
+        const actual = current?.source?.addresses;
+        return !current || current.text !== text || current.addr !== addr || current.row !== row ||
+          (addresses === undefined ? actual !== undefined : !Array.isArray(actual) ||
+            actual.length !== addresses.length || addresses.some((a,j) => a !== actual[j]));
+      })) return result;
+  const {lines,pseudocode,signature} = projection.view ?? {};
+  if (!Array.isArray(lines) || lines.length !== result.lines.length ||
+      typeof pseudocode !== 'string' || typeof signature !== 'string' ||
+      !lines.some(l => l?.text === signature) ||
+      lines.some((l,i) => {
+        const raw = result.lines[i];
+        const original = raw?.source?.addresses;
+        const projected = l?.source?.addresses;
+        return !l || typeof l.text !== 'string' || l.addr !== raw?.addr || l.row !== raw?.row ||
+          (original === undefined ? projected !== undefined : !Array.isArray(projected) ||
+            projected.length !== original.length || original.some((a,j)=>a !== projected[j]));
+      })) return result;
+  const viewRows = pseudocode.split('\n');
+  if (result.engine === 'js' ? pseudocode !== renderLiftedLines(lines) :
+      viewRows.length !== lines.length || viewRows.some((row,i)=>row.trim() !== lines[i].text.trim())) return result;
+  const view = {...result,lines:structuredClone(lines),pseudocode,signature};
+  if (result.engine === 'js' && result.renderProvenance != null) {
+    view.renderProvenance = buildRenderProvenance({
+      result:view, snapshotId:result.renderProvenance.snapshotId ?? null,
+      budget:result.renderProvenance.budget ?? null,
+    });
+  }
+  return view;
+}
+
+function applyFallbackStackFrameLift(res, model, opts, fallbackReason = null) {
   if (!res || typeof res !== 'object') return res;
   if (
     opts?.preserveRegisterLevel === true
@@ -1017,6 +1242,33 @@ function applyFallbackStackFrameLift(res, model, opts) {
       lines: lifted.lines,
       sourceMap: rebuiltSourceMap,
     };
+    // The legacy body remains authoritative only as its existing manual
+    // fallback. A standalone native rejection can be packaging-specific;
+    // make at most one existing linked-native request for the same model
+    // to obtain type roles. Never retry the standalone renderer or mint a
+    // role when the engine was explicitly disabled, unavailable or rejects.
+    if (arch === 'arm64' && fallbackReason === 'wasm_rejected' &&
+        res.ctx?.liveGlobalBindings?.length && !res.ctx.unknownInstructions &&
+        !model?.functionPrototype && !opts.functionPrototype && !opts.functionDwarfTypes &&
+        !opts.userTypes && !opts.engineOnly && !opts.autoWasm && !opts.globalDataDisplay &&
+        !opts.allowLinkedStorageDisplay && !opts.ir && !opts.cxxEvidence && !model.objcMethod &&
+        !opts.objcMethod && !opts.objcVoidMethod && !model.truncated &&
+        model.instructions?.length > 1 && model.instructions.length <= 512 &&
+        getEngineMode(opts) !== 'js' && isWasmEngineAvailable() &&
+        (opts.fileBytes ?? model.fileBytes) instanceof Uint8Array &&
+        !hasOverlayWork({...opts,objcSyntax:undefined},baseAddr)) {
+      try {
+        // Read the existing native rendering, but do not publish its
+        // inferred layouts into the binary's cross-function registry.
+        const native = tryWasmDecompile(model,{...opts,globalDataDisplay:true,autoWasm:true,wholeOnly:true},true).result;
+        const view = legacyPointerView(updated,native);
+        if (view) attachPointerView(updated,view);
+      } catch (error) {
+        // A failed proof request cannot turn the legacy body into native C.
+        if (error?.name === 'AbortError') throw error;
+        recordFallback('decompile:pointer_view_native_unavailable');
+      }
+    }
     if (res.renderProvenance != null) {
       try {
         updated.renderProvenance = buildRenderProvenance({
@@ -1030,7 +1282,8 @@ function applyFallbackStackFrameLift(res, model, opts) {
       }
     }
     return updated;
-  } catch {
+  } catch (error) {
+    if (error?.name === 'AbortError') throw error;
     return res;
   }
 }
@@ -1118,7 +1371,10 @@ export function tryDecompileFastPath(model, opts = {}) {
 }
 
 function decompileFast(model, opts) {
-  const canonical = canonicalSnapshot(model);
+  // #10308: a UI presentation can retain stale JS C (even with copied
+  // native status flags). Strict requests need a native result for this
+  // model/options; the cached DTO is not that authority.
+  const canonical = opts.autoWasm || opts.engineOnly ? null : canonicalSnapshot(model);
   if (canonical) {
     recordFallback('decompile_result:canonical');
     const arch = detectModelArchitecture(model, opts);
@@ -1135,8 +1391,8 @@ function decompileFast(model, opts) {
     return { result: { ...wasmRes, engine: 'wasm' }, fallbackReason: null };
   }
   // REG-ARM64-ENGINE-ONLY (tests/arm64-engine-policy.test.mjs): the product
-  // app names the rejection and offers Assembly. The JavaScript renderer runs
-  // on ARM64 only when somebody asks for it.
+  // app names the rejection and offers Assembly. Only legacy callers
+  // outside the product can reach the compatibility renderer.
   const limit = fallbackReason === 'wasm_rejected' ? arm64DecompileLimit() : null;
   if (opts?.autoWasm) autoWasmRequired('decompile', fallbackReason, limit);
   // An engine that trapped or never loaded says nothing about the function.
@@ -1152,14 +1408,14 @@ export function decompileJsFallback(model, opts = {}, fallbackReason = null) {
 }
 
 function decompileFallback(model, opts, fallbackReason) {
-  if (opts?.autoWasm) autoWasmRequired('decompile',fallbackReason ?? 'js_fallback');
+  if (opts?.autoWasm || opts?.engineOnly) autoWasmRequired('decompile', fallbackReason ?? 'js_fallback');
   recordFallback('decompile_result:js');
   let jsRes;
   if (getEngineMode(opts) === 'js') {
     const prevMode = globalThis.__HEX_ENGINE_MODE__;
     globalThis.__HEX_ENGINE_MODE__ = 'js';
     try {
-      jsRes = applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts);
+      jsRes = applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts, fallbackReason);
     } finally {
       if (prevMode === undefined) {
         delete globalThis.__HEX_ENGINE_MODE__;
@@ -1168,7 +1424,7 @@ function decompileFallback(model, opts, fallbackReason) {
       }
     }
   } else {
-    jsRes = applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts);
+    jsRes = applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts, fallbackReason);
   }
   const publication = {
     engine: 'js',

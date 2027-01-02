@@ -50,6 +50,7 @@
  *   sel     条件で選ぶ      cc, a, b, cmp
  */
 
+import { arm64FmovTransfer } from './types-legacy.js';
 import { knownCallSignature } from './decompiler/call-prototypes.js';
 
 const MAX_DEPTH = 22;      // これより深い木は読めないので、途中で切って reg に戻す
@@ -438,8 +439,10 @@ function regKeyOf(op) {
 
 function regBits(op) { return op && op.bits ? op.bits : 64; }
 
+const GP_EXTENSIONS = { sxtb:'sxt8', sxth:'sxt16', sxtw:'sxt32', uxtb:'uxt8', uxth:'uxt16', uxtw:'uxt32' };
+
 /** オペランドに掛かっている shift/extend を式に反映する。 */
-function applyShift(n, sh, bits) {
+function applyShift(n, sh, bits, packedGp = false) {
   if (!n || !sh) return n;
   const amount = sh.amount == null ? 0 : BigInt(sh.amount);
   switch (sh.op) {
@@ -447,13 +450,16 @@ function applyShift(n, sh, bits) {
     case 'lsr': return bin('shr', n, constNode(amount), bits);
     case 'asr': return bin('sar', n, constNode(amount), bits);
     case 'ror': return bin('ror', n, constNode(amount), bits);
-    case 'uxtb': return amount ? bin('shl', un('uxt8', n), constNode(amount), bits) : un('uxt8', n);
-    case 'uxth': return amount ? bin('shl', un('uxt16', n), constNode(amount), bits) : un('uxt16', n);
-    case 'uxtw': return amount ? bin('shl', un('uxt32', n), constNode(amount), bits) : un('uxt32', n);
-    case 'sxtb': return amount ? bin('shl', un('sxt8', n), constNode(amount), bits) : un('sxt8', n);
-    case 'sxth': return amount ? bin('shl', un('sxt16', n), constNode(amount), bits) : un('sxt16', n);
-    case 'sxtw': return amount ? bin('shl', un('sxt32', n), constNode(amount), bits) : un('sxt32', n);
-    case 'uxtx': case 'sxtx': return amount ? bin('shl', n, constNode(amount), bits) : n;
+    case 'uxtb': case 'uxth': case 'uxtw': case 'uxtx':
+    case 'sxtb': case 'sxth': case 'sxtw': case 'sxtx': {
+      const ext = GP_EXTENSIONS[sh.op];
+      let value = ext ? un(ext, n) : n;
+      // REG-FMOV-EXTENDED (arm64-scalar-entry-bits.test.mjs). With
+      // X9=1, ADD X0,X9,W8,SXTW must return 0x80000000 at INT32_MAX.
+      // Extend first, then shift and add in the unsigned operation width.
+      if (packedGp && (bits === 32 || bits === 64)) value = un(bits === 64 ? 'uxt64' : 'uxt32', value);
+      return amount ? bin('shl', value, constNode(amount), bits) : value;
+    }
     default: return n;
   }
 }
@@ -483,7 +489,12 @@ const BIN_MN = {
  * 関数 1 つぶんの値グラフを組み立てる。
  *
  * @param {object} model buildSemanticModel の結果
- * @param {object} [opts] { symbolFor(addr), textAt(addr) }
+ * @param {object} [opts]
+ * @param {Function} [opts.symbolFor]
+ * @param {Function} [opts.textAt]
+ * @param {Function} [opts.knownCallSignature]
+ * @param {boolean} [opts.mutableMemoryBases]
+ * @param {ReadonlySet<string>} [opts.packedFmov] Locally proven integer SIMD carriers.
  * @returns {{at, defAt, rows, memWrites, returns}}
  *   at(row, reg)    その行に入る時点で reg が持っていた値（ノード）
  *   defAt(row, reg) その行が作った値
@@ -687,7 +698,12 @@ export function buildValues(model, opts) {
       let v = get(key, row);
       // w レジスタとして読むときは下 32 ビットだけ
       if (op.bits === 32 && op.cls === 'gp') v = narrow32(v);
-      return applyShift(v, op.shift, bits);
+      // REG-FMOV-WX-WIDTH (arm64-scalar-entry-bits.test.mjs). Reading
+      // X8 after FMOV W8,S0 must widen the low word before arithmetic.
+      // Casting only the final sum loses the carry from UINT32_MAX + 1.
+      const packedGp = !!o.packedFmov?.size && op.cls === 'gp';
+      if (packedGp && op.bits === 64 && v.k === 'un' && NARROW_EXTENSIONS.has(v.op)) v = un('uxt64', v);
+      return applyShift(v, op.shift, bits, packedGp);
     }
     return null;
   };
@@ -1023,7 +1039,24 @@ export function buildValues(model, opts) {
       const isFpOrVecSrc = !!(srcOp && srcOp.k === 'reg' && (srcOp.cls === 'fp' || srcOp.cls === 'vec'));
       const isGpDst = !!(dstOp && dstOp.cls === 'gp');
       const isGpSrc = !!(srcOp && srcOp.k === 'reg' && (srcOp.cls === 'gp' || srcOp.cls === 'zr'));
-      if (base === 'fmov' && isFpOrVecDst && isGpSrc) {
+      // REG-FMOV-PACKED-BITS: LDR Q1,[X0]; FMOV W0,S1 of 1 returns 1,
+      // not 0x3f800000. Use the legacy renderer’s proven integer storage
+      // for both directions (arm64-scalar-entry-bits.test.mjs).
+      const move = o.packedFmov?.size && arm64FmovTransfer(insn);
+      if (move && o.packedFmov.has(move.v)) {
+        const op = move.bits === 32 ? 'uxt32' : 'uxt64';
+        const input = valueOf(srcOp, row, move.bits);
+        const converted = un(op, input);
+        // #10308: ADD W8; FMOV S1,W8; STR Q1; overwrite S1; return W8.
+        // The cast may be idempotent, but the two writable registers are
+        // distinct definitions. Never name the source node after the copy.
+        // Regression: arm64-scalar-entry-bits.test.mjs, packed FMOV.
+        // A newly narrowed W-operand already owns its cast node. Wrap
+        // only an existing register definition, not that transient cast;
+        // the all-encoding source-edge proof requires an exact input.
+        const sharedRegister = converted === input && input === get(regKeyOf(srcOp), row);
+        emit(dst, sharedRegister ? node('un', {op, a:input}) : converted);
+      } else if (base === 'fmov' && isFpOrVecDst && isGpSrc) {
         const w = (regBits(srcOp) === 32 || regBits(dstOp) === 32) ? 32 : 64;
         emit(dst, un(w === 32 ? 'bitcast_u32_f32' : 'bitcast_u64_f64', valueOf(srcOp, row, w)));
       } else if (base === 'fmov' && isGpDst && isFpOrVecSrc) {
@@ -1221,8 +1254,7 @@ export function buildValues(model, opts) {
       for (const [key, snapshot] of retained) regs.set(key, snapshot);
     } else if (base === 'sxtb' || base === 'sxth' || base === 'sxtw' ||
                base === 'uxtb' || base === 'uxth' || base === 'uxtw') {
-      const map = { sxtb: 'sxt8', sxth: 'sxt16', sxtw: 'sxt32', uxtb: 'uxt8', uxth: 'uxt16', uxtw: 'uxt32' };
-      emit(dst, un(map[base], valueOf(insn.ops[1], row, 64)));
+      emit(dst, un(GP_EXTENSIONS[base], valueOf(insn.ops[1], row, 64)));
     } else if (base === 'ubfx' || base === 'sbfx') {
       const lsb = insn.ops[2] && insn.ops[2].value != null ? insn.ops[2].value : 0n;
       const width = insn.ops[3] && insn.ops[3].value != null ? insn.ops[3].value : 0n;

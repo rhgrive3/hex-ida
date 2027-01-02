@@ -164,6 +164,8 @@ struct TypeBinding {
 // TypeEnv: Unified Constraint-Based Type Environment
 // ============================================================================
 
+struct SsaLayoutAnalysis;
+
 struct TypeEnv {
   hex::til::TilView til_view;
   const UserDecompileContext* user_ctx;
@@ -179,6 +181,9 @@ struct TypeEnv {
 
   uint32_t conflict_count;
   TypeConflict conflicts[kTypeEnvMaxConflicts];
+
+  // Optional, caller-owned evidence for this function and its direct callees.
+  SsaLayoutAnalysis* layouts = nullptr;
 
   void reset();
 

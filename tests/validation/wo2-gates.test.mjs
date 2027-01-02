@@ -122,6 +122,30 @@ test('G-ORDER: blocks phase PR when prerequisite is not done with passing eviden
   assert.equal(allowed.ok, true);
 });
 
+test('REG-WO1-C-G15: generic green runs cannot attest completion of the migration gate (#10308)', () => {
+  const green = { sha:'a'.repeat(40), workflow:'pr-fast-gate.yml', run_id:12345, conclusion:'success' };
+  const requires = ['WO1-R', 'WO1-Q', 'WO1-F', 'WO1-S'];
+  const phasesData = { phases:[
+    ...requires.map(id => ({ id, requires:[], status:'done', evidence:[green] })),
+    { id:'WO1-C', requires, status:'done', evidence:[green, { ...green, sha:'b'.repeat(40), run_id:12346 }] },
+  ] };
+  // Even distinct exact-head successes are not the two verified per-kind
+  // corpus comparisons required by WO1 §7.2-7.4.
+  const order = checkPhaseOrder({ phasesData, labels:['fix-main'], body:'Phase-override: repair' });
+  assert.equal(order.ok, false);
+  assert.ok(order.errors.some(error => error.includes('WO1-C') && error.includes('G15')));
+  const evidence = checkLedgerEvidence({ phasesData, ledgerText:'# test ledger', offline:false,
+    fetcher:(_repo, runId) => ({ head_sha:(runId === 12345 ? green.sha : 'b'.repeat(40)),
+      conclusion:'success', status:'completed', path:'.github/workflows/pr-fast-gate.yml' }) });
+  assert.equal(evidence.ok, false);
+  assert.ok(evidence.errors.some(error => error.includes('WO1-C') && error.includes('G15')));
+  // In-progress work remains possible once prerequisites are satisfied;
+  // this gate does not pretend the stage is completed or block ordinary PRs.
+  phasesData.phases.at(-1).status = 'in_progress';
+  assert.equal(checkPhaseOrder({ phasesData, body:'Phase: WO1-C' }).ok, true);
+  assert.equal(checkLedgerEvidence({ phasesData, ledgerText:'# test ledger', offline:true }).ok, true);
+});
+
 test('G-EVIDENCE: rejects fabricated ledger claims and mismatched run_id SHA/conclusion', () => {
   const offline = checkLedgerEvidence({ offline: true });
   assert.equal(offline.ok, true, offline.errors.join('\n'));
@@ -1833,6 +1857,38 @@ function checkMacroCredits(cases) {
   }
 }
 
+test('PR #10308: C-tool registry and compilations agree on a single available compiler', async t => {
+  const { availableCCompilers, requireCCompilers } = await import('../../tools/ci/c-compilers.mjs');
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-cc-tools-'));
+  t.after(() => fs.rmSync(bin, { recursive:true, force:true }));
+  const env = { ...process.env, PATH:bin, CC:'' };
+  for (const [name, want] of [[null, []], ['cc', ['cc']], ['gcc', ['gcc']], ['clang', ['clang', 'gcc']]]) {
+    if (name) fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n[ "$1" = --version ]\n', { mode:0o700 });
+    assert.deepEqual(availableCCompilers(env), want);
+  }
+  const command = ['--input-type=module', '-e', `import {checkNeeds} from ${JSON.stringify(new URL('../../tools/validation/run-registry.mjs', import.meta.url))}; console.log(JSON.stringify(checkNeeds(['c-compiler'])));`];
+  const check = ({ PATH, CC }) => spawnSync(process.execPath, command, { env:{ ...env, PATH, CC }, encoding:'utf8' });
+  const missing = check({ PATH:path.join(bin, 'empty'), CC:'' });
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.deepEqual(JSON.parse(missing.stdout), { ok:false, reason:'SKIP[needs:c-compiler]' });
+  const invalid = check({ PATH:bin, CC:'missing' });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /Configured C compiler unavailable: missing/);
+  assert.deepEqual(requireCCompilers({ ...env, CC:'cc' }), ['cc']);
+  assert.throws(() => requireCCompilers({ ...env, CC:'missing' }), /C compiler required: missing/);
+  for (const [reg, name] of [['wo1', 'tests/decompiler/practical-faithful-tu.test.mjs'],
+    ['common', 'tests/reg-ir-v2-unk-symbol-name.test.mjs'],
+    ['common', 'tests/wasm-ir-v2-unk-globals.test.mjs'], ['wo4', 'tests/claude-review-agent-e.test.mjs']]) {
+    const registry = JSON.parse(fs.readFileSync(new URL('../registry/' + reg + '.json', import.meta.url), 'utf8'));
+    const entry=registry.tests.find(row => row.path === name);
+    assert.ok(entry,name);
+    // These are mixed suites. Keep the independently executable checks
+    // scheduled without C tools; requireCCompilers above still fails the
+    // compiler-specific oracle rather than claiming it passed.
+    assert.equal(entry.needs?.includes('c-compiler') ?? false,false,name);
+  }
+});
+
 test('REG-REGISTRY-NEEDS: malformed prerequisites cannot turn into a passing or skipped test', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-needs-contract-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -1858,4 +1914,44 @@ test('REG-REGISTRY-NEEDS: malformed prerequisites cannot turn into a passing or 
     assert.equal(result.skipped, 1);
     for (let i = 0; i < entries.length; i++) assert.equal(fs.existsSync(path.join(root, 'ran-' + i)), i < 3);
   }
+});
+
+
+// #10308: compiler oracles live beside independent JS/native checks in
+// these mixed suites. A missing C compiler must fail the dependent oracle
+// explicitly rather than silently skip the entire file at registry preflight.
+test('#10308 mixed compiler oracle suites keep independent checks scheduled', () => {
+  const mixed = {
+    common:['reg-ir-v2-unk-symbol-name','c2-c3-c5-c6-regressions','deep-audit-r16','deep-audit-r19',
+      'deep-audit-wasm-10swarm','w-port-regressions','wasm-ir-v2-unk-globals'].map(n=>`tests/${n}.test.mjs`),
+    wo1:['decompile-engine-field','ir-shadow-gate','practical-faithful-tu','wasm-first-migration'].map(n=>`tests/decompiler/${n}.test.mjs`),
+    wo4:['tests/claude-review-agent-e.test.mjs'],
+    wo5:['tests/swift-abi-ir.test.mjs'],
+  };
+  for (const [owner, paths] of Object.entries(mixed)) {
+    const json = JSON.parse(fs.readFileSync(new URL(`../registry/${owner}.json`,import.meta.url),'utf8'));
+    for (const path of paths) {
+      const entry = json.tests.find(row=>row.path === path);
+      assert.ok(entry,path);
+      assert.ok(!entry.needs?.includes('c-compiler') && !entry.needs?.includes('clang'),path);
+    }
+  }
+});
+
+
+test('#10308 compiler-free mixed suites execute independent tests without passing the C oracle', () => {
+  const env = { ...process.env, PATH:'', CC:'' };
+  delete env.NODE_TEST_CONTEXT;
+  const files = ['tests/decompiler/practical-faithful-tu.test.mjs',
+    'tests/reg-ir-v2-unk-symbol-name.test.mjs'];
+  const run = pattern => spawnSync(process.execPath,['--test','--test-reporter=tap',
+    '--test-name-pattern='+pattern,...files], { cwd:new URL('../../',import.meta.url), env,
+      encoding:'utf8', timeout:30000 });
+  const js = run('existing contract: undefined goto label|ignores strings, comments, and C/libc keywords');
+  assert.equal(js.status,0,js.stderr+js.stdout);
+  assert.match(js.stdout,/# pass 2\b/);
+  const dependent = run('emits C11 warning-free|preserve the WASM global backing');
+  assert.equal(dependent.status,1,dependent.stderr+dependent.stdout);
+  assert.match(dependent.stdout,/C compiler required/);
+  assert.match(dependent.stdout,/# fail 2\b/);
 });

@@ -9,7 +9,7 @@
  * plus JS Worker heap caps, HEX-DB shard/cache caps, and converger budgets.
  */
 
-import * as engineLoader from '../hex-engine-wasm.js';
+import { currentEngineInitialMemoryBytes } from '../wasm-telemetry.js';
 
 export const PROFILE_ID_MOBILE_256M = 0;
 export const PROFILE_ID_DESKTOP_HIGH = 1;
@@ -30,9 +30,8 @@ const GIB = 1024 * 1024 * 1024;
 // Keep the profile independent of the optional page broker. Importing
 // it here loads module 200 at startup (tests/issue-2622-startup-module-graph.mjs).
 export const WASM_MAX_MEMORY_BYTES = 80 * MIB;
-// REG-WASM-PROFILE (tests/wasm-memory-ceiling.test.mjs): older generated
-// loaders predate the metadata export and ship a 178-page engine.
-const WASM_INITIAL_MEMORY_BYTES = Reflect.get(engineLoader, 'HEX_ENGINE_INITIAL_MEMORY_BYTES') ?? 178 * 64 * KIB;
+// #10308: the initial allocation is artifact metadata, not a tier budget.
+// An engine-free worker has no declared memory to report (null).
 export const HEX_FIXED_SLOTS_TOTAL_BYTES = 1024 * KIB; // Slots 0..4 = 1 MiB
 
 /**
@@ -142,10 +141,7 @@ export const MOBILE_RUNTIME_PROFILE = Object.freeze({
     emuMaxCowPages: 64,
   }),
   wasm: Object.freeze({
-    get initialMemoryBytes() {
-      // #10312: fetched modules can differ from the embedded generation.
-      return Reflect.get(engineLoader, 'getHexEngineInitialMemoryBytes')?.() ?? WASM_INITIAL_MEMORY_BYTES;
-    },
+    get initialMemoryBytes() { return currentEngineInitialMemoryBytes(); },
     // REG-WASM-PROFILE (tests/wasm-memory-ceiling.test.mjs): the
     // 18 MiB arena already exceeds the old 15.625 MiB linear estimate.
     maxLinearBytes: WASM_MAX_MEMORY_BYTES,
@@ -186,10 +182,7 @@ export const DESKTOP_RUNTIME_PROFILE = Object.freeze({
     emuMaxCowPages: 512,
   }),
   wasm: Object.freeze({
-    get initialMemoryBytes() {
-      // #10312: fetched modules can differ from the embedded generation.
-      return Reflect.get(engineLoader, 'getHexEngineInitialMemoryBytes')?.() ?? WASM_INITIAL_MEMORY_BYTES;
-    },
+    get initialMemoryBytes() { return currentEngineInitialMemoryBytes(); },
     maxLinearBytes: WASM_MAX_MEMORY_BYTES,
     typeArenaMaxBytes: DESKTOP_CPP_RUNTIME_LIMITS.type_arena_max_bytes,
   }),

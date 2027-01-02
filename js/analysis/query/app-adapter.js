@@ -3,11 +3,11 @@ import { isPlainObject } from '../../core/validation.js';
 import { queryAddress as addressOf } from '../../core/address.js';
 import { discoveryIncompleteReason } from '../../symbols.js';
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
-import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
+import { analyzeFunctionCached, resolvePointerBytes, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { prettyName } from '../../rtti.js';
 import { buildOverlay } from '../../narrate.js';
 import { engineRequired, getEngineMode, wasmObjcClassCallAbi, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
-import { decompile, extractArm64Words } from '../../decompile.js';
+import { decompile, extractArm64Words, standalonePointerView } from '../../decompile.js';
 import { resolveCodeSymbolName, displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { nativeCppDisplay, annotateCppDisplay } from '../../decompiler/cxx-evidence.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
@@ -3101,7 +3101,7 @@ export function createAppAnalysisQueryAdapter(app) {
             app.notes, app?.symbols?.originalExact?.(displayAddr)?.name);
         }
         const { value:published, withheld, unexpected } = publicDecompilerProjection(
-          displayDeclaration?.types ? objcDisplaySignature(value, displayDeclaration) : value,
+          displayDeclaration?.types ? objcDisplaySignature(value, displayDeclaration) : standalonePointerView(value),
         );
         const valueCompleteness = completenessOf(value, 'complete');
         const baseCompleteness = completeness != null
@@ -3130,10 +3130,9 @@ export function createAppAnalysisQueryAdapter(app) {
       // REG-ARM64-QUERY-AUTO (decompile-engine-field): a manual JS
       // preview is not proof the automatic ARM64 producer ran. Keep the
       // strict path separate at both cache levels and at the worker boundary.
-      // REG-ARM64-ENGINE-ONLY: an explicit comparison API request may
-      // choose JS, but cannot override an automatic query or its cache.
-      const simpleDecompiler = options.simpleDecompiler === true && !options.autoWasm;
-      const engineOnly = !simpleDecompiler && engineRequired(app);
+      // REG-ARM64-ENGINE-ONLY: stale simpleDecompiler requests must
+      // not bypass an engine rejection or publish a second cache entry.
+      const engineOnly = engineRequired(app);
       const strictQuery = options.autoWasm === true &&
         (supportsArm64SemanticAnalysis(architectureOf(app)) || architectureOf(app) === 'aarch64');
       const nativeOnly = strictQuery || engineOnly;
@@ -3286,7 +3285,7 @@ export function createAppAnalysisQueryAdapter(app) {
         const projRev = app?.projectRevision ?? 0;
         const protoSig = prototypeSignatureKey(functionPrototype);
         const objcSyntaxKey = requestedObjcSyntax ?? 'default';
-        const queryOptsKey = (simpleDecompiler ? 'simple-decompiler|' : '') + (storageDisplay ? 'linked-storage-display|' : '') + (globalDisplay ? 'global-data-display|' : '')
+        const queryOptsKey = (storageDisplay ? 'linked-storage-display|' : '') + (globalDisplay ? 'global-data-display|' : '')
           + (objcVoidMethod ? 'objc-void|' : '') + decompilerQueryOptionsKey(options);
         const cxxKey = cxxIndexCacheKey(app, options);
         const notesKey = notesOverlayCacheKey(app?.notes);
@@ -3339,7 +3338,7 @@ export function createAppAnalysisQueryAdapter(app) {
         ? await linkedObjcClassCalls(app, result.value.model, options.signal) : [];
       const classCallKey = classCalls.map(c => [c.target, c.symbol, c.argCount, c.returnType].join('/')).join(',');
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${nativeOnly}|${engineOnly}|${simpleDecompiler}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${classCallKey}|${postCxxKey}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${strictQuery}|${engineOnly}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${classCallKey}|${postCxxKey}`
         : null;
       // #10212 (decompile-engine-field): plain Maps have no revision.
       // A cached IMP from before a rename must not hide the new spelling.
@@ -3483,6 +3482,12 @@ export function createAppAnalysisQueryAdapter(app) {
 
       const cachedFileBytes = await ensureFileBytesForApp(app, options);
       throwIfAborted(options.signal);
+      // REG-ARM64-STRICT-CACHE: a saved display body carries no proof that
+      // the native engine accepted the model with the requested options.
+      const engineOnly = engineRequired(app);
+      const appArchitecture = normalizeArchitectureId(architectureOf(app))
+        ?? architectureDecompilerOptions(app, null).architectureId;
+      const requestedArchitecture = normalizeArchitectureId(options.architectureId ?? options.architecture ?? options.arch);
       const functions = [];
       const completenesses = [];
       let functionReason = null;
@@ -3501,7 +3506,29 @@ export function createAppAnalysisQueryAdapter(app) {
         const address = addressOf(id) ?? result.value.startAddr ?? result.value.startAddress ?? null;
         const name = address == null ? null : symbolFor(address);
         const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : 'c';
-        const cachedDecompiler = result.value.decompiler ?? null;
+        // REG-ARM64-STRICT-TU-ARCH (#10308, audit-entry-tu-fixes.test.mjs):
+        // the adapter also supports an app without a store architecture.
+        // Its actual function model/backend can identify ARM64; a stale JS
+        // body must not become authoritative merely because the UI store is
+        // absent. A conflicting explicit override is not a downgrade path.
+        const model = result.value.model;
+        const modelArchitecture = normalizeArchitectureId(model?.architectureId ?? model?.architecture ?? model?.arch);
+        const producerArchitecture = architectureDecompilerOptions(app, model, result.value).architectureId;
+        const architectureWitnesses = [appArchitecture, modelArchitecture, producerArchitecture, requestedArchitecture].filter(Boolean);
+        const strictQuery = options.autoWasm === true && architectureWitnesses.some(supportsArm64SemanticAnalysis);
+        // REG-ARM64-STRICT-TU-ABI (#10308): ARM64 family membership is
+        // not an ABI witness. arm64_32 has 4-byte pointers; LP64 and arm64e
+        // have 8-byte pointers. Decline an incompatible explicit override
+        // before it can publish a complete body for the wrong data model.
+        if ((engineOnly || strictQuery) &&
+            (architectureWitnesses.some(arch => !supportsArm64SemanticAnalysis(arch)) ||
+             new Set(architectureWitnesses.map(arch => resolvePointerBytes(arch))).size > 1)) {
+          return unsupported(id, 'translation-unit-architecture-conflict');
+        }
+        if ((engineOnly || strictQuery) && !result.value.model) {
+          return unsupported(id, 'translation-unit-function-unavailable');
+        }
+        const cachedDecompiler = engineOnly || strictQuery ? null : result.value.decompiler ?? null;
         const functionPrototype = queryFunctionPrototype(app, address, options);
         let tuRebuildCacheMeta = null;
         let producer = null;
@@ -3552,9 +3579,14 @@ export function createAppAnalysisQueryAdapter(app) {
           // Only positive return evidence is forwarded: `false` would force a void
           // return, while an absent fact must leave return inference to the IR.
           const returnsValue = (result.value.setsReturnValue ?? result.value.model?.facts?.setsReturnValue) === true ? true : undefined;
-          let cxxEvidence = options.cxxEvidence ?? null;
+          // #10308 (arm64-engine-policy.test.mjs): the display receiver
+          // Player* has no verified C layout/declaration. In a compile-oriented
+          // strict TU, use the native producer's C memory operands, not a
+          // display-only overlay. Single-function C++ presentation is unchanged.
+          const strictUnit = engineOnly || strictQuery;
+          let cxxEvidence = strictUnit ? null : options.cxxEvidence ?? null;
           let projectionIr = null;
-          if (!cxxEvidence && supportsArm64SemanticAnalysis(architectureOf(app))) {
+          if (!strictUnit && !cxxEvidence && supportsArm64SemanticAnalysis(architectureOf(app))) {
             const entry = ensureCxxEvidenceProviderForApp(app);
             if (entry) {
               const builtIndex = await entry.buildPromise;
@@ -3597,9 +3629,9 @@ export function createAppAnalysisQueryAdapter(app) {
           const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
           const dwarfGlobals = app?.symbols?.dwarfGlobals?.size ? app.symbols.allDwarfGlobals() : null;
           const symbolBounds = symbolBoundsForDecompile(app?.symbols);
-          const engineOnly = engineRequired(app);
           try {
             producer = await decompileOffThread(result.value.model, {
+            ...(strictQuery ? { autoWasm:true } : {}),
             ...imageOptions,
             ...archOptions,
             ...decompilerOptionsFromQuery(options),
@@ -3614,7 +3646,8 @@ export function createAppAnalysisQueryAdapter(app) {
             ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
             ...(dwarfGlobals ? { dwarfGlobals } : {}),
             ...(returnsValue ? { returnsValue } : {}),
-            ...(engineOnly ? { engineOnly } : projectionIr ? { ir:projectionIr } : {}),
+            // #10308: a strict TU producer must never receive a JS IR.
+            ...(engineOnly ? { engineOnly } : !strictQuery && projectionIr ? { ir:projectionIr } : {}),
             ...(cxxEvidence ? { cxxEvidence } : {}),
           });
           } catch (error) {
@@ -3652,10 +3685,25 @@ export function createAppAnalysisQueryAdapter(app) {
           locationTypes:producer.locationTypes ?? result.value.locationTypes ?? null,
           ctx:producer.ctx ?? result.value.ctx ?? null,
           globalEvidence:mergeGlobalEvidence(result.value.globalEvidence, producer.globalEvidence),
+          // REG-ELF-IMAGE-OWNER: a first-match display merge can hide
+          // contradictory storage bounds. Retain both inputs for validation.
+          ...(options.imageZeroFillProvider === true ? {imageGlobalEvidence:[
+            ...normalizeGlobalEvidenceEntries(result.value.globalEvidence),
+            ...normalizeGlobalEvidenceEntries(producer.globalEvidence),
+          ]} : {}),
         });
       }
 
-      const unit = buildCTranslationUnit(functions, { symbolFor });
+      const unit = buildCTranslationUnit(functions, {
+        symbolFor,
+        ...(options.imageZeroFillProvider === true ? {
+          imageZeroFillProvider:true, _engine:options._engine,
+          // REG-ELF-IMAGE-OWNER: a display override can hide a relocation
+          // present in the actual snapshot. Only attest the snapshot bytes.
+          fileBytes:options.fileBytes == null && options.bytes == null ? cachedFileBytes : null,
+          autoWasm:options.autoWasm, engineOnly:engineRequired(app) || options.engineOnly,
+        } : {}),
+      });
       const completeness = weakestCompleteness([...completenesses, unit.completeness]);
       const reason = unit.reason ?? (completeness !== 'complete' ? functionReason : null);
       const publishedUnit = completeness === unit.completeness && reason === unit.reason

@@ -1,3 +1,4 @@
+// @ts-check
 import { functionSeed } from './model.js';
 import { ByteView } from './reader.js';
 import { elfExactFunctionStartRejection, mappedELFFileSpanForVa } from './elf-mapping.js';

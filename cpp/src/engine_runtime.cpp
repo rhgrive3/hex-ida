@@ -1504,6 +1504,24 @@ HexStatus hex_engine_elf_display_filter(const uint8_t* bytes, uint32_t size, uin
       ? HEX_OK : HEX_ERR_INVALID_ARG;
 }
 
+// REG-ELF-LOCAL-BSS (wasm-ir-v2-unk-globals). Replace up to 32 VAs
+// with proven local zero-fill sizes, or zero for unavailable evidence.
+HEX_WASM_EXPORT("hex_engine_elf_local_bss_sizes")
+HexStatus hex_engine_elf_local_bss_sizes(const uint8_t* image, uint32_t size,
+                                         uint64_t* addresses, uint32_t count) {
+  ensure_initialized();
+  if (!count || count > 32u || size < 64u || size > 1024u * 1024u ||
+      (reinterpret_cast<uintptr_t>(addresses) & 7u) ||
+      !live_display_input(image, size) || !live_display_input(addresses, count * 8u)) return HEX_ERR_INVALID_ARG;
+  const uintptr_t file = reinterpret_cast<uintptr_t>(image);
+  const uintptr_t rows = reinterpret_cast<uintptr_t>(addresses);
+  if (rows < file + size && file < rows + count * 8u) return HEX_ERR_INVALID_ARG;
+  hex::decompiler::ir::ElfDisplayStrings elf({image, size});
+  // One table-work budget covers the entire batch.
+  for (uint32_t i = 0; i < count; ++i) addresses[i] = elf.nobits_object(addresses[i], 1u);
+  return HEX_OK;
+}
+
 // Batch for legacy global_ references and line notes. On return each
 // input VA is replaced with a packed offset and byte length. Sparse
 // results are provisional until every planned filter has completed.

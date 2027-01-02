@@ -657,3 +657,186 @@ test('#10194 ERR-R5-001: a rejected worker initialization can be retried', async
     setDecompileFallbackClientForTest(null);
   }
 });
+
+// REG-ARM64-STRICT-CACHE: manual type overlays cannot certify automatic output.
+function productQuery(model, state = {}) {
+  return createAppAnalysisQueryAdapter({
+    engineOnly:true, store:{ get:key => key === 'architecture' ? 'arm64' : null },
+    symbols:symbolTable(),
+    backend:{gen:1, binaryId:'bin_sha256_' + 'a'.repeat(64), formatId:'elf',
+      platformInfo:{ capability:{ architecture:'arm64' } }},
+    analyzeFunction:async () => ({ model, startAddress:BASE, completeness:{complete:true} }),
+    ...state,
+  });
+}
+
+test('manual ARM64 overlays never satisfy an automatic request', async () => {
+  const notes = new NoteStore(null, [], {memoryOnly:true});
+  notes.types.set(BASE + ':ret', 'double');
+  const api = productQuery(arm64Model(wasmEntries), {notes});
+  const auto = () => api.decompile(null, BASE, {globalDataDisplay:true, autoWasm:true});
+  const rejection = {code:'AUTO_WASM_REQUIRED', operation:'wasm_rejected'};
+  await assert.rejects(auto(), rejection);
+  const manual = await api.decompile(null, BASE, {globalDataDisplay:true, simpleDecompiler:true});
+  assert.match(manual.value.pseudocode, /double sub_10000\(/);
+  await assert.rejects(auto(), rejection);
+});
+
+function rejectedModel() {
+  return arm64Model([0xffffffff, 0xfffffffe, 0xfffffffd, 0xd65f03c0]
+    .map((word,i) => ({word, mn:i === 3 ? 'ret' : 'udf'})));
+}
+
+test('product translation units reject stale JS bodies', async () => {
+  const decompiler = {name:'sub_10000', engine:'js', objcSyntax:'c',
+    pseudocode:'int sub_10000(void) { return 434343; }'};
+  const api = productQuery(rejectedModel(), {
+    symbols:{gen:1, nameAt:() => 'sub_10000'},
+    analyzeFunction:async () => ({model:rejectedModel(), startAddress:BASE, decompiler, completeness:{complete:true}}),
+  });
+  await assert.rejects(api.translationUnit(null, [BASE], {autoWasm:true}),
+    {code:'AUTO_WASM_REQUIRED', operation:'wasm_rejected'});
+  const manual = await api.translationUnit(null, [BASE]);
+  assert.equal(manual.status.reason, 'arm64-display-rejected');
+  assert.equal(manual.value, null);
+});
+
+test('#10308 strict TU never accepts a presentation-only canonical cache', async () => {
+  const {decorateFunctionAnalysisForUi} = await import('../../js/ui/function-analysis-presentation.js');
+  const model = rejectedModel();
+  const cache = {name:'sub_10000', engine:'js', completeness:'complete', wasmAccelerated:true,
+    pseudocode:'int sub_10000(void) { return 434343; }'};
+  const decorated = decorateFunctionAnalysisForUi({architectureId:'arm64',
+    pipeline:{legacyV1:{...model, blocks:model.basicBlocks}}, decompiler:cache,
+    startAddress:BASE, completeness:{complete:true}});
+  // Same instructions, with a stale UI projection and a deliberately forged
+  // engine flag. The cache remains usable for non-strict presentation.
+  assert.equal(decompile(decorated.model).engine,'canonical');
+  const api = productQuery(decorated.model,{analyzeFunction:async()=>decorated});
+  await assert.rejects(api.translationUnit(null,[BASE],{autoWasm:true}),{code:'AUTO_WASM_REQUIRED'});
+  const manual = await api.translationUnit(null,[BASE]);
+  assert.equal(manual.value,null);
+  assert.equal(manual.status.reason,'arm64-display-rejected');
+  // A valid native request must independently run the engine, not reject every
+  // UI model. Even an identical bogus cached return cannot supply the result.
+  const good = arm64Model(wasmEntries);
+  const ok = decorateFunctionAnalysisForUi({architectureId:'arm64',
+    pipeline:{legacyV1:{...good, blocks:good.basicBlocks}}, decompiler:cache,
+    startAddress:BASE, completeness:{complete:true}});
+  const recovered = await productQuery(ok.model,{analyzeFunction:async()=>ok})
+    .translationUnit(null,[BASE],{autoWasm:true});
+  assert.match(recovered.value.source,/return/);
+  assert.doesNotMatch(recovered.value.source,/434343|__builtin_trap/);
+});
+
+// REG-WORKER-NAME-SNAPSHOT-CANCEL (#10308): a selected-name callback can
+// retire the query synchronously. Don't keep reading the replaced symbol
+// owner, acquire the worker, or dispatch after its cancellation.
+test('REG-WORKER-NAME-SNAPSHOT-CANCEL: a retired query stops resolving names before RPC', async () => {
+  const model = arm64Model([
+    { mn:'bl', ops:'#0x11000', word:0x94000400 },
+    { mn:'bl', ops:'#0x12004', word:0x94000800 },
+    { mn:'ret', word:0xd65f03c0 },
+  ]);
+  for (const retireAt of [1, 2, 0]) {
+    const controller = new AbortController();
+    const reads = [], dispatched = [];
+    const client = {
+      async call(method, args, options) {
+        dispatched.push({method, names:args.directNames});
+        if (options.signal?.aborted) {
+          return {ok:false, error:{code:'aborted', reason:options.signal.reason}};
+        }
+        return {ok:true, value:{result:{pseudocode:'numeric', engine:'wasm'}}};
+      },
+    };
+    const pending = decompileOffThread(model, {
+      addr:BASE, primaryNameLimitForCalls:true, fileBytes:new Uint8Array(8),
+      symbolFor(addr) {
+        reads.push(addr);
+        if (reads.length === retireAt) controller.abort('replaced file');
+        return 'numeric_sample';
+      },
+    }, {client, signal:controller.signal});
+    if (retireAt) {
+      await assert.rejects(pending, {name:'AbortError', reason:'replaced file'});
+      assert.equal(reads.length, retireAt);
+      assert.equal(dispatched.length, 0);
+    } else {
+      await pending;
+      assert.equal(reads.length, 2);
+      assert.equal(dispatched.length, 1);
+      assert.equal(dispatched[0].method, 'decompile');
+      assert.deepEqual([...dispatched[0].names.keys()], reads);
+    }
+  }
+});
+
+test('an ARM64 worker rejection keeps the same cause and display reason', async () => {
+  const {setMainThreadWasmGuard, disposeSharedEngineClient} = await import('../../js/platform/engine-worker-client.js');
+  try {
+    for (const worker of [false, true]) {
+      setMainThreadWasmGuard(worker);
+      const api = productQuery(rejectedModel());
+      await assert.rejects(api.decompile(null, BASE, {autoWasm:true, globalDataDisplay:true}),
+        {code:'AUTO_WASM_REQUIRED', domain:'decompile', operation:'wasm_rejected', displayReason:'arm64-display-rejected'});
+    }
+  } finally {
+    setMainThreadWasmGuard(false);
+    await disposeSharedEngineClient();
+  }
+});
+
+test('explicit worker fallback and legacy display settings respect the product engine', async () => {
+  const { arm64DisplayOptions, arm64CodeBreaks } = await import('../../js/decompile.js');
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(() => decompileJsFallback(arm64Model(wasmEntries), {engineOnly:true}),
+      {code:'AUTO_WASM_REQUIRED', domain:'decompile'});
+    for (const arch of ['arm64', 'aarch64', 'arm64e']) {
+      const opts = arm64DisplayOptions({engineOnly:true, store:{get:() => arch}});
+      assert.equal(opts.autoWasm, true);
+      assert.throws(() => decompile(arm64Model(wasmEntries), opts), {code:'AUTO_WASM_REQUIRED'});
+    }
+    assert.deepEqual(arm64CodeBreaks([], BASE), []);
+    assert.throws(() => arm64CodeBreaks([0xd65f03c0], BASE), {domain:'code_breaks'});
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
+});
+
+test('#10308 strict TU keeps C++ symbol evidence but does not send a JS IR to the native producer', async () => {
+  // Identical two instructions for int Local::read() and the plain C control.
+  const entries = [{mn:'ldr',ops:'w0, [x0, #16]',word:0xb9401000},{mn:'ret',word:0xd65f03c0}];
+  for (const name of ['plain_numeric','_ZNK5Local4readEv']) {
+    const symbols = new SymbolIndex({addrs:BigUint64Array.of(BASE,BASE+16n),
+      names:[name, '_ZN5LocalC1Ev'], funcs:[BASE,BASE+16n]});
+    const app = {symbols, backend:{gen:1,binaryId:'bin_sha256_'+'a'.repeat(64),formatId:'elf',readAt: async()=>({found:false}),
+      platformInfo:{capability:{architecture:'arm64'}}}, store:{get:k => k === 'architecture' ? 'arm64' : null},
+      async analyzeFunction(){return {model:arm64Model(entries),startAddress:BASE,completeness:{complete:true}};}};
+    const api = new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+    const {getFallbackCounts, getWasmCallCount} = await import('../../js/core/wasm-telemetry.js');
+    const fallback = () => getFallbackCounts()['decompile_result:js'] || 0;
+    const jsBefore = fallback(), wasmBefore = getWasmCallCount('decompile_result_wasm');
+    const result = await api.translationUnit(await api.snapshot(),[BASE],{autoWasm:true});
+    assert.equal(fallback(),jsBefore,name);
+    assert.ok(getWasmCallCount('decompile_result_wasm') > wasmBefore,name);
+    assert.equal(result.status.completeness,'complete',name);
+    assert.equal(result.value.functions[0].syntaxOnly,false,name);
+    assert.doesNotMatch(result.value.source,/__builtin_trap/);
+    if (name !== 'plain_numeric') {
+      // Keep receiver evidence on the native display route, but never require
+      // an unavailable C class declaration to compile an ordinary word load.
+      const shown = await api.decompile(await api.snapshot(),BASE,
+        {autoWasm:true,globalDataDisplay:true,awaitCxxIndex:true});
+      assert.match(shown.value.pseudocode,/Local\s*\*\s*this\b/);
+      assert.match(shown.value.pseudocode,/this->field_0x10\b/);
+      assert.doesNotMatch(result.value.functions[0].originalPseudocode,/Local\s*\*/);
+      assert.equal(fallback(),jsBefore,name);
+    }
+    assert.equal(result.value.functions.length,1,name);
+    assert.match(result.value.functions[0].originalPseudocode,/return\b/,name);
+  }
+});

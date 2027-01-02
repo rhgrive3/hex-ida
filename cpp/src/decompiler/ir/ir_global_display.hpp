@@ -18,6 +18,10 @@ namespace hex::decompiler::ir {
 void fold_global_addresses(hex::Arena& arena, CFuncAst* func, const IrInst* insts, uint32_t inst_count,
                            const IrNameTable* names);
 
+// Cross-check all page uses before binding the live writable object.
+void resolve_linked_storage(hex::Arena& arena, CFuncAst* func, const IrInst* insts, uint32_t inst_count,
+                            const IrNameTable* names, hex::Span<const uint8_t> image);
+
 // Interactive display only. After temporary folding, project verified
 // literals onto complete pointer operands and leave memory loads intact.
 void display_elf_strings(hex::Arena& arena, CFuncAst* func, const IrInst* insts, uint32_t inst_count,

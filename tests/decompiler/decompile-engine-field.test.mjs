@@ -7,6 +7,7 @@ import { decompile } from '../../js/decompile.js';
 import { decompileSemantic } from '../../js/decompiler/semantic-core.js';
 import { analyzeSemanticFunction } from '../../js/analysis/semantic-function.js';
 import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
+import { checkAliasReceiver } from '../../tools/decompiler/quality/alias-word-oracle.mjs';
 import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.js';
 import { resetHexEngineForTest, wasmDecompileArm64Function } from '../../js/core/hex-engine-bridge.js';
 
@@ -1105,7 +1106,11 @@ test('#10212 void is independent of FP and HFA argument classification', async (
   for (const types of ['v24@0:8d16','v24@0:8{Pair=ff}16']) {
     const result = await verifiedDispatch('update:', types, '_objc_msgSend$update:');
     assert.match(result.pseudocode, /void __Bag_update__/);
-    assert.match(result.pseudocode, /_objc_msgSend\$update:\(a1\[1\]\);/);
+    const call = result.pseudocode.match(/_objc_msgSend\$update:\(([^;\n]+)\);/);
+    assert.ok(call, result.pseudocode);
+    checkAliasReceiver(result.pseudocode, call[1], 'a1', true);
+    assert.equal(result.completeness, 'partial');
+    assert.ok(result.lossReasons.includes('dropped-tail-call'));
     assert.doesNotMatch(result.pseudocode, /update:a1\[/);
     assert.doesNotMatch(result.pseudocode, /return [^;]|unresolved GP|\ba3\b/);
     assert.ok(result.lossReasons.includes('unknown-call-arguments'));
@@ -1130,7 +1135,12 @@ function assertCustomerClearReceiver(code) {
   assert.match(code,/void __Bag_clear_\(uint64_t\s*\*\s*customer\)/,code);
   assert.equal(code.match(/customer\[1\]/g)?.length,1,code);
   assert.equal(code.match(/removeAllObjects\]/g)?.length,1,code);
-  assert.match(code,/(?:\[customer\[1\] removeAllObjects\];|uint64_t\s+(\w+)\s*=\s*customer\[1\];\s*\[\1 removeAllObjects\];)/,code);
+  // #10314 + #10308: v1 holds the one alias load. Execute the actual
+  // operand selected immediately before this send, with no intervening use.
+  const staged = code.match(/uint64_t\s+(\w+)\s*=\s*([^;\n]+);\s*\[\1 removeAllObjects\];/);
+  const direct = code.match(/\[([^;\n]+) removeAllObjects\];/);
+  assert.ok(direct, code);
+  checkAliasReceiver(code, staged ? staged[2] : direct[1], 'customer');
 }
 
 // #10212: a variable name changes spelling, never the verified IMP ABI.
@@ -1153,6 +1163,9 @@ test('#10212 current variable names preserve verified Objective-C arguments and 
     const clear = await verifiedDispatch('clear', 'v16@0:8', '_objc_msgSend$removeAllObjects', false, {notes:notes('self')});
     assert.match(clear.pseudocode, /void __Bag_clear_/);
     assertCustomerClearReceiver(clear.pseudocode);
+    assert.equal(clear.completeness, 'partial');
+    assert.ok(clear.lossReasons.includes('unknown-call-arguments'));
+    assert.ok(clear.lossReasons.includes('dropped-tail-call'));
     assert.match(clear.pseudocode, / removeAllObjects\];/);
     assert.doesNotMatch(clear.pseudocode, /return [^;]|unresolved GP/);
   }
@@ -1164,6 +1177,9 @@ test('#10212 a new decimal Map rename supersedes a cached verified signature', a
   const value = await verifiedDispatch('clear', 'v16@0:8', '_objc_msgSend$removeAllObjects', false, {notes, warm:true});
   assert.match(value.pseudocode, /void __Bag_clear_\(uint64_t\*customer\)/);
   assertCustomerClearReceiver(value.pseudocode);
+  assert.equal(value.completeness, 'partial');
+  assert.ok(value.lossReasons.includes('unknown-call-arguments'));
+  assert.ok(value.lossReasons.includes('dropped-tail-call'));
   assert.doesNotMatch(value.pseudocode, /\breceiver\b/);
 });
 
@@ -1362,7 +1378,9 @@ test('#10212 manual non-void IMP display honors physical receiver and selector n
   const last = await verifiedDispatch('last', '@16@0:8', '_objc_msgSend$lastObject', false, {notes, warm:true});
   assert.equal(last.wasmAccelerated, true);
   assert.match(last.pseudocode, /id -\[Bag last\]\([^)]*\bcustomer\b/);
-  assert.match(last.pseudocode, /\b(v\d+) = customer\[1\];\s*return \[\1 lastObject\];/);
+  const receiver = last.pseudocode.match(/\b(v\d+) = ([^;\n]+);\s*return \[\1 lastObject\];/);
+  assert.ok(receiver, last.pseudocode);
+  checkAliasReceiver(last.pseudocode, receiver[2], 'customer');
   assert.doesNotMatch(last.pseudocode, /\b(?:self|shadow|other)\b/);
 
   // ADD uses both hidden arguments, so the native signature includes X1.
@@ -1436,7 +1454,9 @@ test('#10212 manual IMP renames leave unary message selectors intact', async () 
   notes.setVarName(BASE, 'a1', 'customer', {save:false});
   const last = await verifiedDispatch('last', '@16@0:8', '_objc_msgSend$self', false, {notes});
   assert.equal(last.wasmAccelerated, true);
-  assert.match(last.pseudocode, /\b(v\d+) = customer\[1\];\s*return \[\1 self\];/);
+  const receiver = last.pseudocode.match(/\b(v\d+) = ([^;\n]+);\s*return \[\1 self\];/);
+  assert.ok(receiver, last.pseudocode);
+  checkAliasReceiver(last.pseudocode, receiver[2], 'customer');
 });
 
 test('#10212 manual IMP renames leave keyword message selectors intact', async () => {
@@ -1446,7 +1466,9 @@ test('#10212 manual IMP renames leave keyword message selectors intact', async (
   notes.setVarName(BASE, 'a3', 'item', {save:false});
   const update = await verifiedDispatch('update:', '@24@0:8@16', '_objc_msgSend$self:', false, {notes});
   assert.equal(update.wasmAccelerated, true);
-  assert.match(update.pseudocode, /\b(v\d+) = customer\[1\];\s*return \[\1 self:item\];/);
+  const receiver = update.pseudocode.match(/\b(v\d+) = ([^;\n]+);\s*return \[\1 self:item\];/);
+  assert.ok(receiver, update.pseudocode);
+  checkAliasReceiver(update.pseudocode, receiver[2], 'customer');
 });
 
 test('REG-VOID-SUPER-SELREF verified void IMP retains selector reads and dispatch in the interactive query', async () => {

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.js';
+import { buildSemanticModel } from '../../js/blocks.js';
+import { getWasmCallCount, getFallbackCounts } from '../../js/core/wasm-telemetry.js';
 import { ScopedAnalysisService } from '../../js/analysis/query/scoped-service.js';
 import { decompile as legacyDecompile } from '../../js/decompile-legacy.js';
 import { closeFunctionOutput } from '../../js/decompiler/c-output-closure.js';
@@ -386,4 +388,170 @@ test('Fix 4c: app-adapter translationUnit forwards decompilerOptionsFromQuery(op
   assert.ok(res.value, 'translationUnit should return a packaged unit');
   assert.equal(res.value.functions.length, 1);
   assert.match(res.value.source, /ret_seven/);
+});
+
+// REG-TU-TPIDR-EL0. The producer's target register macro and host
+// declaration belong to one contract. Neither is a recovered function.
+test('TPIDR_EL0 packaging keeps the original functions and a single target TLS contract', () => {
+  const prefix = `#include <stdint.h>
+#ifndef HEX_A64_TPIDR_EL0
+#define HEX_A64_TPIDR_EL0
+#if defined(__aarch64__)
+#define __hex_read_tpidr_el0() __extension__ ({ uint64_t __hex_tp; __asm__ volatile("mrs %0, tpidr_el0" : "=r"(__hex_tp) :: "memory"); __hex_tp; })
+#else
+/* Supply this thread's AArch64 TLS image base, with the original layout. */
+extern uint64_t __hex_read_tpidr_el0(void);
+#endif
+#endif
+`;
+  const signature = 'uint64_t select_base(uint64_t a1, uint64_t a2)';
+  const body = '{\n    if (a1 == 0) {\n        return a2;\n    }\n    return __hex_read_tpidr_el0();\n}';
+  const read = `${prefix}${signature}\n${body}`;
+  for (const supplied of [false, true]) {
+    const unit = buildCTranslationUnit([
+      { address: 4n, pseudocode: read, ...(supplied ? { signature } : {}) },
+      { address: 8n, pseudocode: prefix + 'uint64_t again(void)\n{\n    return __hex_read_tpidr_el0();\n}' },
+    ]);
+    assert.deepEqual(unit.functions.map(fn => [fn.name, fn.syntaxOnly]), [['select_base', false], ['again', false]]);
+    assert.equal(unit.functions[0].originalPseudocode, read);
+    assert.ok(unit.source.includes(body));
+    assert.equal(unit.source.split('#ifndef HEX_A64_TPIDR_EL0').length, 2);
+    assert.equal(unit.source.split('extern uint64_t __hex_read_tpidr_el0(void);').length, 2);
+    assert.doesNotMatch(unit.source, /__builtin_trap|__builtin_thread_pointer/);
+    assert.deepEqual(unit.fallbackDeclarations, []);
+    assert.equal(unit.completeness, 'partial');
+    assert.deepEqual(unit.unresolved.map(r => r.reason), ['requires-aarch64-tls-layout-or-provider']);
+    assert.ok(cSyntaxOk(unit.source).ok);
+  }
+  for (const pseudocode of [
+    read.replace('mrs %0, tpidr_el0', 'mrs %0, tpidrro_el0'),
+    read.replace('volatile', ''),
+    read.replace('extern uint64_t', 'extern uint32_t'),
+    read.replace('return __hex_read_tpidr_el0()', 'return __hex_read_tpidr_el0(1)'),
+    read.replace('return __hex_read_tpidr_el0()', 'return (uint64_t)&__hex_read_tpidr_el0'),
+    read.replace('return a2;', 'uint64_t __hex_read_tpidr_el0(); return a2;'),
+    read.replace('return __hex_read_tpidr_el0()', 'return 0 /* __hex_read_tpidr_el0() */'),
+    read.replace('return a2;', 'return missing_input;'),
+    prefix + read,
+    '#define OTHER 1\n' + read,
+  ]) {
+    const invalid = buildCTranslationUnit([{ pseudocode, signature }]);
+    assert.equal(invalid.functions[0].syntaxOnly, true);
+    assert.doesNotMatch(invalid.source, /#define __hex_read_tpidr_el0/);
+  }
+  for (const bodyText of ['return 0; /* __hex_read_tpidr_el0 */', 'return sizeof("HEX_A64_TPIDR_EL0");']) {
+    const companion = 'uint64_t other(void)\n{\n    ' + bodyText + '\n}';
+    const unit = buildCTranslationUnit([{ pseudocode: read }, { pseudocode: companion }]);
+    assert.equal(unit.functions[0].syntaxOnly, false, unit.source);
+    assert.ok(unit.source.includes(body));
+  }
+  const word = 'typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;';
+  const mixed = prefix + word + '\nuint64_t both(uint64_t* p)\n{\n    return *(__hex_alias_u64*)p + __hex_read_tpidr_el0();\n}';
+  const combined = buildCTranslationUnit([{ pseudocode: mixed }]);
+  assert.equal(combined.functions[0].syntaxOnly, false, combined.source);
+  assert.equal(combined.functions[0].originalPseudocode, mixed);
+  assert.ok(cSyntaxOk(combined.source).ok);
+  for (const name of ['__hex_read_tpidr_el0', 'HEX_A64_TPIDR_EL0']) {
+    const conflict = buildCTranslationUnit([{ pseudocode: read }, { pseudocode: `uint64_t ${name}(void)\n{ return 0; }` }]);
+    assert.equal(conflict.functions.find(fn => fn.name === 'select_base').syntaxOnly, true);
+    assert.doesNotMatch(conflict.source, /#define __hex_read_tpidr_el0/);
+  }
+});
+
+// REG-WORD-ALIAS. A representation copy is a compiler intrinsic. Replacing
+// the load with a trapping stub would discard a real memory read.
+test('pointer slot copies survive faithful TU packaging', () => {
+  const signature = 'uint32_t* load_slot(uint32_t* dst, void* src)';
+  const body = '__builtin_memmove(&dst, src, sizeof(dst));';
+  const pseudocode = [signature, '{', '    ' + body, '    return dst;', '}'].join('\n');
+  const unit = buildCTranslationUnit([{signature, pseudocode}]);
+  assert.ok(unit.source.includes(body), unit.source);
+  assert.doesNotMatch(unit.source, /__builtin_trap\s*\(|extern .*__builtin_memmove/);
+  const result = cSyntaxOk(unit.source);
+  assert.ok(result.ok, result.stderr);
+  const unknown = buildCTranslationUnit([{signature, pseudocode:pseudocode.replace('__builtin_memmove', '__builtin_unknown_slot')}]);
+  assert.ok(!unknown.source.includes('__builtin_unknown_slot(&dst'));
+});
+
+
+// REG-ARM64-STRICT-TU-ARCH (#10308): absent UI-store metadata is not
+// permission to satisfy an automatically requested native TU with a
+// presentation cache. The backend/model still identifies its architecture.
+test('strict TU derives ARM64 authority from the loaded producer without a UI store', async () => {
+  const base = 0x10000n;
+  const cached = {name:'sample', engine:'js', objcSyntax:'c', completeness:'complete',
+    pseudocode:'int sample(void)\n{\n    return 434343;\n}'};
+  function model(entries, architecture = 'arm64') {
+    const raw = entries.map(([word,mn,ops], row) => ({word,mn,ops,row,address:base + BigInt(4*row)}));
+    const result = buildSemanticModel(raw, {startRow:0, endRow:raw.length-1,
+      addr:base, arch:architecture, name:'sample',
+      rowOfAddress:addr => raw.find(r=>r.address===BigInt(addr))?.row ?? null,
+      addrOfRow:row => raw[row]?.address ?? null, symbolFor:()=>null});
+    raw.forEach((r,i) => { if(result.instructions[i]) result.instructions[i].word=r.word; });
+    result.arch = architecture;
+    delete result.blockOfRow;
+    return result;
+  }
+  function api(m, backendArch) {
+    return new AnalysisQueryAPI(createAppAnalysisQueryAdapter({
+      symbols:{gen:1,nameAt:()=>cached.name},
+      backend:{gen:1, binaryId:'bin_sha256_'+'a'.repeat(64), formatId:'elf',
+        ...(backendArch ? {platformInfo:{capability:{architecture:backendArch}}} : {})},
+      analyzeFunction:async()=>({model:m,startAddress:base,decompiler:cached,completeness:{complete:true}}),
+    }));
+  }
+  const bad = model([[0xffffffff,'udf',''],[0xfffffffe,'udf',''],[0xfffffffd,'udf',''],[0xd65f03c0,'ret','']]);
+  const good = model([[0x8b010000,'add','x0, x0, x1'],[0xd65f03c0,'ret','']]);
+  const fallback = () => getFallbackCounts()['decompile_result:js'] || 0;
+  const jsBefore = fallback();
+  for (const arch of ['arm64',undefined]) {
+    const rejected = api(bad,arch);
+    const snapshot = await rejected.snapshot();
+    // Manual compatibility route remains available.
+    const manual = await rejected.translationUnit(snapshot,[base],{autoWasm:false});
+    assert.match(manual.value.source,/return 434343;/);
+    await assert.rejects(rejected.translationUnit(snapshot,[base],{autoWasm:true}),
+      {code:'AUTO_WASM_REQUIRED',operation:'wasm_rejected'});
+    for (const key of ['architectureId','architecture','arch']) {
+      const conflict = await rejected.translationUnit(snapshot,[base],{autoWasm:true,[key]:'x86_64'});
+      assert.equal(conflict.status.completeness,'unsupported');
+      assert.equal(conflict.status.reason,'translation-unit-architecture-conflict');
+      assert.equal(conflict.value,null);
+    }
+    const accepted = api(good,arch);
+    const acceptedSnapshot = await accepted.snapshot();
+    // REG-ARM64-STRICT-TU-ABI: a valid model is necessary to show that
+    // an incompatible ILP32 override can otherwise produce complete C.
+    for (const key of ['architectureId','architecture','arch']) {
+      for (const override of ['arm64_32','unknown']) {
+        const conflict = await accepted.translationUnit(acceptedSnapshot,[base],{autoWasm:true,[key]:override});
+        assert.equal(conflict.status.completeness,'unsupported', key + ': ' + override);
+        assert.equal(conflict.status.reason,'translation-unit-architecture-conflict');
+        assert.equal(conflict.value,null);
+      }
+    }
+    for (const override of [undefined,'arm64','aarch64','arm64e']) {
+      const nativeBefore = getWasmCallCount('decompile_result_wasm');
+      const fresh = await accepted.translationUnit(acceptedSnapshot,[base],
+        {autoWasm:true,...(override ? {architectureId:override} : {})});
+      assert.equal(fresh.status.completeness,'complete', override);
+      assert.doesNotMatch(fresh.value.source,/434343|__builtin_trap/);
+      assert.ok(getWasmCallCount('decompile_result_wasm') > nativeBefore);
+    }
+  }
+  // Also refuse LP64 overrides for an actual ILP32 model; this does not
+  // require that the ILP32 native producer accepts the function itself.
+  const ilp32 = api(model([[0x8b010000,'add','x0, x0, x1'],[0xd65f03c0,'ret','']], 'arm64_32'), 'arm64_32');
+  const ilp32Snapshot = await ilp32.snapshot();
+  for (const override of ['arm64','aarch64','arm64e']) {
+    const conflict = await ilp32.translationUnit(ilp32Snapshot,[base],{autoWasm:true,architectureId:override});
+    assert.equal(conflict.status.completeness,'unsupported', override);
+    assert.equal(conflict.status.reason,'translation-unit-architecture-conflict');
+    assert.equal(conflict.value,null);
+  }
+  assert.equal(fallback(),jsBefore);
+  // Non-ARM64 explicit queries are not redirected to the ARM64 route.
+  const x86 = api({arch:'x86_64'},'x86_64');
+  const preserved = await x86.translationUnit(await x86.snapshot(),[base],{autoWasm:true});
+  assert.match(preserved.value.source,/return 434343;/);
 });

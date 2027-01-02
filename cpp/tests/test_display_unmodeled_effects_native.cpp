@@ -105,9 +105,42 @@ int main() {
   marked({0xd53b4420u, kRet});  // mrs x0, fpsr alone
   CHECK(has("return (uint64_t)__hex_read_fpsr();"));
 
+  // REG-TPIDR-EL0. MRS X8,TPIDR_EL0 followed by LDR W0,[X8,#16]
+  // needs a 64-bit thread base, even when inferred as a word pointer.
+  for (const auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+    for (uint32_t rt = 0; rt < 31; ++rt) {
+      const auto r = run({0xd53bd040u | rt, 0xb9401000u | (rt << 5), kRet}, intent);
+      CHECK(r.status == HEX_OK && r.validate.ok && r.loss_flags == HEX_DECOMP_LOSS_NONE);
+      CHECK(has("__hex_read_tpidr_el0()") && !has("__hex_sys_op"));
+      CHECK(has("mrs %0, tpidr_el0") && has("extern uint64_t __hex_read_tpidr_el0(void);"));
+    }
+    // REG-TPIDR-C-BODY. A leading inline helper hid the real function's
+    // parameters and control flow from standalone C consumers. Keep the
+    // register read local to each use and the user function first.
+    const auto diamond = run({0xb4000060u, 0xd53bd048u, 0x14000002u,
+                              0xaa0103e8u, 0xaa0803e0u, kRet}, intent, "select_base");
+    CHECK(diamond.status == HEX_OK && diamond.validate.ok && !diamond.loss_flags);
+    CHECK(has("#define __hex_read_tpidr_el0() ") && !has("static inline"));
+    CHECK(at(" select_base(") < at("if (a1 == 0)") && has(" = a2;"));
+    CHECK(last.find("__hex_read_tpidr_el0()", at("if (a1 == 0)")) != std::string::npos);
+    const auto loop = run({0xaa0003e8u, 0xaa1f03e0u, 0xb40000a8u, 0xd53bd049u,
+                           0xca090000u, 0xf1000508u, 0x54ffffa1u, kRet}, intent, "xor_bases");
+    CHECK(loop.status == HEX_OK && loop.validate.ok && !loop.loss_flags);
+    CHECK(at(" xor_bases(") < at("while (") && has("while ("));
+    CHECK(last.find("__hex_read_tpidr_el0()", at("while (")) != std::string::npos);
+    CHECK(run({0xd53bd040u, kRet}, intent, "__hex_read_tpidr_el0").status == HEX_ERR_UNSUPPORTED);
+    CHECK(run({0xd53bd040u, kRet}, intent, "HEX_A64_TPIDR_EL0").status == HEX_ERR_UNSUPPORTED);
+    // TPIDRRO_EL0 and TPIDR2_EL0 are distinct even in the same register group.
+    for (uint32_t other : {0xd53bd060u, 0xd53bd0a0u}) {
+      CHECK(run({other, kRet}, intent).status == HEX_OK);
+      CHECK(has("__hex_sys_op(0, ") && !has("__hex_read_tpidr_el0"));
+    }
+  }
+
   // REG-MSR-SILENTLY-DROPPED: used to publish an empty body with loss 0.
   marked({0xd51bd040u, kRet});  // msr tpidr_el0, x0
   CHECK(has("__hex_sys_op(1, 0xDE82, a1);"));
+  CHECK(!has("__hex_read_tpidr_el0"));
 
   // REG-DISPLAY-SVC-OPAQUE-CALL. The compare reads the kernel's result.
   marked({0xd28004f0u, 0xd28000e0u, 0xd4001001u, 0x7100041fu, 0x1a9f17e0u, kRet});

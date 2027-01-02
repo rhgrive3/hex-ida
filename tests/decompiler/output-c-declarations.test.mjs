@@ -332,9 +332,21 @@ test('postprocessWasmGeneralC rewrites void-caller tail-calls to non-void libc c
     symbolFor: (addr) => (addr === 0x3000n ? 'memset' : null),
   });
   assert.doesNotMatch(out.text, /return\s+\(uint64\)\(uintptr_t\)memset\(/);
-  assert.match(out.text, /memset\(\(void \*\)\(uintptr_t\)x0, \(int\)x1, \(size_t\)x2\); return;/);
+  // #10308: statement boundaries and side effects, not whitespace, distinguish
+  // a void call followed by return from returning the pointer value.
+  assert.match(out.text, /^[ \t]*\(uint64\)\(uintptr_t\)memset\(\(void \*\)\(uintptr_t\)x0, \(int\)x1, \(size_t\)x2\);\s+return;[ \t]*$/m);
+  assert.equal(out.text.match(/\bmemset\(/g)?.length, 1);
   const checked = clangSyntaxOkHost(out.text);
   assert.equal(checked.ok, true, errorTail(checked.stderr));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(),'hex-void-tail-'));
+  try {
+    const exe = path.join(tmp,'test');
+    const src = out.text + '\nint main(void) { unsigned char b[] = {1,2,3,4};\n' +
+      'clear_buf((uintptr_t)(b+1), 2); return b[0]!=1 || b[1] || b[2] || b[3]!=4; }';
+    const cc = spawnSync(resolveCCompiler().bin,['-std=c11','-O2','-o',exe,'-x','c','-'],{input:src,encoding:'utf8'});
+    assert.equal(cc.status,0,cc.stderr);
+    assert.equal(spawnSync(exe,[],{timeout:5000}).status,0);
+  } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
 });
 
 test('call-prototypes recognizes <complex.h> and POSIX <netdb.h>/<arpa/inet.h>/<sys/socket.h>/<unistd.h>', () => {

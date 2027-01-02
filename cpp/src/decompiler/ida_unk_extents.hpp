@@ -1,6 +1,7 @@
 // IR v2 materialization counts occurrences in the printer's text, including
 // comments and literals. Only the exact extern lines have been blanked.
 #pragma once
+#include "ir/elf_guard_slot.hpp"
 namespace ida_cleanup::unk_extents {
 enum Flag : U { Defined=1, Scaled=2, Dynamic=4, Escapes=8, ForwardIndex=1u<<21 };
 enum Kind : U { Index, Cast, Raw };
@@ -136,8 +137,48 @@ inline void classify(Str text,U start,U lastBracket,Entry& e,Refs& refs) {
   c.space();
   if (!c.take('+')) return;
   c.space();
-  if (c.take("((uint64_t)(")) e.flags|=Scaled;
+  // REG-ELF-BSS-SEPARATE-SLOT (ir-v2-elf-relocation.test.mjs).
+  // A bare a1 and a cast (int32_t)a1 can both be shifted after a
+  // constant offset. Neither is bounded by that constant prefix.
+  if (c.take("((uint64_t)")) e.flags|=Scaled;
   else if (c.take("8ULL")) { c.space(); if (c.take('*')) e.flags|=Scaled; }
+}
+
+// REG-ELF-BSS-COMMON (ir-v2-elf-relocation.test.mjs). In he-022 the
+// indexed write and the return are the only references to a local output
+// array. A read of its prior contents, an escape to a callee, or a second
+// global still requires the live image. Match complete printer statements
+// only. The host must also obtain the exact ELF extent from the engine.
+inline U outputWidth(Str text,const Entry& e) {
+  if (e.uses!=2 || e.flags!=Dynamic || e.accesses!=1 || e.length>20) return 0;
+  const Str name=sub(text,e.start,e.start+e.length);
+  U width=0;
+  bool returned=false;
+  for (U pos=0;pos<text.n;) {
+    const U start=pos;
+    while (pos<text.n && text.p[pos]!='\n') {
+      const char c=text.p[pos++];
+      if (c=='"' || c=='\'' || c=='\\' || (c=='/' && pos<text.n &&
+          (text.p[pos]=='*' || text.p[pos]=='/'))) return 0;
+    }
+    Cursor line{str_trim(sub(text,start,pos))};
+    if (pos<text.n) ++pos;
+    if (line.take('#') && !line.take("include <stdint.h>")) return 0;
+    if (line.take("return (void*)(uint64_t)") && eq(line.id(),name) &&
+        line.take(';') && line.i==line.t.n) returned=true;
+    if (!line.take("*(")) continue;
+    const Str type=line.id();
+    if (!any(type,"uint16_t int16_t uint32_t int32_t uint64_t int64_t") ||
+        !line.take("*)((uint64_t)") || !eq(line.id(),name) || !line.take(" + ((uint64_t)")) continue;
+    if (line.take('(') && (!line.one("int32_t uint32_t") || !line.take(')'))) return 0;
+    const U size=element(type);
+    if (!line.id().n || !line.take(" << ") || !line.take(size==2?'1':size==4?'2':'3') ||
+        !line.take(")) = ") || !line.id().n) return 0;
+    if (line.take('.') && !line.id().n) return 0;
+    if (!line.take(';') || line.i!=line.t.n) return 0;
+    width=size;
+  }
+  return returned?width:0;
 }
 
 // PR #10300: mode 3 adds the exact read end and address-escape decision
@@ -185,6 +226,9 @@ inline U readCast(Str t,U& i) {
 inline bool constant(Cursor& c,U& value) {
   c.space();
   if (!is_digit(c.at())) return false;
+  // The printer uses decimal or hex. Treat an octal C literal as
+  // unproven rather than bounding its read with a decimal offset.
+  if (c.at()=='0' && c.i+1<c.t.n && is_digit(c.t.p[c.i+1])) return false;
   value=number(c);
   if (value==Nonfinite) return false;
   while (c.take('U') || c.take('u') || c.take('L') || c.take('l')) {}
@@ -223,9 +267,50 @@ inline bool forwardIndex(Str text,Str name) {
   return c.i==text.n;
 }
 
+// REG-UNK-Q-EXTENT (ir-v2-unk-table-extent.test.mjs). In a 100 KB
+// section, a Q load at page+384 needs bytes through 399, not the whole
+// section. Only the printer's own helper proves the 16-byte memcpy.
+// Reject later preprocessing or a shadow declaration of the helper.
+inline bool printerQCopy(Str text) {
+  Cursor c{text};
+  c.take("#include <stdint.h>\n");
+  c.take("#include <stdbool.h>\n");
+  c.take("#include <math.h>\n");
+  if (!c.take("#ifndef HEX_A64_Q_COPY\n#define HEX_A64_Q_COPY\n"
+              "static inline unsigned __int128 __hex_a64_load_q(const void* p) {\n"
+              "    unsigned __int128 v; __builtin_memcpy(&v, p, 16); return v;\n}\n"
+              "static inline void __hex_a64_store_q(void* p, unsigned __int128 v) {\n"
+              "    __builtin_memcpy(p, &v, 16);\n}\n#endif\n")) return false;
+  while (c.i<text.n) {
+    if (c.at()=='#' || c.at()=='\\' || c.take("%:")) return false;
+    if (!c.take("__hex_a64_load_q")) { ++c.i; continue; }
+    if (!c.take("((void*)")) return false;
+  }
+  return true;
+}
+
+inline U qReadEnd(Str text,U line,U start,U length) {
+  Cursor c{text,line};
+  c.space();
+  if (!c.take("return ") && (!c.id().n || !c.take(" = "))) return 0;
+  if (!c.take("__hex_a64_load_q((void*)((uint64_t)") || c.i!=start) return 0;
+  c.i+=length;
+  if (!c.take(" + ") || c.at()<'1' || c.at()>'9') return 0;
+  const U off=number(c);
+  if (off==Nonfinite || !c.take("));")) return 0;
+  return off>65520 ? 65537 : off+16;
+}
+
+// REG-EXTENT-MODES: in *((T**)base + 512)[-479] the subscript
+// binds before '*'. A prefix alone cannot establish the slot read.
+inline bool hasPostfix(Cursor c) {
+  c.space();
+  return c.at()=='[' || c.take("<:") || c.at()=='\\';
+}
+
 // Match the printer's four load forms. Unrecognized uses can pass an address
 // elsewhere, in which case a constant prefix cannot bound the object's size.
-inline U readEnd(Str text,U line,U start,U length) {
+inline U readEnd(Str text,U line,U start,U length,U& first) {
   const Str left=sub(text,line,start);
   U i=left.n;
   Cursor c{text,start+length};
@@ -269,12 +354,56 @@ inline U readEnd(Str text,U line,U start,U length) {
     }
     if (!c.take(')')) return 0;
   }
-  if (addressTaken(left,i)) return 0;
+  if (addressTaken(text,line+i) || hasPostfix(c)) return 0;
+  first=off;
   return off+width>65536 ? 65537 : off+width;
 }
 
+// REG-RELRO-READ-RANGE: byte-pointer arithmetic is not evidence for
+// sizing a copied object. It can separate a live read from a table on
+// the same page when the full load, including the last addend, is known.
+inline U byteReadEnd(Str text,U line,U start,U length,U& first) {
+  const Str left=sub(text,line,start);
+  U i=left.n;
+  if (readCast(left,i)!=1 || !before(left,i,'(')) return 0;
+  const U width=readCast(left,i);
+  if (!width || !before(left,i,'*') || addressTaken(text,line+i)) return 0;
+  Cursor c{text,start+length};
+  c.space();
+  if (!c.take('+') || !constant(c,first)) return 0;
+  U extra=0;
+  if (c.take('+')) {
+    c.space();
+    if (c.take("((")) {
+      if (!c.id().n || !c.take(" & ") || !constant(c,extra) ||
+          !c.take(") << ") || c.at()<'0' || c.at()>'3') return 0;
+      extra<<=c.at()-'0';
+      ++c.i;
+      if (!c.take(')')) return 0;
+    } else {
+      if (!constant(c,extra)) return 0;
+      first+=extra;
+      extra=0;
+    }
+  }
+  c.space();
+  if (!c.take(')') || hasPostfix(c)) return 0;
+  return first+extra+width;
+}
+
 inline int32_t run(U* buffer,U bytes,U mode,U length) {
-  if ((mode!=1 && mode!=3) || bytes<12 || length>bytes-12) return -1;
+  // REG-EXTENT-MODES (wasm-pseudoc-batch): mode 3 already carries
+  // read ends. Keep binary image verification (4) separate from text
+  // packets, and use mode 5 for read evidence plus BSS output width.
+  // REG-ELF-GOT-LOADER: one borrowed image plus the section identities
+  // already collected by the host. No pointers survive the request.
+  if (mode==4) {
+    if (bytes<24 || length!=bytes-24 || buffer[5]>1) return -1;
+    hex::decompiler::ir::ElfGuardSlot image(reinterpret_cast<const uint8_t*>(buffer+6),length);
+    const V slot=V(buffer[0]) | (V(buffer[1])<<32);
+    return image.verify(slot,buffer[2],buffer[3],buffer[4],buffer[5]!=0)?1:0;
+  }
+  if ((mode!=1 && mode!=3 && mode!=5 && mode!=6) || bytes<12 || length>bytes-12) return -1;
   Arena a{reinterpret_cast<char*>(buffer),12+length,bytes};
   char* source=a.data+12;
   const Str text{source,length};
@@ -313,7 +442,19 @@ inline int32_t run(U* buffer,U bytes,U mode,U length) {
     classify(text,start,lastBracket,e,refs);
   });
   if (a.failed) return -1;
-  if (mode==3 && count) {
+  // Compute before Escapes is set for a returned address. That bit
+  // still applies to every consumer without the exact BSS proof.
+  const U width=count==1 && mode!=3 ? outputWidth(text,rows[0]) : 0;
+  // The mode 6 range column is contiguous with the reference column.
+  // A zero end means that at least one use has no complete read proof.
+  auto* offsets=mode==6 ? a.alloc<U>(refs.n+2*count) : nullptr;
+  U* ranges=offsets ? offsets+refs.n : nullptr;
+  if (a.failed) return -1;
+  if (ranges) for (U i=0;i<count;++i) {
+    ranges[2*i]=65536;
+    ranges[2*i+1]=0;
+  }
+  if ((mode==3 || mode==5 || mode==6) && count) {
     auto* visible=a.alloc<char>(length);
     if (!visible) return -1;
     __builtin_memcpy(visible,source,length);
@@ -323,21 +464,39 @@ inline int32_t run(U* buffer,U bytes,U mode,U length) {
     if (count==1 && rows[0].uses==1 && (rows[0].flags&Dynamic) &&
         forwardIndex(code,sub(text,rows[0].start,rows[0].start+rows[0].length)))
       rows[0].flags|=ForwardIndex;
+    const bool qCopy=printerQCopy(text);
     U line=0,scanned=0;
     unk_globals::words(code,[&](Str word,U start) {
       if (!unk_globals::unknown(word)) return;
       const U id=ids.get(word);
       if (!id) return;
       Entry& e=rows[id-1];
-      if (e.flags&(Defined|Escapes)) return;
+      if ((e.flags&Defined) || (!ranges && (e.flags&Escapes))) return;
       while (scanned<start) if (code.p[scanned++]=='\n') line=scanned;
-      const U end=readEnd(code,line,start,word.n);
+      U first=0;
+      U end=readEnd(code,line,start,word.n,first);
+      if (!end && qCopy) {
+        end=qReadEnd(text,line,start,word.n);
+        if (end) first=end-16;
+      }
+      if (ranges) {
+        U& lo=ranges[2*(id-1)];
+        U& hi=ranges[2*(id-1)+1];
+        const U last=end ? end : byteReadEnd(code,line,start,word.n,first);
+        if (!last || last>65536) { lo=Nonfinite; hi=0; }
+        else if (lo!=Nonfinite) {
+          if (first<lo) lo=first;
+          if (last>hi) hi=last;
+        }
+      }
+      if (e.flags&Escapes) return;
       if (!end) e.flags|=Escapes;
       else if (end>((e.flags&~ForwardIndex)>>ReadShift)) e.flags=(e.flags&(15u|ForwardIndex))|(end<<ReadShift);
     });
   }
-  auto* offsets=a.alloc<U>(refs.n);
+  if (!offsets) offsets=a.alloc<U>(refs.n);
   if (a.failed) return -1;
+  if (ranges) for (U i=0;i<count;++i) if (!ranges[2*i+1]) ranges[2*i]=0;
   // Unwind each list backwards into the three original JS scan orders.
   U end=refs.n;
   for (U i=count;i;--i) {
@@ -352,6 +511,7 @@ inline int32_t run(U* buffer,U bytes,U mode,U length) {
       }
     }
   }
+  if (width) rows[0].flags|=width<<(mode==1?3:22);
   buffer[0]=U(reinterpret_cast<char*>(rows)-a.data);
   buffer[1]=U(reinterpret_cast<char*>(offsets)-a.data);
   buffer[2]=refs.n;

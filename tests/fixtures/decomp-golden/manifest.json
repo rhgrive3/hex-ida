@@ -89,8 +89,8 @@
       "input_sha256": "2a40e57476fbb5bc7c9eb35704e6fd2c8b430b77a4f70d0480924a037f29a384",
       "emit_flags": 1,
       "expected_tier": 13,
-      "output_sha256": "f60161e317572ac18ca849a0588974e9f6895b91e91dc8e8714af0841bc6f25f",
-      "output_bytes": 93,
+      "output_sha256": "7e608d42176b41f85e583c9ebb370946c200935fbd3d9b9e68831780d8ae7778",
+      "output_bytes": 129,
       "line_count": 6,
       "target_path": "memory",
       "source": "cpp/tests/test_arm64_memory_emit_native.cpp"
@@ -107,9 +107,9 @@
       "input_sha256": "ff590a62510224859781793403660809c5f3ffb9fb44d790834737f95d98d6a2",
       "emit_flags": 1,
       "expected_tier": 13,
-      "output_sha256": "77e546c760894e546993db1cb09a63ed3405c9f4e326d98c9bbf265ebde6371b",
-      "output_bytes": 82,
-      "line_count": 6,
+      "output_sha256": "44b83cc041fc1e4f9dfb0429aa6886691e2f35582f710d2019d5a11f6a900aca",
+      "output_bytes": 191,
+      "line_count": 7,
       "target_path": "memory",
       "source": "cpp/tests/test_arm64_memory_emit_native.cpp"
     },

@@ -784,14 +784,34 @@ test('REG-DEVICE-DWARF: a pointer spill must have a single unambiguous target an
   };
   const lines = ['int read(unsigned int *p)', '{', 'unsigned int *sv_8 = p;', 'return *sv_8;', '}'];
   assert.equal(debugLayoutsWasm(lines, options)[3], 'return (*(unsigned int *)&sv_8->hp);');
+  // PR #10308: width is evidenced by the existing typed local access,
+  // despite the conservative void-pointer signature. Preserve the input
+  // C and the all-use/metadata refusals; this is a reading-view projection.
+  const plainVoid = ['int read(void*p)', ...lines.slice(1)];
+  const shownVoid = debugLayoutsWasm(plainVoid, options);
+  assert.deepEqual(shownVoid, ['int read(struct Player *p)', '{',
+    'struct Player *sv_8 = p;', 'return (*(unsigned int *)&sv_8->hp);', '}']);
+  assert.equal(plainVoid[0], 'int read(void*p)');
+  for (const [param, first] of [
+    ['const void*p', lines[2]], ['volatile void*p', lines[2]], ['void**p', lines[2]],
+    ['void*p','const unsigned int *sv_8 = p;'], ['void*p','float *sv_8 = p;'],
+    ['void*p','unsigned int *sv_8 = (unsigned int*)p;'], ['void*p','unsigned int *sv_8 = other;'],
+  ]) {
+    const bad = ['int read(' + param + ')', '{', first, lines[3], '}'];
+    assert.deepEqual(debugLayoutsWasm(bad, options), bad, first);
+  }
+  assert.deepEqual(debugLayoutsWasm(plainVoid, {...options, reexecutable:true}), plainVoid);
   for (const stmt of ['sv_8 = other;', '++sv_8;', 'if (++sv_8 == 0) return 0;', 'save(&sv_8);', 'return sv_8[i];',
     'if (x) { int *sv_8 = other; }', 'return sv_8[1];', 'p = other;']) {
     const unsafe = [...lines.slice(0,3), stmt, ...lines.slice(3)];
     assert.deepEqual(debugLayoutsWasm(unsafe, options), unsafe, stmt);
+    const voidUnsafe = [plainVoid[0], ...unsafe.slice(1)];
+    assert.deepEqual(debugLayoutsWasm(voidUnsafe, options), voidUnsafe, stmt);
   }
   for (const change of [{ size:8 }, { offset:1 }, { isBitfield:true }, { type:'float' }, { name:'hp;call()' }]) {
     const def = { ...options.dwarfTypes.Player, fields:[{ ...field, ...change }] };
     assert.deepEqual(debugLayoutsWasm(lines, { ...options, dwarfTypes:{ Player:def } }), lines);
+    assert.deepEqual(debugLayoutsWasm(plainVoid, { ...options, dwarfTypes:{ Player:def } }), plainVoid);
   }
   const mixed = ['int read(unsigned int *p, unsigned int a2)', ...lines.slice(1)];
   const proto = { name:'read', params:[...options.functionPrototype.params, { name:'damage', type:'float' }] };

@@ -26,7 +26,7 @@ export function configDigest(config) {
   return sha256(stableJson({ schema:FRESH_CONFIG_SCHEMA, ...config }));
 }
 
-export function receiptIdentity({ caseId, binarySha256, sourceIdentity, configHash, architecture, endianness }) {
+export function receiptIdentity({ caseId, binarySha256, sourceIdentity, configHash, architecture, endianness, productEngineOnly }) {
   return Object.freeze({
     schema:FRESH_RECEIPT_SCHEMA,
     caseId:String(caseId),
@@ -35,6 +35,9 @@ export function receiptIdentity({ caseId, binarySha256, sourceIdentity, configHa
     configHash:String(configHash),
     architecture:String(architecture || 'unknown').toLowerCase(),
     endianness:String(endianness || 'unknown').toLowerCase(),
+    // REG-BENCH-PRODUCT-ROUTE (#10308): a receipt from an old or explicit
+    // compatibility host cannot establish product-only results.
+    ...(typeof productEngineOnly === 'boolean' ? { productEngineOnly } : {}),
   });
 }
 
@@ -45,7 +48,8 @@ export function sameReceiptIdentity(receipt, identity) {
     && receipt.sourceIdentity === identity.sourceIdentity
     && receipt.configHash === identity.configHash
     && receipt.architecture === identity.architecture
-    && receipt.endianness === identity.endianness;
+    && receipt.endianness === identity.endianness
+    && receipt.productEngineOnly === identity.productEngineOnly;
 }
 
 export function receiptFileName(address) {
@@ -124,6 +128,7 @@ export function semanticSubjectDigest(subject) {
     reason:subject.reason ?? null,
     inputSha256:subject.inputSha256 ?? null,
     productRoute:subject.productRoute ?? null,
+    ...(typeof subject.productEngineOnly === 'boolean' ? { productEngineOnly:subject.productEngineOnly } : {}),
     functionDiscoveryComplete:subject.functionDiscoveryComplete === true,
     functions:(subject.functions || []).map(fn => ({
       address:String(fn.address),

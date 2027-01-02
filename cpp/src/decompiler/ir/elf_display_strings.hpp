@@ -55,6 +55,9 @@ class ElfDisplayStrings {
 
   bool valid() const { return valid_; }
 
+  // Contiguous linked images only. Return the exact local zero-fill size or 0.
+  uint32_t nobits_object(uint64_t addr, uint32_t width);
+
   static constexpr uint32_t max_notes = 512;
 
   // The raw AST requires an independent literal start. A referenced
@@ -177,6 +180,7 @@ class ElfDisplayStrings {
   }
 
  private:
+  bool checked_dynamic_relas(uint64_t dynamic);
   // REG-ELF-DISPLAY-STRINGS: a location can occur in a declaration,
   // several different calls and an integer load. Only actual uses vote.
   // Every use must be a complete string operand. This permits a note,

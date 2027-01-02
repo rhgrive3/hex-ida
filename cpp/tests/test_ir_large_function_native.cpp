@@ -94,8 +94,14 @@ int main() {
     const IrV2Result r = run(w);
     CHECK(w.size() > 8192u && r.status == HEX_OK && r.validate.ok);
     // The last pair: x0 + 399 + 9 * 16 and the word 8 bytes later.
-    CHECK(last.find("a1 + 0x21F)") != std::string::npos && last.find("a1 + 0x227)") != std::string::npos);
-    CHECK(count("*(uint64_t*)((uint8_t*)a2 + ") >= 7000u);
+    CHECK(last.find("a1 + 0x21F, 8)") != std::string::npos && last.find("a1 + 0x227, 8)") != std::string::npos);
+    // #10308: every pair snapshots both inputs before writing. Check all
+    // 8,000 stores, and reject the shortest but undefined scalar copy
+    // when input and output overlap at different byte addresses.
+    CHECK(count("__builtin_memmove((uint8_t*)a2 + ") + count("__builtin_memmove(a2, ") == 4000u);
+    CHECK(count("__builtin_memcpy((uint8_t*)a2 + ") == 4000u);
+    CHECK(count("__builtin_memmove(&v") == 4000u);
+    CHECK(last.find(" = *(__hex_alias_u64*)") == std::string::npos);
   }
   // The limit itself stays closed.
   CHECK(run(std::vector<uint32_t>(kMaxSsaWords + 1u, 0xd503201fu)).status == HEX_ERR_RESOURCE_LIMIT);
