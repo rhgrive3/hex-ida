@@ -12,7 +12,12 @@ export function checkAliasWordExpression(text, expression, receiver, index, snap
   const normalized = expression.replace(/\s+/g, '');
   const value = '*(__hex_alias_u64*)&' + receiver + '[' + index + ']';
   const forms = [value, '(' + value + ')'];
-  const valid = snapshot ? forms.map(v => '((uint64_t){' + v + '})') : forms;
+  // The product display formatter elides one redundant outer pair
+  // surrounding a compound literal. Keep its exact uint64_t type and
+  // exact alias access; don't accept a bare alias where a C call needs
+  // a normal ABI argument.
+  const literals = forms.map(v => '(uint64_t){' + v + '}');
+  const valid = snapshot ? [...literals, ...literals.map(v => '(' + v + ')')] : forms;
   assert.ok(valid.includes(normalized), expression);
   return decl;
 }
@@ -26,7 +31,12 @@ export function checkAliasReceiver(text, expression, receiver, snapshot = false)
   executeAliasWordFixture(decl + '\n' + `
     static uint64_t seen, count;
     static void dispatch(uint64_t x) { seen=x; ++count; }
-    static void candidate(uint64_t *${receiver}) { dispatch(${expression}); }
+    // An Objective-C reading-view operand or the RHS of an emitted
+    // temporary assignment is not an ordinary C ABI call. Materialize
+    // just that actual value before the oracle's surrogate callback.
+    static void candidate(uint64_t *${receiver}) {
+      ${snapshot ? 'dispatch(' + expression + ');' : 'uint64_t value = ' + expression + '; dispatch(value);'}
+    }
     int main(int argc, char **argv) {
       (void)argv;
       for (unsigned i=0;i<64;++i) {

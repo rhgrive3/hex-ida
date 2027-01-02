@@ -1109,6 +1109,8 @@ test('#10212 void is independent of FP and HFA argument classification', async (
     const call = result.pseudocode.match(/_objc_msgSend\$update:\(([^;\n]+)\);/);
     assert.ok(call, result.pseudocode);
     checkAliasReceiver(result.pseudocode, call[1], 'a1', true);
+    assert.equal(result.completeness, 'partial');
+    assert.ok(result.lossReasons.includes('dropped-tail-call'));
     assert.doesNotMatch(result.pseudocode, /update:a1\[/);
     assert.doesNotMatch(result.pseudocode, /return [^;]|unresolved GP|\ba3\b/);
     assert.ok(result.lossReasons.includes('unknown-call-arguments'));
@@ -1147,7 +1149,10 @@ test('#10212 current variable names preserve verified Objective-C arguments and 
     assert.match(clear.pseudocode, /void __Bag_clear_/);
     const receiver = clear.pseudocode.match(/\[([^;\n]+) removeAllObjects\];/);
     assert.ok(receiver, clear.pseudocode);
-    checkAliasReceiver(clear.pseudocode, receiver[1], 'customer', true);
+    checkAliasReceiver(clear.pseudocode, receiver[1], 'customer');
+    assert.equal(clear.completeness, 'partial');
+    assert.ok(clear.lossReasons.includes('unknown-call-arguments'));
+    assert.ok(clear.lossReasons.includes('dropped-tail-call'));
     assert.match(clear.pseudocode, / removeAllObjects\];/);
     assert.doesNotMatch(clear.pseudocode, /return [^;]|unresolved GP/);
   }
@@ -1160,7 +1165,10 @@ test('#10212 a new decimal Map rename supersedes a cached verified signature', a
   assert.match(value.pseudocode, /void __Bag_clear_\(uint64_t\*customer\)/);
   const receiver = value.pseudocode.match(/\[([^;\n]+) removeAllObjects\];/);
   assert.ok(receiver, value.pseudocode);
-  checkAliasReceiver(value.pseudocode, receiver[1], 'customer', true);
+  checkAliasReceiver(value.pseudocode, receiver[1], 'customer');
+  assert.equal(value.completeness, 'partial');
+  assert.ok(value.lossReasons.includes('unknown-call-arguments'));
+  assert.ok(value.lossReasons.includes('dropped-tail-call'));
   assert.doesNotMatch(value.pseudocode, /\breceiver\b/);
 });
 
