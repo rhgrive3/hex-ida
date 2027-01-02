@@ -389,3 +389,15 @@
   /* A choice of three or more words gets the line below its name. */
   .app .ui-screen[data-screen="settings"] .ui-setting-row:has(> [data-setting-group="note-style"], > [data-setting-group="theme"]) { flex-wrap: wrap; row-gap: 0; padding-block: 8px; }
 }
+
+/* The virtual list has fixed rows. Let a long name and its annotation
+   scroll together, without shrinking the annotation to zero. */
+.app .ui-screen[data-screen="explorer"] .ui-index-function:not(.has-inferred) [data-cell="name"] {
+  overflow-x: auto; text-overflow: clip; scrollbar-width: none; touch-action: pan-x pan-y;
+}
+.app .ui-screen[data-screen="explorer"] .ui-index-function:not(.has-inferred) [data-cell="name"] > :is(.ui-fn-symbol, .ui-row-memo) {
+  flex: none; max-width: none; overflow: visible; text-overflow: clip;
+}
+.app .ui-screen[data-screen="explorer"] .ui-index-function [data-cell="size"] {
+  padding-inline: 2px; font-size: 11px; overflow-x: auto; scrollbar-width: none; text-overflow: clip;
+}

@@ -190,6 +190,7 @@ test('5.3 formatCandidateReason includes concrete details for string-ref, caller
       formatCandidateReason({ code: 'crypto-const', detail: { name: 'AES S-box', algo: 'aes' } }),
       '暗号定数（AES S-box）を参照',
     );
+    assert.equal(formatCandidateReason({code:'unrecognized-evidence'}), '分類未確認の手がかり');
     assert.equal(
       formatCandidateReason({ code: 'store', detail: { field: 'Player.hp' } }),
       'Player.hp へ書き込む',

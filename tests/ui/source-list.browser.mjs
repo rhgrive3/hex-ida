@@ -426,6 +426,17 @@ for (const [engine, browser] of engines) {
       await page.waitForTimeout(350);
       const source = page.locator('.nt-source');
       assert.equal(await source.evaluate((node) => Math.round(node.getBoundingClientRect().left)), 0);
+      const edge = source.locator('.nt-source-edge');
+      const before = (await source.boundingBox()).width;
+      const grip = await edge.boundingBox();
+      assert.ok(grip.width >= 24);
+      await page.mouse.move(grip.x + grip.width / 2, grip.y + 100);
+      await page.mouse.down();
+      await page.mouse.move(grip.x + grip.width / 2 - 32, grip.y + 100, {steps:5});
+      await page.mouse.up();
+      assert.equal((await source.boundingBox()).width, before - 32);
+      await edge.press('ArrowRight');
+      assert.equal((await source.boundingBox()).width, before - 16);
       const lefts = await page.evaluate(async () => {
         const node = document.querySelector('.nt-source');
         const seen = [];

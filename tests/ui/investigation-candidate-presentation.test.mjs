@@ -70,7 +70,7 @@ test('candidate sheet separates field evidence from navigable function candidate
       window.__lastApp = app;
       investigationServiceFor(app).investigate = async () => ({
         completeness: { complete: true, reasons: [] },
-        ranked: { ...ranking, candidates, matchedStrings:[] },
+        ranked: { matchedStrings:[], ...ranking, candidates },
         context: { cxxRtti:{ classes } },
         pin,
       });
@@ -90,6 +90,13 @@ test('candidate sheet separates field evidence from navigable function candidate
   await sheet.getByText('このフィールドを使う場所', { exact: true }).click();
   await page.locator('#overlays .sheet:not(.parked) .bigval').getByText('brightness', { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.__openedCandidate), null);
+
+  sheet = await show({kind:'none',verdict:'none'}, [], 'ja', 'コイン', {matchedStrings:[
+    {addr:0x100n, term:'coin', text:'coinLabel'}, {addr:0x110n, term:'coin', text:'coin'},
+  ]});
+  await sheet.getByText('一致した文字列').waitFor({timeout:5000});
+  assert.match(await sheet.innerText(), /coin\s*0x0*110/);
+  assert.doesNotMatch(await sheet.innerText(), /coinLabel/);
 
   // REG-DROP-CLASS-LABELS: class names are browsing suggestions, never
   // ranked functions. The request's RTTI may precede the workbench index.

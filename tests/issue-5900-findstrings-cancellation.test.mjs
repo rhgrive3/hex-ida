@@ -131,3 +131,22 @@ test('REG-STRINGS-QUERY: filter before transport, retaining legacy no-query acce
   assert.equal(partial.reason, 'scan-budget-exhausted');
   await assert.rejects(async () => api.strings('coin', {signal:AbortSignal.abort()}), {name:'AbortError'});
 });
+
+test('REG-LATE-STRING: a cold or partial index is collected before filtering', async () => {
+  const {createApi} = await import('../js/script.js');
+  const rows = Array.from({length:10002}, (_,i) => ({text:i === 10001 ? 'coin' : 'other'}));
+  const controller = new AbortController();
+  const app = {async ensureStrings({signal,completeScan}) {
+    assert.equal(signal,controller.signal);
+    assert.equal(completeScan,true);
+    return rows;
+  }};
+  const {api} = createApi(app,()=>{},{signal:controller.signal});
+  for (const index of [null,Object.assign([], {complete:false})]) {
+    app.stringIndex = index;
+    const hits = await api.strings('coin');
+    assert.equal(hits[0].text,'coin');
+    assert.equal(hits.complete,true);
+    assert.equal(hits.scanned,rows.length);
+  }
+});

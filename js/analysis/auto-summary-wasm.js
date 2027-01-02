@@ -107,11 +107,14 @@ export function createFeatureScanner() {
   let state = null;
   return {
     append(rows, offset, counts) {
+      let classified = 0;
       state = scanSummaryText(rows, 0, (_, out, pos) => {
+        if (out[pos + 3]) classified++;
         for (let mask = out[pos + 3]; mask; mask &= mask - 1) {
           counts[31 - Math.clz32(mask & -mask)]++;
         }
       }, state, offset);
+      return classified;
     },
     finish(source) {
       return state ? readFeatures(source, state) : { engine: null, features: [] };

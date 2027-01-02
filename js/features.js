@@ -293,6 +293,7 @@ function classifyAndInsert(addr, text, buckets, limit, counts = null) {
   const nonAscii = NON_ASCII_RE.test(s);
   if (len === 2 && (!nonAscii || !JA_RE.test(s))) return;
   if (!(nonAscii ? ALL_FEATURES_RE.test(s) : ALL_FEATURES_ASCII_RE.test(s))) return;
+  let matched = false;
   let strongScore = -1;
   let weakScore = -1;
   for (let i = 0; i < FEATURES.length; i++) {
@@ -307,9 +308,11 @@ function classifyAndInsert(addr, text, buckets, limit, counts = null) {
       if (strongScore < 0) strongScore = strength(text, false, !nonAscii);
       score = strongScore;
     }
+    matched = true;
     if (counts) counts[i]++;
     insertSorted(buckets[i], addr, text, score, limit);
   }
+  return matched;
 }
 
 /**
@@ -367,11 +370,12 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
   const scanner = options.scanner;
   const total = strings?.length || 0;
   let count = 0;
+  let classified = 0;
   let batch = [];
   for (let i = 0; i < total; i++) {
     if (signal?.aborted) break;
     if (i > 0 && i % chunkSize === 0) {
-      if (scanner) scanner.append(batch, i - batch.length, counts);
+      if (scanner) classified += scanner.append(batch, i - batch.length, counts);
       batch = [];
       if (typeof options.onProgress === 'function') options.onProgress(i, total);
       await new Promise((r) => setTimeout(r, 0));
@@ -401,11 +405,10 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
         }
       }
     }
-    if (limit <= 0) continue;
-    classifyAndInsert(s.addr, s.text, buckets, limit, counts);
+    if (classifyAndInsert(s.addr, s.text, buckets, limit, counts)) classified++;
   }
 
-  if (scanner && batch.length && !signal?.aborted) scanner.append(batch, total - batch.length, counts);
+  if (scanner && batch.length && !signal?.aborted) classified += scanner.append(batch, total - batch.length, counts);
   const result = scanner ? scanner.finish(strings) : {
     engine: detectedEngine,
     features: FEATURES.map((f, i) => ({ id: f.id, label: pick(f.ja, f.en), items: buckets[i] }))
@@ -417,7 +420,10 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
   }
   for (const f of result.features) f.matched = counts[FEATURES.findIndex(x => x.id === f.id)];
   result.features.sort((a, b) => b.matched - a.matched);
-  return { ...result, count, metadata: metadata.filter(f => f.items.length) };
+  // One row can have several feature bits. Count it once before retention.
+  const metadataCount = metadata.reduce((sum, group) => sum + group.matched, 0);
+  const overlaps = counts.reduce((sum, n) => sum + n, 0) - classified;
+  return { ...result, count, classified, overlaps, metadataCount, metadata: metadata.filter(f => f.items.length) };
 }
 
 // Presentation only. WASM returns feature ordinals and a one-based engine.

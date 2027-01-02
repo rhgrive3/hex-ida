@@ -122,7 +122,7 @@
 }
 .rs-code-head { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 14px; font-size: 13px; }
 .rs-code-head > * { min-width: 0; }
-.rs-code-head > strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rs-code-head > strong { font-weight: 600; white-space: normal; overflow-wrap: anywhere; }
 .rs-code-head > .mono:not(strong) { flex: none; color: var(--nt-label-2); }
 .rs-code-head > .ui-chevron { flex: none; margin-left: auto; color: var(--nt-label-3); }
 .ui-finding-excerpt { display: block; }
@@ -131,7 +131,7 @@
   display: grid; grid-template-columns: 11ch 7ch minmax(0, 1fr); align-items: center; gap: 1ch; min-height: 24px; padding: 0 14px;
   font: 13px/20px var(--ui-mono);
 }
-.ui-finding-insn > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-finding-insn > * { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ui-finding-insn .asm-addr { color: var(--nt-label-3); }
 .ui-finding-insn .asm-mn { color: var(--syntax-op); }
 .ui-finding-insn .asm-reg { color: var(--syntax-reg); }

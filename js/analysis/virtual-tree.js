@@ -978,21 +978,34 @@ function createSearch(nodes, functionToFolderId, symbols, explicitFnNames, metho
     const matches = [];
     const needleNoPrefix = needle.startsWith('0x') ? needle.slice(2) : needle;
 
-    // 1. Search folders first (skip root).
+    // Prefer an exact class or a word ending at a case boundary
+    // (Director in CCDirectorCaller) over prefixes such as Directory.
+    const folders = [[], [], []];
     for (const node of nodes.values()) {
-      if (matches.length >= limit) break;
       if (node.id === ROOT_ID) continue;
       if (
         node.label.toLowerCase().includes(needle)
         || node.fullPath.toLowerCase().includes(needle)
       ) {
-        matches.push({
+        const label = node.label.toLowerCase();
+        const at = label.indexOf(needle);
+        const after = node.label[at + needle.length];
+        const rank = label === needle ? 0 : at >= 0 && (!after || !/[a-z]/.test(after)) ? 1 : 2;
+        if (folders[rank].length >= limit) continue;
+        folders[rank].push({
           kind: 'folder',
           nodeId: node.id,
           label: node.label,
           fullPath: node.fullPath,
           confidence: node.confidence,
         });
+      }
+    }
+
+    for (const group of folders) {
+      for (const item of group) {
+        if (matches.length >= limit) break;
+        matches.push(item);
       }
     }
 

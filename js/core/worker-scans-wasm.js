@@ -358,6 +358,27 @@ function instructionInput(bytes, addr, overlaps, ranges, next) {
   return copy;
 }
 
+// Render only the words matched by the numeric scanner, including MOVK
+// continuations. The mnemonic-only text remains the stable search key.
+function numericInstruction(bytes, offset, tag, size) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset + offset, size);
+  const parts = [];
+  for (let pos = 0; pos < size; pos += 4) {
+    const word = view.getUint32(pos, true);
+    const rd = word & 31;
+    if (tag === 6) {
+      const imm = (word >>> 13) & 255;
+      const value = (imm & 128 ? -1 : 1) * (1 + (imm & 15) / 16) * 2 ** (((imm >> 4) & 7) ^ 4) / 8;
+      return 'FMOV ' + (word & 0x400000 ? 'D' : 'S') + rd + ', #' + value;
+    }
+    const op = pos ? 'MOVK' : word & 0x40000000 ? 'MOVZ' : 'MOVN';
+    const reg = (word >>> 31 ? 'X' : 'W') + (rd === 31 ? 'ZR' : rd);
+    const shift = ((word >>> 21) & 3) * 16;
+    parts.push(op + ' ' + reg + ', #0x' + ((word >>> 5) & 65535).toString(16) + (shift ? ', LSL #' + shift : ''));
+  }
+  return parts.join(' · ');
+}
+
 export async function scanWorkerNumbers(getEngine, {
   number, region, from = 0n, cap, read, cancelled, progress, yieldTask, dataInCode = null, autoWasm = false,
 }) {
@@ -419,7 +440,8 @@ export async function scanWorkerNumbers(getEngine, {
       const text = tag === 6 ? 'FMOV' : tag >= 2
         ? (bytes[i+3] & 64 ? 'MOVZ' : 'MOVN') + ' + MOVK'.repeat(tag - 2)
         : Array.from(bytes.subarray(i, i + size), b => b.toString(16).padStart(2, '0')).join(' ').toUpperCase();
-      results.push({ addr, byteOff:external(byteOff), row:external(byteOff / 4n), text });
+      results.push({ addr, byteOff:external(byteOff), row:external(byteOff / 4n), text,
+        ...(tag >= 2 ? { instruction:numericInstruction(bytes, i, tag, size) } : {}) });
     }
     pos += BigInt(starts);
     progress(external(pos - BigInt(from)), external(total - BigInt(from)), results.length);

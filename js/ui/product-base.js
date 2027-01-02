@@ -3128,10 +3128,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
       // left, so "1–200 / 128,695" next to 174,698 must say what it leaves out.
       const left = Number(items?.hiddenCount) || 0;
       const countSuffix = (left ? text(` · ライブラリ ${left.toLocaleString()} 件を除く`, ` · ${left.toLocaleString()} in libraries not shown`) : '') + (label ? ` · ${label}` : '');
+      const allFunctions = counts?.functions?.discovered;
+      const fileScope = Number.isSafeInteger(allFunctions) && allFunctions !== total
+        ? text(` · ファイル内の検出関数 ${allFunctions.toLocaleString()} 件`, ` · ${allFunctions.toLocaleString()} functions indexed in file`) : '';
       if (label) status.dataset.countState = label;
       status.textContent = !items.length ? text('0 件', '0 results') + countSuffix : total != null
         ? text(`${start.toLocaleString()}–${end.toLocaleString()} / ${total.toLocaleString()} 件${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} results${countSuffix}`)
         : text(`${start.toLocaleString()}–${end.toLocaleString()} 件${continuation ? '（続きがあります）' : ''}${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} results${continuation ? ' (more available)' : ''}${countSuffix}`);
+      status.textContent += fileScope;
       output.append(status);
       if (continuation || page.offset > 0) {
         foot.root.append(indexPager({ page, size: pageSize, go: (offset) => { queryOffset = offset; pageLimit = pageSize; pendingVirtualState = null; void update(); } }));
@@ -3526,8 +3530,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
             : (q ? uiButton(text(`「${q}」を文字列から探す`, `Search strings for "${q}"`), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/strings?q=' + encodeURIComponent(q)) }) : null), measureHeight, q);
         if (q) explorerIndex.prioritizeIndexPaint(app, signal, content.ownerDocument);
         if (words && library?.total) {
-          if (!q) words.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));
-          else if (hiddenCount) words.append(h('p', 'ui-library-hidden-note', text(`ライブラリの ${hiddenCount.toLocaleString()} 件を非表示`, `${hiddenCount.toLocaleString()} library matches hidden`)));
+          words.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));
+          if (q && hiddenCount) words.append(h('p', 'ui-library-hidden-note', text(`ライブラリの ${hiddenCount.toLocaleString()} 件を非表示`, `${hiddenCount.toLocaleString()} library matches hidden`)));
           // The split into own and library code needs the owner of each class.
           if (library.ownerMetadataIncomplete) words.append(noteButton(
             text('所有クラス情報を復元できていないため、ライブラリの内訳は暫定です。', 'Library counts are provisional because class ownership is not yet available.'),
