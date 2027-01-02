@@ -1051,7 +1051,11 @@ export function buildValues(model, opts) {
         // The cast may be idempotent, but the two writable registers are
         // distinct definitions. Never name the source node after the copy.
         // Regression: arm64-scalar-entry-bits.test.mjs, packed FMOV.
-        emit(dst, converted === input ? node('un', {op, a:input}) : converted);
+        // A newly narrowed W-operand already owns its cast node. Wrap
+        // only an existing register definition, not that transient cast;
+        // the all-encoding source-edge proof requires an exact input.
+        const sharedRegister = converted === input && input === get(regKeyOf(srcOp), row);
+        emit(dst, sharedRegister ? node('un', {op, a:input}) : converted);
       } else if (base === 'fmov' && isFpOrVecDst && isGpSrc) {
         const w = (regBits(srcOp) === 32 || regBits(dstOp) === 32) ? 32 : 64;
         emit(dst, un(w === 32 ? 'bitcast_u32_f32' : 'bitcast_u64_f64', valueOf(srcOp, row, w)));
