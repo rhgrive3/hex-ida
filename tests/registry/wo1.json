@@ -932,6 +932,38 @@
       ]
     },
     {
+      "path": "cpp/tests/test_x86_64_arity_api_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_x86_64_livein_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_x86_64_return_equivalence_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_x86_64_return_width_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_x86_64_decode_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",

@@ -56,7 +56,7 @@
 //   "<k> signal <n>"            the child died of signal n
 //   "<k> exit <n>"              the child exited with status n (UBSan exits non-zero)
 //
-// Groups: flags | partial | stack | control | nofake | div | imul16 | popcnt | rep | loop | shift.
+// Groups: flags | partial | stack | control | nofake | div | imul16 | popcnt | rep | loop | shift | x87.
 //
 // Environment:
 //   HEX_X86_ORACLE_REPORT=1  print the full per-case table (per-mode verdicts) and exit 0.
@@ -83,6 +83,7 @@
 #if defined(__linux__) && defined(__x86_64__)
 #define HEX_X86_ORACLE_NATIVE 1
 #include <cerrno>
+#include <cpuid.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/mman.h>
@@ -101,7 +102,7 @@ constexpr uint64_t kBaseAddr = 0x401000ULL;
 
 struct Case {
   const char* name;                      // also the C function name (identifier)
-  const char* group;                     // flags | partial | stack | control | nofake | div | imul16 | popcnt | rep | loop | shift
+  const char* group;                     // flags | partial | stack | control | nofake | div | imul16 | popcnt | rep | loop | shift | x87
   std::vector<uint8_t> code;             // ends in 0xc3 (ret)
   bool may_be_unsupported;               // UNSUPPORTED is an accepted answer
   bool native_only;                      // oracle depends on the host CPU; not dumped to JSON
@@ -270,11 +271,39 @@ const std::vector<Case>& cases() {
     {"control_ud2_traps", "control", {0x0f, 0x0b, 0xc3}, false, false, nullptr, {}, R"(ud2 ; ret)", false},
     {"control_int3_traps", "control", {0xcc, 0xc3}, false, false, nullptr, {}, R"(int3 ; ret)", false},
     {"control_ud2_on_zero_rdi", "control", {0x48, 0x85, 0xff, 0x75, 0x02, 0x0f, 0x0b, 0x48, 0x89, 0xf0, 0xc3}, false, false, nullptr, {}, R"(test rdi, rdi ; jnz 1f ; ud2 ; 1: mov rax, rsi ; ret)", false},
+    {"lzcnt_eax_edi", "shift", {0xf3, 0x0f, 0xbd, 0xc7, 0xc3}, false, false, "lzcnt", {}, R"(lzcnt eax, edi; ret)", false},
+    {"tzcnt_rax_rdi", "shift", {0xf3, 0x48, 0x0f, 0xbc, 0xc7, 0xc3}, false, false, "bmi", {}, R"(tzcnt rax, rdi; ret)", false},
+    {"lzcnt_ax_di_cf", "shift", {0x89, 0xf8, 0x66, 0xf3, 0x0f, 0xbd, 0xc7, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, "lzcnt", {}, R"(mov eax, edi; lzcnt ax, di; setc al; movzx eax, al; ret)", false},
+    {"tzcnt_eax_edi_zf", "shift", {0xf3, 0x0f, 0xbc, 0xc7, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, "bmi", {}, R"(tzcnt eax, edi; setz al; movzx eax, al; ret)", false},
+    {"bsr_edi_zf", "shift", {0x0f, 0xbd, 0xc7, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, nullptr, {}, R"(bsr eax, edi; setz al; movzx eax, al; ret)", false},
+    {"shld32_carry", "shift", {0x31, 0xc0, 0x89, 0xf8, 0x0f, 0xa4, 0xf0, 0x01, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, nullptr, {}, R"(xor eax,eax; mov eax,edi; shld eax,esi,1; setc al; movzx eax,al; ret)", false},
+    {"shrd64_carry_cl", "shift", {0xf9, 0x48, 0x89, 0xf8, 0x48, 0x0f, 0xad, 0xf0, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, nullptr, {}, R"(stc; mov rax,rdi; shrd rax,rsi,cl; setc al; movzx eax,al; ret)", false},
+    {"shld16_full", "shift", {0x89, 0xf8, 0x66, 0x0f, 0xa4, 0xf0, 0x10, 0xc3}, false, false, nullptr, {}, R"(mov eax,edi; shld ax,si,16; ret)", false},
+    {"shrd32_overflow", "shift", {0x89, 0xf8, 0x0f, 0xac, 0xf0, 0x01, 0x0f, 0x90, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax,edi; shrd eax,esi,1; seto al; movzx eax,al; ret)", false},
+    {"shld32_zero", "shift", {0x89, 0xf8, 0x0f, 0xa4, 0xf0, 0x01, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax,edi; shld eax,esi,1; setz al; movzx eax,al; ret)", false},
+    {"shld32_masked_zero", "shift", {0xf9, 0x89, 0xf8, 0x0f, 0xa4, 0xf0, 0x20, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, nullptr, {}, R"(stc; mov eax,edi; shld eax,esi,32; setc al; movzx eax,al; ret)", false},
     {"shl16_cl_large", "shift", {0x89, 0xf8, 0x89, 0xf1, 0x66, 0xd3, 0xe0, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mov ecx, esi ; shl ax, cl ; movzx eax, ax ; ret)", false},
     {"shr16_cl_large", "shift", {0x89, 0xf8, 0x89, 0xf1, 0x66, 0xd3, 0xe8, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mov ecx, esi ; shr ax, cl ; movzx eax, ax ; ret)", false},
     {"sar16_cl_large", "shift", {0x89, 0xf8, 0x89, 0xf1, 0x66, 0xd3, 0xf8, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mov ecx, esi ; sar ax, cl ; movzx eax, ax ; ret)", false},
     {"shl8_cl_large", "shift", {0x89, 0xf8, 0x89, 0xf1, 0xd2, 0xe0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mov ecx, esi ; shl al, cl ; movzx eax, al ; ret)", false},
     {"shr8_cl_large", "shift", {0x89, 0xf8, 0x89, 0xf1, 0xd2, 0xe8, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mov ecx, esi ; shr al, cl ; movzx eax, al ; ret)", false},
+    // REG-X87-CONVERT: 1.75 rounds to 2 but truncates to 1. Compare all memory,
+    // including the padding around the unaligned ten-byte copy of 1 + 2^-60.
+    {"x87_rounding", "x87",
+     {0xc7, 0x07, 0x00, 0x00, 0xe0, 0x3f, 0xd9, 0x07, 0xdb, 0x57, 0x04, 0xdf, 0x5f, 0x08, 0x31, 0xc0, 0xc3},
+     false, false, nullptr, {}, R"(mov dword ptr [rdi],0x3fe00000 ; fld dword ptr [rdi] ; fist dword ptr [rdi+4] ; fistp word ptr [rdi+8] ; xor eax,eax ; ret)", true},
+    {"x87_truncation", "x87",
+     {0xc7, 0x07, 0x00, 0x00, 0xe0, 0x3f, 0xd9, 0x07, 0xdb, 0x4f, 0x04, 0x31, 0xc0, 0xc3},
+     false, false, "sse3", {}, R"(mov dword ptr [rdi],0x3fe00000 ; fld dword ptr [rdi] ; fisttp dword ptr [rdi+4] ; xor eax,eax ; ret)", true},
+    {"x87_mode", "x87",
+     {0xd9, 0x3f, 0x81, 0xe6, 0x00, 0x0c, 0x00, 0x00, 0x81, 0xce, 0x7f, 0x03, 0x00, 0x00, 0x89, 0x77, 0x04, 0xd9, 0x6f, 0x04, 0xc7, 0x47, 0x08, 0x00, 0x00, 0x60, 0xc0, 0xd9, 0x47, 0x08, 0xdf, 0x7f, 0x10, 0xd9, 0x2f, 0x31, 0xc0, 0xc3},
+     false, false, nullptr, {}, R"(fnstcw [rdi] ; and esi, 0xc00 ; or esi,0x37f ; mov [rdi+4],esi ; fldcw [rdi+4] ; mov dword ptr [rdi+8],0xc0600000 ; fld dword ptr [rdi+8] ; fistp qword ptr [rdi+16] ; fldcw [rdi] ; xor eax,eax ; ret)", true},
+    {"x87_extended", "x87",
+     {0x48, 0xb8, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x48, 0x89, 0x07, 0x66, 0xc7, 0x47, 0x08, 0xff, 0x3f, 0xdb, 0x2f, 0xdb, 0x7f, 0x0b, 0x31, 0xc0, 0xc3},
+     false, false, nullptr, {}, R"(movabs rax,0x8000000000000008 ; mov [rdi],rax ; mov word ptr [rdi+8],0x3fff ; fld tbyte ptr [rdi] ; fstp tbyte ptr [rdi+11] ; xor eax,eax ; ret)", true},
+    {"x87_exactint", "x87",
+     {0x48, 0x89, 0x37, 0xdf, 0x2f, 0xdf, 0x57, 0x08, 0xdf, 0x7f, 0x10, 0x31, 0xc0, 0xc3},
+     false, false, nullptr, {}, R"(mov [rdi],rsi ; fild qword ptr [rdi] ; fist word ptr [rdi+8] ; fistp qword ptr [rdi+16] ; xor eax,eax ; ret)", true},
   };
   return kCases;
 }
@@ -511,8 +540,14 @@ bool run_oracle(const Case& c, const std::vector<Input>& inputs, std::vector<Ora
 // __builtin_cpu_supports() needs a literal argument, hence one branch per feature.
 bool has_feature(const char* feature) {
   if (feature == nullptr) return true;
+  if (std::strcmp(feature, "bmi") == 0) return __builtin_cpu_supports("bmi") != 0;
+  if (std::strcmp(feature, "lzcnt") == 0) {
+    unsigned a, b, c, d;
+    return __get_cpuid(0x80000001u, &a, &b, &c, &d) && (c & (1u << 5u)) != 0u;
+  }
   if (std::strcmp(feature, "popcnt") == 0) return __builtin_cpu_supports("popcnt") != 0;
   if (std::strcmp(feature, "avx") == 0) return __builtin_cpu_supports("avx") != 0;
+  if (std::strcmp(feature, "sse3") == 0) return __builtin_cpu_supports("sse3") != 0;
   if (std::strcmp(feature, "ssse3") == 0) return __builtin_cpu_supports("ssse3") != 0;
   if (std::strcmp(feature, "sse4.2") == 0) return __builtin_cpu_supports("sse4.2") != 0;
   return false;
