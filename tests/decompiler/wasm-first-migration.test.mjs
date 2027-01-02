@@ -1464,6 +1464,28 @@ test('REG-MACHO-DELETE-BIND: the linked stub proves operator delete without a sy
   }
 });
 
+// REG-DISPLAY-VWT-IDENTITY: ordinary C container_of and a callback table
+// have no Swift runtime identity. Clang 18 -O2 -fno-optimize-sibling-calls:
+// typedef void (*Callback)(long,const unsigned long*,long);
+// struct Ops { Callback reserved, apply; };
+// struct Numeric { const struct Ops *ops; unsigned long value; };
+// numeric(a,value,b): container_of(value)->ops->apply(a,value,b).
+test('REG-DISPLAY-VWT-IDENTITY: ordinary numeric callback stays an uncertain indirect call', () => {
+  const words = [0xa9bf7bfd, 0x910003fd, 0xf85f8028, 0xf9400508,
+    0xd63f0100, 0xa8c17bfd, 0xd65f03c0];
+  for (const globalDataDisplay of [false, true]) {
+    const result = wasmDecompileArm64Function({
+      words, baseAddr:0x1000n, funcName:'numeric', autoWasm:true, engineOnly:true, globalDataDisplay,
+    });
+    assert.ok(result);
+    assert.equal(result.partial, true);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+    assert.doesNotMatch(result.pseudocode, /vwt_/);
+    assert.match(result.pseudocode, /- 8/);
+    assert.match(result.pseudocode, /\+ 8/);
+  }
+});
+
 test('REG-MACHO-DISPOSE-VENEER: one mapped B preserves the disposal argument and LR', () => {
   // LDR X0,[X0,#8]; B local. The local entry branches straight to the stub.
   const words = [0xf9400400, 0x1400003f];

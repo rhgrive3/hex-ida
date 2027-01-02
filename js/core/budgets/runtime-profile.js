@@ -9,6 +9,8 @@
  * plus JS Worker heap caps, HEX-DB shard/cache caps, and converger budgets.
  */
 
+import * as wasmLoader from '../hex-engine-wasm.js';
+
 export const PROFILE_ID_MOBILE_256M = 0;
 export const PROFILE_ID_DESKTOP_HIGH = 1;
 
@@ -28,9 +30,63 @@ const GIB = 1024 * 1024 * 1024;
 // Keep the profile independent of the optional page broker. Importing
 // it here loads module 200 at startup (tests/issue-2622-startup-module-graph.mjs).
 export const WASM_MAX_MEMORY_BYTES = 80 * MIB;
-// REG-WASM-PROFILE (tests/wasm-memory-ceiling.test.mjs): the linked
-// memory section starts at 178 pages, before any dynamic arena growth.
-const WASM_INITIAL_MEMORY_BYTES = 178 * 64 * KIB;
+// REG-WASM-PROFILE (#10312): static data can shift the linked initial
+// page count without changing the ceiling. Read the embedded module's
+// declaration without decoding or compiling the entire base64 payload.
+// This also supports the previous generated loader during a source-only
+// PR. The new loader reports an active instance's original size, even
+// when it was fetched/injected or its memory has since grown.
+let embeddedInitialMemoryBytes;
+function initialMemoryBytes() {
+  const active = wasmLoader.getHexEngineInitialMemoryBytes?.();
+  if (active != null) return active;
+  if (embeddedInitialMemoryBytes !== undefined) return embeddedInitialMemoryBytes;
+
+  const b64 = wasmLoader.HEX_ENGINE_WASM_BASE64;
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const byte = index => {
+    const bits = index * 8, n = Math.floor(bits / 6);
+    const hi = alphabet.indexOf(b64?.[n] ?? ''), lo = alphabet.indexOf(b64?.[n + 1] ?? '');
+    if (!b64?.[n] || !b64?.[n + 1] || hi < 0 || lo < 0) throw new Error('Incomplete WASM header');
+    return (((hi << 6) | lo) >> (4 - bits % 6)) & 255;
+  };
+  let at = 8;
+  const u32 = end => {
+    let value = 0;
+    for (let shift = 0; shift <= 28 && at < end; shift += 7) {
+      const v = byte(at++);
+      if (shift === 28 && v > 15) throw new Error('Invalid WASM header integer');
+      value += (v & 127) * 2 ** shift;
+      if (!(v & 128)) return value;
+    }
+    throw new Error('Incomplete WASM header integer');
+  };
+  // Invalid or missing embedded data is unknown, not a fictitious default.
+  try {
+    const length = Math.floor(b64.length * 3 / 4);
+    if ([0, 97, 115, 109, 1, 0, 0, 0].every((v, i) => byte(i) === v)) {
+      while (at < length) {
+        const id = byte(at++);
+        const size = u32(length), end = at + size;
+        if (end > length) break;
+        if (id === 5) {
+          if (u32(end) === 1 && u32(end) === 1) {
+            const pages = u32(end);
+            const max = u32(end);
+            if (at === end && pages <= max && max * 65536 === WASM_MAX_MEMORY_BYTES) {
+              return embeddedInitialMemoryBytes = pages * 65536;
+            }
+          }
+          break;
+        }
+        at = end;
+      }
+    }
+  } catch {
+    // unavailable / malformed generation: leave the size unknown
+  }
+  return embeddedInitialMemoryBytes = null;
+}
 export const HEX_FIXED_SLOTS_TOTAL_BYTES = 1024 * KIB; // Slots 0..4 = 1 MiB
 
 /**
@@ -140,7 +196,7 @@ export const MOBILE_RUNTIME_PROFILE = Object.freeze({
     emuMaxCowPages: 64,
   }),
   wasm: Object.freeze({
-    initialMemoryBytes: WASM_INITIAL_MEMORY_BYTES,
+    get initialMemoryBytes() { return initialMemoryBytes(); },
     // REG-WASM-PROFILE (tests/wasm-memory-ceiling.test.mjs): the
     // 18 MiB arena already exceeds the old 15.625 MiB linear estimate.
     maxLinearBytes: WASM_MAX_MEMORY_BYTES,
@@ -181,7 +237,7 @@ export const DESKTOP_RUNTIME_PROFILE = Object.freeze({
     emuMaxCowPages: 512,
   }),
   wasm: Object.freeze({
-    initialMemoryBytes: WASM_INITIAL_MEMORY_BYTES,
+    get initialMemoryBytes() { return initialMemoryBytes(); },
     maxLinearBytes: WASM_MAX_MEMORY_BYTES,
     typeArenaMaxBytes: DESKTOP_CPP_RUNTIME_LIMITS.type_arena_max_bytes,
   }),

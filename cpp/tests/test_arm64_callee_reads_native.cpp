@@ -829,11 +829,16 @@ static void test_proven_gp_contract() {
     CHECK(!out.proven_gp_returns_x0);
     CHECK(out.proven_gp_contract && out.proven_gp_argc == 1u);
   }
-  // Negative (W12-2B): proven_vec_ret must never be set when proven_gp_returns_x0 is true
+  // PR #10312: both result banks are defined. The original test preferred X0;
+  // arithmetic alone cannot distinguish a float result from an integer result.
   {
     // fadd s0, s0, s1; mov x0, #1; ret
     const auto r_both = prove({0x1e212800u, 0xd2800020u, ret});
-    CHECK(r_both.proven_gp_contract && r_both.proven_gp_returns_x0 && r_both.proven_vec_ret == 0u);
+    CHECK(!r_both.proven_gp_contract && !r_both.proven_sparse_gp_contract);
+    CHECK(!r_both.proven_fixed_stack_contract && !r_both.proven_sret_x8);
+    CHECK(!r_both.proven_gp_returns_x0 && !r_both.proven_gp_returns_x0_x1 && r_both.proven_vec_ret == 0u);
+    // Losing the guessed type must not erase separately established reads.
+    CHECK((r_both.reads & (3ULL << 32u)) == (3ULL << 32u) && !r_both.stack);
   }
   // Positive & Negative: Display-only pure leaf X8 sret contract (W11-4A + W11-4B guards)
   {

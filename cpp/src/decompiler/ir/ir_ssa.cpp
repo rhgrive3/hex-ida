@@ -399,45 +399,6 @@ static bool read_target_bytes(const uint32_t* words,
   return false;
 }
 
-static bool lookup_swift_vwt_witness(uint64_t off,
-                                     uint8_t* out_argc,
-                                     bool* out_void,
-                                     uint8_t* out_ret_bits) {
-  switch (off) {
-    case 0x00ULL: // initializeBufferWithCopyOfBuffer(dest, src, self) -> ptr
-    case 0x10ULL: // initializeWithCopy(dest, src, self) -> ptr
-    case 0x18ULL: // assignWithCopy(dest, src, self) -> ptr
-    case 0x20ULL: // initializeWithTake(dest, src, self) -> ptr
-    case 0x28ULL: // assignWithTake(dest, src, self) -> ptr
-      if (out_argc) *out_argc = 3u;
-      if (out_void) *out_void = false;
-      if (out_ret_bits) *out_ret_bits = 64u;
-      return true;
-    case 0x08ULL: // destroy(value, self) -> void
-      if (out_argc) *out_argc = 2u;
-      if (out_void) *out_void = true;
-      if (out_ret_bits) *out_ret_bits = 64u;
-      return true;
-    case 0x30ULL: // getEnumTagSinglePayload(enumAddr, emptyCases, self) -> uint32_t
-      if (out_argc) *out_argc = 3u;
-      if (out_void) *out_void = false;
-      if (out_ret_bits) *out_ret_bits = 32u;
-      return true;
-    case 0x38ULL: // storeEnumTagSinglePayload(enumAddr, whichCase, emptyCases, self) -> void
-      if (out_argc) *out_argc = 4u;
-      if (out_void) *out_void = true;
-      if (out_ret_bits) *out_ret_bits = 64u;
-      return true;
-    case 0x68ULL: // destructiveInjectEnumTag(enumAddr, tag, self) -> void
-      if (out_argc) *out_argc = 3u;
-      if (out_void) *out_void = true;
-      if (out_ret_bits) *out_ret_bits = 64u;
-      return true;
-    default:
-      return false;
-  }
-}
-
 static uint32_t follow_ssa_copies_local(const IrInst* insts, uint32_t num_insts, uint32_t id) {
   for (uint32_t hops = 0u; hops < 16u && id < num_insts; ++hops) {
     const IrInst& ins = insts[id];
@@ -448,202 +409,6 @@ static uint32_t follow_ssa_copies_local(const IrInst* insts, uint32_t num_insts,
     }
   }
   return id;
-}
-
-static bool dec_may_clobber_gp(const DecInsn& d, uint8_t reg) {
-  if (reg >= 31u) return false;
-  switch (d.kind) {
-    case DEC_NOP:
-    case DEC_BARRIER:
-    case DEC_CLREX:
-    case DEC_MSR:
-    case DEC_MSR_IMM:
-    case DEC_FP_CMP:
-    case DEC_FP_CCMP:
-    case DEC_FP_BINOP:
-    case DEC_FP_MADD:
-    case DEC_FP_UNOP:
-    case DEC_FP_CVT:
-    case DEC_FP_CSEL:
-    case DEC_SIMD_BINOP:
-    case DEC_SIMD_DUP:
-    case DEC_SIMD_MOVI:
-    case DEC_SIMD_FP_UNOP:
-    case DEC_SIMD_FP_ELEM:
-    case DEC_SIMD_STRUCT_LDST:
-    case DEC_SIMD_UNOP:
-    case DEC_SIMD_LANE:
-    case DEC_SIMD_TBL:
-    case DEC_SIMD_INS_GP:
-    case DEC_SIMD_INS_ELEM:
-    case DEC_NEON_OPAQUE:
-      return false;
-    case DEC_MEM_STORE:
-    case DEC_STP:
-      return (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) && d.rn == reg;
-    case DEC_MEM_LOAD:
-    case DEC_LDR_LIT:
-      if ((d.flags & DEC_FLAG_FP_SIMD) == 0u && d.rd == reg) return true;
-      return (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) && d.rn == reg;
-    case DEC_LDP:
-      if ((d.flags & DEC_FLAG_FP_SIMD) == 0u && (d.rd == reg || d.rm == reg)) return true;
-      return (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) && d.rn == reg;
-    case DEC_ADD_IMM:
-    case DEC_SUB_IMM:
-    case DEC_SP_ADD_IMM:
-    case DEC_FP_FROM_SP:
-    case DEC_SP_FROM_FP:
-    case DEC_ADD_REG:
-    case DEC_SUB_REG:
-    case DEC_ADD_EXT:
-    case DEC_SUB_EXT:
-    case DEC_MADD:
-    case DEC_MSUB:
-    case DEC_SMADDL:
-    case DEC_SMSUBL:
-    case DEC_UMADDL:
-    case DEC_UMSUBL:
-    case DEC_SMULH:
-    case DEC_UMULH:
-    case DEC_UDIV:
-    case DEC_SDIV:
-    case DEC_ADD_CARRY:
-    case DEC_LOGIC_IMM:
-    case DEC_LOGIC_REG:
-    case DEC_SHIFTV:
-    case DEC_UBFM:
-    case DEC_SBFM:
-    case DEC_BFM:
-    case DEC_EXTR:
-    case DEC_BITOP:
-    case DEC_MOVZ:
-    case DEC_MOVN:
-    case DEC_MOVK:
-    case DEC_COND_SEL:
-    case DEC_ADR:
-    case DEC_ADRP:
-    case DEC_FP_MOV:
-    case DEC_FP_CVT_INT:
-    case DEC_SIMD_SMOV:
-    case DEC_SIMD_UMOV:
-    case DEC_MRS:
-      return d.rd == reg;
-    default:
-      // Fail closed on calls, PAC, SVC, traps, atomics, and unknown ops.
-      return true;
-  }
-}
-
-static bool dec_may_alias_vwt_mem(const DecInsn& d) {
-  switch (d.kind) {
-    case DEC_BL:
-    case DEC_BLR:
-    case DEC_PAC:
-    case DEC_SVC:
-    case DEC_TRAP:
-    case DEC_ATOMIC_LDXR:
-    case DEC_ATOMIC_STXR:
-    case DEC_ATOMIC_RMW:
-    case DEC_ATOMIC_SWP:
-    case DEC_ATOMIC_CAS:
-    case DEC_RCPC_STORE:
-    case DEC_STGP:
-    case DEC_CASP:
-    case DEC_SYS:
-    case DEC_SYSL:
-      return true;
-    case DEC_MEM_STORE:
-    case DEC_STP:
-      // Allow SP-relative frame spills; reject stores that could alias VWT/metadata.
-      return d.rn != 31u;
-    default:
-      return false;
-  }
-}
-
-static bool try_match_swift_vwt_blr(const DecInsn* dec,
-                                    uint32_t blk_start,
-                                    uint32_t blr_idx,
-                                    uint64_t* out_vwt_off,
-                                    uint8_t* out_argc,
-                                    bool* out_void,
-                                    uint8_t* out_ret_bits,
-                                    uint8_t* out_meta_reg) {
-  if (!dec || blr_idx < blk_start + 2u) return false;
-  const DecInsn& blr = dec[blr_idx];
-  if (blr.kind != DEC_BLR || blr.subop != BLR_REG || blr.rn != 8u) return false;
-
-  // Step 1: find LDR x8, [xR, #off] with canonical Swift 5+ VWT offset.
-  uint32_t fn_idx = kNoVal;
-  uint8_t vwt_reg = 31u;
-  uint64_t vwt_off = 0ULL;
-  uint8_t vwt_argc = 0u;
-  bool vwt_void = false;
-  uint8_t vwt_ret_bits = 64u;
-  for (uint32_t j = blr_idx; j > blk_start; --j) {
-    const uint32_t idx = j - 1u;
-    const DecInsn& ins = dec[idx];
-    if (ins.kind == DEC_MEM_LOAD &&
-        ins.width == 64u &&
-        (ins.flags & DEC_FLAG_FP_SIMD) == 0u &&
-        ins.rd == 8u &&
-        ins.rn < 31u &&
-        (ins.addr_mode == ADDR_UNSIGNED_OFFSET ||
-         ins.addr_mode == ADDR_UNSCALED ||
-         ins.addr_mode == ADDR_SIGNED_OFFSET) &&
-        ins.imm_s >= 0 &&
-        lookup_swift_vwt_witness(static_cast<uint64_t>(ins.imm_s), &vwt_argc, &vwt_void, &vwt_ret_bits)) {
-      fn_idx = idx;
-      vwt_reg = ins.rn;
-      vwt_off = static_cast<uint64_t>(ins.imm_s);
-      break;
-    }
-    if (dec_may_clobber_gp(ins, 8u) || dec_may_alias_vwt_mem(ins)) {
-      return false;
-    }
-  }
-  if (fn_idx == kNoVal || fn_idx <= blk_start || vwt_reg >= 31u) return false;
-
-  // Reject if xR is clobbered between fn_idx + 1 and blr_idx - 1.
-  for (uint32_t idx = fn_idx + 1u; idx < blr_idx; ++idx) {
-    if (dec_may_clobber_gp(dec[idx], vwt_reg)) return false;
-  }
-
-  // Step 2: find LDUR xR, [xMeta, #-8].
-  uint32_t vwt_ld_idx = kNoVal;
-  uint8_t meta_reg = 31u;
-  for (uint32_t j = fn_idx; j > blk_start; --j) {
-    const uint32_t idx = j - 1u;
-    const DecInsn& ins = dec[idx];
-    if (ins.kind == DEC_MEM_LOAD &&
-        ins.width == 64u &&
-        (ins.flags & DEC_FLAG_FP_SIMD) == 0u &&
-        ins.rd == vwt_reg &&
-        ins.rn < 31u &&
-        ins.rn != vwt_reg &&
-        (ins.addr_mode == ADDR_UNSCALED || ins.addr_mode == ADDR_SIGNED_OFFSET) &&
-        ins.imm_s == -8) {
-      vwt_ld_idx = idx;
-      meta_reg = ins.rn;
-      break;
-    }
-    if (dec_may_clobber_gp(ins, vwt_reg) || dec_may_alias_vwt_mem(ins)) {
-      return false;
-    }
-  }
-  if (vwt_ld_idx == kNoVal || meta_reg >= 31u) return false;
-
-  // Reject if xMeta is clobbered between vwt_ld_idx + 1 and blr_idx - 1.
-  for (uint32_t idx = vwt_ld_idx + 1u; idx < blr_idx; ++idx) {
-    if (dec_may_clobber_gp(dec[idx], meta_reg)) return false;
-  }
-
-  if (out_vwt_off) *out_vwt_off = vwt_off;
-  if (out_argc) *out_argc = vwt_argc;
-  if (out_void) *out_void = vwt_void;
-  if (out_ret_bits) *out_ret_bits = vwt_ret_bits;
-  if (out_meta_reg) *out_meta_reg = meta_reg;
-  return true;
 }
 
 static bool decompose_ssa_base_disp_local(const IrInst* insts, uint32_t num_insts,
@@ -689,107 +454,6 @@ static bool decompose_ssa_base_disp_local(const IrInst* insts, uint32_t num_inst
   }
   *out_base = addr_id;
   *out_disp = 0;
-  return true;
-}
-
-static bool try_match_swift_vwt_ssa(const SsaFunction* fn,
-                                    uint32_t cur_blk,
-                                    uint32_t word_count,
-                                    uint8_t fn_reg,
-                                    const uint32_t* cur_val,
-                                    uint64_t* out_vwt_off,
-                                    uint8_t* out_argc,
-                                    bool* out_void,
-                                    uint8_t* out_ret_bits) {
-  if (!fn || !fn->insts || !cur_val || fn_reg >= 31u) return false;
-  const IrInst* insts = fn->insts;
-  const uint32_t n = fn->num_insts;
-
-  // Hop 2: fn_id = *(vwt_base + vwt_disp), 64-bit GP load, canonical VWT offset.
-  const uint32_t fn_id = follow_ssa_copies_local(insts, n, cur_val[reg_slot_gp(fn_reg)]);
-  if (fn_id == kNoVal || fn_id >= n) return false;
-  const IrInst& fn_ins = insts[fn_id];
-  if (fn_ins.op != OP_MEM_LOAD || fn_ins.width != 64u || fn_ins.mem_bytes != 8u ||
-      fn_ins.reg_class != REG_CLASS_GP) {
-    return false;
-  }
-  uint32_t vwt_base = kNoVal;
-  int64_t vwt_disp = 0;
-  if (!decompose_ssa_base_disp_local(insts, n, fn_ins.src0, &vwt_base, &vwt_disp) ||
-      vwt_disp < 0) {
-    return false;
-  }
-  uint8_t vwt_argc = 0u;
-  bool vwt_void = false;
-  uint8_t vwt_ret_bits = 64u;
-  const uint64_t vwt_off = static_cast<uint64_t>(vwt_disp);
-  if (!lookup_swift_vwt_witness(vwt_off, &vwt_argc, &vwt_void, &vwt_ret_bits)) {
-    return false;
-  }
-
-  // Hop 1: vwt_base = *(meta_val - 8), 64-bit GP load at strict offset -8.
-  if (vwt_base == kNoVal || vwt_base >= n) return false;
-  const IrInst& vwt_ins = insts[vwt_base];
-  if (vwt_ins.op != OP_MEM_LOAD || vwt_ins.width != 64u || vwt_ins.mem_bytes != 8u ||
-      vwt_ins.reg_class != REG_CLASS_GP) {
-    return false;
-  }
-  uint32_t meta_val = kNoVal;
-  int64_t meta_disp = 0;
-  if (!decompose_ssa_base_disp_local(insts, n, vwt_ins.src0, &meta_val, &meta_disp) ||
-      meta_disp != -8 || meta_val == kNoVal || meta_val >= n) {
-    return false;
-  }
-  // Swift 5+ Value Witness Table pointers at [meta - 8] and their witness entries
-  // are immutable once published. Allow an intervening mem_token change ONLY when
-  // both loads are in the same block (vwt_base < fn_id), meta_val is not entry SP,
-  // and every memory-modifying op in (vwt_base, fn_id) is strictly an SP-based spill.
-  if (vwt_ins.mem_token != fn_ins.mem_token) {
-    if (vwt_ins.block != fn_ins.block || vwt_base >= fn_id) return false;
-    if (insts[meta_val].op == OP_PARAM && insts[meta_val].reg_class == REG_CLASS_SP) return false;
-    for (uint32_t si = vwt_base + 1u; si < fn_id; ++si) {
-      const IrInst& mi = insts[si];
-      if (mi.block != vwt_ins.block) continue;
-      if (mi.op == OP_CALL || mi.op == OP_ICALL || mi.op == OP_TAILCALL ||
-          ir_op_is_atomic(mi.op)) {
-        return false;
-      }
-      if (mi.op == OP_MEM_STORE) {
-        uint32_t sb = kNoVal;
-        int64_t sd = 0;
-        if (!decompose_ssa_base_disp_local(insts, n, mi.src0, &sb, &sd) ||
-            sb == kNoVal || sb >= n ||
-            insts[sb].op != OP_PARAM || insts[sb].reg_class != REG_CLASS_SP) {
-          return false;
-        }
-      }
-    }
-  }
-
-  // Preserve strict same-block VWT-register liveness check when caller-saved fn_reg
-  // loaded from a distinct VWT base register (rejects clobbered vwt_reg patterns).
-  if (fn_reg <= 18u && fn_ins.block == cur_blk && vwt_ins.block == cur_blk &&
-      fn->dec && fn_ins.pc >= fn->base_addr && ((fn_ins.pc - fn->base_addr) & 3ULL) == 0ULL) {
-    const uint64_t widx = (fn_ins.pc - fn->base_addr) >> 2u;
-    if (widx < word_count) {
-      const uint8_t vwt_reg = fn->dec[widx].rn;
-      if (vwt_reg < 31u && vwt_reg != fn_reg) {
-        const uint32_t cur_vwt = follow_ssa_copies_local(insts, n, cur_val[reg_slot_gp(vwt_reg)]);
-        if (cur_vwt != vwt_base) return false;
-      }
-    }
-  }
-
-  // Soundness guard: trailing `const Metadata *self` argument (x1/x2/x3 per argc-1)
-  // MUST resolve to the exact same SSA value ID as meta_val captured at LDUR.
-  const uint8_t self_reg = static_cast<uint8_t>(vwt_argc - 1u);
-  const uint32_t self_val = follow_ssa_copies_local(insts, n, cur_val[reg_slot_gp(self_reg)]);
-  if (self_val == kNoVal || self_val != meta_val) return false;
-
-  if (out_vwt_off) *out_vwt_off = vwt_off;
-  if (out_argc) *out_argc = vwt_argc;
-  if (out_void) *out_void = vwt_void;
-  if (out_ret_bits) *out_ret_bits = vwt_ret_bits;
   return true;
 }
 
@@ -961,7 +625,14 @@ static bool resolve_outlined_reg_shuffle_tailcall(const uint32_t* words,
       // Only inline-forward when the final target has a verified prototype in the active context
       // (so we never rewrite a thunk call into an unknown/unverified target).
       const auto& uctx = hex::decompiler::get_user_decompile_context();
-      if (uctx.disable_outlined_reg_shuffle || !uctx.lookup_call_proto(dk.target_addr)) return false;
+      const auto* proto = uctx.lookup_call_proto(dk.target_addr);
+      // REG-MACHO-DISPOSE-VENEER: direct import evidence may have been
+      // established by another call in the same caller. Its inferred
+      // placeholder does not prove a register-changing thunk's contract.
+      // Preserve explicit typed calls (test_outlined_reg_shuffle_tail_thunk).
+      constexpr uint8_t kCallerInferred = 2u;
+      if (uctx.disable_outlined_reg_shuffle || !proto ||
+          (proto->proto_flags & kCallerInferred)) return false;
       *out_move_count = mcnt;
       *out_target = dk.target_addr;
       return true;
@@ -5763,53 +5434,11 @@ static HexStatus build_arm64_ssa_sized(
                   break;
                 }
               }
-              // Swift 5+ Value Witness Table indirect call (SSA-matched):
-              //   LDUR xVWT, [xMeta, #-8]; LDR xFn, [xVWT, #off]; BLR xFn
-              // Soundness guard: trailing self argument (x1/x2/x3 per argc-1) MUST
-              // resolve to the exact same SSA value ID as xMeta captured at LDUR.
-              {
-                uint64_t vwt_off = 0ULL;
-                uint8_t vwt_argc = 0u;
-                bool vwt_void = false;
-                uint8_t vwt_ret_bits = 64u;
-                if ((!opts.check_executable_return_abi) &&
-                    d.subop == BLR_REG &&
-                    try_match_swift_vwt_ssa(out, b, word_count, d.rn, cur_val,
-                                            &vwt_off, &vwt_argc, &vwt_void, &vwt_ret_bits)) {
-                  uint32_t vargs[4] = {kNoVal, kNoVal, kNoVal, kNoVal};
-                  bool all_args_ok = true;
-                  for (uint8_t a = 0u; a < vwt_argc && a < 4u; ++a) {
-                    vargs[a] = cur_val[reg_slot_gp(a)];
-                    if (vargs[a] == kNoVal) all_args_ok = false;
-                  }
-                  if (all_args_ok) {
-                    IrInst call = make_base_inst(OP_ICALL, vwt_ret_bits, b, d.pc);
-                    call.subop = BLR_SWIFT_VWT;
-                    call.reg_class = REG_CLASS_GP;
-                    call.imm = vwt_off;
-                    call.src0 = vargs[0];
-                    call.src1 = vargs[1];
-                    call.src2 = (vwt_argc >= 3u) ? vargs[2] : kNoVal;
-                    call.mem_token = cur_val[kSlotMemToken];
-                    if (out->call_args && out->num_call_args + vwt_argc <= out->call_arg_cap) {
-                      call.call_arg_off = out->num_call_args;
-                      call.call_arg_cnt = vwt_argc;
-                      for (uint8_t a = 0u; a < vwt_argc; ++a) {
-                        out->call_args[out->num_call_args++] = vargs[a];
-                      }
-                    }
-                    const uint32_t cid = add_inst(*out, call);
-                    if (cid == kNoVal) return HEX_ERR_OOM;
-                    if (!vwt_void) {
-                      if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
-                      any_x0_written = true;
-                    }
-                    if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
-                    if (!emit_call_clobbers(b, cid, d.pc)) return HEX_ERR_OOM;
-                    break;
-                  }
-                }
-              }
+              // REG-DISPLAY-VWT-IDENTITY: an ordinary C callback table
+              // can have the same two loads and final self operand. No
+              // independent metadata identity or arity is established by
+              // that shape, even when the memory version is unchanged.
+              // Keep the original indirect call and unknown-call evidence.
               const uint32_t tgt = read_gp(b, d.rn, 64u, d.pc, false);
               if (tgt == kNoVal) return HEX_ERR_OOM;
               IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
@@ -5921,60 +5550,18 @@ static HexStatus build_arm64_ssa_sized(
                 if (swid == kNoVal) return HEX_ERR_OOM;
                 last_term_inst = swid;
               } else {
-                uint64_t vwt_off = 0ULL;
-                uint8_t vwt_argc = 0u;
-                bool vwt_void = false;
-                uint8_t vwt_ret_bits = 64u;
-                bool emitted_vwt_tail = false;
-                if ((!opts.check_executable_return_abi) &&
-                    try_match_swift_vwt_ssa(out, b, word_count, d.rn, cur_val,
-                                            &vwt_off, &vwt_argc, &vwt_void, &vwt_ret_bits)) {
-                  uint32_t vargs[4] = {kNoVal, kNoVal, kNoVal, kNoVal};
-                  bool all_args_ok = true;
-                  for (uint8_t a = 0u; a < vwt_argc && a < 4u; ++a) {
-                    vargs[a] = cur_val[reg_slot_gp(a)];
-                    if (vargs[a] == kNoVal) all_args_ok = false;
-                  }
-                  if (all_args_ok) {
-                    IrInst call = make_base_inst(OP_ICALL, vwt_ret_bits, b, d.pc);
-                    call.subop = BLR_SWIFT_VWT;
-                    call.reg_class = REG_CLASS_GP;
-                    call.imm = vwt_off;
-                    call.src0 = vargs[0];
-                    call.src1 = vargs[1];
-                    call.src2 = (vwt_argc >= 3u) ? vargs[2] : kNoVal;
-                    call.mem_token = cur_val[kSlotMemToken];
-                    if (out->call_args && out->num_call_args + vwt_argc <= out->call_arg_cap) {
-                      call.call_arg_off = out->num_call_args;
-                      call.call_arg_cnt = vwt_argc;
-                      for (uint8_t a = 0u; a < vwt_argc; ++a) {
-                        out->call_args[out->num_call_args++] = vargs[a];
-                      }
-                    }
-                    const uint32_t cid = add_inst(*out, call);
-                    if (cid == kNoVal) return HEX_ERR_OOM;
-                    if (!vwt_void) {
-                      if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
-                      any_x0_written = true;
-                    }
-                    if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
-                    if (!emit_call_clobbers(b, cid, d.pc)) return HEX_ERR_OOM;
-                    last_term_inst = cid;
-                    emitted_vwt_tail = true;
-                  }
-                }
-                if (!emitted_vwt_tail) {
-                  IrInst tc = make_base_inst(OP_TAILCALL, 64u, b, d.pc);
-                  tc.reg_class = REG_CLASS_GP;
-                  tc.subop = 1u;  // indirect tailcall
-                  tc.src0 = tgt;
-                  tc.src1 = cur_val[reg_slot_gp(0u)];
-                  tc.mem_token = cur_val[kSlotMemToken];
-                  const uint32_t tid = add_inst(*out, tc);
-                  if (tid == kNoVal) return HEX_ERR_OOM;
-                  if (!set_slot(kSlotMemToken, tid)) return HEX_ERR_OOM;
-                  last_term_inst = tid;
-                }
+                // REG-DISPLAY-VWT-IDENTITY: a tail dispatch through a
+                // loaded pointer is not a named witness either.
+                IrInst tc = make_base_inst(OP_TAILCALL, 64u, b, d.pc);
+                tc.reg_class = REG_CLASS_GP;
+                tc.subop = 1u;  // indirect tailcall
+                tc.src0 = tgt;
+                tc.src1 = cur_val[reg_slot_gp(0u)];
+                tc.mem_token = cur_val[kSlotMemToken];
+                const uint32_t tid = add_inst(*out, tc);
+                if (tid == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(kSlotMemToken, tid)) return HEX_ERR_OOM;
+                last_term_inst = tid;
               }
               break;
             }
@@ -7357,13 +6944,6 @@ static HexStatus build_arm64_ssa_sized(
           if (sh && sh->target_idxs && sh->target_count > 0u) {
             tm.op = TERM_SWITCH;
             tm.val = last_term_inst;
-          } else if (last_term_inst != kNoVal && last_term_inst < out->num_insts &&
-                     out->insts[last_term_inst].op == OP_ICALL &&
-                     out->insts[last_term_inst].subop == BLR_SWIFT_VWT) {
-            tm.op = TERM_RET;
-            bool vwt_void = false;
-            lookup_swift_vwt_witness(out->insts[last_term_inst].imm, nullptr, &vwt_void, nullptr);
-            tm.val = vwt_void ? kNoVal : last_term_inst;
           } else {
             tm.op = TERM_TAILCALL;
             tm.val = last_term_inst;

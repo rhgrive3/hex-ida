@@ -36,8 +36,8 @@ std::string emit(const char* method, std::initializer_list<uint32_t> words, uint
 void sdk_class_methods() {
   constexpr uint64_t base = 0x100000000ull;
   constexpr uint32_t size = 0x10000;
-  for (const auto* sel : {"arrayWithCapacity:", "dictionaryWithObjects:forKeys:", "defaultCenter", "array", "assemble", "dictionary"}) {
-    const bool local = !std::strcmp(sel, "assemble");
+  for (const auto* sel : {"arrayWithCapacity:", "dictionaryWithObjects:forKeys:", "defaultCenter", "array", "assemble", "assemble:", "dictionary"}) {
+    const bool local = !std::strcmp(sel, "assemble") || !std::strcmp(sel, "assemble:");
     const bool factory = !std::strcmp(sel, "dictionary");
     const bool empty = factory || local || !std::strcmp(sel, "array");
     const bool array = sel[0] == 'a', dict = sel[1] == 'i';
@@ -155,7 +155,7 @@ void sdk_class_methods() {
         if (is("ordinal")) put(0xc070, (16u << 9) | 3);
         put(0x8300, 0x80); put(0x8350, is("instance") ? 0x80 : 0x81);
         text(0x2600, is("collision") ? "NSMutableArray" : "Sample");
-        text(0x2680, is("scalar") ? "B16@0:8"
+        text(0x2680, is("variadic") ? "q24@0:8q16" : is("narrow-ret") ? "s16@0:8" : is("scalar") ? "B16@0:8"
              : is("struct") ? "{CGSize=dd}16@0:8"
              : is("union") ? "(U=iq)16@0:8"
              : is("unknown-enc") ? "X16@0:8"
@@ -223,7 +223,14 @@ void sdk_class_methods() {
         if (empty && is("overwrite")) words[n++] = 0x910003e0; // ADD X0,SP,#0
         if (array && !empty) words[n++] = 0x528000a2; // W2 = 5
         if (dict && !factory) { words[n++] = 0xaa1303e2; words[n++] = is("use") ? 0xaa0103e3u : 0xaa1303e3u; }
+        if (is("variadic")) {
+          words[n++] = 0xd10043ffu; // reserve 16-byte outgoing stack area
+          words[n++] = 0xd2800042u; // X2 = fixed 2
+          words[n++] = 0xd28000e8u; // X8 = anonymous 7
+          words[n++] = 0xf90003e8u; // outgoing Darwin stack argument
+        }
         send();
+        if (is("variadic")) words[n++] = 0x910043ffu; // release outgoing area
         if (instance) {
           words[n++] = is("replace") ? 0xaa1303e0u : 0xaa1d03fdu;
           words[n] = 0x94000000 | (0x400 - n); // BL ARC helper
@@ -325,6 +332,8 @@ void sdk_class_methods() {
           } else {
             assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
             assert(c.find(decl) == std::string::npos);
+            if (is("narrow-ret")) assert(c.find("extern int32_t objc_") == std::string::npos);
+            if (is("variadic")) assert(c.find("unresolved stack arguments") != std::string::npos);
           }
           return;
         }
@@ -372,8 +381,9 @@ void sdk_class_methods() {
 
     };
     if (local) {
+      if (!std::strcmp(sel, "assemble:")) { run("variadic"); continue; }
       for (auto* c : {"", "unlisted", "isa", "gap", "category", "ordinal", "collision", "scalar",
-                      "struct", "union", "unknown-enc", "colon-mismatch",
+                      "struct", "union", "unknown-enc", "colon-mismatch", "narrow-ret",
                       "instance", "duplicate", "wrong-ref", "bad-imp", "short", "stale", "skip", "different",
                       "alias", "other", "unterminated", "overflow"})
         run(c);
@@ -1071,16 +1081,30 @@ void direct_objc_dispatch_proto_and_super2() {
     const char* name;
     bool is_super2;
     const char* sel;
-    const char* owner;       // nullptr => no classref load (universal proto_table test)
+    const char* owner;       // nullptr => no classref proof
     const char* provider;
     bool expect_resolved;
     bool expect_bool_ret;
+    bool numeric = false;
+    bool manual = false;
+    bool nslog = false;
+    bool pair_overwrite = false;
   };
   static constexpr DirectCase cases[] = {
-      {"msgSend_class_proto", false, "class", nullptr, nullptr, true, false},
-      {"msgSend_init_proto", false, "init", nullptr, nullptr, true, false},
-      {"msgSend_isEqual_proto", false, "isEqual:", nullptr, nullptr, true, true},
-      {"msgSend_fastenum_proto", false, "countByEnumeratingWithState:objects:count:", nullptr, nullptr, true, false},
+      {"msgSend_class_proto", false, "class", nullptr, nullptr, false, false},
+      {"msgSend_init_proto", false, "init", nullptr, nullptr, false, false},
+      {"msgSend_isEqual_proto", false, "isEqual:", nullptr, nullptr, false, true},
+      {"msgSend_fastenum_proto", false, "countByEnumeratingWithState:objects:count:", nullptr, nullptr, false, false},
+      // REG-DISPLAY-REVIEW-SELECTOR: Clang accepts a root-class declaration
+      // of -(double)valueForKey:(double)x. D0=1.0 must not turn into GP a3.
+      {"numeric_selector", false, "valueForKey:", nullptr, nullptr, false, false, true},
+      {"numeric_manual", false, "valueForKey:", nullptr, nullptr, true, false, true, true},
+      // A known SDK class is deliberately paired with a user-declared ABI
+      // to test explicit override precedence even when inference would succeed.
+      {"numeric_sdk_manual", false, "invocationWithMethodSignature:", "_OBJC_CLASS_$_NSInvocation",
+       "/System/Library/Frameworks/Foundation.framework/Foundation", true, false, true, true},
+      {"nslog_constant", false, "unused", nullptr, nullptr, true, false, false, false, true, false},
+      {"nslog_pair_overwrite", false, "unused", nullptr, nullptr, false, false, false, false, true, true},
       {"msgSend_description_neg", false, "description", nullptr, nullptr, false, false},
       {"msgSend_count_neg", false, "count", nullptr, nullptr, false, false},
       {"msgSend_textchecking_sdk", false, "regularExpressionCheckingResultWithRanges:count:regularExpression:",
@@ -1132,14 +1156,20 @@ void direct_objc_dispatch_proto_and_super2() {
       cmd += 80;
     };
 
-    segment("__TEXT", 0, 5, 4);
+    segment("__TEXT", 0, 5, tc.nslog ? 5 : 4);
     section("__text", 0x1000, 128, 0x80000400);
     put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
     section("__objc_stubs", 0x2200, 32, 0x80000400);
     section("__objc_methname", 0x2400, 128, 2);
+    if (tc.nslog) section("__cstring", 0x2500, 64, 2);
 
-    segment("__DATA_CONST", 0x4000, 3, 1);
+    segment("__DATA_CONST", 0x4000, 3, tc.nslog ? 2 : 1);
     section("__got", 0x4100, 8, 6);
+    if (tc.nslog) {
+      section("__cfstring", 0x4200, 32, 0);
+      wide(0x4208, 0x7c8); wide(0x4210, 0x2500);
+      wide(0x4218, 2); text(0x2500, "ok");
+    }
 
     segment("__DATA", 0x8000, 3, has_owner ? 2u : 1u);
     section("__objc_selrefs", 0x8100, 8, 0x10000005);
@@ -1147,7 +1177,7 @@ void direct_objc_dispatch_proto_and_super2() {
 
     segment("__LINKEDIT", 0xc000, 1, 0);
     put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24);
-    text(cmd + 24, "/usr/lib/libobjc.A.dylib"); cmd += 112;
+    text(cmd + 24, tc.nslog ? "/System/Library/Frameworks/Foundation.framework/Foundation" : "/usr/lib/libobjc.A.dylib"); cmd += 112;
     if (num_dylibs == 2u) {
       put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24);
       text(cmd + 24, tc.provider); cmd += 112;
@@ -1165,7 +1195,7 @@ void direct_objc_dispatch_proto_and_super2() {
       const auto p = 0xc034 + 24 * i;
       put(p, 24); put(p + 4, 0x64000); put(p + 8, 0x4000 * (1 + i)); put(p + 20, 0x01000001);
     }
-    const char* stub_name = tc.is_super2 ? "_objc_msgSendSuper2" : "_objc_msgSend";
+    const char* stub_name = tc.nslog ? "_NSLog" : tc.is_super2 ? "_objc_msgSendSuper2" : "_objc_msgSend";
     const uint32_t name0_off = 0u;
     const uint32_t name1_off = uint32_t(std::strlen(stub_name)) + 1u;
     put(0xc06c, (name0_off << 9) | 1u);
@@ -1202,8 +1232,15 @@ void direct_objc_dispatch_proto_and_super2() {
         code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
         code[n++] = 0xf9408500u; // ldr x0, [x8, #0x108] (__objc_classrefs[0])
       }
-      code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
-      code[n++] = 0xf9408101u; // ldr x1, [x8, #0x100] (__objc_selrefs[0])
+      if (tc.numeric) code[n++] = 0x1e6e1000u; // FMOV D0,#1.0
+      if (tc.nslog) {
+        code[n] = adrp(0x1000u + n * 4u, 0x4000u, 0u); ++n;
+        code[n++] = 0x91080000u; // ADD X0,X0,#0x200
+        if (tc.pair_overwrite) code[n++] = 0xa9400041u; // LDP X1,X0,[X2]
+      } else {
+        code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
+        code[n++] = 0xf9408101u; // ldr x1, [x8, #0x100] (__objc_selrefs[0])
+      }
       code[n] = bl_to(n, 0x2000u); ++n; // bl _objc_msgSend
       code[n++] = 0xa8c17bfdu; // ldp x29, x30, [sp], #16
       code[n++] = 0xd65f03c0u; // ret
@@ -1248,11 +1285,20 @@ void direct_objc_dispatch_proto_and_super2() {
       psize += more;
     }
     assert(pos == psize);
+    if (tc.manual) {
+      const uint8_t args[] = {PK_PTR, PK_PTR, PK_DOUBLE};
+      assert(hex_engine_user_ctx_add_name(base + 0x2000, "_objc_msgSend", 13) == HEX_OK);
+      assert(hex_engine_user_ctx_add_call_proto(base + 0x2000, 3, RET_DOUBLE, 0u, args, 3) == HEX_OK);
+    }
     const auto st = hex_engine_decompile_arm64_macho_display(
         code, n, base + 0x1000, tc.name, std::strlen(tc.name), display, f, size, payload, psize);
     assert(st == HEX_OK);
     const uint32_t flags = hex_engine_decompile_get_loss_flags();
     const std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    if (tc.numeric) {
+      assert(out.find("1.0") != std::string::npos);
+      if (tc.manual) assert(out.find("extern double _objc_msgSend") != std::string::npos);
+    }
     (void)tc.expect_bool_ret;
     if (tc.expect_resolved) {
       assert((flags & 2u) == 0u);
@@ -1421,8 +1467,8 @@ void w4_return_class_propagation() {
 }
 
 void w5c_proto_hoist_weak_and_sdk() {
-  // 1) Hoisted universal proto_table check without __objc_classrefs:
-  //    alloc, self, and conformsToProtocol: must resolve even when classes_.size == 0.
+  // REG-DISPLAY-REVIEW-SELECTOR: without classrefs the same selector can
+  // have independently declared local ABI. No selector-alone completion.
   const auto run_proto_no_classrefs = [](const char* sel, bool has_arg, bool expect_resolved) {
     hex_engine_user_ctx_reset();
     constexpr uint64_t base = 0x100000000ull;
@@ -1518,9 +1564,9 @@ void w5c_proto_hoist_weak_and_sdk() {
       assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
     }
   };
-  run_proto_no_classrefs("alloc", false, true);
-  run_proto_no_classrefs("self", false, true);
-  run_proto_no_classrefs("conformsToProtocol:", true, true);
+  run_proto_no_classrefs("alloc", false, false);
+  run_proto_no_classrefs("self", false, false);
+  run_proto_no_classrefs("conformsToProtocol:", true, false);
   // Negative controls MUST stay excluded from proto_table:
   run_proto_no_classrefs("description", false, false);
   run_proto_no_classrefs("count", false, false);
@@ -2159,7 +2205,7 @@ void w29_objc_alloc_dominance_and_sdk() {
     assert((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
   }
 
-  // W29-2 positive: universal KVC setValue:forKey: on unknown receiver resolves cleanly
+  // REG-DISPLAY-REVIEW-SELECTOR: unknown receiver remains unknown even for common KVC selector
   {
     const auto c = run_case("_OBJC_CLASS_$_NSObject",
         {{"setValue:forKey:"}},
@@ -2174,7 +2220,7 @@ void w29_objc_alloc_dominance_and_sdk() {
           return n;
         });
     assert(c.find("setValue") != std::string::npos);
-    assert((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) == 0u);
+    assert((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
   }
 
   // W29-2 negative: non-universal selector on unknown receiver must NOT resolve
@@ -2193,7 +2239,7 @@ void w29_objc_alloc_dominance_and_sdk() {
     assert((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
   }
 
-  // W29-3 positive: dominating x19 selref across CBZ guard -> direct _objc_msgSend(setValue:forKey:)
+  // Dominating selector reference does not establish receiver type or method ABI.
   {
     const auto c = run_case("_OBJC_CLASS_$_NSObject",
         {{"setValue:forKey:"}},
@@ -2212,9 +2258,10 @@ void w29_objc_alloc_dominance_and_sdk() {
           w[n++] = 0xd65f03c0u;
           return n;
         });
+    assert(c.find("if (self != 0)") != std::string::npos);
     assert(c.find("_objc_msgSend(") != std::string::npos);
     assert(c.find(", 0, 0)") != std::string::npos);
-    assert((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) == 0u);
+    assert((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
   }
 }
 

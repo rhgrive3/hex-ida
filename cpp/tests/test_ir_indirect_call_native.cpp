@@ -1,3 +1,4 @@
+#include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -704,6 +705,21 @@ static void test_run_got_only_fallback() {
     CHECK(m.collect_got_chkstk_blr({code, 3u, kFnBase}, pcs, 4u) == 1u);
     CHECK(pcs[0] == kFnBase + 8u);
   }
+  // REG-DISPLAY-REVIEW-CHKSTK: a branch reaches BLR without executing the
+  // verified GOT load, so the alternative numeric callback is not chkstk.
+  {
+    const uint32_t branch[] = {0xa9bf7bfdu, 0xaa0103f0u, 0xb5000060u,
+                               0x90000030u, 0xf9400210u, 0xd63f0200u,
+                               0xa8c17bfdu, 0xd65f03c0u};
+    M m;
+    M::Range req[M::Parts]{};
+    const uint32_t need = m.run_got_only(img, kFileSize, req, nullptr, 0, {branch, 8u, kFnBase});
+    CHECK(need > 0u);
+    load_payload(req, payload, need);
+    CHECK(m.run_got_only(img, kFileSize, req, payload, need, {branch, 8u, kFnBase}) == need);
+    uint64_t pcs[4]{};
+    CHECK(m.collect_got_chkstk_blr({branch, 8u, kFnBase}, pcs, 4u) == 0u);
+  }
   // Negative 1: non-GOT BLR returns 0.
   {
     M m;
@@ -931,32 +947,53 @@ static uint32_t enc_mov64_reg(uint32_t rd, uint32_t rm) {
 static void test_swift_vwt_blr() {
   constexpr uint64_t kFnBase = 0x100000000ULL;
   static uint8_t arena_buf[512 * 1024];
-  auto count_vwt = [](const SsaFunction& fn, uint64_t* out_off, uint16_t* out_argc,
-                      uint8_t* out_width) -> uint32_t {
-    uint32_t n = 0u;
+  // Shape alone does not establish metadata identity or a prototype:
+  // preserve one original indirect call even under the Swift ABI flag.
+  auto check_unknown_call = [](const SsaFunction& fn, bool tail = false) {
+    uint32_t ordinary = 0u, named = 0u;
     for (uint32_t i = 0u; i < fn.num_insts; ++i) {
       const IrInst& ins = fn.insts[i];
-      if (!ins.dead && ins.op == OP_ICALL && ins.subop == BLR_SWIFT_VWT) {
-        if (out_off) *out_off = ins.imm;
-        if (out_argc) *out_argc = ins.call_arg_cnt;
-        if (out_width) *out_width = ins.width;
-        ++n;
+      if (ins.dead) continue;
+      if (ins.op == OP_ICALL && ins.subop == BLR_SWIFT_VWT) ++named;
+      if ((!tail && ins.op == OP_ICALL && ins.subop == BLR_REG) ||
+          (tail && ins.op == OP_TAILCALL && ins.subop == 1u)) {
+        CHECK(ins.src0 != kNoVal && ins.src0 < fn.num_insts);
+        ++ordinary;
       }
     }
-    return n;
+    CHECK(named == 0u && ordinary == 1u);
   };
 
-  auto build_vwt_ssa = [&](const uint32_t* words, uint32_t count, hex::Arena& arena, SsaFunction* fn) {
+  auto build_vwt_ssa = [&](const uint32_t* words, uint32_t count, hex::Arena& arena, SsaFunction* fn, bool swift = true) {
     arena.init_fixed(arena_buf, sizeof(arena_buf));
     SsaBuildOptions opts{};
-    opts.is_swift_abi = true;
+    opts.is_swift_abi = swift;
     opts.darwin_abi = true;
     opts.run_optimize = false;
     const HexStatus rc = build_arm64_ssa(arena, words, count, kFnBase, &opts, fn);
     CHECK(rc == HEX_OK);
   };
 
-  // Positive 1: destroy (0x08, argc=2, void) with self == xMeta (x1).
+  // REG-DISPLAY-VWT-IDENTITY: Clang 18 compiling ordinary C
+  // typedef void (*Callback)(long,const unsigned long*,long);
+  // struct Ops { Callback reserved, apply; };
+  // struct Numeric { const struct Ops *ops; unsigned long value; };
+  // numeric(a,value,b): container_of(value)->ops->apply(a,value,b).
+  // This exact source needs all three arguments and no Swift metadata.
+  for (const bool swift : {false, true}) {
+    const uint32_t code[] = {0xa9bf7bfdu, 0x910003fdu, 0xf85f8028u,
+                             0xf9400508u, 0xd63f0100u, 0xa8c17bfdu, 0xd65f03c0u};
+    hex::Arena arena;
+    SsaFunction fn{};
+    build_vwt_ssa(code, 7u, arena, &fn, swift);
+    check_unknown_call(fn);
+    const uint32_t tail[] = {0xf85f8028u, 0xf9400508u, 0xd61f0100u};
+    SsaFunction tf{};
+    build_vwt_ssa(tail, 3u, arena, &tf, swift);
+    check_unknown_call(tf, true);
+  }
+
+  // Shape control 1: destroy (0x08, argc=2, void) with self == xMeta (x1).
   {
     const uint32_t code[] = {
         enc_ldur64(9u, 1u, -8),      // ldur x9, [x1, #-8]
@@ -967,14 +1004,10 @@ static void test_swift_vwt_blr() {
     hex::Arena arena;
     SsaFunction fn{};
     build_vwt_ssa(code, 4u, arena, &fn);
-    uint64_t off = 999ULL;
-    uint16_t argc = 0u;
-    CHECK(count_vwt(fn, &off, &argc, nullptr) == 1u);
-    CHECK(off == 0x08ULL);
-    CHECK(argc == 2u);
+    check_unknown_call(fn);
   }
 
-  // Positive 2: initializeWithCopy (0x10, argc=3, ptr) with non-aliasing mov between ldr and blr.
+  // Shape control 2: initializeWithCopy (0x10, argc=3, ptr) with non-aliasing mov between ldr and blr.
   {
     const uint32_t code[] = {
         enc_ldur64(9u, 2u, -8),      // ldur x9, [x2, #-8]
@@ -986,16 +1019,10 @@ static void test_swift_vwt_blr() {
     hex::Arena arena;
     SsaFunction fn{};
     build_vwt_ssa(code, 5u, arena, &fn);
-    uint64_t off = 999ULL;
-    uint16_t argc = 0u;
-    uint8_t width = 0u;
-    CHECK(count_vwt(fn, &off, &argc, &width) == 1u);
-    CHECK(off == 0x10ULL);
-    CHECK(argc == 3u);
-    CHECK(width == 64u);
+    check_unknown_call(fn);
   }
 
-  // Positive 3: getEnumTagSinglePayload (0x30, argc=3, uint32_t return).
+  // Shape control 3: getEnumTagSinglePayload (0x30, argc=3, uint32_t return).
   {
     const uint32_t code[] = {
         enc_ldur64(9u, 2u, -8),      // ldur x9, [x2, #-8]
@@ -1006,16 +1033,10 @@ static void test_swift_vwt_blr() {
     hex::Arena arena;
     SsaFunction fn{};
     build_vwt_ssa(code, 4u, arena, &fn);
-    uint64_t off = 999ULL;
-    uint16_t argc = 0u;
-    uint8_t width = 0u;
-    CHECK(count_vwt(fn, &off, &argc, &width) == 1u);
-    CHECK(off == 0x30ULL);
-    CHECK(argc == 3u);
-    CHECK(width == 32u);
+    check_unknown_call(fn);
   }
 
-  // Positive 4: storeEnumTagSinglePayload (0x38, argc=4, void).
+  // Shape control 4: storeEnumTagSinglePayload (0x38, argc=4, void).
   {
     const uint32_t code[] = {
         enc_ldur64(9u, 3u, -8),      // ldur x9, [x3, #-8]
@@ -1026,11 +1047,7 @@ static void test_swift_vwt_blr() {
     hex::Arena arena;
     SsaFunction fn{};
     build_vwt_ssa(code, 4u, arena, &fn);
-    uint64_t off = 999ULL;
-    uint16_t argc = 0u;
-    CHECK(count_vwt(fn, &off, &argc, nullptr) == 1u);
-    CHECK(off == 0x38ULL);
-    CHECK(argc == 4u);
+    check_unknown_call(fn);
   }
 
   // Negative 1: self != xMeta (xMeta is x19, trailing self x1 is distinct).
@@ -1044,7 +1061,7 @@ static void test_swift_vwt_blr() {
     hex::Arena arena;
     SsaFunction fn{};
     build_vwt_ssa(code, 4u, arena, &fn);
-    CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 0u);
+    check_unknown_call(fn);
   }
 
   // Negative 2: intervening clobber of xR (x9) between ldr x8 and blr x8.
@@ -1059,7 +1076,7 @@ static void test_swift_vwt_blr() {
     hex::Arena arena;
     SsaFunction fn{};
     build_vwt_ssa(code, 5u, arena, &fn);
-    CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 0u);
+    check_unknown_call(fn);
   }
 
   // Negative 3: intervening clobber of xMeta (x1) between ldur and blr.
@@ -1074,10 +1091,10 @@ static void test_swift_vwt_blr() {
     hex::Arena arena;
     SsaFunction fn{};
     build_vwt_ssa(code, 5u, arena, &fn);
-    CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 0u);
+    check_unknown_call(fn);
   }
 
-  // Positive 5: destructiveInjectEnumTag (0x68, argc=3, void, self in x2).
+  // Shape control 5: destructiveInjectEnumTag (0x68, argc=3, void, self in x2).
   {
     const uint32_t code[] = {
         enc_ldur64(9u, 2u, -8),      // ldur x9, [x2, #-8]
@@ -1088,11 +1105,7 @@ static void test_swift_vwt_blr() {
     hex::Arena arena;
     SsaFunction fn{};
     build_vwt_ssa(code, 4u, arena, &fn);
-    uint64_t off = 999ULL;
-    uint16_t argc = 0u;
-    CHECK(count_vwt(fn, &off, &argc, nullptr) == 1u);
-    CHECK(off == 0x68ULL);
-    CHECK(argc == 3u);
+    check_unknown_call(fn);
   }
 
   // Negative 4: non-canonical offset (0x40 is not a Swift 5+ VWT entry).
@@ -1106,22 +1119,32 @@ static void test_swift_vwt_blr() {
     hex::Arena arena;
     SsaFunction fn{};
     build_vwt_ssa(code, 4u, arena, &fn);
-    CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 0u);
+    check_unknown_call(fn);
   }
 
-  // Positive 6: intervening unrelated stack store advances mem_token, but VWT is immutable.
-  {
+  // PR #10312: for an unconstrained ordinary pointer, a store through SP
+  // is not a proof of disjointness. Keep the original indirect call for a
+  // changed memory version, both between the two reads and before the call.
+  for (bool store_before_second_read : {false, true}) {
+    const uint32_t load = enc_ldr64_uoff(8u, 9u, 0x08);
+    const uint32_t store = 0xF90003E0u;
     const uint32_t code[] = {
-        enc_ldur64(9u, 1u, -8),       // ldur x9, [x1, #-8]
-        0xF90003E0u,                  // str  x0, [sp, #0]
-        enc_ldr64_uoff(8u, 9u, 0x08), // ldr  x8, [x9, #0x08]
-        enc_blr_reg(8u),              // blr  x8
-        0xD65F03C0u,                  // ret
+        enc_ldur64(9u, 1u, -8),
+        store_before_second_read ? store : load,
+        store_before_second_read ? load : store,
+        enc_blr_reg(8u),
+        0xD65F03C0u,
     };
     hex::Arena arena;
     SsaFunction fn{};
     build_vwt_ssa(code, 5u, arena, &fn);
-    CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 1u);
+    check_unknown_call(fn);
+    uint32_t ordinary_calls = 0u;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (!ins.dead && ins.op == OP_ICALL && ins.subop == BLR_REG) ++ordinary_calls;
+    }
+    CHECK(ordinary_calls == 1u);
   }
 
   // Negative 5: direct store to [xMeta, #-8] invalidates VWT match.
@@ -1136,7 +1159,7 @@ static void test_swift_vwt_blr() {
     hex::Arena arena;
     SsaFunction fn{};
     build_vwt_ssa(code, 5u, arena, &fn);
-    CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 0u);
+    check_unknown_call(fn);
   }
 }
 
@@ -1361,12 +1384,12 @@ static void test_outlined_reg_shuffle_tail_thunk() {
   };
   const Arm64CodeRegion reg{kThunkBase, thunk, 5u};
 
-  auto run_case = [&](bool has_proto, bool disable_shuf) -> uint64_t {
+  auto run_case = [&](bool has_proto, bool disable_shuf, uint8_t flags = 0u) -> uint64_t {
     auto& uctx = hex::decompiler::get_user_decompile_context();
     uctx.reset();
     if (has_proto) {
       const uint8_t kinds[4] = {1u, 1u, 1u, 1u};
-      uctx.add_call_proto(kFinalTgt, 4u, 1u, 0u, kinds, 4u);
+      uctx.add_call_proto(kFinalTgt, 4u, 1u, flags, kinds, 4u);
     }
     uctx.disable_outlined_reg_shuffle = disable_shuf;
     hex::Arena arena;
@@ -1388,6 +1411,11 @@ static void test_outlined_reg_shuffle_tail_thunk() {
   CHECK(run_case(true, false) == kFinalTgt);
   CHECK(run_case(false, false) == kThunkBase);
   CHECK(run_case(true, true) == kThunkBase);
+  // REG-MACHO-DISPOSE-VENEER: another call may install an inferred
+  // verified import (flags 2|4). That alone must not authorize collapsing
+  // a different register-changing thunk. Explicit typed control above.
+  CHECK(run_case(true, false, 2u) == kThunkBase);
+  CHECK(run_case(true, false, 6u) == kThunkBase);
 }
 
 static void test_round1_hardening_negative_controls() {

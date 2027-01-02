@@ -791,6 +791,7 @@ function finalizeExports(inst) {
 let cachedBytes = null;
 let cachedModule = null;
 let cachedExports = null;
+let cachedInitialMemoryBytes = null;
 let cachedInitFailed = false;
 let cachedSource = null;
 let lastInitError = null;
@@ -828,6 +829,8 @@ function publishEngine(gen, module, inst, source) {
   if (gen !== initGeneration) return null;
   if (cachedExports !== null) return cachedExports;
   let ex;
+  // Capture before engine initialization, which can grow linear memory.
+  const initialMemoryBytes = inst?.exports?.memory?.buffer.byteLength ?? null;
   try {
     ex = finalizeExports(inst);
   } catch (error) {
@@ -839,6 +842,7 @@ function publishEngine(gen, module, inst, source) {
   cachedModule = module;
   cachedSource = source;
   cachedExports = ex;
+  cachedInitialMemoryBytes = initialMemoryBytes;
   cachedBytes = null;
   recoveryInput = null;
   cachedInitFailed = false;
@@ -889,6 +893,10 @@ export function getHexEngineRecoveryGeneration() {
 
 export function getHexEngineWasmModule() {
   return cachedModule;
+}
+
+export function getHexEngineInitialMemoryBytes() {
+  return cachedInitialMemoryBytes;
 }
 
 export function getHexEngineLastError() {
@@ -1043,6 +1051,7 @@ export function invalidateHexEngineInstanceOnTrap() {
   lastInitError = null;
   cachedModule = null;
   cachedExports = null;
+  cachedInitialMemoryBytes = null;
   cachedInitFailed = false;
   preloadPromise = null;
   initPromise = null;

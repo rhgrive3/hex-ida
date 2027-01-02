@@ -1651,396 +1651,11 @@ static bool add_edge_unique(Ctx& c, uint32_t callee, uint32_t caller) {
   return true;
 }
 
-// Closed Swift 5+ Value Witness Table destroy thunk:
-//   (value: x0) -> value (x0); calls VWT[0x08](x0, static_metadata) -> void.
-static bool is_closed_swift_vwt_destroy_thunk(const Ctx& c, uint64_t entry) {
-  uint32_t w[13]{};
-  for (uint32_t i = 0u; i < 13u; ++i) {
-    if (!fetch(c, entry + 4u * i, &w[i])) return false;
-  }
-  if (w[0] != 0xa9be4ff4u || w[1] != 0xa9017bfdu || w[2] != 0x910043fdu ||
-      w[3] != 0xaa0003f3u) return false;
-  if ((w[4] & 0x9f00001fu) != 0x90000001u) return false; // adrp x1, ...
-  if ((w[5] & 0xffc003ffu) != 0x91000021u) return false; // add  x1, x1, #imm
-  return w[6] == 0xf85f8028u &&  // ldur x8, [x1, #-8]
-         w[7] == 0xf9400508u &&  // ldr  x8, [x8, #8]  (destroy)
-         w[8] == 0xd63f0100u &&  // blr  x8
-         w[9] == 0xaa1303e0u &&  // mov  x0, x19
-         w[10] == 0xa9417bfdu && // ldp  x29, x30, [sp, #16]
-         w[11] == 0xa8c24ff4u && // ldp  x20, x19, [sp], #32
-         w[12] == 0xd65f03c0u;   // ret
-}
-
-
-bool read_table_bytes(const Ctx& c, uint64_t va, uint8_t* dst, uint32_t len) {
-  if (!len) return false;
-  for (uint32_t i = 0u; i < c.rodata_count; ++i) {
-    const auto& ro = c.rodata[i];
-    if (!ro.bytes || !ro.size || va < ro.va) continue;
-    const uint64_t off = va - ro.va;
-    if (off <= ro.size && len <= ro.size - off) {
-      for (uint32_t k = 0u; k < len; ++k) dst[k] = ro.bytes[off + k];
-      return true;
-    }
-  }
-  for (uint32_t k = 0u; k < len; ++k) {
-    const uint64_t bva = va + k;
-    uint32_t w = 0u;
-    if (!fetch(c, bva & ~3ULL, &w)) return false;
-    dst[k] = static_cast<uint8_t>((w >> ((bva & 3ULL) * 8u)) & 0xFFu);
-  }
-  return true;
-}
-
-bool resolve_adrp_add_base(const Ctx& c, uint64_t start_pc, uint64_t end_pc, uint32_t reg, uint64_t* out_va) {
-  if (reg >= 31u || end_pc <= start_pc) return false;
-  // Scan backwards from end_pc - 4 down to start_pc for ADD reg, reg, #imm12 preceded by ADRP reg, #page.
-  bool found_add = false;
-  uint32_t add_imm = 0u;
-  uint64_t scan_pc = end_pc;
-  uint32_t steps = 0u;
-  while (scan_pc > start_pc && steps < 512u) {
-    scan_pc -= 4u;
-    ++steps;
-    uint32_t w = 0u;
-    if (!fetch(c, scan_pc, &w)) break;
-    // ADD Xd, Xn, #imm12 (sh=0 or sh=1)
-    if (!found_add && (w & 0xFF800000u) == 0x91000000u && (w & 31u) == reg && ((w >> 5u) & 31u) == reg) {
-      const uint32_t imm12 = (w >> 10u) & 0xFFFu;
-      const uint32_t sh = (w >> 22u) & 1u;
-      add_imm = sh ? (imm12 << 12u) : imm12;
-      found_add = true;
-      continue;
-    }
-    // ADRP Xd, #page
-    if ((w & 0x9F000000u) == 0x90000000u && (w & 31u) == reg) {
-      const uint32_t immlo = (w >> 29u) & 3u;
-      const uint32_t immhi = (w >> 5u) & 0x7FFFFu;
-      const int32_t imm21 = static_cast<int32_t>(((immhi << 2u) | immlo) << 11u) >> 11;
-      const uint64_t page = (scan_pc & ~0xFFFULL) + (static_cast<uint64_t>(static_cast<int64_t>(imm21)) << 12u);
-      *out_va = page + (found_add ? add_imm : 0u);
-      return true;
-    }
-    DecInsn dd{};
-    if (decode_arm64_for_lifting(w, scan_pc, scan_pc, 1u, &dd)) {
-      if (reg >= 19u && reg <= 28u && steps > 16u) {
-        if (is_return(dd)) continue;
-        // Skip mid-function epilogue restores of callee-saved registers from SP/FP
-        // only when followed within 8 instructions by a straight-line epilogue RET / tail B.
-        if ((dd.kind == DEC_LDP || dd.kind == DEC_MEM_LOAD) && (dd.rn == 31u || dd.rn == 29u)) {
-          bool in_epilogue = false;
-          for (uint32_t ek = 1u; ek <= 8u; ++ek) {
-            uint32_t ew = 0u;
-            if (!fetch(c, scan_pc + ek * 4u, &ew)) break;
-            DecInsn ed{};
-            if (!decode_arm64_for_lifting(ew, scan_pc + ek * 4u, scan_pc + ek * 4u, 1u, &ed)) break;
-            if (is_return(ed) || ed.kind == DEC_B) {
-              in_epilogue = true;
-              break;
-            }
-            const bool is_sp_restore =
-                ((ed.kind == DEC_LDP || ed.kind == DEC_MEM_LOAD) && (ed.rn == 31u || ed.rn == 29u)) ||
-                ((ew & 0xFF8003FFu) == 0x910003FFu) || // ADD SP, SP, #imm
-                (ew == 0xD50323BFu) || (ew == 0xD50323FFu); // AUTIASP / AUTIBSP
-            if (!is_sp_restore) break;
-          }
-          if (in_epilogue) continue;
-        }
-      }
-      const auto eff = arm64_reg_effects(w, dd);
-      if ((eff.may_write & gp(reg)) != 0u) return false;
-      if (steps > 16u && !(reg >= 19u && reg <= 28u) && (is_return(dd) || is_indirect_jump(dd))) break;
-    } else {
-      return false;
-    }
-  }
-  return false;
-}
-
-uint32_t resolve_callee_jump_table(Ctx& c, uint64_t entry, uint64_t br_pc, uint32_t br_reg,
-                                   uint64_t* out_targets, uint32_t max_targets) {
-  if (br_reg >= 31u || br_pc < entry + 12u || !out_targets || !max_targets) return 0u;
-  // 1. Find `add br_reg, anchor_reg, off_reg [, lsl #add_shift]` within 4 insns before `br`.
-  uint32_t w_add = 0u;
-  uint64_t add_pc = 0u;
-  for (uint32_t ak = 1u; ak <= 4u; ++ak) {
-    if (br_pc < entry + ak * 4u) break;
-    const uint64_t cand_pc = br_pc - ak * 4u;
-    uint32_t cw = 0u;
-    if (!fetch(c, cand_pc, &cw)) break;
-    if ((cw & 0xFFE00000u) == 0x8B000000u && (cw & 31u) == br_reg) {
-      w_add = cw;
-      add_pc = cand_pc;
-      break;
-    }
-    DecInsn cd{};
-    if (!decode_arm64_for_lifting(cw, cand_pc, cand_pc, 1u, &cd)) break;
-    if ((arm64_reg_effects(cw, cd).may_write & gp(br_reg)) != 0u) break;
-  }
-  if (add_pc == 0u) return 0u;
-  const uint32_t add_shift = (w_add >> 10u) & 63u;
-  if (add_shift != 0u && add_shift != 2u) return 0u;
-  uint32_t anchor_reg = (w_add >> 5u) & 31u;
-  uint32_t off_reg = (w_add >> 16u) & 31u;
-  if (anchor_reg >= 31u || off_reg >= 31u) return 0u;
-
-  // 2. Scan backwards up to 16 insns from add_pc - 4 for:
-  //    - LDRB/LDRH/LDRSW off_reg, [base_reg, idx_reg (, lsl #ldr_shift)]
-  //    - ADR anchor_reg, #imm
-  bool found_ldr = false;
-  uint32_t elem_size = 0u;
-  bool elem_signed = false;
-  uint32_t base_reg = 31u, idx_reg = 31u;
-  uint64_t ldr_pc = 0u;
-  bool found_adr = false;
-  uint64_t anchor_va = 0u;
-
-  for (uint32_t k = 1u; k <= 16u; ++k) {
-    if (add_pc < entry + k * 4u) break;
-    const uint64_t pc = add_pc - k * 4u;
-    uint32_t w = 0u;
-    if (!fetch(c, pc, &w)) break;
-    // Check ADR anchor_reg, #imm
-    if (!found_adr && (w & 0x9F000000u) == 0x10000000u && (w & 31u) == anchor_reg) {
-      const uint32_t immlo = (w >> 29u) & 3u;
-      const uint32_t immhi = (w >> 5u) & 0x7FFFFu;
-      const int32_t imm21 = static_cast<int32_t>(((immhi << 2u) | immlo) << 11u) >> 11;
-      anchor_va = pc + static_cast<uint64_t>(static_cast<int64_t>(imm21));
-      found_adr = true;
-      if (found_ldr) break;
-      continue;
-    }
-    // Check register-offset loads into off_reg:
-    // LDRB Wt, [Xn, Xm]       : 0x38600800 (mask 0xFFE04C00 == 0x38604800 or 0x38606800)
-    // LDRH Wt, [Xn, Xm, lsl#1]: 0x78607800 (mask 0xFFE04C00 == 0x78604800/0x78606800/0x78607800)
-    // LDRSW Xt, [Xn, Xm, lsl#2]: 0xB8A07800 (mask 0xFFE0FC00 == 0xB8A07800)
-    if (!found_ldr && (w & 31u) == off_reg) {
-      const uint32_t op_hi = w & 0xFFE00C00u;
-      const uint32_t opt = (w >> 13u) & 7u;
-      const uint32_t s_bit = (w >> 12u) & 1u;
-      if (op_hi == 0x38600800u && (opt == 3u || opt == 2u)) {  // LDRB
-        elem_size = 1u; elem_signed = false;
-        base_reg = (w >> 5u) & 31u; idx_reg = (w >> 16u) & 31u;
-        ldr_pc = pc; found_ldr = true;
-        if (found_adr) break;
-        continue;
-      } else if (op_hi == 0x78600800u && (opt == 3u || opt == 2u) && s_bit == 1u) {  // LDRH lsl #1
-        elem_size = 2u; elem_signed = false;
-        base_reg = (w >> 5u) & 31u; idx_reg = (w >> 16u) & 31u;
-        ldr_pc = pc; found_ldr = true;
-        if (found_adr) break;
-        continue;
-      } else if (op_hi == 0xB8A00800u && (opt == 3u || opt == 2u) && s_bit == 1u) {  // LDRSW lsl #2
-        elem_size = 4u; elem_signed = true;
-        base_reg = (w >> 5u) & 31u; idx_reg = (w >> 16u) & 31u;
-        ldr_pc = pc; found_ldr = true;
-        if (found_adr) break;
-        continue;
-      }
-      return 0u;
-    }
-    DecInsn dd{};
-    if (!decode_arm64_for_lifting(w, pc, pc, 1u, &dd)) break;
-    if (is_return(dd) || is_indirect_jump(dd) || dd.kind == DEC_B || dd.kind == DEC_B_TAIL ||
-        dd.kind == DEC_BL || is_indirect_call(dd)) break;
-    if (is_cond_branch(dd.kind)) break;
-  }
-  if (!found_ldr || !found_adr || base_reg >= 31u || idx_reg >= 31u) return 0u;
-
-  // 3. Resolve table_va from ADRP+ADD on base_reg (local or loop-invariant from entry).
-  uint64_t table_va = 0u;
-  if (!resolve_adrp_add_base(c, entry, ldr_pc, base_reg, &table_va)) return 0u;
-
-  // 4. Prove upper bound on idx_reg (1 <= count <= 128).
-  uint32_t cur_idx = idx_reg;
-  uint32_t count = 0u;
-  bool saw_b_hi = false, saw_b_hs = false;
-  for (uint32_t k = 1u; k <= 16u; ++k) {
-    if (ldr_pc < entry + k * 4u) break;
-    const uint64_t pc = ldr_pc - k * 4u;
-    uint32_t w = 0u;
-    if (!fetch(c, pc, &w)) break;
-    // B.HI (cond=8) or B.HS (cond=2)
-    if ((w & 0xFF000010u) == 0x54000000u) {
-      const uint32_t cond = w & 15u;
-      if (cond == 8u) { saw_b_hi = true; continue; }
-      if (cond == 2u) { saw_b_hs = true; continue; }
-      break;
-    }
-    // CMP Wn/Xn, #imm12  (SUBS WZR/XZR, Rn, #imm12, sh=0)
-    if ((saw_b_hi || saw_b_hs) && (w & 0x7FC0001Fu) == 0x7100001Fu && ((w >> 5u) & 31u) == cur_idx) {
-      const uint32_t imm12 = (w >> 10u) & 0xFFFu;
-      count = saw_b_hi ? (imm12 + 1u) : imm12;
-      break;
-    }
-    // Follow simple MOV Wd, Wm / MOV Xd, Xm on cur_idx
-    if ((w & 0x7FE0FFE0u) == 0x2A0003E0u && (w & 31u) == cur_idx) {
-      const uint32_t rm = (w >> 16u) & 31u;
-      if (rm < 31u) { cur_idx = rm; continue; }
-      break;
-    }
-    // UBFM 64-bit: LSR Xd, Xn, #sh (imms==63) or UBFX Xd, Xn, #lsb, #width (imms>=immr)
-    if ((w & 0xFFC00000u) == 0xD3400000u && (w & 31u) == cur_idx) {
-      const uint32_t immr = (w >> 16u) & 63u;
-      const uint32_t imms = (w >> 10u) & 63u;
-      if (imms == 63u && immr >= 57u) {
-        count = 1u << (64u - immr);
-        break;
-      } else if (imms >= immr && (imms - immr + 1u) <= 7u) {
-        count = 1u << (imms - immr + 1u);
-        break;
-      }
-      break;
-    }
-    // UBFM 32-bit: LSR Wd, Wn, #sh (imms==31) or UBFX Wd, Wn, #lsb, #width
-    if ((w & 0xFFC00000u) == 0x53000000u && (w & 31u) == cur_idx) {
-      const uint32_t immr = (w >> 16u) & 31u;
-      const uint32_t imms = (w >> 10u) & 31u;
-      if (imms == 31u && immr >= 25u) {
-        count = 1u << (32u - immr);
-        break;
-      } else if (imms >= immr && (imms - immr + 1u) <= 7u) {
-        count = 1u << (imms - immr + 1u);
-        break;
-      }
-      break;
-    }
-    // ORR Wd, Wd, Wm where Wm comes from `mov Wm, #(1<<w); csel Wm, Wm, wzr, cond` and Wd from `ubfx(..., #w)`
-    if ((w & 0x7FE0FC00u) == 0x2A000000u && (w & 31u) == cur_idx && ((w >> 5u) & 31u) == cur_idx) {
-      const uint32_t mask_reg = (w >> 16u) & 31u;
-      if (mask_reg < 31u && pc >= entry + 16u) {
-        uint32_t w_csel = 0u, w_mov = 0u;
-        bool ok_mask = false;
-        uint32_t mask_bit = 0u;
-        if (fetch(c, pc - 4u, &w_csel) && fetch(c, pc - 8u, &w_mov) &&
-            (w_csel & 0x7FE00C00u) == 0x1A800000u && (w_csel & 31u) == mask_reg &&
-            ((w_csel >> 5u) & 31u) == mask_reg && ((w_csel >> 16u) & 31u) == 31u &&
-            (w_mov & 0x7FE00000u) == 0x52800000u && (w_mov & 31u) == mask_reg) {
-          mask_bit = (w_mov >> 5u) & 0xFFFFu;
-          ok_mask = (mask_bit != 0u && mask_bit <= 64u && (mask_bit & (mask_bit - 1u)) == 0u);
-        }
-        if (ok_mask) {
-          // Find UBFX into cur_idx within the next 6 insns back
-          for (uint32_t j = 3u; j <= 8u && pc >= entry + j * 4u; ++j) {
-            uint32_t wu = 0u;
-            if (!fetch(c, pc - j * 4u, &wu)) break;
-            if ((wu & 0xFFC00000u) == 0xD3400000u && (wu & 31u) == cur_idx) {
-              const uint32_t immr = (wu >> 16u) & 63u;
-              const uint32_t imms = (wu >> 10u) & 63u;
-              if (imms >= immr && (imms - immr + 1u) <= 6u && (1u << (imms - immr + 1u)) == mask_bit) {
-                count = mask_bit * 2u;
-              }
-              break;
-            }
-          }
-          if (count) break;
-        }
-      }
-      break;
-    }
-    // Stop if cur_idx is overwritten by an unrecognized instruction
-    DecInsn dd{};
-    if (!decode_arm64_for_lifting(w, pc, pc, 1u, &dd)) break;
-    if (is_return(dd) || is_indirect_jump(dd) || dd.kind == DEC_B || dd.kind == DEC_B_TAIL ||
-        dd.kind == DEC_BL || is_indirect_call(dd)) break;
-    if ((arm64_reg_effects(w, dd).may_write & gp(cur_idx)) != 0u) break;
-  }
-  if (count == 0u && ldr_pc > entry && ((ldr_pc - entry) / 4u) <= 128u) {
-    bool in_entry_prefix = true;
-    bool clobbered = false;
-    uint32_t entry_bound = 0u;
-    for (uint64_t fpc = entry; fpc < ldr_pc; fpc += 4u) {
-      uint32_t fw = 0u;
-      if (!fetch(c, fpc, &fw)) { clobbered = true; break; }
-      if ((fw & 0x7FE0FFE0u) == 0x2A0003E0u && (fw & 31u) == cur_idx && ((fw >> 16u) & 31u) == cur_idx) {
-        continue;
-      }
-      uint32_t b = 0u;
-      if ((fw & 0xFFC00000u) == 0xD3400000u && (fw & 31u) == cur_idx) {
-        const uint32_t immr = (fw >> 16u) & 63u, imms = (fw >> 10u) & 63u;
-        if (imms == 63u && immr >= 57u) b = 1u << (64u - immr);
-        else if (imms >= immr && (imms - immr + 1u) <= 7u) b = 1u << (imms - immr + 1u);
-      } else if ((fw & 0xFFC00000u) == 0x53000000u && (fw & 31u) == cur_idx) {
-        const uint32_t immr = (fw >> 16u) & 31u, imms = (fw >> 10u) & 31u;
-        if (imms == 31u && immr >= 25u) b = 1u << (32u - immr);
-        else if (imms >= immr && (imms - immr + 1u) <= 7u) b = 1u << (imms - immr + 1u);
-      }
-      if (b > 0u && b <= 128u) {
-        if (in_entry_prefix && entry_bound == 0u) { entry_bound = b; continue; }
-        clobbered = true; break;
-      }
-      DecInsn fd{};
-      if (!decode_arm64_for_lifting(fw, fpc, fpc, 1u, &fd)) { clobbered = true; break; }
-      if ((arm64_reg_effects(fw, fd).may_write & gp(cur_idx)) != 0u) { clobbered = true; break; }
-      if (cur_idx < 19u && (fd.kind == DEC_BL || is_indirect_call(fd))) { clobbered = true; break; }
-      if (is_cond_branch(fd.kind) || fd.kind == DEC_B || fd.kind == DEC_B_TAIL ||
-          is_return(fd) || is_indirect_jump(fd)) {
-        in_entry_prefix = false;
-      }
-    }
-    if (!clobbered && entry_bound > 0u) count = entry_bound;
-  }
-  // 5. Read table bytes and compute validated, deduplicated branch targets.
-  uint8_t buf[512]{};
-  if (count == 0u || count > sizeof(buf) / elem_size) return 0u;
-  if (!read_table_bytes(c, table_va, buf, count * elem_size)) return 0u;
-
-  uint32_t out_n = 0u;
-  for (uint32_t i = 0u; i < count; ++i) {
-    int64_t delta = 0;
-    if (elem_size == 1u) {
-      delta = static_cast<int64_t>(buf[i]) << add_shift;
-    } else if (elem_size == 2u) {
-      const uint16_t v = static_cast<uint16_t>(buf[i * 2u]) | (static_cast<uint16_t>(buf[i * 2u + 1u]) << 8u);
-      delta = static_cast<int64_t>(v) << add_shift;
-    } else {
-      const uint32_t u = static_cast<uint32_t>(buf[i * 4u]) |
-                         (static_cast<uint32_t>(buf[i * 4u + 1u]) << 8u) |
-                         (static_cast<uint32_t>(buf[i * 4u + 2u]) << 16u) |
-                         (static_cast<uint32_t>(buf[i * 4u + 3u]) << 24u);
-      const int32_t sv = static_cast<int32_t>(u); (void)elem_signed;
-      delta = static_cast<int64_t>(sv) << add_shift;
-    }
-    const uint64_t target = anchor_va + static_cast<uint64_t>(delta);
-    if ((target & 3u) != 0u) return 0u;
-    const uint64_t dist = target >= entry ? (target - entry) : (entry - target);
-    if (dist > 0x10000ULL) return 0u;
-    uint32_t dummy = 0u;
-    if (!fetch(c, target, &dummy)) { note_missing(c, target); return 0u; }
-    bool dup = false;
-    for (uint32_t j = 0u; j < out_n; ++j) {
-      if (out_targets[j] == target) { dup = true; break; }
-    }
-    if (!dup) {
-      if (out_n >= max_targets) return 0u;
-      out_targets[out_n++] = target;
-    }
-  }
-  return out_n;
-}
-
+// PR #10312: a call through an untyped function pointer can observe additional
+// incoming parameters. An instruction shape is not an ABI declaration; use
+// the ordinary unknown-call path (test_arm64_callee_reads_native).
 bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   const uint64_t entry = c.nodes[self].target;
-  if (is_closed_swift_vwt_destroy_thunk(c, entry)) {
-    result->reads = gp(30u) | gp(0u);
-    result->entry_gp_inputs = 1u;
-    result->written = gp(0u) | gp(1u) | gp(8u);
-    result->clobbers = 0u;
-    result->sp_exit = 0;
-    result->stack_hi = 0;
-    result->abi_stack = false;
-    result->x0_ret = 1u;
-    result->x1_ret = 8u;
-    result->v0_ret = 8u;
-    result->v0_ret_bits = 0u;
-    result->vec_arg_widths = 0u;
-    result->uses_incoming_flags = false;
-    result->has_calls = true;
-    result->x8_stored_to = false;
-    result->x8_bad_use = false;
-    result->verified_noreturn = false;
-    return true;
-  }
   hex::ArenaScope scope(*c.scratch);
   BodyWalk bw{c, nullptr, 0u, nullptr, nullptr};
   bw.leaders = c.scratch->alloc<Leader>(kMaxLeaders);
@@ -2082,19 +1697,11 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         }
       }
       if (d.kind == DEC_BR) {
-        uint64_t jt[64]{};
-        const uint32_t jn = resolve_callee_jump_table(c, entry, pc, d.rn, jt, 64u);
-        if (jn > 0u) {
-          for (uint32_t ji = 0u; ji < jn; ++ji) {
-            const uint32_t ti = bw.find(jt[ji], true);
-            if (ti == UINT32_MAX) return false;
-            if (bw.leaders[ti].branch_in_count < 0xFFFFu) ++bw.leaders[ti].branch_in_count;
-          }
-        } else if (c.missing != nullptr && c.rodata_count == 0u && d.rn < 31u && pc >= entry + 12u) {
+        if (c.missing != nullptr && c.rodata_count == 0u && d.rn < 31u && pc >= entry + 12u) {
           // Discovery-only mode (rodata not yet supplied): if this is a jump-table
           // dispatch (`add br_reg, anchor, off [, lsl #0|#2]`), scan following switch
           // case blocks within the same function so unmapped BL/tail targets are
-          // requested before the full rodata-backed analysis runs.
+          // reported without treating discovery as a callee contract.
           uint32_t w_add = 0u;
           if (fetch(c, pc - 4u, &w_add) && (w_add & 0xFFE00000u) == 0x8B000000u &&
               (w_add & 31u) == d.rn) {
@@ -2210,17 +1817,9 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         break;
       }
       if (is_indirect_jump(d)) {
-        if (d.kind == DEC_BR) {
-          uint64_t jt[64]{};
-          const uint32_t jn = resolve_callee_jump_table(c, entry, pc, d.rn, jt, 64u);
-          if (jn > 0u) {
-            const uint64_t br_reads = arm64_reg_effects(w, d).reads;
-            if ((br_reads & static_cast<uint64_t>(s.x8_regs)) != 0u) bw.x8_bad_use = true;
-            bw.reads |= br_reads & ~s.written;
-            for (uint32_t ji = 0u; ji < jn; ++ji) bw.flow(jt[ji], s);
-            break;
-          }
-        }
+        // PR #10312: nearby comparisons do not prove an exhaustive target
+        // set on every path to an indirect jump. Discovery hints above are
+        // never permission to discard the ordinary unknown-edge effects.
         if (((kPassed | arm64_reg_effects(w, d).reads) & static_cast<uint64_t>(s.x8_regs)) != 0u) {
           bw.x8_bad_use = true;
         }
@@ -3195,7 +2794,12 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
                                (f.v0_ret == 2u || (!out[i].stack && f.v0_ret == 3u && vec_mask != 0u)) &&
                                (f.v0_ret_bits == 1u || f.v0_ret_bits == 2u);
     const bool v0_ok = (vec_mask == 0u) || (!v0_poisoned && (v0_void_only || v0_scalar_ret));
-    const bool exit_ok = (f.sp_exit == 0 && x0_ok && v0_ok) || f.verified_noreturn;
+    // PR #10312 (test_proven_gp_contract): a function may compute both a
+    // scalar FP result and an integer temporary (or vice versa). The same
+    // instructions are legal under either return convention. Never select
+    // a bank or synthesize a prototype from that evidence alone.
+    const bool ambiguous_return_bank = (f.v0_ret & 2u) != 0u && (f.x0_ret & 2u) != 0u;
+    const bool exit_ok = (f.sp_exit == 0 && x0_ok && v0_ok && !ambiguous_return_bank) || f.verified_noreturn;
     if (!f.saw_unknown_callee && !out[i].stack && !f.uses_incoming_flags && exit_ok && out[i].never_reads_gp(8u) &&
         contiguous_vec) {
       uint8_t argc = 0u;

@@ -69,6 +69,18 @@ class MachoDisplayImports {
   uint32_t collect_got_chkstk_blr(Caller caller, uint64_t* out_pcs, uint32_t max_out) const {
     if (!caller.words || caller.count < 3u || !out_pcs || !max_out) return 0u;
     if (!part_[Pointers] || !part_[Fixups] || !got_ || got_end_ <= got_ || got_ < data_) return 0u;
+    // REG-DISPLAY-REVIEW-CHKSTK: a conditional edge into the BLR bypasses
+    // ADRP/LDR and may select a different callback. Adjacency is not dominance.
+    // Withhold this PC-only display annotation on all non-linear callers.
+    for (uint32_t i = 0; i < caller.count; ++i) {
+      DecInsn d{};
+      if (!decode_arm64_word(caller.words[i], caller.base + 4ULL * i,
+                             caller.base, caller.count, &d)) return 0u;
+      if (d.kind == DEC_B || d.kind == DEC_B_TAIL || d.kind == DEC_B_COND ||
+          d.kind == DEC_CBZ || d.kind == DEC_CBNZ || d.kind == DEC_TBZ ||
+          d.kind == DEC_TBNZ || d.kind == DEC_BR || d.kind == DEC_PAC ||
+          d.kind == DEC_TRAP) return 0u;
+    }
     const auto* fixes = part_[Fixups];
     uint32_t found = 0u;
     for (uint32_t i = 2u; i < caller.count && found < max_out; ++i) {
@@ -1302,9 +1314,10 @@ class MachoDisplayImports {
           }
           break;
         }
-        if (kd.kind != DEC_MEM_STORE && kd.kind != DEC_STP && kd.kind != DEC_NOP &&
-            kd.kind != DEC_CCMP_IMM && kd.kind != DEC_CCMP_REG &&
-            !(kd.flags & DEC_FLAG_FP_SIMD) && kd.rd == 0u) {
+        // REG-DISPLAY-REVIEW-FORMAT: LDP X1,X0,[X2] overwrites the
+        // format in its second destination. Do not infer write masks here;
+        // accept only a literal setup directly followed by optional NOPs.
+        if (kd.kind != DEC_NOP) {
           x0_clobbered = true;
           break;
         }
@@ -1316,7 +1329,12 @@ class MachoDisplayImports {
       bool has_inner_branch_target = false;
       for (uint32_t bi = 0u; bi < c.count; ++bi) {
         DecInsn bd{};
-        if (!decode_arm64_word(w[bi], c.base + uint64_t(bi) * 4u, c.base, c.count, &bd)) continue;
+        if (!decode_arm64_word(w[bi], c.base + uint64_t(bi) * 4u, c.base, c.count, &bd) ||
+            bd.kind == DEC_BR || bd.kind == DEC_PAC) {
+          // Unknown/indirect control may enter after the literal setup.
+          has_inner_branch_target = true;
+          break;
+        }
         if ((bd.kind == DEC_B || bd.kind == DEC_B_COND || bd.kind == DEC_CBZ ||
              bd.kind == DEC_CBNZ || bd.kind == DEC_TBZ || bd.kind == DEC_TBNZ) &&
             bd.target_addr >= span_lo && bd.target_addr <= span_hi) {
@@ -2141,21 +2159,9 @@ class MachoDisplayImports {
                          const uint8_t* selectors, const uint32_t* slots,
                          const uint8_t* bytes, uint32_t length, uint32_t limit, Range* extra,
                          uint32_t* out_consumed = nullptr, bool allow_multi_local = true) const {
-    // Hoist universal @protocol NSObject / NSFastEnumeration / KVC selectors
-    // above classrefs/caller-size early-returns so already-universal selectors
-    // never get skipped on large callers or large __objc_classrefs tables.
-    for (uint32_t i = 0; i < count; ++i) {
-      if (!rows[i].selector || !rows[i].strong_objc) continue;
-      uint8_t argc = 0, ret_kind = 0, proto_flags = 0, kinds[5]{};
-      if (!match_universal_objc_proto(StringView(rows[i].selector, rows[i].length),
-                                      &argc, &ret_kind, &proto_flags, kinds)) continue;
-      rows[i].objc_ret_kind = ret_kind;
-      rows[i].objc_proto_flags = proto_flags;
-      for (uint32_t k = 0; k < 5; ++k) rows[i].objc_arg_kinds[k] = kinds[k];
-      if (argc == 2) rows[i].plain_nullary = true;
-      else rows[i].class_argc = argc;
-    }
-
+    // REG-DISPLAY-REVIEW-SELECTOR: selector spelling alone supplies no
+    // prototype. A local root class can legally declare valueForKey: as
+    // double(double). Use only an independently established receiver.
     if (!classes_.size || class_segment_ != ref_segment_ || !c.words || !c.count ||
         c.count > 8192 || count > max_targets || c.base < code_start_ || !fits(c.base, 4 * c.count, code_end_)) return 0;
     const uint32_t off = uint32_t(class_va_ - class_segment_);
@@ -3687,84 +3693,21 @@ class MachoDisplayImports {
     return extra ? classes : total + classes;
   }
 
-  // Strictly parse simple, unambiguous ARM64 Darwin ObjC method type encodings
-  // such as "v16@0:8", "@24@0:8@16", "B16@0:8", "@32@0:8@16Q24".
-  // Rejects structs, unions, arrays, bitfields, qualifiers, or unknown chars.
+  // REG-DISPLAY-REVIEW-METHTYPE: runtime encodings do not state
+  // variadicity: both fixed and variadic methods can encode q24@0:8q16.
+  // Keep the simple nullary subset; never silently widen narrow integers
+  // (s16@0:8, s20@0:8C16) or claim a complete argument list from metadata.
   static bool parse_objc_type_encoding(StringView enc, uint8_t* out_argc, uint8_t* out_ret,
                                        uint8_t* out_pflags, uint8_t* out_kinds, uint32_t max_args) {
     using namespace hex_known_sigs;
-    if (enc.size() < 6u || max_args < 2u) return false;
-    uint32_t pos = 0u;
-    auto skip_digits = [&]() {
-      const uint32_t start = pos;
-      while (pos < enc.size() && enc[pos] >= '0' && enc[pos] <= '9') ++pos;
-      return pos > start;
-    };
-    auto parse_one = [&](bool is_ret, uint8_t* out_kind, uint8_t* out_flags) -> bool {
-      while (pos < enc.size()) {
-        const char q = enc[pos];
-        if (q == 'r' || q == 'n' || q == 'N' || q == 'o' || q == 'O' || q == 'R' || q == 'V' || q == 'A') {
-          ++pos;
-          continue;
-        }
-        break;
-      }
-      if (pos >= enc.size()) return false;
-      const char ch = enc[pos++];
-      if (out_flags) *out_flags = 0u;
-      if (ch == 'v') {
-        if (!is_ret) return false;
-        *out_kind = RET_VOID;
-        return true;
-      }
-      if (ch == '@' || ch == '#' || ch == ':' || ch == '*') {
-        // Allow plain block parameter encoding "@?" as PK_PTR; still reject
-        // block returns and extended object/block specs like "@?<...>".
-        if (ch == '@' && pos < enc.size() && enc[pos] == '?') {
-          if (is_ret) return false;
-          ++pos;
-        }
-        *out_kind = is_ret ? uint8_t(RET_PTR) : uint8_t(PK_PTR);
-        return true;
-      }
-      if (ch == '^') {
-        // Simple pointer to scalar/void/object/ptr only.
-        while (pos < enc.size() && enc[pos] == '^') ++pos;
-        if (pos >= enc.size()) return false;
-        const char p = enc[pos++];
-        if (p != 'v' && p != 'c' && p != 'C' && p != 's' && p != 'S' &&
-            p != 'i' && p != 'I' && p != 'l' && p != 'L' && p != 'q' &&
-            p != 'Q' && p != 'f' && p != 'd' && p != 'B' && p != '@' &&
-            p != '#' && p != ':') return false;
-        *out_kind = is_ret ? uint8_t(RET_PTR) : uint8_t(PK_PTR);
-        return true;
-      }
-      if (ch == 'B') {
-        *out_kind = is_ret ? uint8_t(RET_UINT) : uint8_t(PK_INT);
-        if (out_flags) *out_flags = 8u;
-        return true;
-      }
-      if (ch == 'c' || ch == 's' || ch == 'i') { *out_kind = is_ret ? uint8_t(RET_INT) : uint8_t(PK_INT); return true; }
-      if (ch == 'C' || ch == 'S' || ch == 'I') { *out_kind = is_ret ? uint8_t(RET_UINT) : uint8_t(PK_UINT); return true; }
-      if (ch == 'q' || ch == 'l') { *out_kind = is_ret ? uint8_t(RET_LONG) : uint8_t(PK_LONG); return true; }
-      if (ch == 'Q' || ch == 'L') { *out_kind = is_ret ? uint8_t(RET_UINT64) : uint8_t(PK_UINT64); return true; }
-      if (ch == 'd') { *out_kind = is_ret ? uint8_t(RET_DOUBLE) : uint8_t(PK_DOUBLE); return true; }
-      if (ch == 'f') { *out_kind = is_ret ? uint8_t(RET_FLOAT) : uint8_t(PK_FLOAT); return true; }
-      return false;
-    };
-    uint8_t ret_kind = 0u, pflags = 0u;
-    if (!parse_one(true, &ret_kind, &pflags) || !skip_digits()) return false;
-    uint32_t argc = 0u;
-    while (pos < enc.size()) {
-      if (argc >= max_args) return false;
-      uint8_t ak = 0u;
-      if (!parse_one(false, &ak, nullptr) || !skip_digits()) return false;
-      out_kinds[argc++] = ak;
-    }
-    if (argc < 2u || out_kinds[0] != PK_PTR || out_kinds[1] != PK_PTR) return false;
-    *out_argc = static_cast<uint8_t>(argc);
-    *out_ret = ret_kind;
-    *out_pflags = pflags;
+    if (max_args < 2u) return false;
+    if (enc == "@16@0:8") { *out_ret = RET_PTR; *out_pflags = 0u; }
+    else if (enc == "B16@0:8") { *out_ret = RET_UINT; *out_pflags = 8u; }
+    else if (enc == "v16@0:8") { *out_ret = RET_VOID; *out_pflags = 0u; }
+    else return false;
+    *out_argc = 2u;
+    out_kinds[0] = PK_PTR;
+    out_kinds[1] = PK_PTR;
     return true;
   }
 
@@ -3877,51 +3820,6 @@ class MachoDisplayImports {
         out_kinds[4] = m.a4;
         return true;
       }
-    }
-    return false;
-  }
-
-  // Universal @protocol NSObject / NSObject / @protocol NSFastEnumeration /
-  // NSKeyValueCoding selectors whose ARM64 ABI is invariant across every
-  // conformer in Apple's runtime and in local classes.
-  // Excludes: description (negative-control test), count (heterogeneous
-  // encodings in local classes), and variadic stringWithFormat:.
-  static bool match_universal_objc_proto(StringView sel,
-                                         uint8_t* out_argc, uint8_t* out_ret,
-                                         uint8_t* out_pflags, uint8_t* out_kinds) {
-    using namespace hex_known_sigs;
-    struct UniversalProtoMethod {
-      const char* sel;
-      uint8_t argc, ret_kind, proto_flags, a2, a3, a4;
-    };
-    static constexpr UniversalProtoMethod proto_table[] = {
-      {"countByEnumeratingWithState:objects:count:", 5, RET_SIZE, 0, PK_PTR, PK_PTR, PK_SIZE},
-      {"isKindOfClass:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
-      {"isEqual:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
-      {"respondsToSelector:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
-      {"conformsToProtocol:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
-      {"performSelector:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
-      {"valueForKey:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
-      {"setValue:forKey:", 4, RET_VOID, 0, PK_PTR, PK_PTR, PK_NONE},
-      {"class", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-      {"self", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-      {"alloc", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-      {"init", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-      {"new", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-      {"copy", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-      {"mutableCopy", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-    };
-    for (const auto& pm : proto_table) {
-      if (sel != pm.sel) continue;
-      *out_argc = pm.argc;
-      *out_ret = pm.ret_kind;
-      *out_pflags = pm.proto_flags;
-      out_kinds[0] = PK_PTR;
-      out_kinds[1] = PK_PTR;
-      out_kinds[2] = pm.a2;
-      out_kinds[3] = pm.a3;
-      out_kinds[4] = pm.a4;
-      return true;
     }
     return false;
   }
@@ -5101,10 +4999,6 @@ class MachoDisplayImports {
               if (!resolved) continue;
             }
           }
-        }
-        if (!resolved) {
-          resolved = match_universal_objc_proto(sel,
-              &dp.argc, &dp.ret_kind, &dp.proto_flags, dp.arg_kinds);
         }
       } else {
         if (!sites[i].clsref_va) continue;

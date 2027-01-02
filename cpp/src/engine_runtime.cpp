@@ -1173,96 +1173,19 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       }
       added[i] = true;
     }
-    // Resolve verified import-stub targets behind pure register-shuffle outlined
-    // tail-call thunks (e.g. `fmov d0..d3, d8..d11; b _CGRectGetMinX`) so that
-    // inlining the thunk in SSA immediately finds the target's verified prototype.
-    if (allow_shuf && installed && imports.stubs_va() && imports.stubs_size() >= 12u &&
-        g_default_decomp_session.callee_code.count > 0u) {
-      const uint64_t sb = imports.stubs_va();
-      const uint64_t se = sb + imports.stubs_size();
-      const auto& cc = g_default_decomp_session.callee_code;
-      uint64_t added_shuf[16]{};
-      uint32_t added_shuf_cnt = 0u;
-      for (uint32_t wi = 0u; wi < count && added_shuf_cnt < 16u; ++wi) {
-        const uint32_t w = words[wi];
-        if ((w & 0x7C000000u) != 0x14000000u) continue;
-        const int32_t imm26 = static_cast<int32_t>((w & 0x03FFFFFFu) << 6u) >> 4;
-        const uint64_t t = base + static_cast<uint64_t>(wi) * 4u + static_cast<int64_t>(imm26);
-        if (t >= sb && t < se) continue;
-        const uint32_t* tw = nullptr;
-        uint32_t tc = 0u;
-        uint64_t tbase = 0ULL;
-        for (uint32_t ri = 0u; ri < cc.count; ++ri) {
-          const auto& reg = cc.regions[ri];
-          if (reg.words && reg.count && t >= reg.va && t < reg.va + static_cast<uint64_t>(reg.count) * 4ULL &&
-              ((t - reg.va) & 3ULL) == 0ULL) {
-            const uint32_t off_w = static_cast<uint32_t>((t - reg.va) >> 2u);
-            tw = reg.words + off_w;
-            tc = reg.count - off_w;
-            tbase = t;
-            break;
-          }
-        }
-        if (!tw || tc < 2u) continue;
-        uint64_t final_stub = 0ULL;
-        uint32_t mcnt = 0u;
-        for (uint32_t k = 0u; k < tc && k <= 8u; ++k) {
-          hex::decompiler::ir::DecInsn dk{};
-          if (!hex::decompiler::ir::decode_arm64_for_lifting(tw[k], tbase + static_cast<uint64_t>(k) * 4ULL, tbase, 9u, &dk)) break;
-          if (dk.kind == hex::decompiler::ir::DEC_B || dk.kind == hex::decompiler::ir::DEC_B_TAIL) {
-            if (mcnt > 0u) final_stub = dk.target_addr;
-            break;
-          }
-          if (mcnt >= 8u) break;
-          if ((dk.kind == hex::decompiler::ir::DEC_FP_MOV && dk.subop == hex::decompiler::ir::FP_MOV_REG && dk.rd < 8u && dk.rn < 32u) ||
-              ((tw[k] & 0x7FE0FFE0u) == 0x2A0003E0u && (tw[k] & 31u) < 8u && ((tw[k] >> 16u) & 31u) < 31u)) {
-            ++mcnt;
-            continue;
-          }
-          break;
-        }
-        if (final_stub < sb || final_stub >= se) continue;
-        bool seen = false;
-        for (uint32_t si = 0u; si < added_shuf_cnt; ++si) if (added_shuf[si] == final_stub) { seen = true; break; }
-        if (seen || ctx.lookup_name(final_stub) != nullptr) continue;
-        hex::StringView sym{};
-        if (!imports.resolve_stub_symbol(final_stub, &sym) || sym.empty() || sym.size() >= 192u) continue;
-        if (fixed_only && hex::decompiler::ir::is_known_noreturn_symbol(sym.data(), static_cast<uint32_t>(sym.size()))) continue;
-        char sbuf[192]{};
-        hex::mem_copy(sbuf, sym.data(), sym.size());
-        sbuf[sym.size()] = 0;
-        hex::abi::CallPrototype tmp_proto{};
-        hex::abi::TypeDesc tmp_args[8]{};
-        if (!hex::decompiler::passes::resolve_known_library_call_proto(sbuf, &tmp_proto, tmp_args, 8u, true) ||
-            tmp_proto.variadic || !tmp_proto.has_args) continue;
-        if (ctx.add_name(final_stub, sym.data(), sym.size()) == HEX_OK) {
-          ctx.add_call_proto(final_stub, 0, hex_known_sigs::RET_UINT64, inferred | verified, nullptr, 0);
-          added_shuf[added_shuf_cnt++] = final_stub;
-        }
-      }
-    }
+    // REG-MACHO-DISPOSE-VENEER: the linked import establishes the ABI
+    // at its own entry, not the ABI of a preceding register-changing
+    // thunk. Do not seed a target prototype from a nontransparent mapped
+    // veneer. Direct imports and an exact single B remain covered by the
+    // earlier verified-import path (wasm-first-migration.test.mjs).
     // REG-MACHO-DELETE-BIND: RET and B __ZdlPv can disagree about X0.
     // A rejected refinement must leave the original partial display intact.
     // An unconfigured session defaults to AAPCS64. The verified libSystem
     // call requires Darwin stack varargs only during this Mach-O emission.
     uint64_t chkstk_pcs[256]{};
     uint32_t chkstk_count = imports.collect_got_chkstk_blr({words, count, base}, chkstk_pcs, 256u);
-    {
-      const auto& cc = g_default_decomp_session.callee_code;
-      for (uint32_t ri = 0u; ri < cc.count && chkstk_count < 256u; ++ri) {
-        const auto& reg = cc.regions[ri];
-        if (!reg.words || !reg.count) continue;
-        uint64_t tmp_pcs[64]{};
-        const uint32_t added_n = imports.collect_got_chkstk_blr({reg.words, reg.count, reg.va}, tmp_pcs, 64u);
-        for (uint32_t ai = 0u; ai < added_n && chkstk_count < 256u; ++ai) {
-          bool dup = false;
-          for (uint32_t ci = 0u; ci < chkstk_count; ++ci) {
-            if (chkstk_pcs[ci] == tmp_pcs[ai]) { dup = true; break; }
-          }
-          if (!dup) chkstk_pcs[chkstk_count++] = tmp_pcs[ai];
-        }
-      }
-    }
+    // Mapped windows can start or stop inside another function; a linear
+    // window is not a dominance witness for its enclosing function.
     const uint64_t* prev_chkstk_pcs = ctx.chkstk_blr_pcs;
     const uint32_t prev_chkstk_count = ctx.chkstk_blr_count;
     if (chkstk_count) {
@@ -1463,6 +1386,16 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       for (uint32_t di = 0u; di < direct_proto_count; ++di) {
         const auto& dp = direct_protos[di];
         if (!dp.argc || dp.argc > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) continue;
+        // REG-DISPLAY-REVIEW-EXPLICIT: never let the inferred callsite
+        // override an explicit declaration or a user-provided alias.
+        if (const auto* cp = ctx.lookup_call_proto(dp.target)) {
+          if (cp->proto_flags != inferred || cp->leaf_evidence) continue;
+        }
+        const char* expected_name = dp.is_verified_nslog ? "_NSLog"
+                                   : (dp.is_super2 ? "_objc_msgSendSuper2" : "_objc_msgSend");
+        if (const char* existing_name = ctx.lookup_name(dp.target)) {
+          if (hex::StringView(existing_name) != expected_name) continue;
+        }
         auto& sp = site_protos[site_proto_count++];
         sp.pc = dp.pc;
         sp.arg_count = dp.argc;
