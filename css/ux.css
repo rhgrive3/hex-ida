@@ -45,9 +45,11 @@
   :root.size-s { --line-h: 28px !important; }
   :root.size-l { --line-h: 34px !important; }
   :root.size-xl { --line-h: 38px !important; }
+  /* REG-SOURCE-LIST-DRAG (source-list.browser.mjs): the 48px sidebar grip
+     needs touch-action: none so that dragging cannot start page scrolling. */
   .product-ui-ready :is(.app, .sheet, .menu, .dialog, .hex-popover, .hex-modal, .hex-drawer)
   :is(button, [role="button"], summary, .tappable, .ui-command-result, .ui-command-center, .ui-nav-item,
-      input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="file"]), textarea, select):not(.ui-explorer-more.is-auto) {
+      input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="file"]), textarea, select):not(.ui-explorer-more.is-auto, .nt-edit-handle) {
     min-height: 44px !important;
     min-width: 44px !important;
     touch-action: manipulation;
