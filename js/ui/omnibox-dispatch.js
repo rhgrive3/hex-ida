@@ -584,6 +584,22 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
 
   if (!hasPrimaryAction) {
     const hasAnyHit = fnHits.length > 0 || extHits.length > 0 || dataHits.length > 0 || stringHits.length > 0 || bookmarkHits.length > 0;
+    // REG-STRIPPED-CLASS (issue-bainary-L3-omnibox): a stripped static
+    // method may have an indexed owner but no function address. Offer the
+    // owner explicitly without using its virtual table as a code address.
+    if (hasFile && !hasAnyHit && !inferredHits.length && raw.includes('::')) {
+      const head = raw.split('(', 1)[0].trim();
+      const cut = head.lastIndexOf('::');
+      const owner = cut > 0 && head.slice(cut + 2).trim()
+        ? deps.classSearch?.(app, head.slice(0, cut).split('::').map(part => part.trim()).join('::')) : null;
+      if (owner) out.push({
+        kind: 'search-all', badge: 'C', query: owner.query, preferScope: 'classes',
+        title: owner.exact
+          ? (ja ? `クラス「${owner.query}」を表示` : `View class “${owner.query}”`)
+          : (ja ? `「${owner.query}」を型・クラスで検索` : `Search types and classes for “${owner.query}”`),
+        subtitle: ja ? '関数の一致なし' : 'No matching function',
+      });
+    }
     // A bare mnemonic (`ret`) that names nothing: the instruction search first.
     if (codeSearch && !out.includes(codeSearch)
         && fnHits.length === 0 && extHits.length === 0 && dataHits.length === 0 && bookmarkHits.length === 0) {
