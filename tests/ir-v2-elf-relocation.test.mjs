@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { materializeIrV2UnkGlobals } from '../js/core/hex-engine-bridge.js';
+import { materializeIrV2UnkGlobals, wasmDecompileX86_64Function } from '../js/core/hex-engine-bridge.js';
 
 function makeElf(stringSection = false) {
   const bytes = new Uint8Array(0x500);
@@ -157,6 +157,23 @@ function makeGuardGotElf({ symbolName = '__stack_chk_guard', relocType = 1025, a
   return bytes;
 }
 const guardGot = 'uint64_t f(void) { void* g = *(void**)((uint8_t*)unk_2000 + 0x8); return *(uint64_t*)g; }';
+
+test('#10308: x86-64 RIP loads preserve ELF relocation semantics alongside the ARM64 guard reader', () => {
+  // MOV RAX,[RIP+0x1001] at 0x1000 reads 0x2008, then RET.
+  const bytes = Uint8Array.of(0x48, 0x8b, 0x05, 0x01, 0x10, 0x00, 0x00, 0xc3);
+  const load = relocType => {
+    const fileBytes = makeGuardGotElf({ symbolName: 'externData', relocType });
+    const dv = new DataView(fileBytes.buffer);
+    dv.setUint16(18, 62, true); // EM_X86_64
+    if (relocType === 8) dv.setBigUint64(0x408, 8n, true); // R_X86_64_RELATIVE, no symbol
+    return wasmDecompileX86_64Function({ bytes, baseAddr: 0x1000n, fileBytes, abiId: 0, funcName: 'load64' }).pseudocode;
+  };
+  for (const type of [1, 6, 7]) {
+    assert.match(load(type), /static void \*const got_2008 = \(void \*\)&externData;/);
+  }
+  assert.match(load(8), /extern uint64 global_2008;/);
+  assert.doesNotMatch(load(1025), /externData/, 'R_AARCH64_GLOB_DAT is not an x86-64 slot');
+});
 
 test('stack-protector GOT slot load names __stack_chk_guard instead of copying the GLOB_DAT page', () => {
   const out = materializeIrV2UnkGlobals(guardGot, { fileBytes: makeGuardGotElf() });

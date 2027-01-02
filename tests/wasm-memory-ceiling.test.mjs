@@ -129,12 +129,18 @@ test('REG-WASM-LAYOUT: generated loader reports only the selected module’s ver
   const source = renderHexEngineLoader(sized(2).toString('base64'))
     .replace("'./wasm-telemetry.js'", JSON.stringify(telemetry));
   const e = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
-  const descriptors = ['__HEX_ENGINE_WASM_MODULE__','__HEX_ENGINE_WASM_BYTES__','fetch','location']
+  const descriptors = ['__HEX_ENGINE_WASM_MODULE__','__HEX_ENGINE_WASM_BYTES__','fetch','location','atob']
     .map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
   const read = () => e.getHexEngineInitialMemoryBytes();
   const opt = {_engine:'wasm'};
   try {
+    // #10308: the generated metadata is available even before a decoder
+    // exists. A selected module must still override the bundled layout.
+    const decoder = globalThis.atob;
+    globalThis.atob = undefined;
+    assert.equal(e.HEX_ENGINE_INITIAL_MEMORY_BYTES, 2 * 65536);
     assert.equal(read(), 2 * 65536);
+    globalThis.atob = decoder;
     const selectedBytes = sized(3);
     globalThis.__HEX_ENGINE_WASM_BYTES__ = selectedBytes;
     assert.equal(read(), null, 'unverified injected input is not a published module');

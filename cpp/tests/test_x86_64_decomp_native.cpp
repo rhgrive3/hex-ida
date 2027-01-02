@@ -241,8 +241,8 @@ void test_negative_and_general_fallback() {
   CHECK(hex_engine_decompile_x86_64(ok_ret, 1u, 0, nullptr, 4u, 0, 0) == HEX_ERR_INVALID_ARG);
   CHECK(hex_engine_decompile_x86_64(ok_ret, 1u, 0, nullptr, 0, 2u, 0) == HEX_ERR_INVALID_ARG);
 
-  // Oversized buffer (> 32 KiB) returns HEX_ERR_UNSUPPORTED.
-  std::vector<uint8_t> too_big(32769u, 0x90u);
+  // Oversized buffer (> 64 KiB) returns HEX_ERR_UNSUPPORTED.
+  std::vector<uint8_t> too_big(65537u, 0x90u);
   CHECK(hex_engine_decompile_x86_64(too_big.data(), static_cast<uint32_t>(too_big.size()), 0x1000, nullptr, 0, 0, 0) ==
         HEX_ERR_UNSUPPORTED);
 
@@ -449,7 +449,7 @@ void test_general_sse2_and_unknown_opcodes() {
   const std::string text = get_emitted_text();
   CHECK(text.find("xmm0 = 0;") != std::string::npos);
   CHECK(text.find("xmm1 =") != std::string::npos);
-  CHECK(text.find("xmm3 ^= xmm4;") != std::string::npos);
+  CHECK(text.find("xmm3 ^= __s0; xmm3_hi ^= __s1;") != std::string::npos);
   CHECK(text.find("__builtin_trap(); /* ud2 */") != std::string::npos);
   CHECK(text.find("__builtin_trap(); /* hlt */") != std::string::npos);
   CHECK(text.find("x86_64 raw") == std::string::npos);
@@ -1640,6 +1640,75 @@ void test_round2_semantics_and_output_hygiene() {
   std::printf("  [PASS] round 2: #DE traps, POPCNT, REP MOVS/STOS, BSWAP, CLD, IMUL16, prefixes, stale output, truncation\n");
 }
 
+
+void test_general_x87_extended_and_btc64() {
+  // 1. x87 fildll + fldl + fcomi + ja + fxch + fcompi + fstp (exercises fcomi EFLAGS def)
+  {
+    const uint8_t code[] = {
+        0xdf, 0x2f,             // fildll (%rdi)
+        0xdd, 0x06,             // fldl (%rsi)
+        0xdb, 0xf1,             // fcomi %st(1), %st
+        0x77, 0x08,             // ja +8
+        0xd9, 0xc9,             // fxch %st(1)
+        0xdf, 0xf1,             // fcomip %st(1), %st
+        0xdd, 0xd8,             // fstp %st(0)
+        0x31, 0xc0,             // xor eax, eax
+        0xc3,                   // ret
+    };
+    const HexStatus st = hex_engine_decompile_x86_64(
+        code, sizeof(code), 0x470000ULL, "x87_cmp_fn", 10u,
+        HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY);
+    CHECK(st == HEX_OK);
+    const std::string text = get_emitted_text();
+    CHECK(text.find("__x87_st") != std::string::npos);
+    CHECK(verify_c11_syntax(text, "x87_cmp_fn"));
+  }
+
+  // 2. x87 extended opcodes: fldt m80, fchs, fabs, fadds m32, fmull m64, fldcw/fnstcw, fistpl, fstpt m80, fwait, REX+fldl [r8]
+  {
+    const uint8_t code[] = {
+        0xdb, 0x2f,             // fldt (%rdi)
+        0xd9, 0xe0,             // fchs
+        0xd9, 0xe1,             // fabs
+        0xd8, 0x06,             // fadds (%rsi)
+        0xdc, 0x0a,             // fmull (%rdx)
+        0xd9, 0x39,             // fnstcw (%rcx)
+        0x9b,                   // fwait
+        0xd9, 0x29,             // fldcw (%rcx)
+        0x41, 0xdd, 0x00,       // fldl (%r8)
+        0xdb, 0x1e,             // fistpl (%rsi)
+        0xdb, 0x3f,             // fstpt (%rdi)
+        0xc3,                   // ret
+    };
+    const HexStatus st = hex_engine_decompile_x86_64(
+        code, sizeof(code), 0x471000ULL, "x87_ext_fn", 10u,
+        HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY);
+    CHECK(st == HEX_OK);
+    const std::string text = get_emitted_text();
+    CHECK(text.find("long double") != std::string::npos);
+    CHECK(text.find("__x87_cw") != std::string::npos);
+    CHECK(verify_c11_syntax(text, "x87_ext_fn"));
+  }
+
+  // 3. 64-bit BTC/BTS/BTR register form must emit valid C11 without unmatched ')'
+  {
+    const uint8_t code[] = {
+        0x48, 0x89, 0xf8,       // mov rax, rdi
+        0x48, 0x0f, 0xba, 0xf8, 0x3f, // btc rax, 63
+        0x48, 0x0f, 0xba, 0xe8, 0x01, // bts rax, 1
+        0x48, 0x0f, 0xba, 0xf0, 0x02, // btr rax, 2
+        0xc3,                   // ret
+    };
+    const HexStatus st = hex_engine_decompile_x86_64(
+        code, sizeof(code), 0x472000ULL, "btc64_fn", 8u,
+        HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY);
+    CHECK(st == HEX_OK);
+    const std::string text = get_emitted_text();
+    CHECK(verify_c11_syntax(text, "btc64_fn"));
+  }
+  std::printf("  [PASS] x87 extended opcodes (fcomi/fldt/fstpt/fchs/fldcw/REX) & 64-bit BTC/BTS/BTR\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1661,6 +1730,7 @@ int main() {
   test_wave33_track_b_readability();
   test_regression_width_semantics_run();
   test_round2_semantics_and_output_hygiene();
+  test_general_x87_extended_and_btc64();
 
   if (g_failures == 0) {
     std::printf("test_x86_64_decomp_native (ASan+UBSan): ALL PASS\n");

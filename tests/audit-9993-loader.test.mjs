@@ -20,6 +20,10 @@ const bytesKey = '__HEX_ENGINE_WASM_BYTES__';
 const saved = [injected, bytesKey, 'location', 'fetch'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
 const wasm = { _engine: 'wasm' };
 
+test('REG-WASM-PROFILE: the loader publishes the fixture’s one-page initial memory', () => {
+  assert.equal(engine.HEX_ENGINE_INITIAL_MEMORY_BYTES, 65536);
+});
+
 afterEach(() => {
   engine.resetHexEngineForTest();
   for (const [key, desc] of saved) {

@@ -4,6 +4,7 @@ import { noFileActions, openFilePicker } from './no-file-actions.js';
 import { X86_64_DECOMPILE_MAX_BYTES, engineRequired } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
+import { X86_64_ARCHITECTURE } from '../targets/architecture/index.js';
 import { interactiveQuery, programAutoWasm, programPublication } from '../analysis/interactive-priority.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
 import { isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
@@ -6043,8 +6044,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       const program = preview ? preview.program : await app.ensureProgram({ signal:tabSignal, autoWasm });
       if (!viewCurrent() || tabSignal.aborted) return;
+      // REG-CALLS-UNION: never start a second producer while the index is publishing.
+      let fallbackProgram = null;
+      if (!publication && !autoWasm && !supportedCalls(program) &&
+          app.backend?.disassembleAt && architectureOf(app) === 'x86_64') {
+        try { fallbackProgram = await manualX64Calls(); }
+        catch (e) { recordFallback('product-base:x86_64_calls', e); }
+      }
       if (!publication) {
-        drawCalls(program, null);
+        if (!viewCurrent() || tabSignal.aborted) return;
+        drawCalls(fallbackProgram ?? program, null);
         return;
       }
       const local = supportedCalls(program) ? program : null;
@@ -6071,6 +6080,69 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     } catch (err) {
       if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
       throw err;
+    }
+
+    // REG-X64-CALLS (#10315, tests/ui/fewer-clearer-screens.test.mjs):
+    // 48 B8 E8 E9 FF FF FF 00 00 00 at 0x4010 is a MOV, not a call to
+    // 0x4000. Only project structured decoder rows from known function
+    // starts. Neither the next symbol nor a byte budget proves ownership.
+    async function manualX64Calls() {
+      const symbols = app.symbols;
+      const root = symbols?.functionAt?.(addr);
+      if (root?.start !== addr) return null;
+      const generation = symbols.gen;
+      const current = () => viewCurrent() && !tabSignal.aborted && app.symbols === symbols && symbols.gen === generation;
+      const callers = new Map(), callees = new Map();
+      const add = (rows, target, site) => {
+        const row = rows.get(target);
+        if (row) row.count++;
+        else rows.set(target, { addr:target, site, count:1, kind:'call' });
+      };
+      const starts = new Set([addr]);
+      const funcs = symbols.funcs;
+      for (let i = 0; i < Math.min(funcs?.length ?? 0, 256); i++) starts.add(funcs[i]);
+      let decoded = false;
+      for (const start of starts) {
+        if (!current()) return null;
+        const fn = symbols.functionAt(start);
+        if (fn?.start !== start || typeof fn.end !== 'bigint' || fn.end <= start) continue;
+        const length = Math.min(Number(fn.end - start), start === addr ? 32768 : 8192);
+        let result;
+        try {
+          result = await app.backend.disassembleAt(start, { architecture:'x86_64', length, signal:tabSignal });
+        } catch (error) {
+          if (!current() || error?.stale || error?.name === 'StaleRequestError') return null;
+          recordFallback('product-base:x86_64_callers_disasm', error);
+          continue;
+        }
+        if (!current()) return null;
+        const end = start + BigInt(length);
+        let cursor = start;
+        for (const ins of result?.instructions || []) {
+          // Skipdata, a gap, or a terminal transfer ends the trusted prefix.
+          // A RET followed by E8 in padding must not contribute a caller.
+          if (ins.detailStatus !== 'complete' || ins.address !== cursor ||
+              !Number.isInteger(ins.length) || ins.length < 1 || ins.length > 15) break;
+          cursor += BigInt(ins.length);
+          if (cursor > end) break;
+          decoded = true;
+          const kind = X86_64_ARCHITECTURE.classifyControlFlow(ins);
+          if (kind === 'fallthrough' || kind === 'conditional-branch') continue;
+          if (kind !== 'call') break;
+          const direct = X86_64_ARCHITECTURE.directControlTarget(ins);
+          if (direct == null) continue;
+          const target = BigInt.asUintN(64, direct);
+          if (target === addr) add(callers, start, ins.address);
+          if (start === addr) add(callees, target, ins.address);
+        }
+      }
+      if (!decoded) return null;
+      return {
+        graphCompleteness:{ supported:true, callsComplete:false },
+        functionRange:a => a === addr ? root : null,
+        callersOf:(a, limit) => a === addr ? [...callers.values()].slice(0, limit) : [],
+        calleesOf:(a, end, limit) => a === addr ? [...callees.values()].slice(0, limit) : [],
+      };
     }
 
     function supportedCalls(program) {
@@ -6740,8 +6812,41 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         await renderEvidenceTab();
       } else {
         const tabSignal = tabRenderScope.spawn('initial-overview');
-        const res = await app.analyzeFunctionAt(addr, { signal: tabSignal });
+        let res = await app.analyzeFunctionAt(addr, { signal: tabSignal });
         if (!viewCurrent() || tabSignal.aborted) return;
+        if ((!res || !res.model) && app.analysisQueries) {
+          try {
+            const snapshot = await app.analysisQueries.snapshot({ signal: tabSignal });
+            const [cfgRes, decRes] = await Promise.all([
+              app.analysisQueries.cfg(snapshot, addr, { signal: tabSignal }).catch(() => { recordFallback('product-base:x86_64_overview_cfg'); return null; }),
+              app.analysisQueries.decompile(snapshot, addr, { globalDataDisplay: true, signal: tabSignal }).catch(() => { recordFallback('product-base:x86_64_overview_decompile'); return null; }),
+            ]);
+            if (!viewCurrent() || tabSignal.aborted) return;
+            const cfgVal = cfgRes && cfgRes.completeness !== 'unsupported' ? cfgRes.value : null;
+            const decVal = decRes && decRes.completeness !== 'unsupported' ? decRes.value : null;
+            if (cfgVal || decVal) {
+              const blocks = Array.isArray(cfgVal?.blocks) ? cfgVal.blocks : [];
+              const allInsts = blocks.flatMap((b) => Array.isArray(b?.insts) ? b.insts : []);
+              const lastIns = allInsts.at(-1);
+              const fnEnd = lastIns && typeof lastIns.address === 'bigint'
+                ? lastIns.address + BigInt(lastIns.rawBytes?.length || lastIns.size || 1)
+                : addr;
+              res = {
+                addr,
+                instructions: allInsts.length,
+                size: Number(fnEnd > addr ? fnEnd - addr : 0n),
+                pseudocode: decVal?.pseudocode || '',
+                model: {
+                  start: addr,
+                  end: fnEnd,
+                  basicBlocks: blocks,
+                  blocks,
+                  instructions: allInsts,
+                },
+              };
+            }
+          } catch (e) { recordFallback('product-base:x86_64_overview', e); }
+        }
         if (!res || !res.model) { content.replaceChildren(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
         renderOverview(res);
       }

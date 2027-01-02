@@ -558,6 +558,11 @@ function tryWasmDecompile(model, opts, pointerViewProofOnly = false) {
       abiId: rawAbiId,
       abi: abiHint,
       insns,
+      symbolFor: opts?.symbolFor ?? model?.symbolFor ?? null,
+      readBytes: opts?.readBytes ?? model?.readBytes ?? null,
+      fileBytes: opts?.fileBytes ?? model?.fileBytes ?? null,
+      sections: opts?.sections ?? model?.sections ?? null,
+      functionPrototype: opts?.functionPrototype ?? model?.functionPrototype ?? null,
       userOverlayOpts: overlayActive ? overlay : null,
       _engine: opts?._engine ?? null,
     });
