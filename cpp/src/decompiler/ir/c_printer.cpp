@@ -175,6 +175,17 @@ struct CallExternSet {
   // Share a compact byte-copy spelling across repeated raw word accesses.
   static constexpr unsigned kCompactWordMin = 16;
   unsigned raw_word_candidates = 0;
+  // REG-RAW-WORD-VISITS (test_distinct_raw_words). At 0x1019f61bc
+  // ExprVisitGuard could evict one of 15 nodes and count it twice,
+  // selecting a different copy spelling depending on the arena address.
+  // Keep exact identity only until the compact threshold is reached.
+  const CExpr* raw_words[kCompactWordMin]{};
+  void record_raw_word(const CExpr* e) {
+    for (unsigned i = 0; i < raw_word_candidates; ++i) {
+      if (raw_words[i] == e) return;
+    }
+    if (raw_word_candidates < kCompactWordMin) raw_words[raw_word_candidates++] = e;
+  }
   bool alias_conflict = false;
   uint32_t alias_type_budget = 4096u;
   static constexpr uint32_t kCap = 256u;
@@ -729,7 +740,7 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
       if (set.raw_word_candidates < CallExternSet::kCompactWordMin &&
           (e->kind == CEXPR_DEREF || e->kind == CEXPR_INDEX) && e->type.equals(CType::u(64)) &&
           e->lhs && e->lhs->kind == CEXPR_CAST && e->lhs->type.equals(CType::ptr_to(e->type)))
-        ++set.raw_word_candidates;
+        set.record_raw_word(e);
       if (!set.alias_conflict &&
           (e->text == kAliasWord || word_type_conflict(e->type, set.alias_type_budget) ||
            (e->kind == CEXPR_CALL && word_signature_conflict(e->call_sig, set.alias_type_budget))))

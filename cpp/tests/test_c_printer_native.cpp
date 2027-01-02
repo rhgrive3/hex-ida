@@ -8,6 +8,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <new>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -6363,6 +6364,43 @@ int main(void) {
   }
 }
 
+// REG-RAW-WORD-VISITS. A shared store at 0x1019f61bc (corpus 2702)
+// reached the compact threshold only when its expression was evicted.
+// Force five nodes into one four-way set without depending on ASLR.
+static void test_distinct_raw_words() {
+  static uint8_t storage[512 * 1024];
+  alignas(65536) static uint8_t colliding[65536];
+  // ExprVisitGuard mixes (address >> 4) with (address >> 13).
+  // Setting the same low bits in both terms cancels in the set index.
+  constexpr size_t stride = (1u << 13) + (1u << 4);
+  static_assert(stride >= sizeof(CExpr) && stride % alignof(CExpr) == 0);
+  for (bool shared : {true, false}) {
+    hex::Arena arena;
+    init_arena(storage, sizeof(storage), arena);
+    CAstBuilder b(&arena);
+    const auto word = CType::u(64), bytes = CType::ptr_to(CType::u(8));
+    CDecl param = b.make_decl("out", bytes);
+    CStmt* body[16];
+    CExpr* first = nullptr;
+    for (unsigned i = 0; i < 16; ++i) {
+      auto* addr = b.make_binary(CBIN_ADD, b.make_var("out", bytes), b.make_const_int(8 * i + 1, word), bytes);
+      auto* slot = b.make_deref(b.make_cast(CType::ptr_to(word), addr));
+      if (i < 5) slot = new (colliding + i * stride) CExpr(*slot);
+      if (!i) first = slot;
+      body[i] = b.make_assign(shared && i == 15 ? first : slot, b.make_const_int(i, word));
+    }
+    CFuncAst f{};
+    f.name = "write_words";
+    f.ret_type = CType::void_t();
+    f.params = &param;
+    f.param_count = 1;
+    f.body = b.make_block(body, 16);
+    const auto out = print_c_function(arena, f);
+    assert(out.ok && contains(out.text, "__builtin_memcpy("));
+    assert(contains(out.text, "sizeof(uint64_t)") == shared);
+  }
+}
+
 // #10308, same raw-word path as the 9,202-instruction size regression.
 // Cross declared element types at unaligned addresses, including overlap.
 // Each destination observes the preceding stores, not a bulk copy.
@@ -6607,6 +6645,7 @@ int main() {
   test_external_scalar_member_qualifiers();
   test_escaped_frame_accesses();
   test_frame_lvalues();
+  test_distinct_raw_words();
   test_compact_raw_words();
   test_transfer_address_casts();
   test_constant_table_offsets();
