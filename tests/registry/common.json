@@ -19220,7 +19220,10 @@
     {
       "path": "tests/wasm-ir-v2-unk-globals.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "needs": [
+        "c-compiler"
+      ]
     },
     {
       "path": "tests/wasm-jumptable-scanner.test.mjs",

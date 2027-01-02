@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { requireCCompilers } from '../tools/ci/c-compilers.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -311,12 +312,14 @@ int main(int argc, char **argv) {
   const dir = mkdtempSync(join(process.env.HEX_NATIVE_TEST_WORK_DIR || tmpdir(), 'hex-objc-score-'));
   try {
     const exe = join(dir, 'check');
-    const cc = spawnSync('cc', ['-std=c11', '-O2', '-Wall', '-Werror', '-Wno-unused-but-set-variable',
-      '-x', 'c', '-', '-o', exe], { input: program, encoding: 'utf8' });
-    assert.equal(cc.status, 0, cc.stderr);
-    const run = args => spawnSync(exe, args, { timeout: 5000 }).status;
-    assert.equal(run([]), 0);
-    assert.equal(run(['flip-expected-bit']), 2, 'wrong return bit must be detected');
+    for (const compiler of requireCCompilers()) {
+      const cc = spawnSync(compiler, ['-std=c11', '-O2', '-Wall', '-Werror', '-Wno-unused-but-set-variable',
+        '-x', 'c', '-', '-o', exe], { input: program, encoding: 'utf8' });
+      assert.equal(cc.status, 0, compiler + ': ' + (cc.error?.message || cc.stderr));
+      const run = args => spawnSync(exe, args, { timeout: 5000 }).status;
+      assert.equal(run([]), 0, compiler);
+      assert.equal(run(['flip-expected-bit']), 2, compiler + ': wrong return bit must be detected');
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

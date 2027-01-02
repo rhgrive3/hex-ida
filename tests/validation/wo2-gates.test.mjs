@@ -1853,7 +1853,8 @@ test('PR #10308: C-tool registry and compilations agree on a single available co
   assert.deepEqual(requireCCompilers({ ...env, CC:'cc' }), ['cc']);
   assert.throws(() => requireCCompilers({ ...env, CC:'missing' }), /C compiler required: missing/);
   for (const [reg, name] of [['wo1', 'tests/decompiler/practical-faithful-tu.test.mjs'],
-    ['common', 'tests/reg-ir-v2-unk-symbol-name.test.mjs']]) {
+    ['common', 'tests/reg-ir-v2-unk-symbol-name.test.mjs'],
+    ['common', 'tests/wasm-ir-v2-unk-globals.test.mjs'], ['wo4', 'tests/claude-review-agent-e.test.mjs']]) {
     const registry = JSON.parse(fs.readFileSync(new URL('../registry/' + reg + '.json', import.meta.url), 'utf8'));
     assert.ok(registry.tests.find(row => row.path === name)?.needs?.includes('c-compiler'), name);
   }

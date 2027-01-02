@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { requireCCompilers } from '../tools/ci/c-compilers.mjs';
 import assert from 'node:assert/strict';
 import {
   applyIrV2UnkMaterialization,
@@ -2481,16 +2482,20 @@ test('PR10308-RELRO-OWNER separately compiled readers observe the same source po
   const units = [reader('pick',8), reader('again',8), reader('different',0)];
   const probe = file('main.c','#include <string.h>\nextern void *pick(void), *again(void), *different(void);\n' +
     'int main(void) { return pick() != again() || pick() == different() || strcmp(pick(), "pears") || strcmp(different(), "pears"); }');
-  const cc = process.env.CC || 'cc', exe = join(dir,'run');
-  for (const opt of ['-O0','-O2']) {
-    execFileSync(cc, ['-std=gnu11',opt,'-Wall','-Werror',...units,probe,'-o',exe]); execFileSync(exe);
-  }
+  const compilers = requireCCompilers(), exe = join(dir,'run');
+  const compileAndRun = inputs => {
+    for (const cc of compilers) {
+      for (const opt of ['-O0','-O2']) {
+        execFileSync(cc, ['-std=gnu11',opt,'-Wall','-Werror',...inputs,'-o',exe]);
+        execFileSync(exe);
+      }
+    }
+  };
+  compileAndRun([...units,probe]);
   // A real owner of this linked image, when supplied, wins over a cold initializer.
   const owner = file('owner.c','const char fruit[] = "source";\n' +
     'const char *const linked[3] __asm__("unk_3000") = {fruit,fruit,fruit};');
   const live = file('live.c','#include <string.h>\nextern const char fruit[];\nextern void *pick(void), *again(void);\n' +
     'int main(void) { return pick() != fruit || again() != fruit || strcmp(pick(), "source"); }');
-  for (const opt of ['-O0','-O2']) {
-    execFileSync(cc, ['-std=gnu11',opt,'-Wall','-Werror',...units,owner,live,'-o',exe]); execFileSync(exe);
-  }
+  compileAndRun([...units,owner,live]);
 });
