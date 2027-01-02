@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { requireCCompilers } from '../tools/ci/c-compilers.mjs';
 
 import { idaStyleText, liftReexecutableText } from '../js/decompiler/ida-style.js';
 import { lowerArm64RawAssembly } from '../js/decompiler/arm64-extra-semantics.js';
@@ -17,12 +18,14 @@ function assertCompilesC11(code, label = 'snippet') {
   const file = join(dir, 'test.c');
   writeFileSync(file, code, 'utf8');
   try {
-    execFileSync('gcc', ['-std=c11', '-fsyntax-only', '-Werror=int-conversion', '-Wno-unused-variable', '-Wno-unused-parameter', file], {
-      stdio: 'pipe',
-      encoding: 'utf8',
-    });
+    for (const compiler of requireCCompilers()) {
+      execFileSync(compiler, ['-std=c11', '-fsyntax-only', '-Werror=int-conversion', '-Wno-unused-variable', '-Wno-unused-parameter', file], {
+        stdio: 'pipe',
+        encoding: 'utf8',
+      });
+    }
   } catch (err) {
-    assert.fail(`GCC C11 syntax check failed for ${label}:\n${err.stderr || err.message}\n--- CODE ---\n${code}`);
+    assert.fail(`C11 syntax check failed for ${label}:\n${err.stderr || err.message}\n--- CODE ---\n${code}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1221,6 +1224,119 @@ test('r16/c3: Pass H multi-decl splitting promotes multiple 32-bit locals and re
   assertCompilesC11(out, 'r16-pass-h-multi');
 });
 
+// Full-vector oracle for #10308's existing widening support. Owned aligned
+// byte arrays avoid C effective-type and alignment assumptions. The reference
+// decodes bytes and uses unsigned modular arithmetic, not the emitted helpers.
+function checkWideningExecution(shifts, arithmetic) {
+  const bodies = [], checks = [];
+  // The fixture declares a uint32_t status result. A MOV W0,#0 before
+  // RET makes the return unambiguous in the binary, rather than pretending
+  // an unknown GP/FP return is complete.
+  const emit = (name, words) => {
+    const r = wasmDecompileArm64Function({
+      words: new Uint32Array([...words, 0x52800000, 0xd65f03c0]), baseAddr: 0x1000n, funcName: name,
+    });
+    assert.equal(r?.emitterId, 1, name);
+    assert.equal(r?.completeness, 'complete', name);
+    return r.pseudocode;
+  };
+  for (const op of [0x0e201000, 0x2e201000, 0x0e203000, 0x2e203000]) {
+    for (const q of [0, 1]) {
+      for (let size = 0; size < 3; ++size) {
+        const word = (op | (q << 30) | (size << 22) | (1 << 16)) >>> 0;
+        const name = `word_${word.toString(16)}`;
+        const n = 1 << size, isSigned = Number(!(op & (1 << 29))), isSub = Number(!!(op & (1 << 13)));
+        const c = emit(name, [0x3dc00000, 0x3dc00021, word, 0x3d800040]);
+        assert.ok(c.includes(`__hex_a64_neon_widen(${isSigned}, ${q}, ${n * 8}, 0, `), name);
+        assert.ok(c.includes(`__hex_a64_neon_bin(${isSub}, ${n * 16}, 128, `), name);
+        bodies.push(c);
+        checks.push(`{${name}, ${n}, ${q}, ${isSigned}, ${isSub}}`);
+      }
+    }
+  }
+  // The original mixed instruction sequence with explicit live-in Q1
+  // and three separately observable V0/V2/V3 outputs. Only the fixture's
+  // I/O was added; none of the arithmetic instructions were replaced.
+  bodies.push(emit('wide_mixed', [0x3dc00001, ...shifts, ...arithmetic, 0x3d800020, 0x3d800422, 0x3d800823]));
+  const program = `#include <stdint.h>
+#include <string.h>
+${bodies.join('\n')}
+static uint64_t get(const unsigned char *p, unsigned n) {
+  uint64_t value = 0;
+  for (unsigned j = 0; j < n; ++j) value |= (uint64_t)p[j] << (8*j);
+  return value;
+}
+static void put(unsigned char *p, unsigned n, uint64_t value) {
+  for (unsigned j = 0; j < n; ++j) p[j] = (unsigned char)(value >> (8*j));
+}
+static uint64_t extend(const unsigned char *p, unsigned n, unsigned sign) {
+  uint64_t x = get(p, n);
+  return sign && (p[n-1] & 0x80u) ? x - (UINT64_C(1) << (8*n)) : x;
+}
+static void reference(unsigned char *dst, const unsigned char *wide, const unsigned char *narrow,
+                      unsigned n, unsigned q, unsigned sign, unsigned sub) {
+  for (unsigned i = 0; i < 8/n; ++i) {
+    const uint64_t lhs = get(wide + 2*n*i, 2*n);
+    const uint64_t rhs = extend(narrow + 8*q + n*i, n, sign);
+    put(dst + 2*n*i, 2*n, sub ? lhs-rhs : lhs+rhs);
+  }
+}
+static uint32_t fill_state = 0x1782a091u;
+static unsigned char sample(unsigned round, unsigned i) {
+  static const unsigned char edge[] = {0, 1, 0x7f, 0x80, 0xff, 0x55, 0xaa, 0xfe};
+  if (round < 8) return edge[(round+i)%8];
+  fill_state ^= fill_state << 13; fill_state ^= fill_state >> 17; fill_state ^= fill_state << 5;
+  return (unsigned char)fill_state;
+}
+typedef uint32_t (*wide_fn)(void*, void*, void*);
+static const struct { wide_fn f; unsigned n,q,sign,sub; } cases[] = {${checks.join(',\n')}};
+int main(int argc, char **argv) {
+  (void)argv;
+  for (unsigned round=0; round<128; ++round) {
+    _Alignas(16) unsigned char a[16], b[16], original_a[16], original_b[16], out[80], expected[80];
+    for (unsigned i=0; i<16; ++i) { a[i]=sample(round,i); b[i]=sample(round,3*i+2); }
+    memcpy(original_a,a,16); memcpy(original_b,b,16);
+    for (unsigned k=0; k<sizeof cases/sizeof cases[0]; ++k) {
+      memset(out,0xa5,sizeof out); memset(expected,0xa5,sizeof expected);
+      reference(expected+16,a,b,cases[k].n,cases[k].q,cases[k].sign,cases[k].sub);
+      if (cases[k].f(a,b,out+16) != 0) return 5;
+      if (argc > 1) expected[16] ^= 1u; // executable negative control
+      if (memcmp(out,expected,sizeof out)) return 1;
+      if (memcmp(a,original_a,16) || memcmp(b,original_b,16)) return 2;
+    }
+    memset(out,0xa5,sizeof out); memset(expected,0xa5,sizeof expected);
+    // USHLL #0, USHLL #3, SSHLL #0. Then the original four add/sub instructions.
+    for (unsigned i=0; i<8; ++i) {
+      put(expected+16+2*i,2,extend(b+i,1,0));
+      put(expected+32+2*i,2,8*extend(b+i,1,0));
+      put(expected+48+2*i,2,extend(b+i,1,1));
+    }
+    reference(expected+16,expected+16,b,2,0,0,0);
+    reference(expected+16,expected+16,b,2,0,0,1);
+    reference(expected+32,expected+32,b,1,0,0,0);
+    reference(expected+48,expected+48,b,2,0,1,0);
+    if (wide_mixed(b,out+16) != 0) return 5;
+    if (memcmp(out,expected,sizeof out)) return 3;
+    if (memcmp(b,original_b,16)) return 4;
+  }
+  return 0;
+}`;
+  const dir = mkdtempSync(join(process.env.HEX_NATIVE_TEST_WORK_DIR || tmpdir(), 'hex-wide-reg-'));
+  try {
+    const file = join(dir, 'numeric.c'), executable = join(dir, 'numeric');
+    writeFileSync(file, program, 'utf8');
+    for (const compiler of requireCCompilers()) {
+      execFileSync(compiler, ['-std=c11', '-O2', '-Werror=int-conversion', '-Werror=incompatible-pointer-types',
+        '-fsanitize=undefined', '-fno-sanitize-recover=undefined', file, '-o', executable], { timeout: 60000 });
+      execFileSync(executable, [], { timeout: 5000 });
+      assert.throws(() => execFileSync(executable, ['flip-expected'], { timeout: 5000 }),
+        error => error.status === 1, 'a one-bit error must be detected');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 test('r16/c3: NEON widening preserves lane width, shift and signedness in C11', () => {
   // #9903: the IR emitter uses a shared widening helper. Read the destination
   // with UMOV so each instruction is live even when it writes v2 or v3.
@@ -1240,11 +1356,23 @@ test('r16/c3: NEON widening preserves lane width, shift and signedness in C11', 
     assertCompilesC11(text, 'r16-neon-widen');
   }
 
-  // The unified IR rejects UADDW, USUBW and SADDW. No partial function
-  // may be emitted for the original mixed sequence or its individual gaps.
+  // #10308 supports ADDW/SUBW. The old null expectation describes valid
+  // encodings, not an unallocated instruction. Verify exact admission
+  // rather than allowing partial or unsupported output, then separately
+  // check actual results when each instruction's entire vector is live.
   const arithmetic = [0x2e611000, 0x2e613000, 0x2e211042, 0x0e611063];
-  assert.equal(emit([...shifts.map(([word]) => word), ...arithmetic]), null);
-  for (const word of arithmetic) assert.equal(emit([word]), null);
+  for (const words of [[...shifts.map(([word]) => word), ...arithmetic], ...arithmetic.map(word => [word])]) {
+    const r = emit(words);
+    assert.equal(r?.emitterId, 1);
+    assert.equal(r?.completeness, 'complete');
+    assertCompilesC11(r.pseudocode, 'r16-neon-wide-admission');
+  }
+  for (const op of [0x0e201000, 0x2e201000, 0x0e203000, 0x2e203000])
+    for (const q of [0, 1])
+      assert.equal(emit([0x3dc00000, 0x3dc00021, (op | (q << 30) | (3 << 22) | (1 << 16)) >>> 0,
+        0x3d800040]), null, 'size=3 is unallocated even when the entire result is live');
+
+  checkWideningExecution(shifts.map(([word]) => word), arithmetic);
 
   // The manual JS renderer supports UADDW. Verify the source and result
   // masks independently for all four word lanes and all eight halfwords.

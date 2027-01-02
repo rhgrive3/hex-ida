@@ -620,7 +620,10 @@
     {
       "path": "tests/c2-c3-c5-c6-regressions.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full"
+      "lane": "pr-full",
+      "needs": [
+        "c-compiler"
+      ]
     },
     {
       "path": "tests/cache-consolidated-regressions.test.mjs",
