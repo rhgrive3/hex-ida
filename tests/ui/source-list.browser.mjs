@@ -307,13 +307,17 @@ for (const [engine, browser] of engines) {
       // by hand
       const handle = (id) => editor.locator(`[data-id="${id}"] .nt-edit-handle`);
       assert.equal(await handle('results').evaluate(node => getComputedStyle(node).touchAction), 'none');
-      const touchBox = await handle('results').boundingBox();
-      assert.ok(touchBox.width >= 44 && touchBox.height >= 44);
+      const handleBox = async (id) => {
+        const box = await handle(id).boundingBox();
+        assert.ok(box, `the sidebar reorder handle for ${id} must be visible`);
+        assert.ok(box.width >= 44 && box.height >= 44, `the ${id} handle must be at least 44px on both axes`);
+        return box;
+      };
       // REG-SOURCE-LIST-POINTER-LIFETIME: a synthetic pointer never acquired capture.
       await handle('results').dispatchEvent('pointerdown', { pointerId: 12345, pointerType: 'mouse', button: 0, clientY: 42 });
       assert.equal(await editor.locator('.is-moving').count(), 0);
-      const start = await handle('results').boundingBox();
-      const target = await handle('investigate').boundingBox();
+      const start = await handleBox('results');
+      const target = await handleBox('investigate');
       await page.mouse.move(start.x + 20, start.y + 24);
       await page.mouse.down();
       await page.mouse.move(target.x + 20, target.y + 20, { steps: 8 });
