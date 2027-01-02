@@ -2562,8 +2562,12 @@ export function createAppAnalysisQueryAdapter(app) {
     let functionAddress = null;
     try { if (address != null) functionAddress = BigInt(address); } catch { functionAddress = null; }
     const key = functionAddress?.toString();
-    const functionName = unit ? unit.name : functionAddress == null ? null : app?.symbols?.nameAt?.(functionAddress);
-    const candidate = index && !index.empty && key != null && (
+    // REG-CXX-DEMAND-IR: an empty index for "plain" cannot bind a
+    // receiver. Keep reporting the unproven attempt even when nameAt
+    // is unavailable (arm64-engine-policy.test.mjs).
+    const indexed = index && !index.empty && key != null;
+    const functionName = unit ? unit.name : indexed ? app?.symbols?.nameAt?.(functionAddress) : null;
+    const candidate = indexed && (
       index.bySlotAddress?.has(key) || index.symbolOwners?.has(key) || index.typedArguments?.has(key) ||
       isCxxMangledSymbol(index.symbolNameFor?.(functionAddress)) || isCxxMangledSymbol(functionName)
     );

@@ -347,3 +347,20 @@ int main(int argc, char **argv) {
     }
   }
 });
+
+test('REG-CXX-DEMAND-IR: an empty C++ index needs no display name or receiver IR', async () => {
+  const { createAppAnalysisQueryAdapter } = await import('../js/analysis/query/app-adapter.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const addr = 0x10000n;
+  const symbols = new SymbolIndex({addrs:BigUint64Array.of(addr), names:['plain']});
+  let lookups = 0;
+  symbols.nameAt = () => { lookups++; throw new Error('display lookup unavailable'); };
+  const adapter = createAppAnalysisQueryAdapter({ ...app0('arm64'), symbols,
+    backend:{gen:1, file:{size:0}, readAt:async () => null},
+    analyzeFunction:async () => ({model:{instructions:[]}, startAddress:addr}) });
+  const result = await adapter.cxxMembers(null, addr);
+  assert.equal(result.value.projected, false);
+  assert.equal(result.value.memberCount, 0);
+  assert.equal(result.value.projectionStatus, 'unproven');
+  assert.equal(lookups, 0);
+});
