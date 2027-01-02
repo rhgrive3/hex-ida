@@ -122,6 +122,30 @@ test('G-ORDER: blocks phase PR when prerequisite is not done with passing eviden
   assert.equal(allowed.ok, true);
 });
 
+test('REG-WO1-C-G15: generic green runs cannot attest completion of the migration gate (#10308)', () => {
+  const green = { sha:'a'.repeat(40), workflow:'pr-fast-gate.yml', run_id:12345, conclusion:'success' };
+  const requires = ['WO1-R', 'WO1-Q', 'WO1-F', 'WO1-S'];
+  const phasesData = { phases:[
+    ...requires.map(id => ({ id, requires:[], status:'done', evidence:[green] })),
+    { id:'WO1-C', requires, status:'done', evidence:[green, { ...green, sha:'b'.repeat(40), run_id:12346 }] },
+  ] };
+  // Even distinct exact-head successes are not the two verified per-kind
+  // corpus comparisons required by WO1 §7.2-7.4.
+  const order = checkPhaseOrder({ phasesData, labels:['fix-main'], body:'Phase-override: repair' });
+  assert.equal(order.ok, false);
+  assert.ok(order.errors.some(error => error.includes('WO1-C') && error.includes('G15')));
+  const evidence = checkLedgerEvidence({ phasesData, ledgerText:'# test ledger', offline:false,
+    fetcher:(_repo, runId) => ({ head_sha:(runId === 12345 ? green.sha : 'b'.repeat(40)),
+      conclusion:'success', status:'completed', path:'.github/workflows/pr-fast-gate.yml' }) });
+  assert.equal(evidence.ok, false);
+  assert.ok(evidence.errors.some(error => error.includes('WO1-C') && error.includes('G15')));
+  // In-progress work remains possible once prerequisites are satisfied;
+  // this gate does not pretend the stage is completed or block ordinary PRs.
+  phasesData.phases.at(-1).status = 'in_progress';
+  assert.equal(checkPhaseOrder({ phasesData, body:'Phase: WO1-C' }).ok, true);
+  assert.equal(checkLedgerEvidence({ phasesData, ledgerText:'# test ledger', offline:true }).ok, true);
+});
+
 test('G-EVIDENCE: rejects fabricated ledger claims and mismatched run_id SHA/conclusion', () => {
   const offline = checkLedgerEvidence({ offline: true });
   assert.equal(offline.ok, true, offline.errors.join('\n'));
