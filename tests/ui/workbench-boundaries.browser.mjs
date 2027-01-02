@@ -568,6 +568,7 @@ async function searchReceipts(page) {
   const input = page.locator('.ui-command-center > .ui-global-command');
   // REG-PHONE-SEARCH-HIT: fill() alone missed the adjacent menu stealing a click.
   const bounds = await input.boundingBox();
+  assert.ok(bounds, 'the compact search field must be visible');
   await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
   assert.ok(await input.evaluate(node => node === document.activeElement));
   const digits = '4294968384';
