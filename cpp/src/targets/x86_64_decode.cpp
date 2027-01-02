@@ -693,6 +693,504 @@ HexStatus hex_x86_64_decode_one(
       return HEX_OK;
     }
 
+    // 0F A3 / AB / B3 / BB: BT / BTS / BTR / BTC r/m, r
+    if (op2 == 0xa3u || op2 == 0xabu || op2 == 0xb3u || op2 == 0xbbu) {
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = (op2 == 0xa3u) ? HEX_X86_KIND_CMP : HEX_X86_KIND_ALU;
+      out->op_size = def_size;
+      copy_mn(out->mn, op2 == 0xa3u ? "bt" : op2 == 0xabu ? "bts" : op2 == 0xb3u ? "btr" : "btc");
+      finish_valid(r, *out, unsupported_prefix, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 0F BA /4../7 ib: BT / BTS / BTR / BTC r/m, imm8
+    if (op2 == 0xbau) {
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      const uint8_t grp = static_cast<uint8_t>((out->modrm >> 3) & 7u);
+      if (grp < 4u || !read_imm_by_size(r, 1u, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = (grp == 4u) ? HEX_X86_KIND_CMP : HEX_X86_KIND_ALU;
+      out->op_size = def_size;
+      copy_mn(out->mn, grp == 4u ? "bt" : grp == 5u ? "bts" : grp == 6u ? "btr" : "btc");
+      finish_valid(r, *out, unsupported_prefix, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 0F 12 / 13 / 16 / 17: movlps/movhlps/movhps/movlhps (np), movlpd/movhpd (66),
+    // movddup (F2 0F 12), movsldup (F3 0F 12), movshdup (F3 0F 16)
+    if (op2 == 0x12u || op2 == 0x13u || op2 == 0x16u || op2 == 0x17u) {
+      if ((has_66 && (has_f2 || has_f3)) || (has_f2 && has_f3)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if ((has_f2 && op2 != 0x12u) || (has_f3 && op2 != 0x12u && op2 != 0x16u)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      const bool is_reg = (((out->modrm >> 6) & 3u) == 3u);
+      if ((op2 == 0x13u || op2 == 0x17u || has_66) && is_reg) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_MOV;
+      out->op_size = (has_f2 || has_f3) ? 128u : 64u;
+      const char* mn = nullptr;
+      if (has_f2) mn = "movddup";
+      else if (has_f3) mn = (op2 == 0x12u) ? "movsldup" : "movshdup";
+      else if (has_66) mn = (op2 == 0x12u || op2 == 0x13u) ? "movlpd" : "movhpd";
+      else {
+        mn = (op2 == 0x12u) ? (is_reg ? "movhlps" : "movlps")
+           : (op2 == 0x13u) ? "movlps"
+           : (op2 == 0x16u) ? (is_reg ? "movlhps" : "movhps")
+                            : "movhps";
+      }
+      copy_mn(out->mn, mn);
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 0F 2A / 2C: cvtsi2ss/sd (F3/F2) and cvttss2si/sd2si (F3/F2)
+    if (op2 == 0x2au || op2 == 0x2cu) {
+      if (last_rep != 0xf3u && last_rep != 0xf2u) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_MOV;
+      out->op_size = rex_w ? 64u : 32u;
+      copy_mn(out->mn, (op2 == 0x2au)
+          ? (last_rep == 0xf3u ? "cvtsi2ss" : "cvtsi2sd")
+          : (last_rep == 0xf3u ? "cvttss2si" : "cvttsd2si"));
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 0F 2E / 2F: ucomiss/ucomisd, comiss/comisd
+    if (op2 == 0x2eu || op2 == 0x2fu) {
+      if (has_f2 || has_f3) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_CMP;
+      out->op_size = has_66 ? 64u : 32u;
+      copy_mn(out->mn, (op2 == 0x2eu)
+          ? (has_66 ? "ucomisd" : "ucomiss")
+          : (has_66 ? "comisd" : "comiss"));
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 0F 51 / 54 / 55 / 58 / 59 / 5A / 5C / 5D / 5E / 5F: SSE/SSE2 FP arithmetic & convert
+    if (op2 == 0x51u || op2 == 0x54u || op2 == 0x55u || op2 == 0x56u || op2 == 0x58u || op2 == 0x59u ||
+        op2 == 0x5au || op2 == 0x5cu || op2 == 0x5du || op2 == 0x5eu || op2 == 0x5fu) {
+      if ((op2 == 0x54u || op2 == 0x55u || op2 == 0x56u) && (has_f2 || has_f3)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (op2 == 0x5au && last_rep != 0xf3u && last_rep != 0xf2u) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_ALU;
+      out->op_size = (last_rep == 0xf3u) ? 32u : (last_rep == 0xf2u) ? 64u : 128u;
+      const bool ss = (last_rep == 0xf3u);
+      const bool sd = (last_rep == 0xf2u);
+      const char* mn =
+          (op2 == 0x51u) ? (ss ? "sqrtss" : sd ? "sqrtsd" : has_66 ? "sqrtpd" : "sqrtps") :
+          (op2 == 0x54u) ? (has_66 ? "andpd" : "andps") :
+          (op2 == 0x55u) ? (has_66 ? "andnpd" : "andnps") :
+          (op2 == 0x56u) ? (has_66 ? "orpd" : "orps") :
+          (op2 == 0x58u) ? (ss ? "addss" : sd ? "addsd" : has_66 ? "addpd" : "addps") :
+          (op2 == 0x59u) ? (ss ? "mulss" : sd ? "mulsd" : has_66 ? "mulpd" : "mulps") :
+          (op2 == 0x5au) ? (ss ? "cvtss2sd" : "cvtsd2ss") :
+          (op2 == 0x5cu) ? (ss ? "subss" : sd ? "subsd" : has_66 ? "subpd" : "subps") :
+          (op2 == 0x5du) ? (ss ? "minss" : sd ? "minsd" : has_66 ? "minpd" : "minps") :
+          (op2 == 0x5eu) ? (ss ? "divss" : sd ? "divsd" : has_66 ? "divpd" : "divps") :
+                           (ss ? "maxss" : sd ? "maxsd" : has_66 ? "maxpd" : "maxps");
+      copy_mn(out->mn, mn);
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 66 0F D6 /r: movq xmm/m64, xmm
+    if (op2 == 0xd6u) {
+      if (has_f2 || has_f3 || !has_66) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_MOV;
+      out->op_size = 64u;
+      copy_mn(out->mn, "movq");
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 0F 14 / 0F 15: unpcklps / unpckhps (no prefix) and unpcklpd / unpckhpd (66)
+    if (op2 == 0x14u || op2 == 0x15u) {
+      if (has_f2 || has_f3) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_ALU;
+      out->op_size = 128u;
+      copy_mn(out->mn, (op2 == 0x14u) ? (has_66 ? "unpcklpd" : "unpcklps")
+                                      : (has_66 ? "unpckhpd" : "unpckhps"));
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 66 0F D7 /r: pmovmskb r32/r64, xmm
+    if (op2 == 0xd7u) {
+      if (has_f2 || has_f3 || !has_66) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out) || (((out->modrm >> 6) & 3u) != 3u)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_ALU;
+      out->op_size = rex_w ? 64u : 32u;
+      copy_mn(out->mn, "pmovmskb");
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 66 0F 71/72/73 /reg ib: SSE2 packed integer shift by immediate
+    if (op2 == 0x71u || op2 == 0x72u || op2 == 0x73u) {
+      if (has_f2 || has_f3 || !has_66) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out) || (((out->modrm >> 6) & 3u) != 3u)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      const uint8_t grp = static_cast<uint8_t>((out->modrm >> 3) & 7u);
+      const char* mn = nullptr;
+      if (op2 == 0x71u) {
+        mn = (grp == 2u) ? "psrlw" : (grp == 4u) ? "psraw" : (grp == 6u) ? "psllw" : nullptr;
+      } else if (op2 == 0x72u) {
+        mn = (grp == 2u) ? "psrld" : (grp == 4u) ? "psrad" : (grp == 6u) ? "pslld" : nullptr;
+      } else {
+        mn = (grp == 2u) ? "psrlq" : (grp == 3u) ? "psrldq" :
+             (grp == 6u) ? "psllq" : (grp == 7u) ? "pslldq" : nullptr;
+      }
+      if (!mn || !read_imm_by_size(r, 1u, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_ALU;
+      out->op_size = 128u;
+      copy_mn(out->mn, mn);
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 0F 50 / 66 0F 50: movmskps / movmskpd r32, xmm
+    if (op2 == 0x50u) {
+      if (has_f2 || has_f3) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out) || ((out->modrm >> 6u) & 3u) != 3u) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_MOV;
+      out->op_size = 32u;
+      copy_mn(out->mn, has_66 ? "movmskpd" : "movmskps");
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 66 0F 38 xx /r: SSSE3 / SSE4.1 3-byte packed integer ops
+    if (op2 == 0x38u) {
+      if (has_f2 || has_f3 || !has_66) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      uint8_t op3 = 0u;
+      if (!r.read_u8(op3)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      const char* mn = nullptr;
+      switch (op3) {
+        case 0x00u: mn = "pshufb"; break;
+        case 0x01u: mn = "phaddw"; break;
+        case 0x02u: mn = "phaddd"; break;
+        case 0x05u: mn = "phsubw"; break;
+        case 0x06u: mn = "phsubd"; break;
+        case 0x10u: mn = "pblendvb"; break;
+        case 0x14u: mn = "blendvps"; break;
+        case 0x15u: mn = "blendvpd"; break;
+        case 0x37u: mn = "pcmpgtq"; break;
+        case 0x1cu: mn = "pabsb"; break;
+        case 0x1du: mn = "pabsw"; break;
+        case 0x1eu: mn = "pabsd"; break;
+        case 0x20u: mn = "pmovsxbw"; break;
+        case 0x21u: mn = "pmovsxbd"; break;
+        case 0x22u: mn = "pmovsxbq"; break;
+        case 0x23u: mn = "pmovsxwd"; break;
+        case 0x24u: mn = "pmovsxwq"; break;
+        case 0x25u: mn = "pmovsxdq"; break;
+        case 0x28u: mn = "pmuldq"; break;
+        case 0x29u: mn = "pcmpeqq"; break;
+        case 0x30u: mn = "pmovzxbw"; break;
+        case 0x31u: mn = "pmovzxbd"; break;
+        case 0x32u: mn = "pmovzxbq"; break;
+        case 0x33u: mn = "pmovzxwd"; break;
+        case 0x34u: mn = "pmovzxwq"; break;
+        case 0x35u: mn = "pmovzxdq"; break;
+        case 0x38u: mn = "pminsb"; break;
+        case 0x39u: mn = "pminsd"; break;
+        case 0x3au: mn = "pminuw"; break;
+        case 0x3bu: mn = "pminud"; break;
+        case 0x3cu: mn = "pmaxsb"; break;
+        case 0x3du: mn = "pmaxsd"; break;
+        case 0x3eu: mn = "pmaxuw"; break;
+        case 0x3fu: mn = "pmaxud"; break;
+        case 0x40u: mn = "pmulld"; break;
+        default: break;
+      }
+      if (!mn || !decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_ALU;
+      out->op_size = 128u;
+      copy_mn(out->mn, mn);
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 66 0F 3A xx /r ib: SSSE3 / SSE4.1 3-byte immediate ops
+    if (op2 == 0x3au) {
+      if (has_f2 || has_f3 || !has_66) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      uint8_t op3 = 0u;
+      if (!r.read_u8(op3)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      const char* mn = nullptr;
+      switch (op3) {
+        case 0x0eu: mn = "pblendw"; break;
+        case 0x0fu: mn = "palignr"; break;
+        case 0x14u: mn = "pextrb"; break;
+        case 0x15u: mn = "pextrw"; break;
+        case 0x16u: mn = rex_w ? "pextrq" : "pextrd"; break;
+        case 0x20u: mn = "pinsrb"; break;
+        case 0x21u: mn = "insertps"; break;
+        case 0x22u: mn = rex_w ? "pinsrq" : "pinsrd"; break;
+        default: break;
+      }
+      if (!mn || !decode_modrm(r, rex_r, rex_x, rex_b, *out) || !read_imm_by_size(r, 1u, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_ALU;
+      out->op_size = (op3 == 0x14u || op3 == 0x15u || op3 == 0x16u || op3 == 0x22u) ? (rex_w ? 64u : 32u) : 128u;
+      copy_mn(out->mn, mn);
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 66 0F packed integer arithmetic, multiply, compare, min/max, shift, unpack, pack, bitwise
+    if (op2 == 0x60u || op2 == 0x61u || op2 == 0x62u || op2 == 0x63u ||
+        op2 == 0x64u || op2 == 0x65u || op2 == 0x66u || op2 == 0x67u ||
+        op2 == 0x68u || op2 == 0x69u || op2 == 0x6au || op2 == 0x6bu ||
+        op2 == 0x6cu || op2 == 0x6du || op2 == 0x74u || op2 == 0x75u ||
+        op2 == 0x76u || op2 == 0xd1u || op2 == 0xd2u || op2 == 0xd3u ||
+        op2 == 0xd4u || op2 == 0xd5u || op2 == 0xdau || op2 == 0xdbu ||
+        op2 == 0xdeu || op2 == 0xdfu || op2 == 0xe1u || op2 == 0xe2u ||
+        op2 == 0xe4u || op2 == 0xe5u || op2 == 0xeau || op2 == 0xebu ||
+        op2 == 0xeeu || op2 == 0xf1u || op2 == 0xf2u || op2 == 0xf3u ||
+        op2 == 0xf4u || op2 == 0xf5u || op2 == 0xf6u || op2 == 0xf8u ||
+        op2 == 0xf9u || op2 == 0xfau || op2 == 0xfbu || op2 == 0xfcu ||
+        op2 == 0xfdu || op2 == 0xfeu) {
+      if (has_f2 || has_f3 || !has_66) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_ALU;
+      out->op_size = 128u;
+      const char* mn =
+          (op2 == 0x60u) ? "punpcklbw" :
+          (op2 == 0x61u) ? "punpcklwd" :
+          (op2 == 0x62u) ? "punpckldq" :
+          (op2 == 0x63u) ? "packsswb" :
+          (op2 == 0x64u) ? "pcmpgtb" :
+          (op2 == 0x65u) ? "pcmpgtw" :
+          (op2 == 0x66u) ? "pcmpgtd" :
+          (op2 == 0x67u) ? "packuswb" :
+          (op2 == 0x68u) ? "punpckhbw" :
+          (op2 == 0x69u) ? "punpckhwd" :
+          (op2 == 0x6au) ? "punpckhdq" :
+          (op2 == 0x6bu) ? "packssdw" :
+          (op2 == 0x6cu) ? "punpcklqdq" :
+          (op2 == 0x6du) ? "punpckhqdq" :
+          (op2 == 0x74u) ? "pcmpeqb" :
+          (op2 == 0x75u) ? "pcmpeqw" :
+          (op2 == 0x76u) ? "pcmpeqd" :
+          (op2 == 0xd1u) ? "psrlw" :
+          (op2 == 0xd2u) ? "psrld" :
+          (op2 == 0xd3u) ? "psrlq" :
+          (op2 == 0xd4u) ? "paddq" :
+          (op2 == 0xd5u) ? "pmullw" :
+          (op2 == 0xdau) ? "pminub" :
+          (op2 == 0xdbu) ? "pand" :
+          (op2 == 0xdeu) ? "pmaxub" :
+          (op2 == 0xdfu) ? "pandn" :
+          (op2 == 0xe1u) ? "psraw" :
+          (op2 == 0xe2u) ? "psrad" :
+          (op2 == 0xe4u) ? "pmulhuw" :
+          (op2 == 0xe5u) ? "pmulhw" :
+          (op2 == 0xeau) ? "pminsw" :
+          (op2 == 0xebu) ? "por" :
+          (op2 == 0xeeu) ? "pmaxsw" :
+          (op2 == 0xf1u) ? "psllw" :
+          (op2 == 0xf2u) ? "pslld" :
+          (op2 == 0xf3u) ? "psllq" :
+          (op2 == 0xf4u) ? "pmuludq" :
+          (op2 == 0xf5u) ? "pmaddwd" :
+          (op2 == 0xf6u) ? "psadbw" :
+          (op2 == 0xf8u) ? "psubb" :
+          (op2 == 0xf9u) ? "psubw" :
+          (op2 == 0xfau) ? "psubd" :
+          (op2 == 0xfbu) ? "psubq" :
+          (op2 == 0xfcu) ? "paddb" :
+          (op2 == 0xfdu) ? "paddw" : "paddd";
+      copy_mn(out->mn, mn);
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 66/F2/F3 0F 70 /r ib (pshufd/pshuflw/pshufhw) and [66] 0F C6 /r ib (shufps/shufpd)
+    if (op2 == 0x70u || op2 == 0xc6u) {
+      if (op2 == 0xc6u && (has_f2 || has_f3)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (op2 == 0x70u && !has_66 && !has_f2 && !has_f3) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out) || !read_imm_by_size(r, 1u, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_MOV;
+      out->op_size = 128u;
+      copy_mn(out->mn, (op2 == 0xc6u) ? (has_66 ? "shufpd" : "shufps")
+                                      : (last_rep == 0xf2u ? "pshuflw" : last_rep == 0xf3u ? "pshufhw" : "pshufd"));
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 0F C2 /r ib: cmpss / cmpsd / cmpps / cmppd
+    if (op2 == 0xc2u) {
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out) || !read_imm_by_size(r, 1u, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_ALU;
+      out->op_size = (last_rep == 0xf3u) ? 32u : (last_rep == 0xf2u) ? 64u : 128u;
+      copy_mn(out->mn, (last_rep == 0xf3u) ? "cmpss" : (last_rep == 0xf2u) ? "cmpsd" : has_66 ? "cmppd" : "cmpps");
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 66 0F C4 /r ib (pinsrw) and 66 0F C5 /r ib (pextrw)
+    if (op2 == 0xc4u || op2 == 0xc5u) {
+      if (has_f2 || has_f3 || !has_66) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out) || !read_imm_by_size(r, 1u, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_ALU;
+      out->op_size = (op2 == 0xc5u) ? 32u : 128u;
+      copy_mn(out->mn, (op2 == 0xc4u) ? "pinsrw" : "pextrw");
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // 0F A4 / A5 / AC / AD: shld / shrd r/m, r, imm8/cl
+    if (op2 == 0xa4u || op2 == 0xa5u || op2 == 0xacu || op2 == 0xadu) {
+      if (!decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      if (op2 == 0xa4u || op2 == 0xacu) {
+        if (!read_imm_by_size(r, 1u, *out)) {
+          fail_decode(r, *out);
+          return HEX_OK;
+        }
+      }
+      out->kind = HEX_X86_KIND_ALU;
+      out->op_size = def_size;
+      copy_mn(out->mn, (op2 == 0xa4u || op2 == 0xa5u) ? "shld" : "shrd");
+      finish_valid(r, *out, unsupported_prefix, has_67, has_lock);
+      return HEX_OK;
+    }
+
+    // REG-X86-COUNT-F3 (ISA oracle lzcnt_eax_edi): F3 0F BD C7 on 1
+    // gives 31, not BSR's 0. Target the LZCNT/BMI1 forms for F3.
+    // Conflicting repeat prefixes have no unambiguous interpretation here.
+    if (op2 == 0xbcu || op2 == 0xbdu) {
+      if (has_f2 || !decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_ALU;
+      out->op_size = def_size;
+      if (has_f3) copy_mn(out->mn, op2 == 0xbcu ? "tzcnt" : "lzcnt");
+      else copy_mn(out->mn, op2 == 0xbcu ? "bsf" : "bsr");
+      finish_valid(r, *out, other_unsupported_prefix, has_67, has_lock);
+      return HEX_OK;
+    }
+
     fail_decode(r, *out);
     return HEX_OK;
   }

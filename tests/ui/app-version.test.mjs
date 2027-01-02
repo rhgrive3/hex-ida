@@ -37,3 +37,18 @@ test('the settings screen and the loader button both show the build', async () =
   // Declared before the first use: boot() runs while the module is evaluated.
   assert.ok(loader.indexOf('const LOADER_LABEL') < loader.indexOf('boot().catch'));
 });
+
+test('REG-LOADER-LANG: the startup message includes the version and build before app translation is ready', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const loader = await readFile(new URL('../../js/userscript/loader.js', import.meta.url), 'utf8');
+  const start = loader.slice(loader.indexOf('async function boot()'), loader.indexOf('async function loadRuntime()'));
+  for (const [language, expected] of [['ja-JP', 'Hex 2.0 (abcd1234) を読み込んでいます…'], ['en-US', 'Loading Hex 2.0 (abcd1234)…']]) {
+    const messages = [];
+    await runInNewContext(start + '\nboot()', {
+      navigator:{ language }, crypto:{ subtle:{} }, LOADER_LABEL:'2.0 (abcd1234)', RETRIES:0,
+      waitForDocumentElement: async () => {}, loadRuntime: async () => {},
+      launcher: value => { messages.push(value); return { remove() {} }; },
+    });
+    assert.deepEqual(messages, [expected]);
+  }
+});

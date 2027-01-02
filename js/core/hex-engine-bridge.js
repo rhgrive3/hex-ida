@@ -43,6 +43,11 @@ export const HEX_EMIT_FLAG_SWIFT_ABI = 16;
 export const HEX_EMIT_FLAG_FOLD_GLOBALS = 1 << 10;
 const HEX_EMIT_FLAG_OBJC_VOID_METHOD = 1 << 11;
 const HEX_EMIT_FLAG_SOLE_RENDERER = 1 << 12;
+const HEX_X86_EMIT_FLAG_CLEAN_C = 1 << 13;
+// Match x86_64_decomp.hpp. Arity travels separately as param_count.
+const HEX_X86_SYM_FLAG_DATA = 1 << 2;
+const HEX_X86_SYM_FLAG_SELF = 1 << 4;
+const HEX_X86_SYM_FLAG_RODATA = 1 << 5;
 
 const FNV64_OFFSET_BASIS = 0xcbf29ce484222325n;
 const SIZEOF_HEX_IMAGE_INFO = 72;
@@ -1712,7 +1717,31 @@ function parseElf64SectionsAndSyms(fileBytes) {
   }
   const relativeRelocs = [];
   const symbolRelocs = new Map();
+  const dynsymExportedAddrs = new Set();
+  const dynsymAddrToName = new Map();
+  const eMachine = dv.getUint16(18, true);
   for (const sec of secs) {
+    if (sec.type === 11 && sec.entsize >= 24) { // SHT_DYNSYM
+      const strSec = sec.link < secs.length ? secs[sec.link] : null;
+      const count = Math.floor(Number(sec.size) / sec.entsize);
+      const base = Number(sec.offset);
+      for (let i = 0; i < count; i += 1) {
+        const ep = base + i * sec.entsize;
+        if (ep + 24 > fileBytes.length) break;
+        const stName = dv.getUint32(ep, true);
+        const stInfo = fileBytes[ep + 4];
+        const stBind = stInfo >> 4;
+        const stShndx = dv.getUint16(ep + 6, true);
+        const stValue = dv.getBigUint64(ep + 8, true);
+        if (stShndx !== 0 && stValue > 0n && (stBind === 1 || stBind === 2)) {
+          dynsymExportedAddrs.add(stValue);
+          if (strSec && stName > 0 && stName < Number(strSec.size)) {
+            const nm = readElfStr(Number(strSec.offset), Number(strSec.size), stName);
+            if (nm && !dynsymAddrToName.has(stValue)) dynsymAddrToName.set(stValue, nm);
+          }
+        }
+      }
+    }
     if (sec.type === 4) { // SHT_RELA
       const entsize = sec.entsize >= 24 ? sec.entsize : 24;
       const count = Math.floor(Number(sec.size) / entsize);
@@ -1730,11 +1759,14 @@ function parseElf64SectionsAndSyms(fileBytes) {
         const rOffset = dv.getBigUint64(ep, true);
         const rInfo = dv.getBigUint64(ep + 8, true);
         const rType = rInfo & 0xFFFFFFFFn;
-        if (rType === 1027n) { // R_AARCH64_RELATIVE
+        const isRel = (eMachine === 62) ? (rType === 8n) : (rType === 1027n);
+        const isSymRel = (eMachine === 62)
+          ? (rType === 6n || rType === 7n || rType === 1n) // R_X86_64_GLOB_DAT, JUMP_SLOT, 64
+          : (rType === 1025n || rType === 1026n || rType === 257n);
+        if (isRel) {
           const rAddend = dv.getBigInt64(ep + 16, true);
           relativeRelocs.push({ offset: rOffset, addend: rAddend });
-        } else if ((rType === 1025n || rType === 1026n || rType === 257n) && symSec && strSec) {
-          // R_AARCH64_GLOB_DAT (1025), R_AARCH64_JUMP_SLOT (1026), R_AARCH64_ABS64 (257)
+        } else if (isSymRel && symSec && strSec) {
           const rSym = Number(rInfo >> 32n);
           if (rSym > 0 && rSym < symCount) {
             const symEp = symBase + rSym * symEntSize;
@@ -1752,7 +1784,7 @@ function parseElf64SectionsAndSyms(fileBytes) {
       }
     }
   }
-  const info = { secs, syms, globalFuncSyms, localFuncSyms, dataSyms, relativeRelocs, symbolRelocs };
+  const info = { secs, syms, globalFuncSyms, localFuncSyms, dataSyms, relativeRelocs, symbolRelocs, dynsymExportedAddrs, dynsymAddrToName };
   ELF64_INFO_CACHE.set(fileBytes, info);
   return info;
 }
@@ -2698,7 +2730,7 @@ export function lookupCallAbiWasm(rawName) {
 
 function readBinaryBytesAt(addr, len, { readBytes, fileBytes, sections }) {
   const elfInfo = parseElf64SectionsAndSyms(fileBytes);
-  if (elfInfo) {
+  if (elfInfo && elfInfo.secs.length > 0) {
     for (const sec of elfInfo.secs) {
       if (sec.size <= 0n || sec.addr <= 0n) continue;
       if (addr >= sec.addr && addr < sec.addr + sec.size) {
@@ -2844,7 +2876,7 @@ function isStringDataSectionName(name) {
  */
 function readCStringFromBinary(addr, { fileBytes, elfInfo, sections, readBytes, escape = true } = {}) {
   if (addr <= 0n) return null;
-  if (elfInfo && fileBytes instanceof Uint8Array) {
+  if (elfInfo && elfInfo.secs.length > 0 && fileBytes instanceof Uint8Array) {
     for (const sec of elfInfo.secs) {
       if (sec.type === 8 || sec.size <= 0n || sec.addr <= 0n) continue;
       if (!isStringDataSectionName(sec.name)) continue;
@@ -11104,6 +11136,8 @@ function resolveX86_64AbiId(abiId, abi) {
       || norm === 'msvc'
       || norm === 'mingw64'
       || norm === 'mingw'
+      || norm === 'ms_x64'
+      || norm === 'ms-x64'
     ) {
       return 1;
     }
@@ -11117,6 +11151,281 @@ function resolveX86_64AbiId(abiId, abi) {
 
 export const X86_64_DECOMPILE_MAX_BYTES = 32768;
 
+function cleanX86_64SymbolName(raw) {
+  if (typeof raw !== 'string') return '';
+  let s = raw.trim();
+  if (!s) return '';
+  if (s.endsWith('@plt')) s = s.slice(0, -4);
+  if (s.startsWith('imp.')) s = s.slice(4);
+  else if (s.startsWith('__imp_')) s = s.slice(6);
+  else if (s.startsWith('j_')) s = s.slice(2);
+  const atIdx = s.indexOf('@@');
+  if (atIdx > 0) s = s.slice(0, atIdx);
+  return s.trim();
+}
+
+function collectX86_64ExternalContext(ex, {
+  bytes,
+  baseAddrBig,
+  funcName = '',
+  resolvedAbiId,
+  symbolFor,
+  readBytes,
+  fileBytes,
+  sections,
+}) {
+  if (typeof ex.hex_x86_64_ctx_reset !== 'function') return null;
+  const decoded = wasmDecodeX86_64Batch(bytes, baseAddrBig);
+  if (!Array.isArray(decoded) || decoded.length === 0) return null;
+
+  const callTargets = new Set();
+  const directCallTargets = new Set();
+  const ripTargets = new Set();
+  const rodataTargets = new Set();
+  const fnEnd = baseAddrBig + BigInt(bytes.length);
+
+  for (let i = 0; i < decoded.length; i += 1) {
+    const d = decoded[i];
+    if (!d || !d.valid) continue;
+    const isCallOrJmp = d.kind === 11 || d.kind === 9;
+    if (isCallOrJmp && (d.flags & 128) !== 0 && d.target > 0n) {
+      if (d.kind === 11 || d.target < baseAddrBig || d.target >= fnEnd) {
+        callTargets.add(d.target);
+        directCallTargets.add(d.target);
+      }
+    }
+    if ((d.flags & 16) !== 0) {
+      const ripTarget = BigInt.asUintN(64, d.pc + BigInt(d.length) + d.disp);
+      if (ripTarget > 0n) {
+        ripTargets.add(ripTarget);
+        if (isCallOrJmp) callTargets.add(ripTarget);
+        rodataTargets.add(ripTarget);
+      }
+    }
+  }
+
+  const binCtx = { readBytes, fileBytes, sections };
+  const elfInfo = fileBytes instanceof Uint8Array ? parseElf64SectionsAndSyms(fileBytes) : null;
+  const symbols = [];
+  const seenSym = new Set();
+
+  const tryInferArity = (targetAddr) => {
+    if (typeof ex.hex_x86_64_infer_arity !== 'function') return -1;
+    const calleeBytes = readBinaryBytesAt(targetAddr, 512, binCtx);
+    if (!calleeBytes || calleeBytes.length === 0) return -1;
+    try {
+      resetEngineScratch(ex);
+      const ptr = allocEngineScratch(ex, calleeBytes.length);
+      if (!ptr) return -1;
+      new Uint8Array(ex.memory.buffer, ptr, calleeBytes.length).set(calleeBytes);
+      return ex.hex_x86_64_infer_arity(ptr, calleeBytes.length, resolvedAbiId);
+    } catch {
+      recordFallback('x86_64_decompile:infer_arity');
+      return -1;
+    }
+  };
+
+  const cleanSelfName = cleanX86_64SymbolName(funcName || '');
+  let baseSymName = '';
+  if (typeof symbolFor === 'function') {
+    try { baseSymName = cleanX86_64SymbolName(symbolFor(baseAddrBig) || ''); } catch { recordFallback('x86_64_decompile:ctx_lookup'); }
+  }
+  if (!baseSymName && elfInfo?.dynsymAddrToName?.has(baseAddrBig)) {
+    baseSymName = cleanX86_64SymbolName(elfInfo.dynsymAddrToName.get(baseAddrBig));
+  }
+  const isPltStubBytes = (b) => {
+    if (!b || b.length < 2) return false;
+    if (b[0] === 0xff && b[1] === 0x25) return true;
+    if (b.length >= 3 && b[0] === 0xf2 && b[1] === 0xff && b[2] === 0x25) return true;
+    if (b.length >= 6 && b[0] === 0xf3 && b[1] === 0x0f && b[2] === 0x1e && b[3] === 0xfa) {
+      if (b[4] === 0xff && b[5] === 0x25) return true;
+      if (b.length >= 7 && b[4] === 0xf2 && b[5] === 0xff && b[6] === 0x25) return true;
+    }
+    return false;
+  };
+  for (const addr of callTargets) {
+    if (seenSym.has(addr)) continue;
+    let rawName = '';
+    if (typeof symbolFor === 'function') {
+      try { rawName = symbolFor(addr) || ''; } catch { recordFallback('x86_64_decompile:ctx_lookup'); }
+    }
+    const cleanName = rawName.startsWith('.') ? '' : cleanX86_64SymbolName(rawName);
+    const isPltName = /@plt$/i.test(rawName) || /^(imp\.|__imp_|j_)/i.test(rawName);
+    const isSelfPlt = Boolean(
+      cleanName && (
+        (cleanSelfName && cleanName === cleanSelfName)
+        || (baseSymName && cleanName === baseSymName)
+      )
+    );
+    let arity = -1;
+    const flags = isSelfPlt ? HEX_X86_SYM_FLAG_SELF : 0;
+    if (!isSelfPlt && !isPltName && directCallTargets.has(addr) && addr !== baseAddrBig && (!cleanName || !/^(puts|printf|fprintf|sprintf|snprintf|strlen|strcmp|strncmp|strcpy|strncpy|memcpy|memmove|memset|memcmp|malloc|calloc|realloc|free|exit|_exit|abort|atoi|atol|strtol|strtoul|putchar|getchar|fopen|fclose|fread|fwrite|qsort|bsearch)$/.test(cleanName))) {
+      const peek = readBinaryBytesAt(addr, 8, binCtx);
+      if (!isPltStubBytes(peek)) {
+        arity = tryInferArity(addr);
+      }
+    }
+    if (cleanName || flags !== 0 || arity >= 0) {
+      seenSym.add(addr);
+      symbols.push({ addr, name: cleanName || `sub_${addr.toString(16)}`, arity, flags });
+    }
+  }
+
+  const strings = [];
+  const seenStrAddr = new Set();
+  const isReadOnlyDataAddr = (addr) => {
+    if (elfInfo && Array.isArray(elfInfo.secs) && elfInfo.secs.length > 0) {
+      for (const sec of elfInfo.secs) {
+        if (sec.size > 0n && addr >= sec.addr && addr < sec.addr + sec.size) {
+          const writable = (sec.flags & 1n) !== 0n;
+          const nm = sec.name || '';
+          if (writable || nm.startsWith('.got') || nm.startsWith('.data') || nm.startsWith('.bss')) {
+            return false;
+          }
+          return true;
+        }
+      }
+      return false;
+    }
+    if (Array.isArray(sections) && sections.length > 0) {
+      for (const sec of sections) {
+        const va = BigInt(sec.vaddr ?? sec.vmAddr ?? sec.address ?? sec.addr ?? 0);
+        const sz = BigInt(sec.size ?? sec.fileSize ?? 0);
+        if (sz > 0n && addr >= va && addr < va + sz) {
+          const nm = String(sec.name || '').toLowerCase();
+          if (nm.includes('got') || nm.includes('bss') || (nm.includes('data') && !nm.includes('rodata') && !nm.includes('rdata'))) {
+            return false;
+          }
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  const relOffsetSet = new Set();
+  if (elfInfo && Array.isArray(elfInfo.relativeRelocs)) {
+    for (const rr of elfInfo.relativeRelocs) relOffsetSet.add(rr.offset);
+  }
+  const rodata = [];
+  for (const addr of ripTargets) {
+    const gotRel = elfInfo?.symbolRelocs?.get(addr) || null;
+    const isRo = !gotRel && !relOffsetSet.has(addr) && isReadOnlyDataAddr(addr);
+    if (!seenSym.has(addr) && gotRel && gotRel.name) {
+      const cleanGot = cleanX86_64SymbolName(gotRel.name);
+      if (cleanGot) {
+        seenSym.add(addr);
+        symbols.push({ addr, name: cleanGot, arity: -1, flags: HEX_X86_SYM_FLAG_DATA });
+      }
+    } else if (!seenSym.has(addr) && typeof symbolFor === 'function') {
+      let rawName = '';
+      try { rawName = symbolFor(addr) || ''; } catch { recordFallback('x86_64_decompile:ctx_lookup'); }
+      const cleanName = rawName.startsWith('.') ? '' : cleanX86_64SymbolName(rawName);
+      if (cleanName) {
+        seenSym.add(addr);
+        const isLocalRo = isRo && elfInfo && !elfInfo.dynsymExportedAddrs.has(addr);
+        symbols.push({ addr, name: cleanName, arity: -1, flags: isLocalRo ? HEX_X86_SYM_FLAG_RODATA : 0 });
+      }
+    }
+    if (isRo) {
+      const str = readCStringFromBinary(addr, { fileBytes, elfInfo, sections, readBytes, escape: false });
+      if (typeof str === 'string' && (str.length >= 2 || (str.length === 1 && str.charCodeAt(0) >= 0x20 && str.charCodeAt(0) <= 0x7e))) {
+        if (!seenStrAddr.has(addr)) {
+          seenStrAddr.add(addr);
+          strings.push({ addr, str });
+        }
+      }
+      if (rodataTargets.has(addr)) {
+        const raw = readBinaryBytesAt(addr, 256, binCtx);
+        if (raw && raw.length >= 1) {
+          const rawCopy = new Uint8Array(raw);
+          rodata.push({ addr, bytes: rawCopy });
+          if (rawCopy.length >= 8) {
+            const dv = new DataView(rawCopy.buffer, rawCopy.byteOffset, rawCopy.byteLength);
+            const nq = Math.min(32, Math.floor(rawCopy.length / 8));
+            for (let qi = 0; qi < nq && strings.length < 128; qi += 1) {
+              const pv = dv.getBigUint64(qi * 8, true);
+              if (pv < 0x10000n || seenStrAddr.has(pv) || !isReadOnlyDataAddr(pv)) continue;
+              const pstr = readCStringFromBinary(pv, { fileBytes, elfInfo, sections, readBytes, escape: false });
+              if (typeof pstr === 'string' && (pstr.length >= 2 || (pstr.length === 1 && pstr.charCodeAt(0) >= 0x20 && pstr.charCodeAt(0) <= 0x7e))) {
+                seenStrAddr.add(pv);
+                strings.push({ addr: pv, str: pstr });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const coldBranchTargets = new Set();
+  for (let i = 0; i < decoded.length; i += 1) {
+    const d = decoded[i];
+    if (!d || !d.valid) continue;
+    if ((d.kind === 9 || d.kind === 10) && (d.flags & 128) !== 0 && d.target > 0n) {
+      if (d.target < baseAddrBig || d.target >= fnEnd) {
+        coldBranchTargets.add(d.target);
+      }
+    }
+  }
+
+  return { symbols, strings, rodata, coldBranchTargets };
+}
+
+function tryResolveColdReturnStub(targetAddr, binCtx) {
+  const b = readBinaryBytesAt(targetAddr, 16, binCtx);
+  if (!b || b.length < 2) return null;
+  const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  // mov eax, imm32; ret
+  if (b.length >= 6 && b[0] === 0xb8 && b[5] === 0xc3) {
+    const val = view.getUint32(1, true);
+    return `0x${val.toString(16)}ULL`;
+  }
+  // or eax, -1 (imm8 0xff); ret
+  if (b.length >= 4 && b[0] === 0x83 && b[1] === 0xc8 && b[2] === 0xff && b[3] === 0xc3) {
+    return '0xffffffffULL';
+  }
+  // or rax, -1 (imm8 0xff); ret
+  if (b.length >= 5 && b[0] === 0x48 && b[1] === 0x83 && b[2] === 0xc8 && b[3] === 0xff && b[4] === 0xc3) {
+    return '0xffffffffffffffffULL';
+  }
+  // xor eax, eax; ret
+  if (b.length >= 3 && b[0] === 0x31 && b[1] === 0xc0 && b[2] === 0xc3) {
+    return '0ULL';
+  }
+  // xor rax, rax; ret
+  if (b.length >= 4 && b[0] === 0x48 && b[1] === 0x31 && b[2] === 0xc0 && b[3] === 0xc3) {
+    return '0ULL';
+  }
+  // mov rax, imm32 (sign-extended); ret
+  if (b.length >= 8 && b[0] === 0x48 && b[1] === 0xc7 && b[2] === 0xc0 && b[7] === 0xc3) {
+    const val = BigInt.asUintN(64, BigInt(view.getInt32(3, true)));
+    return `0x${val.toString(16)}ULL`;
+  }
+  // mov rax, imm64; ret
+  if (b.length >= 11 && b[0] === 0x48 && b[1] === 0xb8 && b[10] === 0xc3) {
+    const val = view.getBigUint64(2, true);
+    return `0x${val.toString(16)}ULL`;
+  }
+  return null;
+}
+
+function inlineColdReturnStubs(pseudocode, extCtx, binCtx) {
+  if (!pseudocode || !extCtx?.coldBranchTargets || extCtx.coldBranchTargets.size === 0) {
+    return pseudocode;
+  }
+  if (!pseudocode.includes('extern uint64 sub_')) return pseudocode;
+  return pseudocode.replace(
+    /^extern uint64 (sub_([0-9A-Fa-f]+))\(void\);$/gm,
+    (full, symName, hex) => {
+      const addr = BigInt(`0x${hex}`);
+      if (!extCtx.coldBranchTargets.has(addr)) return full;
+      const retExpr = tryResolveColdReturnStub(addr, binCtx);
+      if (!retExpr) return full;
+      return `static uint64 ${symName}(void) { return ${retExpr}; }`;
+    },
+  );
+}
+
 export function wasmDecompileX86_64Function({
   bytes,
   autoWasm = false,
@@ -11125,6 +11434,11 @@ export function wasmDecompileX86_64Function({
   abiId = null,
   abi = null,
   insns = null,
+  symbolFor = null,
+  readBytes = null,
+  fileBytes = null,
+  sections = null,
+  functionPrototype = null,
   userOverlayOpts = null,
   _engine = null,
 } = {}) {
@@ -11157,16 +11471,65 @@ export function wasmDecompileX86_64Function({
 
   const resolvedAbiId = resolveX86_64AbiId(abiId, abi);
 
+  let x86CtxActive = false;
   try {
+    const baseAddrBig = BigInt(baseAddr);
+    const extCtx = collectX86_64ExternalContext(ex, {
+      bytes,
+      baseAddrBig,
+      funcName,
+      resolvedAbiId,
+      symbolFor,
+      readBytes,
+      fileBytes,
+      sections,
+    });
+
+    if (extCtx && typeof ex.hex_x86_64_ctx_reset === 'function') {
+      ex.hex_x86_64_ctx_reset();
+      x86CtxActive = true;
+      if (typeof ex.hex_x86_64_ctx_add_symbol === 'function') {
+        for (let i = 0; i < extCtx.symbols.length; i += 1) {
+          resetEngineScratch(ex);
+          const sym = extCtx.symbols[i];
+          const sBuf = writeUtf8ToScratch(ex, sym.name);
+          if (!sBuf) break;
+          ex.hex_x86_64_ctx_add_symbol(sym.addr, sBuf.ptr, sBuf.len, sym.arity, sym.flags);
+        }
+      }
+      if (typeof ex.hex_x86_64_ctx_add_string === 'function') {
+        for (let i = 0; i < extCtx.strings.length; i += 1) {
+          resetEngineScratch(ex);
+          const st = extCtx.strings[i];
+          const sBuf = writeUtf8ToScratch(ex, st.str);
+          if (!sBuf) break;
+          ex.hex_x86_64_ctx_add_string(st.addr, sBuf.ptr, sBuf.len);
+        }
+      }
+      if (typeof ex.hex_x86_64_ctx_add_rodata === 'function') {
+        for (let i = 0; i < extCtx.rodata.length; i += 1) {
+          resetEngineScratch(ex);
+          const rd = extCtx.rodata[i];
+          const rPtr = allocEngineScratch(ex, rd.bytes.length);
+          if (!rPtr) break;
+          new Uint8Array(ex.memory.buffer, rPtr, rd.bytes.length).set(rd.bytes);
+          ex.hex_x86_64_ctx_add_rodata(rd.addr, rPtr, rd.bytes.length);
+        }
+      }
+    }
+
     resetEngineScratch(ex);
     const bytesPtr = allocEngineScratch(ex, bytes.length);
-    if (!bytesPtr) return noteFallback('x86_64_decompile', 'oom');
+    if (!bytesPtr) {
+      return noteFallback('x86_64_decompile', 'oom');
+    }
     new Uint8Array(ex.memory.buffer, bytesPtr, bytes.length).set(bytes);
 
     const name = writeUtf8ToScratch(ex, norm.name);
-    if (!name) return noteFallback('x86_64_decompile', 'oom');
+    if (!name) {
+      return noteFallback('x86_64_decompile', 'oom');
+    }
 
-    const baseAddrBig = BigInt(baseAddr);
     let userCtxState = { active: false, synced: true, dirty: false };
     let status;
     let userContextApplied = false;
@@ -11174,6 +11537,8 @@ export function wasmDecompileX86_64Function({
     try {
       userCtxState = syncUserContextToWasm(ex, userOverlayOpts, baseAddrBig, 'x86_64_decompile', autoWasm);
       if (autoWasm && !userCtxState.synced) autoWasmRequired('user_context', 'native_overlay');
+      const hasBinaryContext = Boolean(symbolFor || readBytes || fileBytes || sections || autoWasm);
+      const emitFlags = HEX_EMIT_FLAG_JS_PARITY | (hasBinaryContext ? HEX_X86_EMIT_FLAG_CLEAN_C : 0);
       status = ex.hex_engine_decompile_x86_64(
         bytesPtr,
         bytes.length,
@@ -11181,7 +11546,7 @@ export function wasmDecompileX86_64Function({
         name.ptr,
         name.len,
         resolvedAbiId,
-        HEX_EMIT_FLAG_JS_PARITY,
+        emitFlags,
       );
       if (status === HEX_OK && userCtxState.active && userCtxState.synced) {
         userContextApplied = typeof ex.hex_x86_64_decomp_was_user_ctx_applied === 'function'
@@ -11191,8 +11556,12 @@ export function wasmDecompileX86_64Function({
     } catch (err) {
       return noteWasmFailure('x86_64_decompile', ex, err);
     } finally {
+      if (x86CtxActive && typeof ex.hex_x86_64_ctx_reset === 'function') {
+        cleanupOk = tryDecompileCleanup(ex, 'x86_64_decompile', 'hex_x86_64_ctx_reset', 'x86_64_ctx_reset');
+        x86CtxActive = false;
+      }
       if (userCtxState.active || userCtxState.dirty) {
-        cleanupOk = tryDecompileCleanup(ex, 'x86_64_decompile', 'hex_engine_user_ctx_reset', 'user_ctx_reset');
+        cleanupOk = tryDecompileCleanup(ex, 'x86_64_decompile', 'hex_engine_user_ctx_reset', 'user_ctx_reset') && cleanupOk;
       }
     }
     if (status !== HEX_OK) {
@@ -11207,7 +11576,8 @@ export function wasmDecompileX86_64Function({
     }
 
     const mem = ex.memory.buffer;
-    const pseudocode = textDecoder.decode(new Uint8Array(mem, textPtr, textLen));
+    const rawPseudocode = textDecoder.decode(new Uint8Array(mem, textPtr, textLen));
+    const pseudocode = autoWasm ? rawPseudocode : inlineColdReturnStubs(rawPseudocode, extCtx, { readBytes, fileBytes, sections });
 
     const rawLinemap = (
       typeof ex.hex_x86_64_decomp_get_linemap_ptr === 'function'
@@ -11238,6 +11608,9 @@ export function wasmDecompileX86_64Function({
     return { pseudocode, lines, sourceMap, userContextApplied };
   } catch (err) {
     return noteWasmFailure('x86_64_decompile', ex, err);
+  } finally {
+    // Scratch allocation and context writes can fail before the engine call.
+    if (x86CtxActive) tryDecompileCleanup(ex, 'x86_64_decompile', 'hex_x86_64_ctx_reset', 'x86_64_ctx_reset');
   }
 }
 

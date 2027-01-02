@@ -1212,15 +1212,21 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
       } else if (m.t === 'error') {
         if (typeof m.error !== 'string' || m.error.length > 4096) return failBudget('エラー通知の形式が正しくないため、安全に停止しました。再実行してください。');
         const ja = globalThis.document?.documentElement?.lang?.startsWith('ja');
+        // REG-WEBKIT-SCRIPT (tests/sandbox.mjs): WebKit may return
+        // just “Load failed”, even for print(1). Never retry user code.
+        if (ja && /^load failed\.?$/i.test(m.error)) {
+          finish({ error: 'スクリプトの読み込みに失敗しました。ページを再読み込みしても続く場合は、別のブラウザーでお試しください。' });
+          return;
+        }
         if (ja && /(?:cannot mix bigint|invalid mix of bigint|can't convert bigint|cannot convert a bigint value to a number)/i.test(m.error)) {
           finish({ error: 'BigInt と通常の数値を直接混ぜて計算できません。整数同士の計算では 1n や BigInt(値) を使って型を揃えてください。' });
           return;
         }
-        if (ja && /(?:cannot convert .* to (?:a |an )?bigint|cannot be converted to (?:a |an )?bigint|invalid bigint syntax|failed to parse .*bigint|bigint.*(?:not an integer|must be an integer|non-integer)|(?:non-integer|non-integral).*bigint)/i.test(m.error)) {
+        if (ja && /(?:^not an integer\.?$|cannot convert .* to (?:a |an )?bigint|cannot be converted to (?:a |an )?bigint|invalid bigint syntax|failed to parse .*bigint|bigint.*(?:not an integer|must be an integer|non-integer)|(?:non-integer|non-integral).*bigint)/i.test(m.error)) {
           finish({ error: 'この値は BigInt に変換できません。整数か、整数を表す文字列を指定してください。' });
           return;
         }
-        if (ja && /(?:serialize a bigint|bigint.*serializ)/i.test(m.error)) {
+        if (ja && /(?:serialize (?:a )?bigint|bigint.*serializ)/i.test(m.error)) {
           finish({ error: 'BigInt はそのまま JSON に変換できません。先に String(値) で文字列にしてください。' });
           return;
         }

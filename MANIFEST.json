@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2027-01-02T10:10:27.000Z",
-  "baseCommit": "a42d955de7fb",
+  "generatedAt": "2027-01-02T12:55:52.000Z",
+  "baseCommit": "fb01c4a87ff1",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "99e17871fa7165bbae61a615a47848cb13645389a501de25d2c43191b3312b32",
+    "sourceFingerprint": "a2ffe01cd26dd2b321608a96e3ad2a990ce9d113bc77ce0cf0fab52d22613d73",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "68139d23a224f32a06086667f2200025db557f2b",
-      "js/core/hex-engine-wasm.js": "8e0c5f0891a16d2acf7a7dadf2db0f1973be0b83",
-      "userscript/hex.user.template.js": "339c813db24c5f6d9c0f8b79e54dc6ac475c312a",
-      "userscript/release-version.json": "2569e2e86e480c9e48a7b7b0d7b3c8fc6f0e4446"
+      "wasm/hex_engine.wasm": "ea74f8d5d0c9757c797e16a2312f019a48969d34",
+      "js/core/hex-engine-wasm.js": "5ce7ece22456e13fed5cae9cd32993faa25ee491",
+      "userscript/hex.user.template.js": "89d1f64be824876e5ee54aa9bbe8fbdb1f43e0a8",
+      "userscript/release-version.json": "0eea0dd0b4181ecd7cc65395e8f1bb08d8266a00"
     }
   },
   "summary": {
     "totalFiles": 1413,
-    "totalLines": 665001,
-    "totalFunctions": 17369,
+    "totalLines": 665760,
+    "totalFunctions": 17374,
     "totalClasses": 328,
-    "totalConstants": 8444,
-    "totalExports": 8489,
+    "totalConstants": 8449,
+    "totalExports": 8490,
     "totalGlobals": 287,
     "parseErrors": 0,
     "byGroup": {
@@ -36,7 +36,7 @@
       },
       "root": {
         "files": 117,
-        "lines": 111045,
+        "lines": 111056,
         "functions": 2424,
         "classes": 25
       },
@@ -54,7 +54,7 @@
       },
       "analysis": {
         "files": 282,
-        "lines": 130131,
+        "lines": 130225,
         "functions": 3109,
         "classes": 65
       },
@@ -78,8 +78,8 @@
       },
       "binary": {
         "files": 58,
-        "lines": 23750,
-        "functions": 674,
+        "lines": 23884,
+        "functions": 675,
         "classes": 15
       },
       "bytesource": {
@@ -102,8 +102,8 @@
       },
       "core": {
         "files": 69,
-        "lines": 27992,
-        "functions": 692,
+        "lines": 28368,
+        "functions": 696,
         "classes": 26
       },
       "debug": {
@@ -246,13 +246,13 @@
       },
       "ui": {
         "files": 108,
-        "lines": 55105,
+        "lines": 55245,
         "functions": 1152,
         "classes": 5
       },
       "userscript": {
         "files": 41,
-        "lines": 11351,
+        "lines": 11355,
         "functions": 518,
         "classes": 15
       },
@@ -12251,7 +12251,7 @@
       "path": "js/analysis/query/app-adapter.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 3618,
+      "lines": 3712,
       "dependencies": [
         "js/analysis/cxx/project.js",
         "js/analysis/cxx/query-recovery.js",
@@ -20539,7 +20539,7 @@
       "path": "js/binary/elf-dynamic-original.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 1205,
+      "lines": 1339,
       "dependencies": [
         "js/binary/dynamic-symbol-budget.js",
         "js/binary/elf-extended.js",
@@ -20557,6 +20557,7 @@
         "dynamicAarch64JumpSlots",
         "findAarch64StructuralPltResolver",
         "attachAarch64StructuralPltResolver",
+        "attachX86_64StructuralPltResolver",
         "parseDynamicSymbols",
         "applyVersionMetadata",
         "collectDynamicRelocations",
@@ -24961,8 +24962,10 @@
       "path": "js/core/budgets/runtime-profile.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 424,
-      "dependencies": [],
+      "lines": 426,
+      "dependencies": [
+        "js/core/hex-engine-wasm.js"
+      ],
       "functions": [
         "packCppHexRuntimeLimits",
         "unpackCppHexRuntimeLimits",
@@ -26094,7 +26097,7 @@
       "path": "js/core/hex-engine-bridge.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 13118,
+      "lines": 13491,
       "dependencies": [
         "js/core/bridge-hexsig.js",
         "js/core/bridge-swift.js",
@@ -26263,6 +26266,10 @@
         "readDecompileLinemap",
         "buildDecompiledLinesAndSourceMap",
         "resolveX86_64AbiId",
+        "cleanX86_64SymbolName",
+        "collectX86_64ExternalContext",
+        "tryResolveColdReturnStub",
+        "inlineColdReturnStubs",
         "wasmDecompileX86_64Function",
         "wasmDecompileX86_64SemanticFunction",
         "wasmRunResidentIrAndOptimize",
@@ -26302,6 +26309,10 @@
         "HEX_EMIT_FLAG_FOLD_GLOBALS",
         "HEX_EMIT_FLAG_OBJC_VOID_METHOD",
         "HEX_EMIT_FLAG_SOLE_RENDERER",
+        "HEX_X86_EMIT_FLAG_CLEAN_C",
+        "HEX_X86_SYM_FLAG_DATA",
+        "HEX_X86_SYM_FLAG_SELF",
+        "HEX_X86_SYM_FLAG_RODATA",
         "FNV64_OFFSET_BASIS",
         "SIZEOF_HEX_IMAGE_INFO",
         "SIZEOF_HEX_ARM64_DECODED",
@@ -26544,7 +26555,7 @@
       "path": "js/core/hex-engine-wasm.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 378,
+      "lines": 379,
       "dependencies": [
         "js/core/wasm-telemetry.js"
       ],
@@ -26574,11 +26585,13 @@
       ],
       "classes": [],
       "constants": [
+        "HEX_ENGINE_INITIAL_MEMORY_BYTES",
         "HEX_ENGINE_WASM_BASE64",
         "EXPECTED_HEX_ENGINE_ABI_VERSION",
         "MAX_TRAPS_WITHOUT_PROGRESS"
       ],
       "exports": [
+        "HEX_ENGINE_INITIAL_MEMORY_BYTES",
         "HEX_ENGINE_WASM_BASE64",
         "isWasmBulkMemorySupported",
         "getHexEngineRecoveryGeneration",
@@ -28131,7 +28144,7 @@
       "path": "js/decompile.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1200,
+      "lines": 1205,
       "dependencies": [
         "js/analysis/arm64-simd-conversion-publication.js",
         "js/analysis/arm64-wide-return-publication.js",
@@ -47747,7 +47760,7 @@
       "path": "js/sandbox.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1248,
+      "lines": 1254,
       "dependencies": [],
       "functions": [
         "binaryTransportBytes",
@@ -61559,7 +61572,7 @@
       "path": "js/ui/omnibox-dispatch.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 864,
+      "lines": 879,
       "dependencies": [
         "js/ai/interaction/omnibox.js",
         "js/binary/region-lookup.js",
@@ -62515,7 +62528,7 @@
       "path": "js/ui/product-base.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 10386,
+      "lines": 10511,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/ai/interaction/omnibox.js",
@@ -62555,6 +62568,7 @@
         "js/recognition/classifier.js",
         "js/rtti.js",
         "js/runtime/app-runtime.js",
+        "js/targets/architecture/index.js",
         "js/tools.js",
         "js/ui-root.js",
         "js/ui.js",
@@ -65361,7 +65375,7 @@
       "path": "js/userscript/loader.js",
       "group": "userscript",
       "sourceType": "module",
-      "lines": 341,
+      "lines": 345,
       "dependencies": [
         "js/userscript/array-buffer.js",
         "js/userscript/decompress.js",

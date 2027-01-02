@@ -433,3 +433,29 @@ test('#10239 permanent byte cap keeps one partial graph for identical requests',
   assert.equal(scans, 1);
   assert.equal(first, second);
 });
+
+test('REG-X86-LOOP-CFG: partial x86 CFG keeps LOOP targets and fallthrough', async () => {
+  for (const mnemonic of ['loop', 'loope', 'loopne', 'loopz', 'loopnz']) {
+    const start = 0x1000n;
+    const end = start + 5n;
+    const region = { id:'text', vmAddr:start, fileOffset:0n, size:end - start, exec:true };
+    const instructions = [
+      { address:start, mnemonic:'nop' },
+      { address:start + 1n, mnemonic:'nop' },
+      { address:start + 2n, mnemonic, branchTarget:start + 1n },
+      { address:start + 4n, mnemonic:'ret' },
+    ];
+    const app = makeApp({
+      disassembleAt:async () => ({ supported:true, found:true, instructions }),
+    }, [region], { funcs:BigUint64Array.of(start) });
+    app.analyzeFunction = async () => ({});
+    app.validatedFunctionRange = () => ({ ok:true, start, end, region, function:{ start, end } });
+    const cfg = await createAppAnalysisQueryAdapter(app).cfg(null, start);
+    assert.equal(cfg.status.completeness, 'partial');
+    assert.deepEqual(cfg.value.edges, [
+      { from:'bb_1000', to:'bb_1001', kind:'fallthrough' },
+      { from:'bb_1001', to:'bb_1001', kind:'back' },
+      { from:'bb_1001', to:'bb_1004', kind:'conditional-false' },
+    ], mnemonic);
+  }
+});
