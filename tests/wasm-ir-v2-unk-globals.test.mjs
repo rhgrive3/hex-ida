@@ -2045,14 +2045,14 @@ test('REG-ELF-RELRO-STRINGS materializes an immutable exact table and preserves 
   const code = '#include <stdint.h>\nextern unsigned char unk_3000[];\nvoid* pick(void)\n{\n    return *(void**)((uint8_t*)unk_3000 + 0x8);\n}';
   const emit = (fileBytes,text = code) => materializeIrV2UnkGlobals(text,{fileBytes,linkedImageStorage:true,autoWasm:true});
   const out = emit(relroStringsFixture().buf);
-  assert.match(out.text,/static const char\s*\*\s*const \w+\[3\]/);
+  assert.match(out.text,/const char\s*\*\s*const \w+\[3\] __asm__\("unk_3000"\) __attribute__\(\(weak\)\)/);
   assert.doesNotMatch(out.text,/constructor|__hex_live_|extern unsigned char/);
   const {mkdtempSync,rmSync} = await import('node:fs');
   const {tmpdir} = await import('node:os');
   const {execFileSync} = await import('node:child_process');
   const dir = mkdtempSync(tmpdir() + '/hex-relro-');
   t.after(() => rmSync(dir,{recursive:true,force:true}));
-  const array = /static const char\s*\*\s*const (\w+)\[3\]/.exec(out.text)[1];
+  const array = /const char\s*\*\s*const (\w+)\[3\] __asm__\("unk_3000"\) __attribute__\(\(weak\)\)/.exec(out.text)[1];
   execFileSync('cc',['-std=gnu11','-O2','-fstrict-aliasing','-x','c','-','-o',dir+'/check'],
     {input:out.text + '\nint main(void) { return __builtin_strcmp(pick(),"pear") || ' + array + '[0] != ' + array + '[2]; }'});
   execFileSync(dir+'/check');
@@ -2347,3 +2347,149 @@ for (const engine of [{autoWasm:true},{_engine:'wasm'}]) {
     assert.match(emitAdjacentRead(expr,engine).result.text,/__hex_live_3000/);
   });
 }
+
+// #10308: the loader reads PT_DYNAMIC through its mapped VA, not an
+// independent file-offset copy. Never use unverified metadata to promise BSS.
+function bssDynamicFixture() {
+  const { buf, d } = localBssFixture();
+  const ph = 64 + 2 * 56;
+  const sh = Number(d.getBigUint64(40, true));
+  const put = (at, n) => d.setBigUint64(at, BigInt(n), true);
+  d.setUint16(56, 3, true);
+  d.setUint32(ph, 2, true);
+  put(ph + 8, 0x1a0); put(ph + 16, 0x1a0); put(ph + 32, 64); put(ph + 40, 64);
+  put(sh + 5 * 64 + 16, 0x180);
+  [7, 0x180, 8, 24, 9, 24, 0, 0].forEach((v,i) => put(0x1a0 + i*8, v));
+  return {buf, d, put, ph, sh};
+}
+
+test('PR10308-BSS-DYNAMIC certifies only a uniquely and completely mapped dynamic table', async () => {
+  const { wasmElfLocalBssSizes } = await import('../js/core/hex-engine-bridge.js');
+  const query = ({buf}) => wasmElfLocalBssSizes(buf, [0x20060n], {engineOnly:true}).get(0x20060n);
+  assert.equal(query(bssDynamicFixture()), 1024, 'ordinary verified RELA outside BSS');
+  for (const [name, mutate] of [
+    ['offset points at unrelated DT_NULL bytes', ({ph,put}) => {
+      // The runtime table still advertises an unmapped relocation range.
+      put(0x1a8, 0x9900); put(ph + 8, 0x280);
+    }],
+    ['partial file backing', ({put}) => put(64 + 32, 0x1df)],
+    ['p_filesz exceeds p_memsz', ({ph,put}) => put(ph + 40, 63)],
+    ['virtual end overflows', ({ph,put}) => put(ph + 16, 0xfffffffffffffff0n)],
+    ['another LOAD overlaps the tail', ({ph,put,d}) => {
+      const alias = ph + 56;
+      d.setUint16(56, 4, true); d.setUint32(alias, 1, true);
+      put(alias + 8, 0x1c0); put(alias + 16, 0x1c0);
+      put(alias + 32, 16); put(alias + 40, 16); put(alias + 48, 1);
+    }],
+  ]) {
+    const f = bssDynamicFixture();
+    mutate(f);
+    assert.equal(query(f), undefined, name);
+  }
+});
+
+test('PR10308-BSS-PACKED refuses unmodeled AArch64 packed-relocation metadata', async () => {
+  const { wasmElfLocalBssSizes } = await import('../js/core/hex-engine-bridge.js');
+  const query = buf => wasmElfLocalBssSizes(buf, [0x20060n], {engineOnly:true}).get(0x20060n);
+  for (const tag of [0x70000011, 0x70000012, 0x70000013]) {
+    const {buf,put} = bssDynamicFixture();
+    put(0x1a0,tag); put(0x1a8,8); put(0x1b0,0);
+    assert.equal(query(buf), undefined, 'dynamic tag ' + tag.toString(16));
+  }
+  // The section may be present without any PT_DYNAMIC metadata.
+  const {buf, d} = localBssFixture();
+  d.setUint32(Number(d.getBigUint64(40,true)) + 5 * 64 + 4, 0x70000004, true);
+  assert.equal(query(buf), undefined, 'unmodeled AArch64 packed section');
+});
+
+test('PR10308-BSS-CLEANUP publishes sizes only after scratch teardown succeeds', async t => {
+  const { wasmElfLocalBssSizes } = await import('../js/core/hex-engine-bridge.js');
+  const { resetHexEngineForTest } = await import('../js/core/hex-engine-wasm.js');
+  const {buf} = localBssFixture();
+  const Native = WebAssembly.Instance;
+  let afterQuery = false, failCleanup = false, cleans = 0;
+  t.mock.method(WebAssembly, 'Instance', function(module, imports) {
+    const ex = new Native(module, imports).exports;
+    return {exports: {...ex,
+      hex_engine_elf_local_bss_sizes(_image, _size, rows) {
+        afterQuery = true;
+        new DataView(ex.memory.buffer).setBigUint64(rows, 1024n, true);
+        return 0;
+      },
+      hex_engine_scratch_reset() {
+        if (afterQuery) {
+          afterQuery = false;
+          ++cleans;
+          if (failCleanup) throw new WebAssembly.RuntimeError('test teardown failed');
+        }
+        return ex.hex_engine_scratch_reset();
+      },
+    }};
+  });
+  t.after(() => resetHexEngineForTest());
+  const query = opts => wasmElfLocalBssSizes(buf, [0x20060n], opts);
+  for (const mode of [{}, {autoWasm:true}, {engineOnly:true}]) {
+    resetHexEngineForTest(); failCleanup = false;
+    assert.equal(query(mode).get(0x20060n), 1024);
+    failCleanup = true;
+    if (mode.autoWasm || mode.engineOnly)
+      assert.throws(() => query(mode), {code:'AUTO_WASM_REQUIRED', operation:'hex_engine_elf_local_bss_sizes'});
+    else assert.equal(query(mode), null);
+  }
+  assert.equal(cleans, 6);
+});
+
+test('PR10308-RELRO-PACKED excludes unverified packed writes to linked tables and their targets', () => {
+  const code = 'extern unsigned char unk_3000[];\nvoid* f(void)\n{\n    return *(void**)((uint8_t*)unk_3000 + 8);\n}';
+  const emit = buf => materializeIrV2UnkGlobals(code,{fileBytes:buf,linkedImageStorage:true,autoWasm:true});
+  for (const tag of [0x70000011,0x70000012,0x70000013,'section']) {
+    const {buf,set} = relroStringsFixture();
+    const d = new DataView(buf.buffer);
+    if (tag === 'section') {
+      const sh = Number(d.getBigUint64(40,true));
+      d.setUint32(sh + 5*64 + 4,0x70000004,true);
+    } else {
+      // Keep the ordinary RELA trio intact and add another loader format.
+      set(64 + 3*56 + 32,80); set(64 + 3*56 + 40,80); set(0x430,tag); set(0x438,8);
+    }
+    const result = emit(buf);
+    assert.equal(result.text,code,String(tag));
+    assert.ok(result.unresolvedUnkCount || result.unresolvedRelocations);
+  }
+});
+
+test('PR10308-RELRO-OWNER separately compiled readers observe the same source pointer', async t => {
+  const {execFileSync} = await import('node:child_process');
+  const {mkdtempSync,writeFileSync,rmSync} = await import('node:fs');
+  const {tmpdir} = await import('node:os');
+  const {join} = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(),'hex-relro-owner-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const {buf} = relroStringsFixture();
+  // Equal bytes at two different original addresses must not merge.
+  buf.set(new TextEncoder().encode('pears\0pears\0'),0x500);
+  const file = (name, contents) => { const path=join(dir,name); writeFileSync(path,contents); return path; };
+  const reader = (name, offset) => {
+    const code = '#include <stdint.h>\nextern unsigned char unk_3000[];\nvoid* ' + name +
+      '(void)\n{\n    return *(void**)((uint8_t*)unk_3000 + ' + offset + ');\n}';
+    const out = materializeIrV2UnkGlobals(code,{fileBytes:buf,linkedImageStorage:true,autoWasm:true});
+    assert.equal(out.unresolvedUnkCount,0);
+    assert.equal(out.unresolvedRelocations,false);
+    return file(name + '.c', out.text);
+  };
+  const units = [reader('pick',8), reader('again',8), reader('different',0)];
+  const probe = file('main.c','#include <string.h>\nextern void *pick(void), *again(void), *different(void);\n' +
+    'int main(void) { return pick() != again() || pick() == different() || strcmp(pick(), "pears") || strcmp(different(), "pears"); }');
+  const cc = process.env.CC || 'cc', exe = join(dir,'run');
+  for (const opt of ['-O0','-O2']) {
+    execFileSync(cc, ['-std=gnu11',opt,'-Wall','-Werror',...units,probe,'-o',exe]); execFileSync(exe);
+  }
+  // A real owner of this linked image, when supplied, wins over a cold initializer.
+  const owner = file('owner.c','const char fruit[] = "source";\n' +
+    'const char *const linked[3] __asm__("unk_3000") = {fruit,fruit,fruit};');
+  const live = file('live.c','#include <string.h>\nextern const char fruit[];\nextern void *pick(void), *again(void);\n' +
+    'int main(void) { return pick() != fruit || again() != fruit || strcmp(pick(), "source"); }');
+  for (const opt of ['-O0','-O2']) {
+    execFileSync(cc, ['-std=gnu11',opt,'-Wall','-Werror',...units,owner,live,'-o',exe]); execFileSync(exe);
+  }
+});

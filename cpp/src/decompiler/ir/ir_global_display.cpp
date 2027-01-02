@@ -375,15 +375,40 @@ void fold_global_addresses(hex::Arena& arena, CFuncAst* func, const IrInst* inst
 // REG-ELF-BSS-OBJECT: a dynamic loader can write an address absent from
 // the section tables. Require the ordinary AArch64 RELA ranges to map
 // to exactly the records we checked, and reject packed or partial tables.
-bool ElfDisplayStrings::checked_dynamic_relas(uint64_t off, uint64_t size) {
-  if (!size || !fits(off, size) || size % 16u || size > 65536u) return false;
+bool ElfDisplayStrings::checked_dynamic_relas(uint64_t dynamic) {
+  const uint64_t off = get(dynamic + 8u), size = get(dynamic + 32u);
+  if (!size || !fits(off, size) || size % 16u || size > 65536u || size > get(dynamic + 40u)) return false;
+  const auto mapped = [&](uint64_t addr, uint64_t n, uint64_t& offset) {
+    if (!n || n > UINT64_MAX - addr) return false;
+    bool found = false;
+    for (uint64_t i = 0; i < pc_; ++i) {
+      const uint64_t p = ph_ + 56u * i;
+      if (get(p, 4) != 1u) continue;
+      const uint64_t va = get(p + 16u), mem = get(p + 40u), bytes = get(p + 32u);
+      const uint64_t start = get(p + 8u), align = get(p + 48u);
+      if (mem > UINT64_MAX - va || bytes > mem || !fits(start, bytes) ||
+          (align > 1u && ((align & (align - 1u)) || va % align != start % align))) return false;
+      if (!overlaps(va, mem, addr, addr + n)) continue;
+      if (found || addr < va || addr + n - va > bytes) return false;
+      offset = start + (addr - va);
+      found = true;
+    }
+    return found;
+  };
+  // PR #10308 (PR10308-BSS-DYNAMIC): an unrelated DT_NULL at p_offset
+  // cannot stand in for the loader's PT_DYNAMIC at p_vaddr. Prove both
+  // the dynamic table and each referenced relocation range from the LOADs.
+  uint64_t dynamic_offset = 0;
+  if (!mapped(get(dynamic + 16u), size, dynamic_offset) || dynamic_offset != off) return false;
   uint64_t tags[24]{};
   bool ended = false;
   for (uint64_t at = off; at < off + size; at += 16u) {
     const uint64_t tag = get(at);
     if (!tag) { ended = true; break; }
     if (tag == 17u || tag == 18u || tag == 19u || (tag >= 35u && tag <= 37u) ||
-        (tag >= 0x6000000fu && tag <= 0x60000012u) || tag == 0x6fffe000u) return false;
+        (tag >= 0x6000000fu && tag <= 0x60000012u) || tag == 0x6fffe000u ||
+        // PR10308-BSS-PACKED: the AArch64 AUTH_RELR table is not inspected.
+        (tag >= 0x70000011u && tag <= 0x70000013u)) return false;
     if (tag == 2u || tag == 7u || tag == 8u || tag == 9u || tag == 20u || tag == 23u) {
       if (tags[tag]) return false;
       tags[tag] = get(at + 8u);
@@ -393,17 +418,7 @@ bool ElfDisplayStrings::checked_dynamic_relas(uint64_t off, uint64_t size) {
     if (!addr && !n) return true;
     if (!addr || !n || n > UINT64_MAX - addr) return false;
     uint64_t file_offset = 0;
-    bool found = false;
-    for (uint64_t i = 0; i < pc_; ++i) {
-      const uint64_t p = ph_ + 56u * i, va = get(p + 16u);
-      if (get(p, 4) != 1u || !overlaps(va, get(p + 40u), addr, addr + n)) continue;
-      const uint64_t start = get(p + 8u), bytes = get(p + 32u);
-      if (found || addr < va || !fits(start, bytes) || addr + n - va > bytes ||
-          bytes > get(p + 40u)) return false;
-      file_offset = start + (addr - va);
-      found = true;
-    }
-    if (!found) return false;
+    if (!mapped(addr, n, file_offset)) return false;
     for (uint64_t i = 1; i < sc_; ++i) {
       const uint64_t s = sh_ + 64u * i;
       if (get(s + 4u, 4) == 4u && get(s + 16u) == addr && get(s + 24u) == file_offset &&
@@ -427,7 +442,8 @@ uint32_t ElfDisplayStrings::nobits_object(uint64_t lo, uint32_t width) {
       const uint64_t s = sh_ + 64u * i;
       const uint32_t kind = static_cast<uint32_t>(get(s + 4u, 4));
       const uint64_t off = get(s + 24u), size = get(s + 32u);
-      if (kind == 19u || kind == 0x60000001u || kind == 0x60000002u) return 0; // packed
+      if (kind == 19u || kind == 0x60000001u || kind == 0x60000002u ||
+          kind == 0x70000004u) return 0;  // Packed, including SHT_AARCH64_AUTH_RELR.
       const uint64_t stride = record_size(kind);
       if (!stride || !size) continue;
       if (!fits(off, size) || get(s + 56u) != stride || size % stride ||
@@ -480,7 +496,7 @@ uint32_t ElfDisplayStrings::nobits_object(uint64_t lo, uint32_t width) {
     const uint64_t p = ph_ + i * 56u, type = get(p, 4);
     const uint64_t va = get(p + 16u), memsz = get(p + 40u);
     if (type == 2u) {
-      if (dynamic || !checked_dynamic_relas(get(p + 8u), get(p + 32u))) return 0;
+      if (dynamic || !checked_dynamic_relas(p)) return 0;
       dynamic = true;
     }
     if (!overlaps(va, memsz, lo, hi)) continue;

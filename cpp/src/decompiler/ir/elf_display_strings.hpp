@@ -180,7 +180,7 @@ class ElfDisplayStrings {
   }
 
  private:
-  bool checked_dynamic_relas(uint64_t off, uint64_t size);
+  bool checked_dynamic_relas(uint64_t dynamic);
   // REG-ELF-DISPLAY-STRINGS: a location can occur in a declaration,
   // several different calls and an integer load. Only actual uses vote.
   // Every use must be a complete string operand. This permits a note,

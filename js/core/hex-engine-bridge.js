@@ -5446,7 +5446,8 @@ function irV2RelroStrings(file, elf, loads, table, options) {
     const tag = Number(u64(p));
     if (!tag) { terminated = true; break; }
     if ((tag >= 17 && tag <= 19) || (tag >= 35 && tag <= 37) ||
-        (tag >= 0x6000000f && tag <= 0x60000012) || tag === 0x6fffe000) return null;
+        (tag >= 0x6000000f && tag <= 0x60000012) || tag === 0x6fffe000 ||
+        (tag >= 0x70000011 && tag <= 0x70000013)) return null; // Unmodeled AArch64 AUTH_RELR.
     if (![2,7,8,9,20,23,0x6ffffff9].includes(tag)) continue;
     if (tags.has(tag)) return null;
     tags.set(tag, u64(p + 8));
@@ -5471,7 +5472,7 @@ function irV2RelroStrings(file, elf, loads, table, options) {
   }
   const plt = tags.has(2) || tags.has(20) || tags.has(23);
   if (rela.length !== (plt ? 2 : 1) || (plt && tags.get(20) !== 7n) ||
-      elf.secs.some(s => [9,19,0x60000001,0x60000002].includes(s.type))) return null;
+      elf.secs.some(s => [9,19,0x60000001,0x60000002,0x70000004].includes(s.type))) return null;
   const slots = new Map();
   for (const sec of rela) {
     const main = sec.addr === tags.get(7);
@@ -5538,15 +5539,24 @@ function materializeIrV2Relro(input, text, ident, use, table, file, elf, loads, 
   if (!used || used !== use.allUses || /\bunk_[0-9a-fA-F]+\b/.test(maskCCodeForUnkScan(rewritten))) return null;
   const str = va => '__hex_reloc_str_' + va.toString(16);
   const declarations = [];
+  // #10308 PR10308-RELRO-OWNER: pick() and again() in separate TUs
+  // must return the same pointer. Each verified cold initializer has one
+  // image-address symbol; an actual linked owner overrides its weak copy.
+  // Guards also permit the same single-image definitions in a combined TU.
+  const define = (kind, va, decl, value) => {
+    const key = '__HEX_RELRO_' + kind + '_' + va.toString(16);
+    declarations.push('#ifndef ' + key, '#define ' + key,
+      decl + ' __asm__("unk_' + va.toString(16) + '") __attribute__((weak)) = ' + value + ';', '#endif');
+  };
   const addresses = [...plan.strings.keys()].sort((a,b) => a < b ? -1 : a > b ? 1 : 0);
   let limit = 0n;
   for (const va of addresses) {
     const value = plan.strings.get(va);
     if (va < limit || /[^\x09\x0a\x0d\x20-\x7e]/.test(value)) return null;
     limit = va + BigInt(value.length + 1);
-    declarations.push('static const char ' + str(va) + '[] = ' + escapeCStringLiteral(textEncoder.encode(value)) + ';');
+    define('STRING', va, 'const char ' + str(va) + '[]', escapeCStringLiteral(textEncoder.encode(value)));
   }
-  declarations.push('static const char *const ' + name + '[' + plan.entries.length + '] = { ' + plan.entries.map(str).join(', ') + ' };');
+  define('TABLE', table.addr, 'const char *const ' + name + '[' + plan.entries.length + ']', '{ ' + plan.entries.map(str).join(', ') + ' }');
   const lines = input.split('\n');
   const at = lines.findIndex(line => IR_V2_UNK_EXTERN_LINE_RE.exec(line)?.[1] === ident);
   const body = rewritten.split('\n');
@@ -10407,6 +10417,7 @@ export function wasmElfLocalBssSizes(file, addresses, options = {}) {
     noteFallback('decompile', 'elf_bss_unavailable');
     return unavailable();
   }
+  let result = null;
   try {
     resetEngineScratch(ex);
     const count = addresses.length;
@@ -10423,19 +10434,22 @@ export function wasmElfLocalBssSizes(file, addresses, options = {}) {
       noteFallback('decompile', 'elf_bss_status');
       return unavailable();
     }
-    recordWasmCall('decompile');
-    const result = new Map();
+    result = new Map();
     for (let i = 0; i < count; ++i) {
       const size = view.getBigUint64(rows + i * 8, true);
       if (size && size <= 65536n) result.set(addresses[i], Number(size));
     }
-    return result;
   } catch (error) {
     noteWasmFailure('decompile', ex, error);
     return unavailable();
   } finally {
-    resetScratchSafe(ex, 'decompile');
+    // #10308 PR10308-BSS-CLEANUP: a reset failure retires the result,
+    // even if the engine had already reported an otherwise valid extent.
+    if (!resetScratchSafe(ex, 'decompile')) result = null;
   }
+  if (!result) return unavailable();
+  recordWasmCall('decompile');
+  return result;
 }
 
 // REG-ELF-DISPLAY-STRINGS: ask the AST display resolver for both legacy
