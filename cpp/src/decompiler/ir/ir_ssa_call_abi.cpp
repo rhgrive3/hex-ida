@@ -2022,23 +2022,58 @@ bool verified_darwin_printf_slots(const hex::abi::CallPrototype& proto, const Ss
   using Class = hex::abi::AbiClass;
   const auto& abi = site.abi;
   if (!proto.library_proto || proto.name_only || proto.caller_inferred || proto.callee_inferred ||
-      !proto.variadic || proto.fixed_param_count != 1 || !proto.args || proto.arg_count != 3u ||
-      !proto.has_return || abi.arg_count != 3u || abi.gp_arg_mask != 1u || abi.fp_arg_mask ||
-      abi.stack_arg_bytes != 16u || abi.uses_x8_sret || abi.ret.partial ||
-      abi.ret.kind != hex::decomp::ir::CallReturnKind::GPR1 || !abi.ret.is_signed ||
-      abi.ret.bits != 32u || abi.gp_ret_mask != 1u || abi.fp_ret_mask) return false;
-  for (uint32_t i = 0; i < 3u; ++i) {
-    const auto& arg = abi.args[i];
-    if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate ||
-        arg.is_variadic_anonymous != (i != 0u)) return false;
-    if (i == 0u ? arg.kind != Kind::REG :
-        (arg.kind != Kind::STACK || arg.stack_offset != (i - 1u) * 8u)) return false;
-    if (i == 2u && arg.abi_class == Class::INTEGER && arg.is_signed &&
-        arg.bits == 32u && arg.bytes == 4u) continue;
-    if (arg.abi_class != Class::POINTER || arg.bits != 64u || arg.bytes != 8u ||
-        !proto.args[i].type_name || hex::StringView(proto.args[i].type_name) != "const char *") return false;
+      !proto.variadic || proto.fixed_param_count != 1 || !proto.args || !proto.has_return ||
+      abi.arg_count != proto.arg_count || abi.gp_arg_mask != 1u || abi.fp_arg_mask ||
+      abi.uses_x8_sret || abi.ret.partial || abi.fp_ret_mask) return false;
+  // Exact _printf(%s,%s) / _printf(%s,%d) format proof.
+  if (abi.ret.kind == hex::decomp::ir::CallReturnKind::GPR1) {
+    if (proto.arg_count != 3u || abi.stack_arg_bytes != 16u || !abi.ret.is_signed ||
+        abi.ret.bits != 32u || abi.gp_ret_mask != 1u) return false;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+      const auto& arg = abi.args[i];
+      if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate ||
+          arg.is_variadic_anonymous != (i != 0u)) return false;
+      if (i == 0u ? arg.kind != Kind::REG :
+          (arg.kind != Kind::STACK || arg.stack_offset != (i - 1u) * 8u)) return false;
+      if (i == 2u && arg.abi_class == Class::INTEGER && arg.is_signed &&
+          arg.bits == 32u && arg.bytes == 4u) continue;
+      if (arg.abi_class != Class::POINTER || arg.bits != 64u || arg.bytes != 8u ||
+          !proto.args[i].type_name || hex::StringView(proto.args[i].type_name) != "const char *") return false;
+    }
+    return true;
   }
-  return true;
+  // Exact _NSLog(NSString *fmt, ...) static __cfstring format proof.
+  if (abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID) {
+    if (proto.arg_count < 1u || proto.arg_count > hex::abi::kMaxClassifierArgs ||
+        abi.gp_ret_mask != 0u) return false;
+    const uint32_t full_stack = (proto.arg_count - 1u) * 8u;
+    const bool tail_i32 = (proto.arg_count >= 2u &&
+                           abi.args[proto.arg_count - 1u].abi_class == Class::INTEGER &&
+                           abi.args[proto.arg_count - 1u].is_signed &&
+                           abi.args[proto.arg_count - 1u].bits == 32u &&
+                           abi.args[proto.arg_count - 1u].bytes == 4u);
+    if (abi.stack_arg_bytes != full_stack &&
+        !(tail_i32 && abi.stack_arg_bytes == full_stack - 4u)) return false;
+    for (uint32_t i = 0u; i < proto.arg_count; ++i) {
+      const auto& arg = abi.args[i];
+      if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate ||
+          arg.is_variadic_anonymous != (i != 0u)) return false;
+      if (i == 0u ? arg.kind != Kind::REG :
+          (arg.kind != Kind::STACK || arg.stack_offset != (i - 1u) * 8u)) return false;
+      if (i == 0u) {
+        if (arg.abi_class != Class::POINTER || arg.bits != 64u || arg.bytes != 8u ||
+            !proto.args[0].type_name || hex::StringView(proto.args[0].type_name) != "void *") return false;
+        continue;
+      }
+      if (arg.abi_class == Class::POINTER && arg.bits == 64u && arg.bytes == 8u &&
+          proto.args[i].type_name && hex::StringView(proto.args[i].type_name) == "void *") continue;
+      if (arg.abi_class == Class::INTEGER && arg.is_signed &&
+          ((arg.bits == 32u && arg.bytes == 4u) || (arg.bits == 64u && arg.bytes == 8u))) continue;
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 uint32_t resolve_stack_arg_value(const SsaFunction& fn, uint32_t call_id, uint32_t snap_sp,
@@ -2712,6 +2747,262 @@ bool stack_frame_may_depend_on_clobber(const SsaFunction& fn, uint32_t root,
   return incomplete;
 }
 
+// Determine the proven GP argument count of a direct OP_CALL/OP_TAILCALL when
+// available, so synthetic pre-ABI src0/src1/src2 slots (which SSA populates
+// unconditionally with X0/X1/X2) do not falsely mark a preceding void/sret call
+// result as used. Returns true and writes *out_gp_argc only when soundly proven.
+static bool proven_direct_call_gp_argc(const SsaFunction& fn, const IrInst& u,
+                                       const SsaCallProtoLookup* lookup,
+                                       const Arm64CalleeReads* callee_reads,
+                                       uint32_t callee_reads_count,
+                                       uint32_t* out_gp_argc) {
+  if ((u.op != OP_CALL && !(u.op == OP_TAILCALL && u.subop != 1u)) || u.imm == 0u) return false;
+  if (callee_reads && callee_reads_count > 0u) {
+    if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, u.imm)) {
+      if (r->proven_gp_contract || r->proven_sret_x8) {
+        *out_gp_argc = r->proven_gp_argc;
+        return true;
+      }
+      if (r->word_accessor) {
+        *out_gp_argc = 1u;
+        return true;
+      }
+    }
+  }
+  if (lookup && lookup->resolve) {
+    hex::abi::CallPrototype pr{};
+    const uint32_t uid = static_cast<uint32_t>(&u - fn.insts);
+    if (lookup->resolve(lookup->user, u.imm, uid, &pr) &&
+        // #10312: an inferred zero-argument placeholder cannot rule
+        // out forwarding the preceding call's X1 result.
+        pr.has_args && !pr.variadic && !pr.callee_inferred && !pr.caller_inferred &&
+        !pr.name_only && pr.arg_count <= 8u && (!pr.arg_count || pr.args)) {
+      uint32_t gp_n = 0u;
+      bool ok = true;
+      for (uint32_t a = 0u; a < pr.arg_count; ++a) {
+        const auto& ad = pr.args[a];
+        if (!ad.type_name || !ad.type_name[0] || ad.is_aggregate == hex::abi::TriBool::TRUE_VAL ||
+            ad.is_hfa == hex::abi::TriBool::TRUE_VAL || ad.is_hva == hex::abi::TriBool::TRUE_VAL) {
+          ok = false;
+          break;
+        }
+        const hex::StringView tn(ad.type_name);
+        if (tn != "float" && tn != "double" && tn != "hex_vec128_t") ++gp_n;
+      }
+      if (ok) {
+        *out_gp_argc = gp_n;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Transitive live-use check for a call result (X0 = call_id, and optionally
+// V0 = extra_val). Follows OP_PHI transitively so dead SSA join PHIs do not
+// trigger false return-value uses, and ignores unused synthetic src0/src1/src2
+// slots on subsequent direct calls whose proven GP arity is smaller.
+static bool is_call_result_truly_used(const SsaFunction& fn, hex::Arena& scratch_arena,
+                                      uint32_t call_id, uint32_t extra_val,
+                                      const SsaCallProtoLookup* lookup,
+                                      const Arm64CalleeReads* callee_reads,
+                                      uint32_t callee_reads_count,
+                                      bool ignore_x0_term_ret,
+                                      bool allow_void_caller_term_ret,
+                                      bool ignore_x0_phi_term_ret = false) {
+  if (fn.num_insts == 0u) return false;
+  hex::ArenaScope scope(scratch_arena);
+  uint8_t* visited = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, fn.num_insts);
+  uint32_t* work = scratch_arena.alloc<uint32_t>(fn.num_insts);
+  if (!visited || !work) return true;  // Fail closed on OOM.
+
+  uint32_t head = 0u, tail = 0u;
+  auto push_val = [&](uint32_t v) {
+    if (v < fn.num_insts && !visited[v]) {
+      visited[v] = 1u;
+      work[tail++] = v;
+    }
+  };
+  push_val(call_id);
+  if (extra_val != kNoVal) push_val(extra_val);
+
+  constexpr uint32_t kMaxUseScanSteps = 65536u;
+  uint32_t use_scan_steps = 0u;
+  while (head < tail) {
+    const uint32_t cur = work[head++];
+    for (uint32_t ui = 0u; ui < fn.num_insts; ++ui) {
+      if (++use_scan_steps > kMaxUseScanSteps) return true;
+      const auto& u = fn.insts[ui];
+      if (u.dead != 0u || u.op == OP_CALL_CLOBBER) continue;
+      if (u.reg_class == REG_CLASS_MEM) {
+        if (u.op == OP_MEM_LOAD || u.op == OP_LOAD || u.op == OP_MEM_STORE ||
+            ir_op_is_atomic(u.op) || u.op == OP_NEON_INTRINSIC) {
+          if (u.src0 == cur) return true;
+          // #10312 test_sparse_sret_contract: ST1 consumes V0 in src1.
+          if (u.op == OP_NEON_INTRINSIC && u.src1 == cur) return true;
+          if ((u.op == OP_MEM_STORE || u.op == OP_ATOMIC_STORE ||
+               u.op == OP_ATOMIC_RMW || u.op == OP_ATOMIC_CAS) && u.src1 == cur) return true;
+          if (u.op == OP_ATOMIC_CAS && u.src2 == cur) return true;
+        }
+        continue;
+      }
+      if (u.op == OP_PHI) {
+        if (fn.phi_args && u.phi_off <= fn.num_phi_args &&
+            u.phi_cnt <= fn.num_phi_args - u.phi_off) {
+          // #10312 test_sparse_sret_contract: a V0 seed can pass through
+          // vector PHIs even when no second result value was supplied.
+          if (u.reg_class != fn.insts[cur].reg_class) continue;
+          for (uint32_t j = 0u; j < u.phi_cnt; ++j) {
+            if (fn.phi_args[u.phi_off + j].val == cur) {
+              push_val(ui);
+              break;
+            }
+          }
+        }
+        continue;
+      }
+      if (u.op == OP_CALL || u.op == OP_TAILCALL) {
+        if (fn.call_args && u.call_arg_off <= fn.num_call_args &&
+            u.call_arg_cnt <= fn.num_call_args - u.call_arg_off) {
+          for (uint32_t j = 0u; j < u.call_arg_cnt; ++j) {
+            if (fn.call_args[u.call_arg_off + j] == cur) return true;
+          }
+        }
+        if (u.src0 == cur || u.src1 == cur || u.src2 == cur) {
+          uint32_t gp_argc = 3u;
+          if (proven_direct_call_gp_argc(fn, u, lookup, callee_reads, callee_reads_count, &gp_argc)) {
+            if ((u.src0 == cur && gp_argc >= 1u) ||
+                (u.src1 == cur && gp_argc >= 2u) ||
+                (u.src2 == cur && gp_argc >= 3u)) {
+              return true;
+            }
+          } else {
+            return true;
+          }
+        }
+        continue;
+      }
+      if (u.src0 == cur || u.src1 == cur || u.src2 == cur) return true;
+      if (fn.call_args && u.call_arg_off <= fn.num_call_args &&
+          u.call_arg_cnt <= fn.num_call_args - u.call_arg_off) {
+        for (uint32_t j = 0u; j < u.call_arg_cnt; ++j) {
+          if (fn.call_args[u.call_arg_off + j] == cur) return true;
+        }
+      }
+    }
+  }
+
+  for (uint32_t b = 0u; fn.terms && b < fn.num_blocks; ++b) {
+    if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
+    const uint32_t tv = fn.terms[b].val;
+    if (tv >= fn.num_insts || !visited[tv]) continue;
+    if (fn.terms[b].op == TERM_RET) {
+      if (fn.ret_is_fp && tv == call_id) continue;
+      if (ignore_x0_term_ret && tv == call_id) continue;
+      if (ignore_x0_phi_term_ret &&
+          (tv == call_id || (fn.insts[tv].op == OP_PHI && fn.insts[tv].reg_class == REG_CLASS_GP))) continue;
+      if (allow_void_caller_term_ret && callee_reads && callee_reads_count > 0u &&
+          (tv == call_id || (tv < fn.num_insts && fn.insts[tv].op == OP_PHI && fn.insts[tv].reg_class == REG_CLASS_GP))) {
+        if (fn.base_addr != 0u) {
+          if (const auto* self_r = find_callee_reads(callee_reads, callee_reads_count, fn.base_addr)) {
+            if ((self_r->proven_gp_contract || self_r->proven_sparse_gp_contract ||
+                 self_r->proven_fixed_stack_contract) &&
+                !self_r->proven_gp_returns_x0 && !self_r->proven_gp_passthrough_x0 &&
+                self_r->proven_vec_ret == 0u) {
+              continue;
+            }
+          }
+        }
+        auto is_void_call_val = [&](uint32_t v) -> bool {
+          if (v >= fn.num_insts || fn.insts[v].op != OP_CALL || fn.insts[v].imm == 0u) return false;
+          if (const auto* r2 = find_callee_reads(callee_reads, callee_reads_count, fn.insts[v].imm)) {
+            if ((r2->proven_gp_contract || r2->proven_sparse_gp_contract ||
+                 r2->proven_fixed_stack_contract) && !r2->proven_gp_returns_x0 &&
+                !r2->proven_gp_passthrough_x0 && r2->proven_vec_ret == 0u) {
+              return true;
+            }
+          }
+          if (lookup && lookup->resolve) {
+            hex::abi::CallPrototype lp{};
+            if (lookup->resolve(lookup->user, fn.insts[v].imm, v, &lp) && lp.has_return &&
+                lp.ret.type_name && hex::StringView(lp.ret.type_name) == "void" &&
+                lp.ret.bits == 0u && lp.ret.bytes == 0u) {
+              return true;
+            }
+          }
+          return false;
+        };
+        auto is_void_or_param_ret = [&](uint32_t v) -> bool {
+          if (v == kNoVal) return true;
+          if (v >= fn.num_insts) return false;
+          if (is_void_call_val(v)) return true;
+          const IrInst& iv = fn.insts[v];
+          if (iv.op == OP_PHI && iv.reg_class == REG_CLASS_GP &&
+              fn.phi_args && iv.phi_off <= fn.num_phi_args && iv.phi_cnt <= fn.num_phi_args - iv.phi_off) {
+            bool saw_void = false;
+            for (uint32_t j = 0u; j < iv.phi_cnt; ++j) {
+              const uint32_t pv = fn.phi_args[iv.phi_off + j].val;
+              if (is_void_call_val(pv)) { saw_void = true; continue; }
+              if (pv < fn.num_insts && fn.insts[pv].op == OP_PARAM &&
+                  fn.insts[pv].reg_class == REG_CLASS_GP && fn.insts[pv].imm == 0u) {
+                bool param_used_elsewhere = false;
+                for (uint32_t ui = 0u; ui < fn.num_insts && !param_used_elsewhere; ++ui) {
+                  if (++use_scan_steps > kMaxUseScanSteps) { param_used_elsewhere = true; break; }
+                  const IrInst& u = fn.insts[ui];
+                  if (u.dead || ui == v) continue;
+                  if (u.src0 == pv || u.src1 == pv || u.src2 == pv) { param_used_elsewhere = true; break; }
+                  if (u.op == OP_PHI && fn.phi_args && u.phi_off <= fn.num_phi_args &&
+                      u.phi_cnt <= fn.num_phi_args - u.phi_off) {
+                    for (uint32_t pj = 0u; pj < u.phi_cnt; ++pj) {
+                      if (fn.phi_args[u.phi_off + pj].val == pv) { param_used_elsewhere = true; break; }
+                    }
+                  }
+                  if (!param_used_elsewhere && fn.call_args && u.call_arg_off <= fn.num_call_args &&
+                      u.call_arg_cnt <= fn.num_call_args - u.call_arg_off) {
+                    for (uint32_t cj = 0u; cj < u.call_arg_cnt; ++cj) {
+                      if (fn.call_args[u.call_arg_off + cj] == pv) { param_used_elsewhere = true; break; }
+                    }
+                  }
+                }
+                for (uint32_t tb = 0u; tb < fn.num_blocks && !param_used_elsewhere; ++tb) {
+                  if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[tb]) continue;
+                  if (fn.terms[tb].op == TERM_RET) continue;
+                  if (fn.terms[tb].val == pv) { param_used_elsewhere = true; break; }
+                }
+                if (!param_used_elsewhere && fn.call_snaps) {
+                  for (uint32_t si = 0u; si < fn.num_call_snaps && !param_used_elsewhere; ++si) {
+                    const uint32_t ci = fn.call_snaps[si].call_inst;
+                    if (ci >= fn.num_insts || fn.insts[ci].dead || fn.insts[ci].call_arg_cnt != 0u) continue;
+                    for (uint32_t gr = 0u; gr < 8u; ++gr) {
+                      if (fn.call_snaps[si].gp[gr] == pv) { param_used_elsewhere = true; break; }
+                    }
+                  }
+                }
+                if (!param_used_elsewhere) continue;
+              }
+              return false;
+            }
+            return saw_void;
+          }
+          return false;
+        };
+        bool all_void_rets = is_void_or_param_ret(tv);
+        for (uint32_t b2 = 0u; all_void_rets && b2 < fn.num_blocks; ++b2) {
+          if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b2]) continue;
+          if (fn.terms[b2].op != TERM_RET) continue;
+          if (!is_void_or_param_ret(fn.terms[b2].val)) {
+            all_void_rets = false;
+            break;
+          }
+        }
+        if (all_void_rets) continue;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
                                      SsaCallAbiTable* out, SsaCallAbiWorkStats* work,
@@ -2769,7 +3060,15 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (!ins.dead) {
-      if (ins.op == OP_TAILCALL) has_any_tailcall = true;
+      if (ins.op == OP_TAILCALL) {
+        const auto* tr = (ins.subop == 0u && ins.imm != 0ULL && callee_reads && callee_reads_count > 0u)
+                             ? find_callee_reads(callee_reads, callee_reads_count, ins.imm)
+                             : nullptr;
+        const bool tail_no_stack =
+            tr && !tr->stack &&
+            (tr->proven_gp_contract || tr->proven_sparse_gp_contract || tr->word_accessor);
+        if (!tail_no_stack) has_any_tailcall = true;
+      }
       if (ins.op == OP_CALL && fn.base_addr != 0ULL && ins.imm == fn.base_addr) {
         has_any_self_call = true;
       }
@@ -2886,7 +3185,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           self_reads_no_caller_stack_args = false;
           break;
         }
-      } else if (ins.op == OP_CALL || ins.op == OP_ICALL) {
+      } else if (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) {
+        // #10312: a tail callee with no incoming SP reads may still
+        // dereference a pointer to the caller's stack passed in X0.
         if (unsafe_sp_ptr(ins.src0) || unsafe_sp_ptr(ins.src1) || unsafe_sp_ptr(ins.src2)) {
           self_reads_no_caller_stack_args = false;
           break;
@@ -3165,25 +3466,464 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // not an argument to the tagged getter. Only ordinary direct calls,
     // without a conflicting declaration or transfer convention.
     hex::abi::TypeDesc word{};
-    if (display_accessors && ins.op == OP_CALL && s.target && s.target != fn.base_addr) {
-      if (resolved) {
-        s.word_accessor = proto.word_accessor && proto.callee_inferred;
-      } else if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, s.target);
-                 r && r->word_accessor) {
-        word.type_name = "uint64_t";
-        word.bits = 64u;
-        word.alignment = word.bytes = 8u;
-        word.is_signed = hex::abi::TriBool::FALSE_VAL;
-        proto = {};
-        proto.has_args = proto.has_return = true;
-        proto.args = &word;
-        proto.arg_count = 1u;
-        proto.fixed_param_count = -1;
-        proto.ret = word;
-        s.word_accessor = true;
+    hex::abi::TypeDesc contract_args[hex::abi::kMaxClassifierArgs]{};
+    const bool is_direct_call_or_tail =
+        ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u);
+    if (display_accessors && is_direct_call_or_tail && s.target) {
+      const bool is_self_call = (s.target == fn.base_addr);
+      if (resolved && !is_self_call) {
+        if (ins.op == OP_CALL) s.word_accessor = proto.word_accessor && proto.callee_inferred;
+        s.proven_leaf = proto.proven_leaf && proto.callee_inferred;
+        if (s.proven_leaf && !proto.has_return && proto.leaf_gp_defined == 2u) {
+          bool use_gp2_ret = false;
+          for (uint32_t ci = 0u; ci < fn.num_insts && !use_gp2_ret; ++ci) {
+            const IrInst& cins = fn.insts[ci];
+            if (cins.dead || cins.op != OP_CALL || cins.imm != s.target) continue;
+            for (uint32_t ci2 = ci + 1u; ci2 < fn.num_insts; ++ci2) {
+              const IrInst& c = fn.insts[ci2];
+              if (c.block != cins.block || c.op != OP_CALL_CLOBBER) break;
+              if (c.reg_class == REG_CLASS_GP && c.imm == 1u) {
+                if (is_call_result_truly_used(
+                        fn, out_arena, ci2, ci2, lookup, callee_reads, callee_reads_count,
+                        /*ignore_x0_term_ret=*/false, /*allow_void_caller_term_ret=*/false)) {
+                  use_gp2_ret = true;
+                }
+                break;
+              }
+            }
+          }
+          proto.has_return = true;
+          if (use_gp2_ret) {
+            static const hex::abi::MemberDesc kLeafGp2Members[2] = {
+                {"uint64_t", 64u, 8u, 0u, 8u, nullptr, 0u, 0u, 0u, false},
+                {"uint64_t", 64u, 8u, 8u, 8u, nullptr, 0u, 0u, 0u, false},
+            };
+            proto.ret.type_name = "hex_ret_gp2_t";
+            proto.ret.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+            proto.ret.bits = 128u;
+            proto.ret.bytes = 16u;
+            proto.ret.alignment = 8u;
+            proto.ret.has_layout = true;
+            proto.ret.members = kLeafGp2Members;
+            proto.ret.member_count = 2u;
+          } else {
+            word.type_name = "uint64_t";
+            word.bits = 64u;
+            word.alignment = word.bytes = 8u;
+            word.is_signed = hex::abi::TriBool::FALSE_VAL;
+            proto.ret = word;
+          }
+        }
+      }
+      bool self_proven_no_stack = false;
+      if (is_self_call && ins.op == OP_CALL && callee_reads && callee_reads_count > 0u) {
+        if (const auto* sr = find_callee_reads(callee_reads, callee_reads_count, s.target)) {
+          self_proven_no_stack = (sr->proven_gp_contract || sr->proven_sparse_gp_contract) && !sr->stack;
+        }
+      }
+      const bool upgrade_inferred =
+          resolved && proto.callee_inferred && !s.word_accessor && !s.proven_leaf &&
+          (!is_self_call || ((self_reads_no_caller_stack_args || self_proven_no_stack) && ins.op == OP_CALL));
+      if ((!resolved || upgrade_inferred) &&
+          callee_reads && callee_reads_count > 0u)
+      if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, s.target)) {
+        if (!is_self_call && r->word_accessor) {
+          word.type_name = "uint64_t";
+          word.bits = 64u;
+          word.alignment = word.bytes = 8u;
+          word.is_signed = hex::abi::TriBool::FALSE_VAL;
+          proto = {};
+          proto.has_args = proto.has_return = true;
+          proto.args = &word;
+          proto.arg_count = 1u;
+          proto.fixed_param_count = -1;
+          proto.ret = word;
+          s.word_accessor = true;
+        // #10312 test_sparse_sret_contract: STR X2,[X8] is sparse and
+        // still requires X8, which the ordinary GP path cannot express.
+        } else if (!r->proven_sret_x8 && (r->proven_gp_contract || r->proven_sparse_gp_contract) &&
+                   r->proven_gp_argc <= 8u && r->proven_vec_argc <= 8u &&
+                   static_cast<uint32_t>(r->proven_gp_argc) + static_cast<uint32_t>(r->proven_vec_argc) <= 16u &&
+                   !(r->proven_gp_returns_x0 && r->proven_vec_ret != 0u)) {
+          // Check that no required GP/VEC argument at this site is an unresolved
+          // full call-clobber (which cannot be lowered under a fixed contract
+          // without triggering undeclared_ref_count validation failure).
+          const SsaCallRegSnapshot* gp_snap =
+              scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
+          const bool is_bare_tail_thunk =
+              (fn.num_blocks == 1u && ins.op == OP_TAILCALL && ins.subop == 0u &&
+               gp_snap && r->proven_sparse_gp_contract);
+          bool has_clobbered_arg = r->proven_sparse_gp_contract && (!gp_snap || r->proven_gp_mask == 0u);
+          if (!has_clobbered_arg && r->proven_sparse_gp_contract && !is_bare_tail_thunk) {
+            for (uint32_t ci = 0u; ci < fn.num_insts && !has_clobbered_arg; ++ci) {
+              const IrInst& cins = fn.insts[ci];
+              if (cins.dead || (cins.op != OP_CALL && cins.op != OP_TAILCALL) || cins.imm != s.target) continue;
+              const SsaCallRegSnapshot* csnap =
+                  scratch.call_snap_by_inst ? scratch.call_snap_by_inst[ci] : find_snapshot(fn, ci);
+              if (!csnap) { has_clobbered_arg = true; break; }
+              for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) {
+                const bool is_gap = ((r->proven_gp_mask >> a) & 1u) == 0u;
+                if (is_gap) continue;
+                const uint32_t av = csnap->gp[a];
+                if (av == kNoVal || av >= fn.num_insts || fn.insts[av].dead != 0u ||
+                    fn.insts[av].op == OP_CALL_CLOBBER) {
+                  has_clobbered_arg = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (gp_snap) {
+            for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) {
+              if (r->proven_sparse_gp_contract && ((r->proven_gp_mask >> a) & 1u) == 0u) continue;
+              const uint32_t av = gp_snap->gp[a];
+              if (r->proven_sparse_gp_contract &&
+                  (av == kNoVal || av >= fn.num_insts || fn.insts[av].dead != 0u ||
+                   (!is_bare_tail_thunk && fn.insts[av].op == OP_CALL_CLOBBER))) {
+                has_clobbered_arg = true;
+                break;
+              }
+              if (av < fn.num_insts &&
+                  fn.insts[av].op == OP_CALL_CLOBBER && fn.insts[av].subop == CLOBBER_FULL) {
+                has_clobbered_arg = true;
+                break;
+              }
+            }
+            for (uint8_t v = 0u; !has_clobbered_arg && v < r->proven_vec_argc; ++v) {
+              const uint32_t av = gp_snap->vec[v];
+              if (av < fn.num_insts &&
+                  fn.insts[av].op == OP_CALL_CLOBBER && fn.insts[av].subop == CLOBBER_FULL) {
+                has_clobbered_arg = true;
+                break;
+              }
+            }
+          }
+          bool passthrough_x0_return = false;
+          if (!has_clobbered_arg && !r->proven_gp_returns_x0 && r->proven_gp_passthrough_x0) {
+            // Keep the return type of a passthrough-X0 callee uniform across
+            // all call sites to s.target in fn so mixed used/unused sites do
+            // not trigger a declaration conflict. If proven_vec_ret is also
+            // set (e.g. a C++ ctor using D0/S0 as scratch), only choose
+            // uint64_t when at least one site uses X0 and no site uses V0.
+            bool any_x0_use = false;
+            bool any_v0_use = false;
+            for (uint32_t ci = 0u; ci < fn.num_insts && !any_v0_use; ++ci) {
+              const IrInst& cins = fn.insts[ci];
+              if (cins.dead || cins.op != OP_CALL || cins.imm != s.target) continue;
+              if (r->proven_vec_ret != 0u) {
+                uint32_t v0_cid = kNoVal;
+                for (uint32_t ci2 = ci + 1u; ci2 < fn.num_insts; ++ci2) {
+                  const IrInst& c = fn.insts[ci2];
+                  if (c.block != cins.block || c.op != OP_CALL_CLOBBER) break;
+                  if (c.reg_class == REG_CLASS_VEC && c.imm == 0u) {
+                    v0_cid = ci2;
+                    break;
+                  }
+                }
+                if (v0_cid != kNoVal && is_call_result_truly_used(
+                        fn, out_arena, v0_cid, v0_cid, lookup, callee_reads, callee_reads_count,
+                        /*ignore_x0_term_ret=*/false, /*allow_void_caller_term_ret=*/false)) {
+                  any_v0_use = true;
+                  break;
+                }
+              }
+              if (!any_x0_use && is_call_result_truly_used(
+                      fn, out_arena, ci, kNoVal, lookup, callee_reads, callee_reads_count,
+                      /*ignore_x0_term_ret=*/false, /*allow_void_caller_term_ret=*/false)) {
+                any_x0_use = true;
+                if (r->proven_vec_ret == 0u) break;
+              }
+            }
+            if (any_x0_use && !any_v0_use) passthrough_x0_return = true;
+          }
+          bool ret_used = false;
+          if (!has_clobbered_arg && ins.op == OP_CALL &&
+              !r->proven_noreturn && !r->proven_gp_returns_x0 && !passthrough_x0_return) {
+            const bool allow_void_ret = r->proven_vec_ret == 0u;
+            ret_used = is_call_result_truly_used(
+                fn, out_arena, i, kNoVal, lookup, callee_reads, callee_reads_count,
+                r->proven_vec_ret != 0u, allow_void_ret, r->proven_vec_ret != 0u);
+          }
+          // Guard (REG-ARM64-GP-CONTRACT): if the proven contract does not
+          // define or preserve entry X0 and the caller reads X0 as a return
+          // value, fail closed instead of inventing a return value.
+          if (!has_clobbered_arg &&
+              (r->proven_noreturn || r->proven_gp_returns_x0 || passthrough_x0_return || !ret_used)) {
+            word.type_name = "uint64_t";
+            word.bits = 64u;
+            word.alignment = word.bytes = 8u;
+            word.is_signed = hex::abi::TriBool::FALSE_VAL;
+            uint32_t total_argc = 0u;
+            for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) contract_args[total_argc++] = word;
+            for (uint8_t v = 0u; v < r->proven_vec_argc; ++v) {
+              hex::abi::TypeDesc vt{};
+              if (r->proven_vec_arg_bits[v] == 32u) {
+                vt.type_name = "float";
+                vt.bits = 32u;
+                vt.alignment = vt.bytes = 4u;
+              } else if (r->proven_vec_arg_bits[v] == 64u) {
+                vt.type_name = "double";
+                vt.bits = 64u;
+                vt.alignment = vt.bytes = 8u;
+              } else {
+                vt.type_name = "hex_vec128_t";
+                vt.bits = 128u;
+                vt.alignment = vt.bytes = 16u;
+                vt.is_vector = hex::abi::TriBool::TRUE_VAL;
+              }
+              contract_args[total_argc++] = vt;
+            }
+            proto = {};
+            proto.has_args = true;
+            proto.has_return = true;
+            proto.args = total_argc ? contract_args : nullptr;
+            proto.arg_count = total_argc;
+            proto.fixed_param_count = -1;
+            bool use_gp2_ret = false;
+            if (r->proven_gp_returns_x0_x1) {
+              for (uint32_t ci = 0u; ci < fn.num_insts && !use_gp2_ret; ++ci) {
+                const IrInst& cins = fn.insts[ci];
+                if (cins.dead || cins.op != OP_CALL || cins.imm != s.target) continue;
+                for (uint32_t ci2 = ci + 1u; ci2 < fn.num_insts; ++ci2) {
+                  const IrInst& c = fn.insts[ci2];
+                  if (c.block != cins.block || c.op != OP_CALL_CLOBBER) break;
+                  if (c.reg_class == REG_CLASS_GP && c.imm == 1u) {
+                    if (is_call_result_truly_used(
+                            fn, out_arena, ci2, ci2, lookup, callee_reads, callee_reads_count,
+                            /*ignore_x0_term_ret=*/false, /*allow_void_caller_term_ret=*/false)) {
+                      use_gp2_ret = true;
+                    }
+                    break;
+                  }
+                }
+              }
+            }
+            if (use_gp2_ret) {
+              static const hex::abi::MemberDesc kGp2Members[2] = {
+                  {"uint64_t", 64u, 8u, 0u, 8u, nullptr, 0u, 0u, 0u, false},
+                  {"uint64_t", 64u, 8u, 8u, 8u, nullptr, 0u, 0u, 0u, false},
+              };
+              proto.ret.type_name = "hex_ret_gp2_t";
+              proto.ret.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+              proto.ret.bits = 128u;
+              proto.ret.bytes = 16u;
+              proto.ret.alignment = 8u;
+              proto.ret.has_layout = true;
+              proto.ret.members = kGp2Members;
+              proto.ret.member_count = 2u;
+            } else if (r->proven_gp_returns_x0 || passthrough_x0_return) {
+              proto.ret = word;
+            } else if (r->proven_vec_ret == 32u) {
+              proto.ret.type_name = "float";
+              proto.ret.bits = 32u;
+              proto.ret.alignment = proto.ret.bytes = 4u;
+            } else if (r->proven_vec_ret == 64u) {
+              proto.ret.type_name = "double";
+              proto.ret.bits = 64u;
+              proto.ret.alignment = proto.ret.bytes = 8u;
+            } else {
+              proto.ret.type_name = "void";
+              proto.ret.bits = 0u;
+              proto.ret.alignment = proto.ret.bytes = 0u;
+            }
+            s.proven_gp_contract = true;
+            if (r->proven_sparse_gp_contract) s.proven_sparse_gp_mask = r->proven_gp_mask;
+          }
+        } else if (!is_self_call &&
+                   (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u)) &&
+                   r->proven_sret_x8 && r->proven_gp_argc <= 8u &&
+                   r->proven_vec_argc <= 8u &&
+                   static_cast<uint32_t>(r->proven_gp_argc) + static_cast<uint32_t>(r->proven_vec_argc) <= 15u) {
+          const SsaCallRegSnapshot* snap =
+              scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
+          const bool inframe_x8 =
+              ins.op == OP_CALL && snap && scratch.sp_table.has_offset(snap->gp[8]) &&
+              scratch.sp_table.has_offset(snap->sp) &&
+              scratch.sp_table.offset_of(snap->gp[8]) >= scratch.sp_table.offset_of(snap->sp) &&
+              scratch.sp_table.offset_of(snap->gp[8]) < 0;
+          const bool forwarded_param_x8 =
+              ins.op == OP_TAILCALL && snap && snap->gp[8] < fn.num_insts &&
+              fn.insts[snap->gp[8]].op == OP_PARAM && fn.insts[snap->gp[8]].reg_class == REG_CLASS_GP &&
+              fn.insts[snap->gp[8]].imm == 8u;
+          const bool defined_gp_x8 =
+              ins.op == OP_CALL && snap && snap->gp[8] != kNoVal && snap->gp[8] < fn.num_insts &&
+              fn.insts[snap->gp[8]].op != OP_CALL_CLOBBER;
+          const bool valid_x8 =
+              ins.op == OP_TAILCALL ? forwarded_param_x8
+                                    : (inframe_x8 || defined_gp_x8 || (snap && reads_indirect_result(fn, scratch, *snap, i)));
+          bool sret_clobbered_arg = false;
+          if (snap) {
+            for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) {
+              if (r->proven_sparse_gp_contract && ((r->proven_gp_mask >> a) & 1u) == 0u) continue;
+              const uint32_t av = snap->gp[a];
+              if (av < fn.num_insts &&
+                  (fn.insts[av].dead != 0u ||
+                   (fn.insts[av].op == OP_CALL_CLOBBER && fn.insts[av].subop == CLOBBER_FULL))) {
+                sret_clobbered_arg = true;
+                break;
+              }
+            }
+            for (uint8_t v = 0u; !sret_clobbered_arg && v < r->proven_vec_argc; ++v) {
+              const uint32_t av = snap->vec[v];
+              if (av < fn.num_insts &&
+                  (fn.insts[av].dead != 0u ||
+                   (fn.insts[av].op == OP_CALL_CLOBBER && fn.insts[av].subop == CLOBBER_FULL))) {
+                sret_clobbered_arg = true;
+                break;
+              }
+            }
+          }
+          if (snap && valid_x8 && !sret_clobbered_arg) {
+            bool ret_used = false;
+            uint32_t v0_clobber_id = kNoVal;
+            for (uint32_t ci = i + 1u; ci < fn.num_insts; ++ci) {
+              const auto& c = fn.insts[ci];
+              if (c.op != OP_CALL_CLOBBER || c.src0 != i) break;
+              if (!c.dead && c.reg_class == REG_CLASS_VEC && c.imm == 0u) {
+                v0_clobber_id = ci;
+                break;
+              }
+            }
+            const bool v0_used = (v0_clobber_id != kNoVal) && is_call_result_truly_used(
+                fn, out_arena, v0_clobber_id, kNoVal, lookup, callee_reads, callee_reads_count,
+                false, false);
+            const bool x0_used = is_call_result_truly_used(
+                fn, out_arena, i, kNoVal, lookup, callee_reads, callee_reads_count,
+                true, false, true);
+            ret_used = x0_used || v0_used;
+            if (!ret_used) {
+              word.type_name = "uint64_t";
+              word.bits = 64u;
+              word.alignment = word.bytes = 8u;
+              word.is_signed = hex::abi::TriBool::FALSE_VAL;
+              uint32_t total_argc = 0u;
+              for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) contract_args[total_argc++] = word;
+              for (uint8_t v = 0u; v < r->proven_vec_argc; ++v) {
+                hex::abi::TypeDesc vt{};
+                if (r->proven_vec_arg_bits[v] == 32u) {
+                  vt.type_name = "float";
+                  vt.bits = 32u;
+                  vt.alignment = vt.bytes = 4u;
+                } else if (r->proven_vec_arg_bits[v] == 64u) {
+                  vt.type_name = "double";
+                  vt.bits = 64u;
+                  vt.alignment = vt.bytes = 8u;
+                } else {
+                  vt.type_name = "hex_vec128_t";
+                  vt.bits = 128u;
+                  vt.alignment = vt.bytes = 16u;
+                  vt.is_vector = hex::abi::TriBool::TRUE_VAL;
+                }
+                contract_args[total_argc++] = vt;
+              }
+              proto = {};
+              proto.has_args = true;
+              proto.has_return = true;
+              proto.args = total_argc ? contract_args : nullptr;
+              proto.arg_count = total_argc;
+              proto.fixed_param_count = -1;
+              proto.ret.type_name = "void";
+              proto.ret.bits = 0u;
+              proto.ret.alignment = proto.ret.bytes = 0u;
+              s.proven_sret_x8 = true;
+              if (r->proven_sparse_gp_contract) s.proven_sparse_gp_mask = r->proven_gp_mask;
+            }
+          }
+        } else if (!is_self_call && ins.op == OP_CALL &&
+                   r->proven_fixed_stack_contract && r->proven_stack_hi > 0u &&
+                   r->proven_stack_hi <= 256u && (r->proven_stack_hi % 8u) == 0u &&
+                   r->proven_vec_argc == 0u &&
+                   !(r->proven_gp_returns_x0 && r->proven_vec_ret != 0u)) {
+          const uint32_t stack_slots = r->proven_stack_hi / 8u;
+          const uint32_t total_argc = 8u + stack_slots;
+          const SsaCallRegSnapshot* fsnap =
+              scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
+          bool all_bound = (fsnap != nullptr && total_argc <= hex::abi::kMaxClassifierArgs);
+          for (uint8_t a = 0u; all_bound && a < 8u; ++a) {
+            const uint32_t av = fsnap->gp[a];
+            if (av == kNoVal || av >= fn.num_insts || fn.insts[av].dead != 0u ||
+                fn.insts[av].op == OP_CALL_CLOBBER) {
+              all_bound = false;
+            }
+          }
+          for (uint32_t sl = 0u; all_bound && sl < stack_slots; ++sl) {
+            const uint32_t sv = resolve_stack_arg_value(fn, i, fsnap->sp, sl * 8u, 8u, scratch);
+            if (sv == kNoVal) all_bound = false;
+          }
+          bool fixed_passthrough_x0 = false;
+          if (all_bound && !r->proven_gp_returns_x0 && r->proven_gp_passthrough_x0) {
+            bool any_x0_use = false;
+            bool any_v0_use = false;
+            for (uint32_t ci = 0u; ci < fn.num_insts && !any_v0_use; ++ci) {
+              const IrInst& cins = fn.insts[ci];
+              if (cins.dead || cins.op != OP_CALL || cins.imm != s.target) continue;
+              if (r->proven_vec_ret != 0u) {
+                uint32_t v0_cid = kNoVal;
+                for (uint32_t ci2 = ci + 1u; ci2 < fn.num_insts; ++ci2) {
+                  const IrInst& c = fn.insts[ci2];
+                  if (c.block != cins.block || c.op != OP_CALL_CLOBBER) break;
+                  if (c.reg_class == REG_CLASS_VEC && c.imm == 0u) {
+                    v0_cid = ci2;
+                    break;
+                  }
+                }
+                if (v0_cid != kNoVal && is_call_result_truly_used(
+                        fn, out_arena, v0_cid, v0_cid, lookup, callee_reads, callee_reads_count,
+                        /*ignore_x0_term_ret=*/false, /*allow_void_caller_term_ret=*/false)) {
+                  any_v0_use = true;
+                  break;
+                }
+              }
+              if (!any_x0_use && is_call_result_truly_used(
+                      fn, out_arena, ci, kNoVal, lookup, callee_reads, callee_reads_count,
+                      /*ignore_x0_term_ret=*/false, /*allow_void_caller_term_ret=*/false)) {
+                any_x0_use = true;
+                if (r->proven_vec_ret == 0u) break;
+              }
+            }
+            if (any_x0_use && !any_v0_use) fixed_passthrough_x0 = true;
+          }
+          bool fixed_ret_used = false;
+          if (all_bound && !r->proven_noreturn && !r->proven_gp_returns_x0 && !fixed_passthrough_x0) {
+            const bool allow_void_ret = r->proven_vec_ret == 0u;
+            fixed_ret_used = is_call_result_truly_used(
+                fn, out_arena, i, kNoVal, lookup, callee_reads, callee_reads_count,
+                r->proven_vec_ret != 0u, allow_void_ret, r->proven_vec_ret != 0u);
+          }
+          if (all_bound &&
+              (r->proven_noreturn || r->proven_gp_returns_x0 || fixed_passthrough_x0 || !fixed_ret_used)) {
+            word.type_name = "uint64_t";
+            word.bits = 64u;
+            word.alignment = word.bytes = 8u;
+            word.is_signed = hex::abi::TriBool::FALSE_VAL;
+            for (uint32_t a = 0u; a < total_argc; ++a) contract_args[a] = word;
+            proto = {};
+            proto.has_args = true;
+            proto.has_return = true;
+            proto.args = contract_args;
+            proto.arg_count = total_argc;
+            proto.fixed_param_count = -1;
+            if (r->proven_gp_returns_x0 || fixed_passthrough_x0) {
+              proto.ret = word;
+            } else if (r->proven_vec_ret == 32u) {
+              proto.ret.type_name = "float";
+              proto.ret.bits = 32u;
+              proto.ret.alignment = proto.ret.bytes = 4u;
+            } else if (r->proven_vec_ret == 64u) {
+              proto.ret.type_name = "double";
+              proto.ret.bits = 64u;
+              proto.ret.alignment = proto.ret.bytes = 8u;
+            } else {
+              proto.ret.type_name = "void";
+              proto.ret.bits = 0u;
+              proto.ret.alignment = proto.ret.bytes = 0u;
+            }
+            s.proven_gp_contract = true;
+          }
+        }
       }
     }
-    const bool have = (resolved || s.word_accessor) && proto.has_args;
+    const bool have = (resolved || s.word_accessor || s.proven_gp_contract || s.proven_sret_x8) && proto.has_args;
     if (!have) {
       // Guard (PR #10016 review thread 4838360598, regression
       // test_ir_decompile_native test_return_only_fp_prototype): `double
@@ -3639,6 +4379,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // [entry_sp + 0..), no outgoing stack arguments exist under any ABI.
       const bool proven_zero_stack_self_call =
           s.callee_unread_stack ||
+          (!plan_guard_copy && ins.op == OP_ICALL && (ins.subop == BLR_CHKSTK_DARWIN || ins.subop == BLR_TLV_BOOTSTRAP || ins.subop == BLR_SWIFT_VWT)) ||
           (self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr);
       uint32_t frame_bytes = 0u;
       bool mirror_guard = false;
@@ -3657,10 +4398,16 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.has_proto = true;
     s.library_proto = proto.library_proto;
     s.proto_inferred = proto.caller_inferred;
-    s.callee_inferred = proto.callee_inferred && !s.word_accessor;
+    s.callee_inferred = proto.callee_inferred && !s.word_accessor && !s.proven_gp_contract &&
+                        !s.proven_sret_x8 && !s.proven_leaf;
     s.leaf_gp_defined = proto.leaf_gp_defined;
     s.ret_declared = proto.has_return;
     hex::decomp::ir::materialize_call_abi(variant, s.target, proto, s.abi);
+    if (s.proven_sret_x8) {
+      s.abi.ret.kind = hex::decomp::ir::CallReturnKind::SRET_X8;
+      s.abi.uses_x8_sret = true;
+      s.abi.gp_arg_mask |= (1u << 8);
+    }
     s.abi.call_inst_id = i;
     s.is_variadic = proto.variadic;
     if (proto.fixed_param_count >= 0) {
@@ -3707,9 +4454,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         // STP X8,X1,[SP] stores all eight bytes. The Darwin little-endian
         // %d consumes the low word. Require the full slot to reach this
         // call unchanged and a GP source. The C backend narrows it to int.
-        if (printf_slots && snap && a == 2u && expected_bytes == 4u && sv == kNoVal) {
+        if (printf_slots && snap && a >= 1u && expected_bytes == 4u && sv == kNoVal) {
           const uint32_t wide = resolve_stack_arg_value(fn, i, snap->sp, b.stack_offset, 8u, scratch);
-          if (wide < fn.num_insts && fn.insts[wide].reg_class == REG_CLASS_GP && fn.insts[wide].width == 64u)
+          if (wide < fn.num_insts && fn.insts[wide].reg_class == REG_CLASS_GP && (fn.insts[wide].width == 64u || fn.insts[wide].width == 32u))
             sv = wide;
         }
         s.arg_piece_value_ids[a][0] = sv;
@@ -3720,6 +4467,16 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       if (!reg_kind || b.reg_count == 0u) {
         partial = true;
+        continue;
+      }
+      const bool sparse_gp_gap =
+          s.proven_sparse_gp_mask != 0u && b.reg_count == 1u &&
+          b.regs[0].bank == hex::abi::RegBank::GP && b.regs[0].index < 8u &&
+          ((s.proven_sparse_gp_mask >> b.regs[0].index) & 1u) == 0u;
+      if (sparse_gp_gap) {
+        s.arg_piece_value_ids[a][0] = kNoVal;
+        s.arg_value_ids[a] = kNoVal;
+        s.abi.args[a].ir_value_id = kNoVal;
         continue;
       }
       bool all = true;
@@ -3751,7 +4508,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         bool explicit_tail = false;
         for (uint32_t a = 0u; a < s.abi.arg_count; ++a)
           if (s.abi.args[a].is_variadic_anonymous) explicit_tail = true;
-        s.variadic_extent_unknown = !explicit_tail || (adjacent_store && !printf_slots);
+        s.variadic_extent_unknown = !printf_slots && (!explicit_tail || adjacent_store);
         if (s.variadic_extent_unknown) partial = true;
       } else {
         for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
@@ -3808,7 +4565,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       auto& site = sites[j];
       const auto& ins = fn.insts[site.call_inst_id];
       if (site.has_proto || site.unprototyped_stack_args_unknown || site.outgoing_frame_bytes ||
-          (ins.op != OP_CALL && ins.op != OP_ICALL) || site.callee_unread_stack ||
+          (ins.op != OP_CALL && ins.op != OP_ICALL) ||
+          (!plan_guard_copy && ins.op == OP_ICALL && (ins.subop == BLR_CHKSTK_DARWIN || ins.subop == BLR_TLV_BOOTSTRAP || ins.subop == BLR_SWIFT_VWT)) ||
+          site.callee_unread_stack ||
           (self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr)) continue;
       const auto id = site.call_inst_id;
       const auto* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[id] : find_snapshot(fn, id);

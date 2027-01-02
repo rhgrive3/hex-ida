@@ -6566,7 +6566,40 @@ static void test_ctype_declarations() {
         assert(compile_and_run_c_cc(cc, header + code + run, opt, false, true));
 }
 
+static void test_display_arity_permutations() {
+  const CType word = CType::u(64u);
+  for (unsigned first = 0; first < 3; ++first) {
+    for (unsigned second = 0; second < 3; ++second) {
+      if (first == second) continue;
+      std::vector<uint8_t> buf(256u * 1024u);
+      hex::Arena arena;
+      init_arena(buf.data(), buf.size(), arena);
+      CAstBuilder b(&arena);
+      CType types[] = {word, word};
+      CExpr* args[] = {b.make_const_int(1u, word), b.make_const_int(2u, word)};
+      CFuncSig sigs[] = {{CType::void_t(), types, 1}, {word, types, 1}, {word, types, 2}};
+      CStmt* sites[3]{};
+      for (unsigned i = 0; i < 3; ++i) {
+        auto* call = b.make_call("sub_target", args, sigs[i].param_count, sigs[i].ret_type);
+        call->call_sig = &sigs[i];
+        sites[i] = b.make_expr_stmt(call);
+      }
+      CStmt* stmts[] = {sites[first], sites[second], sites[3 - first - second]};
+      CFuncAst fn{};
+      fn.name = "wrapper";
+      fn.ret_type = CType::void_t();
+      fn.display_abi_gaps = true;
+      fn.body = b.make_block(stmts, 3u);
+      CPrinterOptions opts{};
+      opts.emit_function_header = true;
+      const auto pr = print_c_function(arena, fn, opts);
+      assert(!pr.ok && pr.declaration_conflict);
+    }
+  }
+}
+
 int main() {
+  test_display_arity_permutations();
   test_scalar_table_computed_word_slots();
   test_uxtw_slots();
   test_computed_word_slots();

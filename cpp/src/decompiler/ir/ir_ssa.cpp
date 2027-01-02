@@ -1,11 +1,13 @@
 #include "decompiler/ir/ir_ssa.hpp"
 #include "decompiler/ir/ir_reduction_display.hpp"
 #include "decompiler/ir/ir_ssa_sccp.hpp"
+#include "decompiler/ir/arm64_callee_reads.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include "decompiler/ir/ir_sp_analysis.hpp"
+#include "decompiler/user_context.hpp"
 #include "hex_core/arena.hpp"
 #include "hex_core/types.hpp"
 
@@ -399,9 +401,376 @@ static bool read_target_bytes(const uint32_t* words,
   return false;
 }
 
+static uint32_t follow_ssa_copies_local(const IrInst* insts, uint32_t num_insts, uint32_t id) {
+  for (uint32_t hops = 0u; hops < 16u && id < num_insts; ++hops) {
+    const IrInst& ins = insts[id];
+    if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < num_insts && ins.src0 != id) {
+      id = ins.src0;
+    } else {
+      break;
+    }
+  }
+  return id;
+}
+
+static bool decompose_ssa_base_disp_local(const IrInst* insts, uint32_t num_insts,
+                                          uint32_t addr_id, uint32_t* out_base,
+                                          int64_t* out_disp) {
+  addr_id = follow_ssa_copies_local(insts, num_insts, addr_id);
+  if (addr_id == kNoVal || addr_id >= num_insts) return false;
+  const IrInst& a = insts[addr_id];
+  if (a.op == OP_ADD && a.src0 != kNoVal && a.src1 != kNoVal &&
+      a.src0 < num_insts && a.src1 < num_insts) {
+    const uint32_t s1 = follow_ssa_copies_local(insts, num_insts, a.src1);
+    if (s1 != kNoVal && s1 < num_insts && insts[s1].op == OP_CONST) {
+      const uint32_t b0 = follow_ssa_copies_local(insts, num_insts, a.src0);
+      if (b0 != kNoVal && b0 < num_insts) {
+        *out_base = b0;
+        *out_disp = static_cast<int64_t>(insts[s1].imm);
+        return true;
+      }
+    }
+    const uint32_t s0 = follow_ssa_copies_local(insts, num_insts, a.src0);
+    if (s0 != kNoVal && s0 < num_insts && insts[s0].op == OP_CONST) {
+      const uint32_t b1 = follow_ssa_copies_local(insts, num_insts, a.src1);
+      if (b1 != kNoVal && b1 < num_insts) {
+        *out_base = b1;
+        *out_disp = static_cast<int64_t>(insts[s0].imm);
+        return true;
+      }
+    }
+  } else if (a.op == OP_SUB && a.src0 != kNoVal && a.src1 != kNoVal &&
+             a.src0 < num_insts && a.src1 < num_insts) {
+    const uint32_t s1 = follow_ssa_copies_local(insts, num_insts, a.src1);
+    if (s1 != kNoVal && s1 < num_insts && insts[s1].op == OP_CONST) {
+      const int64_t imm = static_cast<int64_t>(insts[s1].imm);
+      if (imm != INT64_MIN) {
+        const uint32_t b0 = follow_ssa_copies_local(insts, num_insts, a.src0);
+        if (b0 != kNoVal && b0 < num_insts) {
+          *out_base = b0;
+          *out_disp = -imm;
+          return true;
+        }
+      }
+    }
+  }
+  *out_base = addr_id;
+  *out_disp = 0;
+  return true;
+}
+
+enum class OutlinedTailKind : uint8_t {
+  NONE = 0,
+  EPILOGUE_RET = 1,
+  EPILOGUE_TAIL = 2,
+  TRAMPOLINE_B = 3,
+};
+
+static bool is_outlined_epilogue_prefix_insn(const DecInsn& d) {
+  if (d.kind == DEC_LDP) {
+    if (d.rn != 31u) return false;
+    if (d.addr_mode != ADDR_SIGNED_OFFSET &&
+        d.addr_mode != ADDR_POST_INDEX &&
+        d.addr_mode != ADDR_PRE_INDEX &&
+        d.addr_mode != ADDR_UNSCALED) {
+      return false;
+    }
+    const bool is_vec = (d.flags & DEC_FLAG_FP_SIMD) != 0u;
+    if (is_vec) {
+      return d.rd >= 8u && d.rd <= 15u && d.rm >= 8u && d.rm <= 15u;
+    }
+    return d.rd >= 19u && d.rd <= 30u && d.rm >= 19u && d.rm <= 30u;
+  }
+  if (d.kind == DEC_SP_ADD_IMM) {
+    return d.rd == 31u && d.rn == 31u;
+  }
+  if (d.kind == DEC_ADD_IMM) {
+    return d.rd == 31u && d.rn == 31u && (d.flags & DEC_FLAG_SETS_FLAGS) == 0u;
+  }
+  return false;
+}
+
+static bool read_insn_word_at(const uint32_t* words,
+                              uint64_t base_addr,
+                              uint32_t word_count,
+                              const SsaBuildOptions& opts,
+                              uint64_t addr,
+                              uint32_t* out_word) {
+  if ((addr & 3ULL) != 0ULL) return false;
+  uint8_t buf[4];
+  if (!read_target_bytes(words, base_addr, word_count, opts, addr, 4u, buf)) {
+    return false;
+  }
+  *out_word = static_cast<uint32_t>(buf[0]) |
+              (static_cast<uint32_t>(buf[1]) << 8u) |
+              (static_cast<uint32_t>(buf[2]) << 16u) |
+              (static_cast<uint32_t>(buf[3]) << 24u);
+  return true;
+}
+
+static OutlinedTailKind resolve_outlined_tailcall(const uint32_t* words,
+                                                  uint64_t base_addr,
+                                                  uint32_t word_count,
+                                                  const SsaBuildOptions& opts,
+                                                  uint64_t caller_pc,
+                                                  uint64_t initial_target,
+                                                  uint64_t* out_target, int64_t* out_sp_delta) {
+  *out_sp_delta = 0;
+  if (out_target) *out_target = initial_target;
+  uint64_t seen[4] = {caller_pc, initial_target, 0ULL, 0ULL};
+  uint32_t seen_cnt = 2u;
+  auto already_seen = [&](uint64_t a) {
+    for (uint32_t s = 0u; s < seen_cnt; ++s) {
+      if (seen[s] == a) return true;
+    }
+    return false;
+  };
+
+  uint64_t cur_pc = initial_target;
+  OutlinedTailKind result = OutlinedTailKind::NONE;
+  for (uint32_t depth = 0u; depth < 2u; ++depth) {
+    uint32_t w0 = 0u;
+    if (!read_insn_word_at(words, base_addr, word_count, opts, cur_pc, &w0)) {
+      return result;
+    }
+    DecInsn d0{};
+    if (!decode_arm64_for_lifting(w0, cur_pc, cur_pc, 7u, &d0)) {
+      return result;
+    }
+    if (d0.kind == DEC_B || d0.kind == DEC_B_TAIL) {
+      if (already_seen(d0.target_addr)) return OutlinedTailKind::NONE;
+      if (out_target) *out_target = d0.target_addr;
+      result = OutlinedTailKind::TRAMPOLINE_B;
+      if (seen_cnt < 4u) seen[seen_cnt++] = d0.target_addr;
+      cur_pc = d0.target_addr;
+      continue;
+    }
+    if (!is_outlined_epilogue_prefix_insn(d0)) {
+      return result;
+    }
+    // #10312 test_outlined_epilogues_and_trampolines: the target after
+    // LDP [SP],#16 sees SP+16. Offset loads alone do not move SP.
+    auto sp_change = [](const DecInsn& d) -> int64_t {
+      if (d.kind == DEC_LDP && d.addr_mode != ADDR_POST_INDEX && d.addr_mode != ADDR_PRE_INDEX) return 0;
+      return d.imm_s;
+    };
+    int64_t delta = sp_change(d0);
+    // Scan up to 6 prefix instructions (k = 1..6) followed by RET or B.
+    for (uint32_t k = 1u; k <= 6u; ++k) {
+      uint32_t wk = 0u;
+      const uint64_t pk = cur_pc + static_cast<uint64_t>(k) * 4ULL;
+      if (!read_insn_word_at(words, base_addr, word_count, opts, pk, &wk)) {
+        return result;
+      }
+      DecInsn dk{};
+      if (!decode_arm64_for_lifting(wk, pk, cur_pc, 7u, &dk)) {
+        return result;
+      }
+      if (dk.kind == DEC_RET) {
+        return OutlinedTailKind::EPILOGUE_RET;
+      }
+      if (dk.kind == DEC_B || dk.kind == DEC_B_TAIL) {
+        if (already_seen(dk.target_addr)) return OutlinedTailKind::NONE;
+        if (out_target) *out_target = dk.target_addr;
+        *out_sp_delta = delta;
+        return OutlinedTailKind::EPILOGUE_TAIL;
+      }
+      if (k == 6u || !is_outlined_epilogue_prefix_insn(dk)) {
+        return result;
+      }
+      delta += sp_change(dk);
+    }
+    return result;
+  }
+  return result;
+}
+
+struct OutlinedRegShuffleMove {
+  bool is_fp;
+  uint8_t width;
+  uint8_t rd;
+  uint8_t rs;
+  uint8_t vec_subview;
+};
+
+static bool resolve_outlined_reg_shuffle_tailcall(const uint32_t* words,
+                                                  uint64_t base_addr,
+                                                  uint32_t word_count,
+                                                  const SsaBuildOptions& opts,
+                                                  uint64_t caller_pc,
+                                                  uint64_t initial_target,
+                                                  OutlinedRegShuffleMove* out_moves,
+                                                  uint32_t* out_move_count,
+                                                  uint64_t* out_target) {
+  if (!out_moves || !out_move_count || !out_target) return false;
+  *out_move_count = 0u;
+  *out_target = initial_target;
+  if (opts.check_executable_return_abi) return false;
+  // Detect a 1..8-insn pure register-shuffle tail-call thunk (e.g. LLVM MachineOutliner
+  // `fmov d0..d3, d8..d11; b _CGRectGetMinX`): only caller-saved arg regs (x0..x7 / v0..v7)
+  // are written, no stack/memory/flags/callee-saved effects, ending in unconditional B.
+  auto read_thunk_word = [&](uint64_t addr, uint32_t* out_w) -> bool {
+    if ((addr & 3ULL) != 0ULL) return false;
+    if (opts.callee_code_regions && opts.callee_code_count > 0u) {
+      const auto* regs = static_cast<const Arm64CodeRegion*>(opts.callee_code_regions);
+      for (uint32_t ri = 0u; ri < opts.callee_code_count; ++ri) {
+        const auto& reg = regs[ri];
+        if (!reg.words || reg.count == 0u) continue;
+        const uint64_t bytes = static_cast<uint64_t>(reg.count) * 4ULL;
+        if (reg.va <= UINT64_MAX - bytes && addr >= reg.va && addr < reg.va + bytes) {
+          *out_w = reg.words[(addr - reg.va) >> 2u];
+          return true;
+        }
+      }
+    }
+    return read_insn_word_at(words, base_addr, word_count, opts, addr, out_w);
+  };
+  uint32_t mcnt = 0u;
+  for (uint32_t k = 0u; k <= 8u; ++k) {
+    uint32_t wk = 0u;
+    const uint64_t pk = initial_target + static_cast<uint64_t>(k) * 4ULL;
+    if (!read_thunk_word(pk, &wk)) return false;
+    DecInsn dk{};
+    if (!decode_arm64_for_lifting(wk, pk, initial_target, 9u, &dk)) return false;
+    if (dk.kind == DEC_B || dk.kind == DEC_B_TAIL) {
+      if (mcnt == 0u || dk.target_addr == caller_pc || dk.target_addr == initial_target) return false;
+      // Only inline-forward when the final target has a verified prototype in the active context
+      // (so we never rewrite a thunk call into an unknown/unverified target).
+      const auto& uctx = hex::decompiler::get_user_decompile_context();
+      const auto* proto = uctx.lookup_call_proto(dk.target_addr);
+      // REG-MACHO-DISPOSE-VENEER: direct import evidence may have been
+      // established by another call in the same caller. Its inferred
+      // placeholder does not prove a register-changing thunk's contract.
+      // Preserve explicit typed calls (test_outlined_reg_shuffle_tail_thunk).
+      constexpr uint8_t kCallerInferred = 2u;
+      if (uctx.disable_outlined_reg_shuffle || !proto ||
+          (proto->proto_flags & kCallerInferred)) return false;
+      *out_move_count = mcnt;
+      *out_target = dk.target_addr;
+      return true;
+    }
+    if (mcnt >= 8u) return false;
+    if (dk.kind == DEC_FP_MOV && dk.subop == FP_MOV_REG && dk.rd < 8u && dk.rn < 32u) {
+      out_moves[mcnt++] = OutlinedRegShuffleMove{true, dk.width, dk.rd, dk.rn, dk.vec_subview};
+      continue;
+    }
+    if ((wk & 0x7FE0FFE0u) == 0x2A0003E0u) {
+      const uint8_t rd = static_cast<uint8_t>(wk & 31u);
+      const uint8_t rm = static_cast<uint8_t>((wk >> 16u) & 31u);
+      const uint8_t wbits = (wk >> 31u) ? 64u : 32u;
+      if (rd < 8u && rm < 31u) {
+        out_moves[mcnt++] = OutlinedRegShuffleMove{false, wbits, rd, rm, 0u};
+        continue;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
 // A lone B.LS may be the in-range edge into dispatch. Every other incoming
 // edge, including a later resolved BR or switch, makes it an ordinary join.
 constexpr uint8_t kOnlyLsTarget = 2u;
+
+// Resolve a single-def ADRP/ADR + optional ADD #imm table base hoisted into the
+// function entry block (block 0). Fails closed if the register is redefined
+// anywhere reachable after the entry def or if a caller-saved register could
+// be clobbered by a call after the def.
+static bool resolve_entry_hoisted_adrp_add(const DecInsn* dec,
+                                           const uint8_t* is_branch_target,
+                                           uint32_t word_count,
+                                           uint32_t ld_idx,
+                                           uint8_t reg,
+                                           uint64_t* out_val) {
+  if (reg >= 31u || ld_idx >= word_count) return false;
+  uint32_t entry_end = 0u;
+  while (entry_end < word_count) {
+    if (entry_end > 0u && is_branch_target[entry_end]) break;
+    const DecInsn& d = dec[entry_end++];
+    if (is_block_terminator(d)) break;
+  }
+  if (entry_end == 0u || ld_idx < entry_end) return false;
+
+  const bool is_callee_saved = (reg >= 19u && reg <= 28u);
+  bool have_base = false;
+  uint64_t val = 0ULL;
+  uint32_t def_idx = UINT32_MAX;
+  for (uint32_t i = 0u; i < entry_end; ++i) {
+    const DecInsn& d = dec[i];
+    if (!is_callee_saved && have_base &&
+        (d.kind == DEC_BL || d.kind == DEC_BLR || is_pac_call(d) || d.kind == DEC_SVC)) {
+      have_base = false;
+      def_idx = UINT32_MAX;
+    }
+    if (!insn_writes_gp_reg(d, reg)) continue;
+    if (d.kind == DEC_ADRP || d.kind == DEC_ADR) {
+      have_base = true;
+      val = d.target_addr;
+      def_idx = i;
+    } else if (have_base && d.kind == DEC_ADD_IMM && d.width == 64u &&
+               (d.flags & DEC_FLAG_USES_SP) == 0u && d.rn == reg) {
+      val += d.imm_u;
+      def_idx = i;
+    } else {
+      have_base = false;
+      def_idx = UINT32_MAX;
+    }
+  }
+  if (!have_base || def_idx == UINT32_MAX) return false;
+
+  uint32_t cur_blk_start = 0u;
+  for (uint32_t k = def_idx + 1u; k < word_count; ++k) {
+    if (is_branch_target[k] || (k > 0u && is_block_terminator(dec[k - 1u]))) {
+      cur_blk_start = k;
+    }
+    const DecInsn& dk = dec[k];
+    if (!is_callee_saved &&
+        (dk.kind == DEC_BL || dk.kind == DEC_BLR || is_pac_call(dk) || dk.kind == DEC_SVC)) {
+      return false;
+    }
+    if (insn_writes_gp_reg(dk, reg)) {
+      // Allow callee-saved restore/overwrite only inside a straight-line epilogue
+      // block ending in DEC_RET that cannot reach ld_idx.
+      uint32_t blk_end = k;
+      bool is_pure_epilogue = false;
+      while (blk_end < word_count) {
+        if (blk_end > k && is_branch_target[blk_end]) break;
+        const DecInsn& de = dec[blk_end];
+        if (de.kind == DEC_RET) {
+          is_pure_epilogue = true;
+          ++blk_end;
+          break;
+        }
+        if (is_block_terminator(de) || de.kind == DEC_BL || de.kind == DEC_BLR ||
+            is_pac_call(de) || de.kind == DEC_SVC) {
+          break;
+        }
+        ++blk_end;
+      }
+      if (!is_pure_epilogue || (ld_idx >= cur_blk_start && ld_idx < blk_end)) {
+        return false;
+      }
+      k = blk_end - 1u;
+    }
+  }
+  *out_val = val;
+  return true;
+}
+
+// Decode a Mach-O DYLD_CHAINED_PTR_64_OFFSET rebase entry into a target VA.
+// Rejects binds (bit 63), non-zero reserved bits [50:44], and non-zero high8 [43:36].
+static bool decode_chained_rebase_ptr(uint64_t raw, uint64_t fn_base, uint64_t* out_pc) {
+  if ((raw >> 63) != 0ULL) return false;
+  if (((raw >> 44) & 0x7FULL) != 0ULL) return false;
+  if (((raw >> 36) & 0xFFULL) != 0ULL) return false;
+  const uint64_t off = raw & 0xFFFFFFFFFULL;
+  if (off == 0ULL) return false;
+  const uint64_t ubase = hex::decompiler::get_user_decompile_context().macho_image_base;
+  const uint64_t image_base = (ubase != 0ULL) ? ubase : (fn_base & ~0xFFFFFFFFULL);
+  if (off > UINT64_MAX - image_base) return false;
+  *out_pc = image_base + off;
+  return true;
+}
 
 static bool try_recover_pic_jump_table(hex::Arena& arena,
                                        const uint32_t* words,
@@ -411,7 +780,8 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
                                        const uint8_t* is_branch_target,
                                        const SsaBuildOptions& opts,
                                        uint32_t br_idx,
-                                       SsaSwitchHint* out_hint) {
+                                       SsaSwitchHint* out_hint,
+                                       uint32_t* out_sel_capture_idx = nullptr) {
   const DecInsn& br = dec[br_idx];
   if (br.kind != DEC_BR || br.rn >= 31u) return false;
 
@@ -488,7 +858,8 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
   if (ld.rm >= 31u || ld.subop > 3u || (1u << ld.subop) != ld.aux) return false;
 
   uint64_t table_addr = 0ULL;
-  if (!resolve_straight_line_const_gp(dec, is_branch_target, word_count, ld_idx, ld.rn, 0u, &table_addr)) {
+  if (!resolve_straight_line_const_gp(dec, is_branch_target, word_count, ld_idx, ld.rn, 0u, &table_addr) &&
+      !resolve_entry_hoisted_adrp_add(dec, is_branch_target, word_count, ld_idx, ld.rn, &table_addr)) {
     return false;
   }
 
@@ -556,31 +927,83 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
 
   // REG-IR-SWITCH-GUARD (test_arm64_ir_ssa_native): the checked value
   // must reach the load unchanged, even when BR uses the pre-SUB selector.
+  bool idx_clobbered_before_ld = false;
+  uint32_t idx_last_write_before_ld = UINT32_MAX;
   for (uint32_t q = run_start; q < ld_idx; ++q) {
-    if (insn_writes_gp_reg(dec[q], idx_reg)) return false;
+    if (insn_writes_gp_reg(dec[q], idx_reg)) {
+      idx_clobbered_before_ld = true;
+      idx_last_write_before_ld = q;
+    }
   }
-  if (run_start > 0u && !is_branch_target[run_start] && dec[run_start - 1u].kind == DEC_B_COND &&
-      (dec[run_start - 1u].subop == 8u || dec[run_start - 1u].subop == 2u) &&
-      dec[run_start - 1u].target_idx > br_idx) {
-    found_bounds = check_cmp_before(run_start - 1u, idx_reg);
+  if (!idx_clobbered_before_ld) {
+    if (run_start > 0u && !is_branch_target[run_start] && dec[run_start - 1u].kind == DEC_B_COND &&
+        (dec[run_start - 1u].subop == 8u || dec[run_start - 1u].subop == 2u) &&
+        dec[run_start - 1u].target_idx > br_idx) {
+      found_bounds = check_cmp_before(run_start - 1u, idx_reg);
+    }
+    if (!found_bounds && run_start > 0u && is_branch_target[run_start] == kOnlyLsTarget &&
+        is_block_terminator(dec[run_start - 1u]) && !is_cond_branch_kind(dec[run_start - 1u].kind)) {
+      const uint32_t scan_lo = (run_start > 16u) ? (run_start - 16u) : 0u;
+      for (uint32_t k = run_start; k > scan_lo; --k) {
+        const DecInsn& dk = dec[k - 1u];
+        if (dk.kind == DEC_B_COND && dk.subop == 9u && dk.target_idx == run_start) {
+          if (check_cmp_before(k - 1u, idx_reg)) {
+            found_bounds = true;
+            break;
+          }
+        }
+      }
+    }
   }
-  if (!found_bounds && run_start > 0u && is_branch_target[run_start] == kOnlyLsTarget &&
-      is_block_terminator(dec[run_start - 1u]) && !is_cond_branch_kind(dec[run_start - 1u].kind)) {
-    const uint32_t scan_lo = (run_start > 16u) ? (run_start - 16u) : 0u;
-    for (uint32_t k = run_start; k > scan_lo; --k) {
-      const DecInsn& dk = dec[k - 1u];
-      if (dk.kind == DEC_B_COND && dk.subop == 9u && dk.target_idx == run_start) {
-        if (check_cmp_before(k - 1u, idx_reg)) {
+  uint32_t sel_capture_idx = UINT32_MAX;
+  if (!found_bounds && idx_clobbered_before_ld && idx_last_write_before_ld < ld_idx) {
+    // Pattern: AND Wd/Xd, Wn/Xn, #mask (contiguous low-bit mask proving 0..mask)
+    const DecInsn& m = dec[idx_last_write_before_ld];
+    if (m.kind == DEC_LOGIC_IMM && m.subop == 0u && (m.width == 32u || m.width == 64u)) {
+      const uint64_t wmask = (m.width == 32u) ? 0xFFFFFFFFULL : ~0ULL;
+      const uint64_t imm = m.imm_u & wmask;
+      if (imm > 0ULL && imm < 4096ULL && ((imm & (imm + 1ULL)) == 0ULL)) {
+        if (ld.aux2 == 2u || ld.aux2 == 6u || ld.aux2 == 3u || ld.aux2 == 7u) {
           found_bounds = true;
-          break;
+          case_count = static_cast<uint32_t>(imm + 1ULL);
+          sel_reg = idx_reg;
+          sel_width = m.width;
+          min_case_val = 0;
+          if (insn_writes_gp_reg(ld, idx_reg)) {
+            sel_capture_idx = ld_idx;
+          }
+        }
+      }
+    }
+    // Pattern: UBFM (LSR #shift / UBFX #lsb, #width) proving unsigned 0..(2^bits - 1).
+    if (!found_bounds && (ld.aux2 == 2u || ld.aux2 == 6u || ld.aux2 == 3u || ld.aux2 == 7u)) {
+      const uint32_t mw = words[idx_last_write_before_ld];
+      const bool is_ubfm64 = (mw & 0xFFC00000u) == 0xD3400000u && (mw & 31u) == idx_reg;
+      const bool is_ubfm32 = (mw & 0xFFC00000u) == 0x53000000u && (mw & 31u) == idx_reg;
+      if (is_ubfm64 || is_ubfm32) {
+        const uint32_t immr = (mw >> 16u) & (is_ubfm64 ? 63u : 31u);
+        const uint32_t imms = (mw >> 10u) & (is_ubfm64 ? 63u : 31u);
+        if (imms >= immr) {
+          const uint32_t bits = imms - immr + 1u;
+          if (bits >= 1u && bits <= 12u) {
+            found_bounds = true;
+            case_count = 1u << bits;
+            sel_reg = idx_reg;
+            sel_width = is_ubfm64 ? 64u : 32u;
+            min_case_val = 0;
+            if (insn_writes_gp_reg(ld, idx_reg)) {
+              sel_capture_idx = ld_idx;
+            }
+          }
         }
       }
     }
   }
   if (!found_bounds || case_count == 0u) return false;
   if (table_addr > UINT64_MAX - (static_cast<uint64_t>(case_count) * ld.aux - 1u)) return false;
-  // A recovered selector must still contain the checked index at BR.
-  for (uint32_t q = ld_idx; q < br_idx; ++q) {
+  // A recovered selector must still contain the checked index at BR (or be
+  // captured immediately before ld_idx overwrites it).
+  for (uint32_t q = (sel_capture_idx == ld_idx) ? (ld_idx + 1u) : ld_idx; q < br_idx; ++q) {
     if (insn_writes_gp_reg(dec[q], sel_reg)) return false;
   }
 
@@ -619,6 +1042,11 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
       }
       // X-register arithmetic is modulo 2^64, even for INT64_MIN.
       target_pc = base_pc + (entry << entry_shift);
+    } else if (ld.aux == 8u && (target_pc < base_addr || target_pc >= code_end)) {
+      uint64_t decoded_pc = 0ULL;
+      if (decode_chained_rebase_ptr(uval, base_addr, &decoded_pc)) {
+        target_pc = decoded_pc;
+      }
     }
 
     if (target_pc < base_addr || target_pc >= code_end || ((target_pc - base_addr) & 3ULL) != 0ULL) {
@@ -635,6 +1063,7 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
   out_hint->default_idx = -1;
   out_hint->selector_reg = sel_reg;
   out_hint->selector_width = sel_width;
+  if (out_sel_capture_idx) *out_sel_capture_idx = sel_capture_idx;
   return true;
 }
 
@@ -2799,6 +3228,15 @@ static HexStatus build_arm64_ssa_sized(
 
   // Stage 1b: Resolve direct intra-function ADR/ADRP+ADD indirect branches to DEC_B,
   // and recover sound AArch64 PIC jump tables into SsaSwitchHint.
+  struct SwitchSelCapture {
+    uint32_t ld_idx = kNoVal;
+    uint32_t br_idx = kNoVal;
+    uint8_t sel_reg = 0xFFu;
+    uint8_t sel_width = 32u;
+    uint32_t captured_val = kNoVal;
+  };
+  SwitchSelCapture* sw_captures = nullptr;
+  uint32_t sw_capture_count = 0u;
   SsaBuildOptions eff_opts = opts;
   {
     uint8_t* is_branch_target = hex::arena_alloc_zeroed<uint8_t>(arena, word_count);
@@ -2829,7 +3267,8 @@ static HexStatus build_arm64_ssa_sized(
       const uint32_t max_hints = opts.switch_hint_count + br_count;
       SsaSwitchHint* combined = arena.alloc<SsaSwitchHint>(max_hints);
       uint32_t* br_idxs = arena.alloc<uint32_t>(br_count);
-      if (!combined || !br_idxs) return HEX_ERR_OOM;
+      sw_captures = arena.alloc<SwitchSelCapture>(br_count);
+      if (!combined || !br_idxs || !sw_captures) return HEX_ERR_OOM;
       for (uint32_t i = 0u, n = 0u; i < word_count; ++i) {
         if (out->dec[i].kind == DEC_BR) br_idxs[n++] = i;
       }
@@ -2908,6 +3347,7 @@ static HexStatus build_arm64_ssa_sized(
           }
         }
         uint32_t hint_cnt = 0u;
+        sw_capture_count = 0u;
         if (opts.switch_hints && opts.switch_hint_count > 0u) {
           hex::mem_copy(combined, opts.switch_hints, opts.switch_hint_count * sizeof(SsaSwitchHint));
           hint_cnt = opts.switch_hint_count;
@@ -2925,7 +3365,11 @@ static HexStatus build_arm64_ssa_sized(
             continue;
           }
           SsaSwitchHint rec{};
-          if (try_recover_pic_jump_table(arena, words, base_addr, word_count, out->dec, is_branch_target, opts, i, &rec)) {
+          uint32_t sel_cap_idx = UINT32_MAX;
+          if (try_recover_pic_jump_table(arena, words, base_addr, word_count, out->dec, is_branch_target, opts, i, &rec, &sel_cap_idx)) {
+            if (sel_cap_idx != UINT32_MAX && sw_capture_count < br_count) {
+              sw_captures[sw_capture_count++] = SwitchSelCapture{sel_cap_idx, i, rec.selector_reg, rec.selector_width, kNoVal};
+            }
             combined[hint_cnt++] = rec;
             eff_opts.switch_hints = combined;
             eff_opts.switch_hint_count = hint_cnt;
@@ -3948,6 +4392,7 @@ static HexStatus build_arm64_ssa_sized(
         }
 
         uint32_t last_term_inst = kNoVal;
+        bool tail_is_outlined_ret = false;
         for (uint32_t i = out->blk_start[b]; i < out->blk_end[b]; ++i) {
           const DecInsn& d = out->dec[i];
           // W2a: capture the register state reaching a potential call before it is lowered.
@@ -3968,6 +4413,32 @@ static HexStatus build_arm64_ssa_sized(
             }
             pending_snap->sp = (kSlotSP < nslots) ? cur_val[kSlotSP] : kNoVal;
           }
+          // #10312 test_outlined_reg_shuffle_tail_thunk: MOV W0,W0
+          // truncates X0 before binding the final target. Preserve move
+          // widths and update the snapshot in machine execution order.
+          auto apply_shuffle = [&](const OutlinedRegShuffleMove* moves, uint32_t count) {
+            for (uint32_t mi = 0u; mi < count; ++mi) {
+              const auto& mv = moves[mi];
+              if (mv.is_fp) {
+                IrInst mov = make_base_inst(OP_FP_MOV, mv.width, b, d.pc);
+                mov.reg_class = REG_CLASS_VEC;
+                mov.vec_subview = mv.vec_subview;
+                mov.subop = FP_MOV_REG;
+                mov.src0 = read_vec(mv.rs, mv.width);
+                if (mov.src0 == kNoVal) return false;
+                const auto res = add_inst(*out, mov);
+                if (res == kNoVal || !set_slot(reg_slot_vec(mv.rd), res)) return false;
+                if (pending_snap) pending_snap->vec[mv.rd] = res;
+              } else {
+                const auto src = read_gp(b, mv.rs, mv.width, d.pc, false);
+                const auto res = mv.width == 32u ? emit_un(b, OP_ZEXT, 64u, src, 32u, d.pc) : src;
+                if (res == kNoVal || !set_slot(reg_slot_gp(mv.rd), res)) return false;
+                if (pending_snap) pending_snap->gp[mv.rd] = res;
+                if (mv.rd == 0u) any_x0_written = true;
+              }
+            }
+            return true;
+          };
           switch (d.kind) {
             case DEC_NOP:
             case DEC_B:
@@ -4609,6 +5080,14 @@ static HexStatus build_arm64_ssa_sized(
               const uint32_t res = add_inst(*out, ld);
               if (res == kNoVal) return HEX_ERR_OOM;
 
+              if (sw_capture_count > 0u && !is_vec) {
+                for (uint32_t c = 0u; c < sw_capture_count; ++c) {
+                  if (sw_captures[c].ld_idx == i) {
+                    sw_captures[c].captured_val = read_gp(b, sw_captures[c].sel_reg, sw_captures[c].sel_width, d.pc, false);
+                    if (sw_captures[c].captured_val == kNoVal) return HEX_ERR_OOM;
+                  }
+                }
+              }
               if (wb_base != kNoVal) {
                 if (d.rn == 31u) {
                   out->insts[wb_base].reg_class = REG_CLASS_SP;
@@ -4764,9 +5243,17 @@ static HexStatus build_arm64_ssa_sized(
             }
 
             case DEC_BL: {
+              uint64_t bl_target = d.target_addr;
+              OutlinedRegShuffleMove smoves[8]{};
+              uint32_t smove_cnt = 0u;
+              if (resolve_outlined_reg_shuffle_tailcall(
+                      words, base_addr, word_count, eff_opts, d.pc, d.target_addr,
+                      smoves, &smove_cnt, &bl_target)) {
+                if (!apply_shuffle(smoves, smove_cnt)) return HEX_ERR_OOM;
+              }
               IrInst call = make_base_inst(OP_CALL, 64u, b, d.pc);
               call.reg_class = REG_CLASS_GP;
-              call.imm = d.target_addr;
+              call.imm = bl_target;
               call.mem_token = cur_val[kSlotMemToken];
               call.src0 = cur_val[reg_slot_gp(0u)];
               call.src1 = cur_val[reg_slot_gp(1u)];
@@ -4781,6 +5268,211 @@ static HexStatus build_arm64_ssa_sized(
             }
 
             case DEC_BLR: {
+              // REG-MACHO-GOT-CHKSTK-BLR (arm64-args/06):
+              // Verified non-weak __DATA_CONST.__got chained bind to libSystem's
+              // ___chkstk_darwin. It reads only X9 (probe size), returns void, and
+              // preserves X0..X15, X19..X28, V0..V31, and SP.
+              if (!opts.check_executable_return_abi && d.subop == BLR_REG &&
+                  hex::decompiler::get_user_decompile_context().is_chkstk_blr(d.pc)) {
+                const uint32_t probe_bytes = read_gp(b, 9u, 64u, d.pc, false);
+                if (probe_bytes == kNoVal) return HEX_ERR_OOM;
+                IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
+                call.subop = BLR_CHKSTK_DARWIN;
+                call.reg_class = REG_CLASS_GP;
+                call.src0 = probe_bytes;
+                call.src1 = kNoVal;
+                call.src2 = kNoVal;
+                call.mem_token = cur_val[kSlotMemToken];
+                const uint32_t cid = add_inst(*out, call);
+                if (cid == kNoVal) return HEX_ERR_OOM;
+                // #10312: BLR writes X30 even for register-preserving helpers.
+                const auto link = make_const(b, 64u, d.pc + 4u, d.pc);
+                if (link == kNoVal || !set_slot(reg_slot_gp(30u), link)) return HEX_ERR_OOM;
+                break;
+              }
+              // Verified Darwin Mach-O S_THREAD_LOCAL_VARIABLES (__DATA,__thread_vars)
+              // TLV bootstrap call: X0 is a 24-byte-aligned descriptor address in
+              // __DATA,__thread_vars. Darwin _tlv_get_addr takes X0=&desc, returns
+              // void* in X0, and preserves all other volatile/argument registers.
+              if (!opts.check_executable_return_abi && d.subop == BLR_REG &&
+                  hex::decompiler::get_user_decompile_context().tlv_vars_size != 0ULL) {
+                const uint32_t x0_raw = cur_val[reg_slot_gp(0u)];
+                const uint32_t x0_def = follow_ssa_copies_local(out->insts, out->num_insts, x0_raw);
+                uint64_t tlv_va = 0ULL;
+                bool has_tlv_va = false;
+                if (x0_def != kNoVal && x0_def < out->num_insts) {
+                  const IrInst& xi = out->insts[x0_def];
+                  if (xi.op == OP_CONST || xi.op == OP_ADDR_GLOBAL) {
+                    tlv_va = xi.imm;
+                    has_tlv_va = true;
+                  } else if (xi.op == OP_ADD) {
+                    const uint32_t lhs = follow_ssa_copies_local(out->insts, out->num_insts, xi.src0);
+                    const uint32_t rhs = follow_ssa_copies_local(out->insts, out->num_insts, xi.src1);
+                    if (lhs != kNoVal && lhs < out->num_insts &&
+                        (out->insts[lhs].op == OP_CONST || out->insts[lhs].op == OP_ADDR_GLOBAL) &&
+                        rhs != kNoVal && rhs < out->num_insts && out->insts[rhs].op == OP_CONST) {
+                      tlv_va = out->insts[lhs].imm + out->insts[rhs].imm;
+                      has_tlv_va = true;
+                    }
+                  }
+                }
+                bool rn_is_tlv_thunk = false;
+                if (has_tlv_va && d.rn < 31u &&
+                    hex::decompiler::get_user_decompile_context().is_tlv_descriptor_va(tlv_va)) {
+                  auto check_tlv_load_direct = [&](uint32_t cand) -> bool {
+                    cand = follow_ssa_copies_local(out->insts, out->num_insts, cand);
+                    if (cand == kNoVal || cand >= out->num_insts) return false;
+                    const IrInst& fi = out->insts[cand];
+                    if ((fi.op != OP_LOAD && fi.op != OP_MEM_LOAD) || fi.imm != 0ULL) return false;
+                    const uint32_t laddr = follow_ssa_copies_local(out->insts, out->num_insts, fi.src0);
+                    if (laddr == x0_def) return true;
+                    if (laddr == kNoVal || laddr >= out->num_insts) return false;
+                    const IrInst& li = out->insts[laddr];
+                    uint64_t lva = 0ULL;
+                    bool has_lva = false;
+                    if (li.op == OP_CONST || li.op == OP_ADDR_GLOBAL) {
+                      lva = li.imm; has_lva = true;
+                    } else if (li.op == OP_ADD) {
+                      const uint32_t al = follow_ssa_copies_local(out->insts, out->num_insts, li.src0);
+                      const uint32_t ar = follow_ssa_copies_local(out->insts, out->num_insts, li.src1);
+                      if (al == x0_def && ar != kNoVal && ar < out->num_insts &&
+                          out->insts[ar].op == OP_CONST && out->insts[ar].imm == 0ULL) {
+                        return true;
+                      }
+                      if (al != kNoVal && al < out->num_insts &&
+                          (out->insts[al].op == OP_CONST || out->insts[al].op == OP_ADDR_GLOBAL) &&
+                          ar != kNoVal && ar < out->num_insts && out->insts[ar].op == OP_CONST) {
+                        lva = out->insts[al].imm + out->insts[ar].imm; has_lva = true;
+                      }
+                    }
+                    return has_lva && lva == tlv_va;
+                  };
+                  auto check_tlv_load = [&](auto&& self, uint32_t cand, uint32_t depth) -> bool {
+                    cand = follow_ssa_copies_local(out->insts, out->num_insts, cand);
+                    if (cand == kNoVal || cand >= out->num_insts) return false;
+                    if (check_tlv_load_direct(cand)) return true;
+                    if (depth >= 2u) return false;
+                    const IrInst& fi = out->insts[cand];
+                    // Unwrap OP_PHI when all non-self incoming values resolve to the same TLV load.
+                    if (fi.op == OP_PHI && fi.phi_cnt > 0u && out->phi_args &&
+                        fi.phi_off <= out->num_phi_args &&
+                        fi.phi_cnt <= out->num_phi_args - fi.phi_off) {
+                      bool any_non_self = false;
+                      for (uint32_t pi = 0u; pi < fi.phi_cnt; ++pi) {
+                        const uint32_t av = follow_ssa_copies_local(
+                            out->insts, out->num_insts, out->phi_args[fi.phi_off + pi].val);
+                        if (av == cand) continue;
+                        any_non_self = true;
+                        if (!self(self, av, depth + 1u)) return false;
+                      }
+                      return any_non_self;
+                    }
+                    // Unwrap same-block local stack spill of the TLV thunk pointer.
+                    if (fi.op == OP_MEM_LOAD && fi.width == 64u && fi.mem_bytes == 8u &&
+                        fi.block == b) {
+                      uint32_t sb = kNoVal;
+                      int64_t sd = 0;
+                      if (decompose_ssa_base_disp_local(out->insts, out->num_insts, fi.src0, &sb, &sd) &&
+                          sb != kNoVal && sb < out->num_insts &&
+                          sd <= INT64_MAX - 8 &&
+                          out->insts[sb].op == OP_PARAM &&
+                          out->insts[sb].reg_class == REG_CLASS_SP) {
+                        auto is_sp_derived = [&](uint32_t val_id) -> bool {
+                          uint32_t vb = kNoVal;
+                          int64_t vd = 0;
+                          return val_id != kNoVal && val_id < out->num_insts &&
+                                 decompose_ssa_base_disp_local(out->insts, out->num_insts, val_id, &vb, &vd) &&
+                                 vb == sb;
+                        };
+                        uint32_t reaching_store = kNoVal;
+                        bool slot_safe = true;
+                        for (uint32_t si = cand; si-- > 0u;) {
+                          const IrInst& st = out->insts[si];
+                          if (st.block != b) break;
+                          if (ir_op_is_atomic(st.op)) { slot_safe = false; break; }
+                          if (st.op == OP_CALL || st.op == OP_ICALL || st.op == OP_TAILCALL) {
+                            if (is_sp_derived(st.src0) || is_sp_derived(st.src1) || is_sp_derived(st.src2)) {
+                              slot_safe = false; break;
+                            }
+                            if (out->call_args && st.call_arg_off <= out->num_call_args &&
+                                st.call_arg_cnt <= out->num_call_args - st.call_arg_off) {
+                              for (uint32_t ca = 0u; ca < st.call_arg_cnt; ++ca) {
+                                if (is_sp_derived(out->call_args[st.call_arg_off + ca])) {
+                                  slot_safe = false; break;
+                                }
+                              }
+                              if (!slot_safe) break;
+                            }
+                            continue;
+                          }
+                          if (st.op != OP_MEM_STORE) continue;
+                          uint32_t stb = kNoVal;
+                          int64_t std = 0;
+                          if (!decompose_ssa_base_disp_local(out->insts, out->num_insts, st.src0, &stb, &std) ||
+                              stb == kNoVal || stb >= out->num_insts) {
+                            slot_safe = false; break;
+                          }
+                          if (stb == sb) {
+                            const int64_t st_bytes = static_cast<int64_t>(st.mem_bytes ? st.mem_bytes : 8u);
+                            if (std > INT64_MAX - st_bytes) { slot_safe = false; break; }
+                            if (std == sd && st_bytes == 8) {
+                              reaching_store = si;
+                              break;
+                            } else if (std < sd + 8 && std + st_bytes > sd) {
+                              slot_safe = false; break;
+                            }
+                          } else {
+                            // Any non-SP store between spill and reload could alias [sb + sd] if SP escaped.
+                            slot_safe = false; break;
+                          }
+                        }
+                        if (slot_safe && reaching_store != kNoVal) {
+                          // Also reject if SP escaped into memory before the reload in this block.
+                          for (uint32_t si = 0u; si < cand && slot_safe; ++si) {
+                            const IrInst& st = out->insts[si];
+                            if (st.op == OP_MEM_STORE && is_sp_derived(st.src1)) {
+                              slot_safe = false;
+                            }
+                          }
+                          if (slot_safe && self(self, out->insts[reaching_store].src1, depth + 1u)) {
+                            return true;
+                          }
+                        }
+                      }
+                    }
+                    return false;
+                  };
+                  rn_is_tlv_thunk = check_tlv_load(check_tlv_load, cur_val[reg_slot_gp(d.rn)], 0u);
+                }
+                if (rn_is_tlv_thunk) {
+                  IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
+                  call.subop = BLR_TLV_BOOTSTRAP;
+                  call.reg_class = REG_CLASS_GP;
+                  call.src0 = x0_raw;
+                  call.src1 = kNoVal;
+                  call.src2 = kNoVal;
+                  call.mem_token = cur_val[kSlotMemToken];
+                  if (out->call_args && out->num_call_args < out->call_arg_cap) {
+                    call.call_arg_off = out->num_call_args;
+                    call.call_arg_cnt = 1u;
+                    out->call_args[out->num_call_args++] = x0_raw;
+                  }
+                  const uint32_t cid = add_inst(*out, call);
+                  if (cid == kNoVal) return HEX_ERR_OOM;
+                  // #10312: BLR writes X30 even for register-preserving helpers.
+                  const auto link = make_const(b, 64u, d.pc + 4u, d.pc);
+                  if (link == kNoVal || !set_slot(reg_slot_gp(30u), link)) return HEX_ERR_OOM;
+                  if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
+                  if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
+                  any_x0_written = true;
+                  break;
+                }
+              }
+              // REG-DISPLAY-VWT-IDENTITY: an ordinary C callback table
+              // can have the same two loads and final self operand. No
+              // independent metadata identity or arity is established by
+              // that shape, even when the memory version is unchanged.
+              // Keep the original indirect call and unknown-call evidence.
               const uint32_t tgt = read_gp(b, d.rn, 64u, d.pc, false);
               if (tgt == kNoVal) return HEX_ERR_OOM;
               IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
@@ -4806,9 +5498,35 @@ static HexStatus build_arm64_ssa_sized(
             }
 
             case DEC_B_TAIL: {
+              uint64_t tc_target = d.target_addr;
+              int64_t sp_delta = 0;
+              const OutlinedTailKind ot_kind = resolve_outlined_tailcall(
+                  words, base_addr, word_count, eff_opts, d.pc, d.target_addr, &tc_target, &sp_delta);
+              if (sp_delta) {
+                const auto rhs = make_const(b, 64u, static_cast<uint64_t>(sp_delta), d.pc);
+                const auto sp = emit_bin(b, OP_ADD, 64u, cur_val[kSlotSP], rhs, d.pc);
+                if (sp == kNoVal || !set_slot(kSlotSP, sp)) return HEX_ERR_OOM;
+                out->insts[sp].reg_class = REG_CLASS_SP;
+                if (pending_snap) pending_snap->sp = sp;
+              }
+              if (ot_kind == OutlinedTailKind::EPILOGUE_RET) {
+                tail_is_outlined_ret = true;
+                break;
+              }
+              if (ot_kind == OutlinedTailKind::NONE) {
+                OutlinedRegShuffleMove smoves[8]{};
+                uint32_t smove_cnt = 0u;
+                uint64_t shuf_target = tc_target;
+                if (resolve_outlined_reg_shuffle_tailcall(
+                        words, base_addr, word_count, eff_opts, d.pc, d.target_addr,
+                        smoves, &smove_cnt, &shuf_target)) {
+                  if (!apply_shuffle(smoves, smove_cnt)) return HEX_ERR_OOM;
+                  tc_target = shuf_target;
+                }
+              }
               IrInst tc = make_base_inst(OP_TAILCALL, 64u, b, d.pc);
               tc.reg_class = REG_CLASS_GP;
-              tc.imm = d.target_addr;
+              tc.imm = tc_target;
               tc.src0 = cur_val[reg_slot_gp(0u)];
               tc.src1 = cur_val[reg_slot_gp(1u)];
               tc.mem_token = cur_val[kSlotMemToken];
@@ -4823,8 +5541,19 @@ static HexStatus build_arm64_ssa_sized(
               const SsaSwitchHint* sh = find_switch_hint(eff_opts, i);
               const uint8_t sel_r = (sh && sh->selector_reg < 31u) ? sh->selector_reg : d.rn;
               const uint8_t sel_w = (sh && sh->selector_reg < 31u && sh->selector_width) ? sh->selector_width : 64u;
-              const uint32_t tgt = read_gp(b, sel_r, sel_w, d.pc, false);
-              if (tgt == kNoVal) return HEX_ERR_OOM;
+              uint32_t tgt = kNoVal;
+              if (sh && sh->target_idxs && sh->target_count > 0u && sw_capture_count > 0u) {
+                for (uint32_t c = 0u; c < sw_capture_count; ++c) {
+                  if (sw_captures[c].br_idx == i && sw_captures[c].captured_val != kNoVal) {
+                    tgt = sw_captures[c].captured_val;
+                    break;
+                  }
+                }
+              }
+              if (tgt == kNoVal) {
+                tgt = read_gp(b, sel_r, sel_w, d.pc, false);
+                if (tgt == kNoVal) return HEX_ERR_OOM;
+              }
               if (sh && sh->target_idxs && sh->target_count > 0u) {
                 if (sh->target_count > UINT16_MAX) return HEX_ERR_RESOURCE_LIMIT;
                 if (out->num_phi_args + sh->target_count > out->phi_arg_cap) return HEX_ERR_OOM;
@@ -4841,6 +5570,8 @@ static HexStatus build_arm64_ssa_sized(
                 if (swid == kNoVal) return HEX_ERR_OOM;
                 last_term_inst = swid;
               } else {
+                // REG-DISPLAY-VWT-IDENTITY: a tail dispatch through a
+                // loaded pointer is not a named witness either.
                 IrInst tc = make_base_inst(OP_TAILCALL, 64u, b, d.pc);
                 tc.reg_class = REG_CLASS_GP;
                 tc.subop = 1u;  // indirect tailcall
@@ -6227,7 +6958,7 @@ static HexStatus build_arm64_ssa_sized(
           if (tm.val == kNoVal) return HEX_ERR_OOM;
           tm.succ_true = (last.target_idx < word_count) ? static_cast<int32_t>(out->insn_to_blk[last.target_idx]) : synth_tail_blk[b];
           tm.succ_false = (out->blk_end[b] < word_count) ? static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]) : -1;
-        } else if (last.kind == DEC_RET || (last.kind == DEC_PAC && (last.subop == PAC_RETAA || last.subop == PAC_RETAB))) {
+        } else if (last.kind == DEC_RET || tail_is_outlined_ret || (last.kind == DEC_PAC && (last.subop == PAC_RETAA || last.subop == PAC_RETAB))) {
           tm.op = TERM_RET;
           const bool explicit_void =
               eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::VOID;
@@ -6253,8 +6984,13 @@ static HexStatus build_arm64_ssa_sized(
           tm.val = last_term_inst;
         } else if (last.kind == DEC_BR) {
           const SsaSwitchHint* sh = find_switch_hint(eff_opts, last_idx);
-          tm.op = (sh && sh->target_idxs && sh->target_count > 0u) ? TERM_SWITCH : TERM_TAILCALL;
-          tm.val = last_term_inst;
+          if (sh && sh->target_idxs && sh->target_count > 0u) {
+            tm.op = TERM_SWITCH;
+            tm.val = last_term_inst;
+          } else {
+            tm.op = TERM_TAILCALL;
+            tm.val = last_term_inst;
+          }
         } else if (last.kind == DEC_TRAP) {
           tm.op = TERM_TRAP;
           tm.val = last_term_inst;
@@ -11285,6 +12021,16 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           for (uint32_t r = 0u; r < gp_count; ++r)
             if (!info.selector_stub || r != 1u) mark_live(sn.gp[r]);
           for (uint32_t v = 0u; v < fp_count; ++v) mark_live(sn.vec[v]);
+          if (fn.num_blocks == 1u && ci.op == OP_TAILCALL && ci.subop == 0u &&
+              info.callee_sparse_gp_mask != 0u && !fp_count) {
+            for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
+              if (((info.callee_sparse_gp_mask >> r) & 1u) != 0u &&
+                  sn.gp[r] < ni && fn.insts[sn.gp[r]].op == OP_PARAM &&
+                  fn.insts[sn.gp[r]].slot == kSlotX0 + r) {
+                mark_live(sn.gp[r]);
+              }
+            }
+          }
         }
       }
     }
@@ -11673,6 +12419,24 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       } else if (fn.call_arg_roots != nullptr) {
         if (fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target) != 0ULL) continue;
       }
+      // Guard (REG-ARM64-BR-TARGET-ARG): For an indirect tail call (`BR xN`,
+      // OP_TAILCALL subop==1) with N in 0..7, xN holds the branch target
+      // pointer itself rather than a callee argument. Exclude it from the
+      // unprototyped GP argument scan so generated pseudo-C does not pass the
+      // target function pointer as an extra trailing argument (e.g.
+      // `ldr x1, [x8, #0x750]; br x1` -> `fn(a1)` instead of `fn(a1, fn)`).
+      // Uncertainty flags stay unchanged because the callee prototype is still
+      // unknown. See test_ir_indirect_call_native:
+      // test_indirect_tailcall_excludes_target_reg_from_args.
+      uint32_t target_gp_reg = kNoVal;
+      if (call_ins.op == OP_TAILCALL && call_ins.subop == 1u &&
+          fn.dec && call_ins.pc >= fn.base_addr) {
+        const uint64_t off = call_ins.pc - fn.base_addr;
+        if ((off & 3u) == 0u && (off / 4u) < fn.word_count &&
+            fn.dec[off / 4u].kind == DEC_BR && fn.dec[off / 4u].rn < 8u) {
+          target_gp_reg = fn.dec[off / 4u].rn;
+        }
+      }
       uint32_t uargs[16];
       uint32_t ucnt = 0u;
       uint32_t gp_count = 0u, fp_count = 0u;
@@ -11716,8 +12480,25 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           --gp_count;
         }
       }
+      if (!self_call && !info.selector_stub && !info.msgsend_slots &&
+          fn.insts[sn.call_inst].op == OP_CALL) {
+        // REG-CALLEE-UNREAD-TAIL (arm64_01, corpus idx 4929 / sub_101919EC0):
+        // When analyze_arm64_callee_reads proves a direct BL callee never reads
+        // V0..V7 or trailing Xk..X7 on any path, drop those stale caller values
+        // from the unprototyped candidate list. Never adds unread/conditional
+        // inputs and keeps the call unprototyped.
+        if (info.callee_unread_vec) fp_count = 0u;
+        while (gp_count > 0u && ((info.callee_unread_gp >> (gp_count - 1u)) & 1u) != 0u) {
+          --gp_count;
+        }
+      }
       const auto end = forwarded_gp_end(fn, sn, info, gp_count, fp_count, ms_arg);
       if (end > gp_count) gp_count = end;
+      // Drop the indirect tail-call target register after gp_count has captured
+      // any forwarded OP_PARAM registers strictly below it (e.g. idx 712/1925).
+      if (!self_call && gp_count > 0u && gp_count - 1u == target_gp_reg) {
+        --gp_count;
+      }
       // REG-CALLEE-UNREAD-FP (test_forwarded_gp_inputs, fixture 3124):
       // LDR D0,[X1]; STR D0,[X0] consumes two pointers, not the FP
       // temporaries left by the caller. resolve_call_arg_roots_v2 sets
@@ -11749,6 +12530,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         // ObjC projection still requires X2 at its original position.
         if (info.compact_selector && r == 1u) continue;
         if (info.selector_stub && r == 1u) uargs[ucnt++] = kNoVal;
+        else if (r == target_gp_reg) uargs[ucnt++] = kNoVal;
         else append(sn.gp[r], !self_call && (r + 1u < gp_count));
       }
       // When FP arguments follow, trim trailing GP kNoVal holes so a trailing
@@ -11772,6 +12554,10 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         const HexStatus st = set_ssa_call_args(arena, fn, sn.call_inst, uargs, ucnt);
         if (st != HEX_OK) return st;
       } else {
+        if (call_ins.op == OP_TAILCALL && call_ins.subop == 1u && target_gp_reg == 0u &&
+            fn.insts[sn.call_inst].src1 == call_ins.src0) {
+          fn.insts[sn.call_inst].src1 = kNoVal;
+        }
         // Zero-arg unprototyped call: clear any legacy inline operand that
         // references a provably-FP-returning call's clobbered x0 so downstream
         // use_counts do not treat that clobbered x0 as live.

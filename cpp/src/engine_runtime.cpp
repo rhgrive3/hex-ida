@@ -853,6 +853,38 @@ static uint32_t macho_display_targets(const uint32_t* words, uint32_t count, uin
   return n;
 }
 
+// Collect a single direct __stubs target from mapped __text callees so
+// MachoImports loads Fixups/Stubs/Got even when the caller itself only
+// calls __text functions (text-only callers).
+static uint32_t macho_callee_stub_rows(const uint8_t* header, uint32_t file_size,
+                                       MachoImports::Row* out_rows, uint32_t cap) {
+  const auto& code = g_default_decomp_session.callee_code;
+  const auto head = file_size < MachoImports::header_limit ? file_size : MachoImports::header_limit;
+  if (!code.count || !out_rows || !cap || !live_display_input(header, head)) return 0u;
+  MachoImports checker;
+  uint32_t out_n = 0u;
+  for (uint32_t ri = 0u; ri < code.count && out_n < cap; ++ri) {
+    const auto& reg = code.regions[ri];
+    if (!reg.words || !reg.count || (reg.va & 3) ||
+        (reinterpret_cast<uintptr_t>(reg.words) & 3) ||
+        !live_display_input(reg.words, 4 * reg.count)) continue;
+    uint64_t targets[128]{};
+    const uint32_t tn = hex::decompiler::ir::collect_arm64_direct_targets(
+        reg.words, reg.count, reg.va, targets, 128u);
+    if (!tn) continue;
+    MachoImports::Row tmp[kMachoTargets]{};
+    const uint32_t sn = checker.direct_stubs(header, file_size, targets, tn, tmp);
+    for (uint32_t si = 0u; si < sn && out_n < cap; ++si) {
+      bool dup = false;
+      for (uint32_t oi = 0u; oi < out_n; ++oi) {
+        if (out_rows[oi].target == tmp[si].target) { dup = true; break; }
+      }
+      if (!dup) out_rows[out_n++] = tmp[si];
+    }
+  }
+  return out_n;
+}
+
 HEX_WASM_EXPORT("hex_engine_macho_display_ranges")
 uint32_t hex_engine_macho_display_ranges(const uint32_t* words, uint32_t count, uint64_t base,
     const uint8_t* header, uint32_t file_size, void* ranges) {
@@ -860,8 +892,17 @@ uint32_t hex_engine_macho_display_ranges(const uint32_t* words, uint32_t count, 
   MachoImports::Row rows[kMachoTargets]{};
   MachoImports::Range plan[MachoImports::Parts]{};
   if (!live_display_input(ranges, sizeof(plan))) return 0;
-  const auto n = macho_display_targets(words, count, base, header, file_size, rows);
-  const auto size = MachoImports().run(header, file_size, rows, n, plan, nullptr, 0);
+  auto n = macho_display_targets(words, count, base, header, file_size, rows);
+  auto size = MachoImports().run(header, file_size, rows, n, plan, nullptr, 0);
+  if (!size) {
+    MachoImports::Row callee_rows[kMachoTargets]{};
+    const uint32_t cn = macho_callee_stub_rows(header, file_size, callee_rows, kMachoTargets);
+    if (cn)
+      size = MachoImports().run(header, file_size, callee_rows, cn, plan, nullptr, 0);
+  }
+  if (!size) {
+    size = MachoImports().run_got_only(header, file_size, plan, nullptr, 0, {words, count, base});
+  }
   if (size) hex::mem_copy(ranges, plan, sizeof(plan));
   return size;
 }
@@ -875,8 +916,31 @@ uint32_t hex_engine_macho_selector_ranges(const uint32_t* words, uint32_t count,
   MachoImports::Range plan[MachoImports::Parts]{}, extra[MachoImports::batch + 1]{};
   if (!payload_size || !live_display_input(payload, payload_size) ||
       !live_display_input(ranges, sizeof(extra))) return 0;
+  const auto& cc = g_default_decomp_session.callee_code;
+  MachoImports::CalleeConstRegion cc_regs[128]{};
+  uint32_t cc_n = 0u;
+  for (uint32_t i = 0u; i < cc.count && cc_n < 128u; ++i) {
+    cc_regs[cc_n++] = {cc.regions[i].words, cc.regions[i].count, cc.regions[i].va};
+  }
+  MachoImports::CalleeConstRequest cc_req{cc_regs, cc_n, nullptr, MachoImports::max_callee_const, nullptr};
+  MachoImports::CalleeConstRequest* cc_ptr = cc_n ? &cc_req : nullptr;
   const auto n = macho_display_targets(words, count, base, header, file_size, rows);
-  const auto added = MachoImports().run(header, file_size, rows, n, plan, payload, payload_size, extra, {words, count, base});
+  const auto base_size = MachoImports().run(header, file_size, rows, n, plan, nullptr, 0);
+  uint32_t added = 0u;
+  if (base_size) {
+    added = MachoImports().run(header, file_size, rows, n, plan, payload, payload_size, extra, {words, count, base},
+                               nullptr, 0u, nullptr, cc_ptr);
+  } else if (cc_ptr) {
+    MachoImports::Row callee_rows[kMachoTargets]{};
+    const uint32_t cn = macho_callee_stub_rows(header, file_size, callee_rows, kMachoTargets);
+    if (cn && MachoImports().run(header, file_size, callee_rows, cn, plan, nullptr, 0)) {
+      added = MachoImports().run(header, file_size, callee_rows, cn, plan, payload, payload_size, extra, {words, count, base},
+                                 nullptr, 0u, nullptr, cc_ptr, true);
+    } else {
+      added = MachoImports().run_got_only(header, file_size, plan, payload, payload_size, {words, count, base},
+                                          extra, cc_ptr);
+    }
+  }
   if (added) hex::mem_copy(ranges, extra, sizeof(extra));
   return added;
 }
@@ -892,9 +956,32 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
   MachoImports imports;
   MachoImports::Row rows[kMachoTargets]{};
   MachoImports::Range plan[MachoImports::Parts]{};
+  MachoImports::DirectDispatchProto direct_protos[MachoImports::max_direct_dispatch_sites]{};
+  uint32_t direct_proto_count = 0u;
+  const auto& cc_init = g_default_decomp_session.callee_code;
+  MachoImports::CalleeConstRegion cc_regs[128]{};
+  uint32_t cc_n = 0u;
+  for (uint32_t i = 0u; i < cc_init.count && cc_n < 128u; ++i) {
+    cc_regs[cc_n++] = {cc_init.regions[i].words, cc_init.regions[i].count, cc_init.regions[i].va};
+  }
+  MachoImports::CalleeConstSlice cc_slices[MachoImports::max_callee_const]{};
+  uint32_t cc_slice_count = 0u;
+  MachoImports::CalleeConstRequest cc_req{cc_regs, cc_n, cc_slices, MachoImports::max_callee_const, &cc_slice_count};
+  MachoImports::CalleeConstRequest* cc_ptr = cc_n ? &cc_req : nullptr;
   bool fixed_only = false;
-  const auto n = macho_display_targets(words, count, base, header, file_size, rows, &fixed_only);
-  if (!imports.run(header, file_size, rows, n, plan, payload, payload_size, nullptr, {words, count, base})) return emit();
+  auto n = macho_display_targets(words, count, base, header, file_size, rows, &fixed_only);
+  if (!imports.run(header, file_size, rows, n, plan, payload, payload_size, nullptr, {words, count, base},
+                   direct_protos, MachoImports::max_direct_dispatch_sites, &direct_proto_count, cc_ptr)) {
+    MachoImports::Row callee_rows[kMachoTargets]{};
+    const uint32_t cn = macho_callee_stub_rows(header, file_size, callee_rows, kMachoTargets);
+    if (!cn ||
+        !imports.run(header, file_size, callee_rows, cn, plan, payload, payload_size, nullptr, {words, count, base},
+                     nullptr, 0u, nullptr, cc_ptr, true)) {
+      if (!imports.run_got_only(header, file_size, plan, payload, payload_size, {words, count, base}, nullptr, cc_ptr))
+        return emit();
+    }
+    n = 0;
+  }
 
   // REG-MACHO-DELETE-BIND: neither a user alias nor a stale symbol callback
   // may inherit an import's type. Never replace a declared prototype.
@@ -924,7 +1011,19 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     }
     imports.instance_methods(rows, n, {words, count, base}, trusted);
   }
+  bool arc_trusted[kMachoTargets]{};
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint64_t arc_va = rows[i].arc_helper_va;
+    if (!arc_va) { arc_trusted[i] = true; continue; }
+    const auto* ap = ctx.lookup_call_proto(arc_va);
+    if (ap && (ap->proto_flags != inferred || ap->leaf_evidence)) continue;
+    const auto* an = ctx.lookup_name(arc_va);
+    if (an && hex::StringView(an) != "_objc_retainAutoreleasedReturnValue" &&
+        hex::StringView(an) != "_objc_retain") continue;
+    arc_trusted[i] = true;
+  }
   bool added[kMachoTargets]{};
+  bool allow_shuf = true;
   const auto refined = [&]() {
     uint32_t changed = 0;
     uint32_t named_stubs[kMachoTargets]{}, named_count = 0;
@@ -949,18 +1048,23 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
         const auto* proto = ctx.lookup_call_proto(va);
         // REG-OBJC-SDK-CLASS: the classref and SDK declaration prove the
         // argument kinds only for this emission. Never override a user ABI.
-        if ((rows[i].class_argc || rows[i].instance_argc) && (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax &&
+        if ((rows[i].class_argc || rows[i].instance_argc) && arc_trusted[i] &&
+            (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax &&
             old && hex::StringView(old) == hex::StringView(label, len) &&
             proto && proto->proto_flags == inferred && !proto->leaf_evidence) {
           using namespace hex_known_sigs;
           const auto instance = rows[i].instance_argc;
           const auto argc = instance ? instance : rows[i].class_argc;
-          const uint8_t kinds[] = {PK_PTR, PK_PTR, rows[i].class_argc == 3 ? PK_SIZE : PK_PTR, PK_PTR, PK_PTR};
+          uint8_t default_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS] = {
+              PK_PTR, PK_PTR, rows[i].class_argc == 3 ? PK_SIZE : PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR};
+          const uint8_t* kinds = (!instance && rows[i].objc_ret_kind) ? rows[i].objc_arg_kinds : default_kinds;
+          const uint8_t ret_kind = instance ? RET_VOID : (rows[i].objc_ret_kind ? rows[i].objc_ret_kind : RET_PTR);
+          const uint8_t pflags = instance ? 0u : rows[i].objc_proto_flags;
           const auto* entry = ctx.lookup_name_entry(va);
-          if (!entry || argc < 2 || argc > sizeof(kinds)) continue;
+          if (!entry || argc < 2 || argc > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) continue;
           indices[changed] = uint32_t(proto - ctx.call_protos);
           saved[changed++] = *proto;
-          if (ctx.add_call_proto(va, argc, instance ? RET_VOID : RET_PTR, 0, kinds, argc) != HEX_OK) continue;
+          if (ctx.add_call_proto(va, argc, ret_kind, pflags, kinds, argc) != HEX_OK) continue;
           if (!entry->supplies_x1) {
             const auto index = uint32_t(entry - ctx.names);
             named_stubs[named_count++] = index;
@@ -1009,11 +1113,30 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           entry.nullary_selector = sel.find(':') == hex::StringView::npos;
           // REG-OBJC-ARRAY-CLASS: for a verified zero-argument class
           // method the plain C stub consumes only X0. It reloads X1.
-          if ((rows[i].class_argc == 2 || rows[i].plain_nullary) && rows[i].strong_objc && entry.nullary_selector &&
+          if ((rows[i].class_argc == 2 || rows[i].plain_nullary) && rows[i].strong_objc &&
+              arc_trusted[i] && entry.nullary_selector &&
               (flags & HEX_EMIT_FLAG_FOLD_GLOBALS)) {
             const uint8_t arg = hex_known_sigs::PK_PTR;
-            if (ctx.add_call_proto(va, 1, hex_known_sigs::RET_PTR, 0, &arg, 1) != HEX_OK)
+            const uint8_t ret_kind = rows[i].objc_ret_kind ? rows[i].objc_ret_kind : hex_known_sigs::RET_PTR;
+            const uint8_t pflags = rows[i].objc_ret_kind ? rows[i].objc_proto_flags : 0u;
+            if (ctx.add_call_proto(va, 1, ret_kind, pflags, &arg, 1) != HEX_OK)
               installed = false;
+          } else if (((rows[i].class_argc >= 3 && rows[i].objc_ret_kind) || rows[i].instance_argc >= 3) &&
+                     rows[i].strong_objc && arc_trusted[i] &&
+                     !entry.nullary_selector &&
+                     (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax) {
+            using namespace hex_known_sigs;
+            const auto instance = rows[i].instance_argc;
+            const auto argc = instance ? instance : rows[i].class_argc;
+            uint8_t default_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS] = {
+                PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR};
+            const uint8_t* kinds = (!instance && rows[i].objc_ret_kind) ? rows[i].objc_arg_kinds : default_kinds;
+            const uint8_t ret_kind = instance ? RET_VOID : rows[i].objc_ret_kind;
+            const uint8_t pflags = instance ? 0u : rows[i].objc_proto_flags;
+            if (argc >= 3 && argc <= HEX_USER_CTX_MAX_CALL_PROTO_ARGS) {
+              if (ctx.add_call_proto(va, argc, ret_kind, pflags, kinds, argc) != HEX_OK)
+                installed = false;
+            }
           }
         }
         continue;
@@ -1050,14 +1173,271 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       }
       added[i] = true;
     }
+    // REG-MACHO-DISPOSE-VENEER: the linked import establishes the ABI
+    // at its own entry, not the ABI of a preceding register-changing
+    // thunk. Do not seed a target prototype from a nontransparent mapped
+    // veneer. Direct imports and an exact single B remain covered by the
+    // earlier verified-import path (wasm-first-migration.test.mjs).
     // REG-MACHO-DELETE-BIND: RET and B __ZdlPv can disagree about X0.
     // A rejected refinement must leave the original partial display intact.
     // An unconfigured session defaults to AAPCS64. The verified libSystem
     // call requires Darwin stack varargs only during this Mach-O emission.
+    uint64_t chkstk_pcs[256]{};
+    uint32_t chkstk_count = imports.collect_got_chkstk_blr({words, count, base}, chkstk_pcs, 256u);
+    // Mapped windows can start or stop inside another function; a linear
+    // window is not a dominance witness for its enclosing function.
+    const uint64_t* prev_chkstk_pcs = ctx.chkstk_blr_pcs;
+    const uint32_t prev_chkstk_count = ctx.chkstk_blr_count;
+    if (chkstk_count) {
+      ctx.chkstk_blr_pcs = chkstk_pcs;
+      ctx.chkstk_blr_count = chkstk_count;
+    }
+    const bool prev_disable_shuf = ctx.disable_outlined_reg_shuffle;
+    ctx.disable_outlined_reg_shuffle = !allow_shuf;
+    const uint64_t prev_tlv_va = ctx.tlv_vars_va;
+    const uint64_t prev_tlv_size = ctx.tlv_vars_size;
+    const uint64_t prev_img_base = ctx.macho_image_base;
+    if (imports.tlv_vars_size()) {
+      ctx.tlv_vars_va = imports.tlv_vars_va();
+      ctx.tlv_vars_size = imports.tlv_vars_size();
+    }
+    if (imports.image_base() != 0ULL) {
+      ctx.macho_image_base = imports.image_base();
+    }
+    constexpr uint32_t kMaxExtraKnown = 4096u;
+    hex::ArenaScope extra_known_scope(g_scratch_arena);
+    const auto& callee_code = g_default_decomp_session.callee_code;
+    auto* extra_known = (callee_code.count && imports.stubs_va() && imports.stubs_size() >= 12u)
+        ? g_scratch_arena.alloc<hex::decompiler::ir::Arm64KnownCallee>(kMaxExtraKnown)
+        : nullptr;
+    uint32_t extra_known_count = 0u;
+    if (extra_known) {
+      const uint64_t stub_base = imports.stubs_va();
+      const uint64_t stub_end = stub_base + imports.stubs_size();
+      const uint32_t stub_count = imports.stubs_size() / 12u;
+      const uint32_t bitset_words = (stub_count + 31u) >> 5u;
+      auto* stub_seen = hex::arena_alloc_zeroed<uint32_t>(g_scratch_arena, bitset_words ? bitset_words : 1u);
+      for (uint32_t ri = 0u; stub_seen && ri <= callee_code.count && extra_known_count < kMaxExtraKnown; ++ri) {
+        const uint64_t rva = (ri == 0u) ? base : callee_code.regions[ri - 1u].va;
+        const uint32_t* rwords = (ri == 0u) ? words : callee_code.regions[ri - 1u].words;
+        const uint32_t rcount = (ri == 0u) ? count : callee_code.regions[ri - 1u].count;
+        if (!rwords || !rcount) continue;
+        for (uint32_t wi = 0u; wi < rcount && extra_known_count < kMaxExtraKnown; ++wi) {
+          const uint32_t w = rwords[wi];
+          if ((w & 0x7C000000u) != 0x14000000u) continue;
+          const int32_t imm26 = static_cast<int32_t>((w & 0x03FFFFFFu) << 6u) >> 4;
+          const uint64_t t = rva + static_cast<uint64_t>(wi) * 4u + static_cast<int64_t>(imm26);
+          if (t < stub_base || t >= stub_end) continue;
+          const uint64_t delta = t - stub_base;
+          if ((delta % 12u) != 0u) continue;
+          const uint32_t si = static_cast<uint32_t>(delta / 12u);
+          if (si >= stub_count) continue;
+          if ((stub_seen[si >> 5u] & (1u << (si & 31u))) != 0u) continue;
+          stub_seen[si >> 5u] |= (1u << (si & 31u));
+          hex::StringView sym{};
+          if (!imports.resolve_stub_symbol(t, &sym) || sym.empty() || sym.size() >= 192u) continue;
+          char sym_buf[192]{};
+          hex::mem_copy(sym_buf, sym.data(), sym.size());
+          sym_buf[sym.size()] = '\0';
+          const uint32_t abi_prof = hex_engine_decompile_get_abi_profile();
+          if (abi_prof == 1u || abi_prof == 2u) {
+            uint64_t dv_reads = 0u;
+            uint64_t dv_written = 1ULL;
+            if (sym == "_printf") dv_reads = 0x1ULL;
+            else if (sym == "_NSLog") { dv_reads = 0x1ULL; dv_written = 0ULL; }
+            else if (sym == "_fprintf" || sym == "_sprintf" || sym == "_sscanf" || sym == "_asprintf") dv_reads = 0x3ULL;
+            else if (sym == "_snprintf") dv_reads = 0x7ULL;
+            if (dv_reads != 0u) {
+              extra_known[extra_known_count++] =
+                  hex::decompiler::ir::Arm64KnownCallee{t, dv_reads, dv_written, false, 0u, true};
+              continue;
+            }
+          }
+          hex::abi::CallPrototype proto{};
+          hex::abi::TypeDesc arg_buf[8]{};
+          if (!hex::decompiler::passes::resolve_known_library_call_proto(
+                  sym_buf, &proto, arg_buf, 8u, true)) {
+            const hex_known_sigs::KnownSig* ks =
+                hex_known_sigs::lookup(sym_buf, static_cast<uint32_t>(sym.size()));
+            if (!ks || (ks->flags & 1u) != 0u || (ks->flags & 2u) == 0u ||
+                ks->ret == hex_known_sigs::RET_NONE || ks->param_count > 8u) continue;
+            uint64_t rmask = 0u;
+            uint16_t widths = 0u;
+            uint32_t gp_i = 0u, fp_i = 0u;
+            bool ok = true;
+            for (uint32_t a = 0u; a < ks->param_count; ++a) {
+              const uint8_t pk = ks->params[a];
+              if (pk == hex_known_sigs::PK_NONE) { ok = false; break; }
+              if (pk == hex_known_sigs::PK_DOUBLE || pk == hex_known_sigs::PK_FLOAT) {
+                if (fp_i >= 8u) { ok = false; break; }
+                widths |= static_cast<uint16_t>((pk == hex_known_sigs::PK_FLOAT ? 1u : 2u) << (fp_i * 2u));
+                rmask |= 1ULL << (32u + fp_i++);
+              } else {
+                if (gp_i >= 8u) { ok = false; break; }
+                rmask |= 1ULL << gp_i++;
+              }
+            }
+            if (!ok) continue;
+            const bool is_nr = hex::decompiler::ir::is_known_noreturn_symbol(
+                sym_buf, static_cast<uint32_t>(sym.size()));
+            uint64_t wmask = 0u;
+            uint8_t v0_bits = 0u;
+            if (!is_nr) {
+              if (ks->ret == hex_known_sigs::RET_FLOAT) { wmask = 1ULL << 32u; v0_bits = 1u; }
+              else if (ks->ret == hex_known_sigs::RET_DOUBLE) { wmask = 1ULL << 32u; v0_bits = 2u; }
+              else if (ks->ret != hex_known_sigs::RET_VOID) { wmask = 1ULL; }
+            }
+            const bool wx0 = (sym == "_memcpy" || sym == "memcpy" || sym == "_memmove" || sym == "memmove" ||
+                              sym == "_memset" || sym == "memset" || sym == "_bzero" || sym == "bzero");
+            extra_known[extra_known_count++] =
+                hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits, false, wx0, widths};
+            continue;
+          }
+          const bool is_nr = hex::decompiler::ir::is_known_noreturn_symbol(
+              sym_buf, static_cast<uint32_t>(sym.size()));
+          const bool ret_is_void = proto.ret.type_name && hex::StringView(proto.ret.type_name) == "void";
+          const bool arg_only_lib = proto.library_proto && proto.has_args && !proto.has_return;
+          if (proto.variadic ||
+              (!proto.has_args && proto.arg_count > 0u) ||
+              (!proto.has_return && !is_nr && !ret_is_void && !proto.ret.indirect_result && !arg_only_lib) ||
+              proto.arg_count > 8u) continue;
+          uint64_t rmask = 0u;
+          uint16_t widths = 0u;
+          uint32_t gp_i = 0u, fp_i = 0u;
+          bool ok = true;
+          for (uint32_t a = 0u; a < proto.arg_count; ++a) {
+            const auto& ad = proto.args[a];
+            if (!ad.type_name || !ad.type_name[0] ||
+                ad.swift_role != hex::abi::SwiftParamRole::NONE) { ok = false; break; }
+            const hex::StringView tn(ad.type_name);
+            if (ad.is_vector == hex::abi::TriBool::TRUE_VAL || tn == "double" || tn == "float") {
+              if (fp_i >= 8u) { ok = false; break; }
+              widths |= static_cast<uint16_t>((tn == "float" ? 1u : tn == "double" ? 2u : 3u) << (fp_i * 2u));
+              rmask |= 1ULL << (32u + fp_i++);
+            } else {
+              if (gp_i >= 8u) { ok = false; break; }
+              rmask |= 1ULL << gp_i++;
+            }
+          }
+          if (!ok) continue;
+          if (proto.ret.indirect_result) rmask |= (1ULL << 8u);
+          uint64_t wmask = 0u;
+          uint8_t v0_bits = 0u;
+          if (!is_nr && !proto.ret.indirect_result && proto.ret.type_name) {
+            const hex::StringView rn(proto.ret.type_name);
+            if (rn == "float") { wmask = 1ULL << 32u; v0_bits = 1u; }
+            else if (rn == "double") { wmask = 1ULL << 32u; v0_bits = 2u; }
+            else if (proto.ret.is_hfa == hex::abi::TriBool::TRUE_VAL &&
+                     proto.ret.member_count >= 1u && proto.ret.member_count <= 4u) {
+              wmask = ((1ULL << proto.ret.member_count) - 1ULL) << 32u;
+              if (proto.ret.member_count == 1u && proto.ret.members) {
+                if (proto.ret.members[0].bits == 32u) v0_bits = 1u;
+                else if (proto.ret.members[0].bits == 64u) v0_bits = 2u;
+              }
+            }
+            else if (proto.ret.is_aggregate == hex::abi::TriBool::TRUE_VAL &&
+                     proto.ret.bits == 128u && proto.ret.is_hfa != hex::abi::TriBool::TRUE_VAL) {
+              wmask = 3ULL;
+            }
+            else if (rn != "void") wmask = 1ULL;
+          } else if (arg_only_lib && !is_nr && !proto.ret.indirect_result) {
+            if (sym == "_swift_getSingletonMetadata" || sym == "_swift_getGenericMetadata" || sym == "_$sSaMa" ||
+                sym == "_$sSqMa" || sym == "_$sSDMa" || sym == "_swift_updateClassMetadata2" ||
+                sym == "_$s10Foundation3URLVMa" || sym == "_$s8Dispatch0A3QoSVMa" ||
+                sym == "_$s10Foundation4DateVMa" || sym == "_$s8Dispatch0A13WorkItemFlagsVMa" ||
+                sym == "_$s10Foundation10URLRequestVMa" ||
+                sym == "_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyOMa" ||
+                sym == "_$sSo17OS_dispatch_queueC8DispatchE10AttributesVMa" ||
+                sym == "_$s10Foundation11JSONEncoderCMa" || sym == "_$ss25FloatingPointRoundingRuleOMa" ||
+                sym == "_$s10Foundation4UUIDVMa" || sym == "_$s10Foundation11JSONDecoderCMa" ||
+                sym == "_$sSS10FoundationE8EncodingVMa" || sym == "_$s9CryptoKit0aB5ErrorOMa" ||
+                sym == "_$s8Dispatch0A4TimeVMa" || sym == "_$s7Network13NWPathMonitorCMa" ||
+                sym == "_$s10Foundation12CharacterSetVMa" || sym == "_$s10Foundation6LocaleVMa" ||
+                sym == "_$sScMMa" ||
+                sym == "_swift_allocError" || sym == "_swift_getAssociatedTypeWitness") {
+              wmask = 3ULL;
+            } else if (sym == "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") {
+              wmask = 1ULL;
+            } else {
+              continue;
+            }
+          }
+          const bool wx0 = (sym == "_memcpy" || sym == "memcpy" || sym == "_memmove" || sym == "memmove" ||
+                            sym == "_memset" || sym == "memset" || sym == "_bzero" || sym == "bzero");
+          extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits, false, wx0, widths};
+        }
+      }
+    }
+    const void* prev_extra_known = ctx.extra_known_callees;
+    const uint32_t prev_extra_known_count = ctx.extra_known_callee_count;
+    if (extra_known_count) {
+      ctx.extra_known_callees = extra_known;
+      ctx.extra_known_callee_count = extra_known_count;
+    }
+    hex::decompiler::ir::Arm64RodataRegion callee_ro[MachoImports::max_callee_const]{};
+    for (uint32_t ci = 0u; ci < cc_slice_count; ++ci) {
+      callee_ro[ci] = {cc_slices[ci].va, cc_slices[ci].bytes, cc_slices[ci].size};
+    }
+    const void* prev_callee_ro = ctx.callee_rodata;
+    const uint32_t prev_callee_ro_count = ctx.callee_rodata_count;
+    if (cc_slice_count) {
+      ctx.callee_rodata = callee_ro;
+      ctx.callee_rodata_count = cc_slice_count;
+    }
+    hex::decompiler::UserDecompileContext::ObjcCallSiteProto site_protos[MachoImports::max_direct_dispatch_sites]{};
+    uint32_t site_proto_count = 0u;
+    if (direct_proto_count && (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax) {
+      for (uint32_t di = 0u; di < direct_proto_count; ++di) {
+        const auto& dp = direct_protos[di];
+        if (!dp.argc || dp.argc > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) continue;
+        // REG-DISPLAY-REVIEW-EXPLICIT: never let the inferred callsite
+        // override an explicit declaration or a user-provided alias.
+        if (const auto* cp = ctx.lookup_call_proto(dp.target)) {
+          if (cp->proto_flags != inferred || cp->leaf_evidence) continue;
+        }
+        const char* expected_name = dp.is_verified_nslog ? "_NSLog"
+                                   : (dp.is_super2 ? "_objc_msgSendSuper2" : "_objc_msgSend");
+        if (const char* existing_name = ctx.lookup_name(dp.target)) {
+          if (hex::StringView(existing_name) != expected_name) continue;
+        }
+        auto& sp = site_protos[site_proto_count++];
+        sp.pc = dp.pc;
+        sp.arg_count = dp.argc;
+        sp.ret_kind = dp.ret_kind;
+        sp.proto_flags = dp.proto_flags;
+        sp.is_verified_nslog = dp.is_verified_nslog;
+        for (uint32_t k = 0u; k < dp.argc; ++k) sp.arg_kinds[k] = dp.arg_kinds[k];
+        if (dp.is_verified_nslog && dp.argc >= 2u && hex_engine_decompile_get_abi_profile() != 2u) use_darwin = true;
+        if (!ctx.lookup_name(dp.target)) {
+          const char* sym_name = dp.is_verified_nslog ? "_NSLog"
+                                 : (dp.is_super2 ? "_objc_msgSendSuper2" : "_objc_msgSend");
+          const uint32_t sym_len = dp.is_verified_nslog ? 6u : (dp.is_super2 ? 19u : 13u);
+          ctx.add_name(dp.target, sym_name, sym_len);
+        }
+      }
+    }
+    const auto* prev_objc_site_protos = ctx.objc_callsite_protos;
+    const uint32_t prev_objc_site_proto_count = ctx.objc_callsite_proto_count;
+    if (site_proto_count) {
+      ctx.objc_callsite_protos = site_protos;
+      ctx.objc_callsite_proto_count = site_proto_count;
+    }
     const auto* previous = g_default_decomp_session.abi;
     if (use_darwin && !previous) g_default_decomp_session.abi = &kDarwinProfile;
     const auto status = installed ? emit() : HEX_ERR_UNSUPPORTED;
     g_default_decomp_session.abi = previous;
+    ctx.objc_callsite_protos = prev_objc_site_protos;
+    ctx.objc_callsite_proto_count = prev_objc_site_proto_count;
+    ctx.callee_rodata = prev_callee_ro;
+    ctx.callee_rodata_count = prev_callee_ro_count;
+    ctx.extra_known_callees = prev_extra_known;
+    ctx.extra_known_callee_count = prev_extra_known_count;
+    ctx.chkstk_blr_pcs = prev_chkstk_pcs;
+    ctx.chkstk_blr_count = prev_chkstk_count;
+    ctx.disable_outlined_reg_shuffle = prev_disable_shuf;
+    ctx.tlv_vars_va = prev_tlv_va;
+    ctx.tlv_vars_size = prev_tlv_size;
+    ctx.macho_image_base = prev_img_base;
     for (uint32_t i = 0; i < named_count; ++i) ctx.names[named_stubs[i]].supplies_x1 = false;
     ctx.name_count = names;
     ctx.call_proto_count = protos;
@@ -1065,6 +1445,10 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     return status;
   };
   auto status = refined();
+  if (status != HEX_OK && allow_shuf) {
+    allow_shuf = false;
+    status = refined();
+  }
   if (status != HEX_OK) {
     // REG-MACHO-FP-RETRY (wasm-first-migration): in fixture 4921 the
     // D0 return of CACurrentMediaTime rejects the combined refinement.
@@ -1077,8 +1461,10 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       hex::abi::TypeDesc args[8]{};
       if (!rows[i].selector && hex::decompiler::passes::resolve_known_library_call_proto(
               imports.symbol(rows[i]).data(), &proto, args, 8, true) && proto.has_return &&
-          proto.ret.type_name && (hex::StringView(proto.ret.type_name) == "double" ||
-                                  hex::StringView(proto.ret.type_name) == "float")) {
+          ((proto.ret.type_name && (hex::StringView(proto.ret.type_name) == "double" ||
+                                    hex::StringView(proto.ret.type_name) == "float")) ||
+           (proto.ret.is_hfa == hex::abi::TriBool::TRUE_VAL &&
+            proto.ret.member_count >= 2u && proto.ret.member_count <= 4u))) {
         rows[i].length = 0;
         skip_fp = true;
       } else {
@@ -1086,6 +1472,22 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       }
     }
     if (skip_fp && keep) status = refined();
+  }
+  if (status != HEX_OK) {
+    // REG-MACHO-OBJC-RETRY: if a non-nullary ObjC protocol prototype (e.g.
+    // countByEnumeratingWithState:objects:count: in 0x1016a573c) triggers a
+    // backend CLOBBER_FULL rejection on X1, drop only that prototype and retry
+    // so unrelated import-stub and selector resolutions are preserved.
+    bool dropped = false;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!rows[i].selector || !rows[i].objc_ret_kind || rows[i].class_argc < 3 ||
+          rows[i].instance_argc) continue;
+      rows[i].class_argc = 0;
+      rows[i].objc_ret_kind = 0;
+      rows[i].objc_proto_flags = 0;
+      dropped = true;
+    }
+    if (dropped) status = refined();
   }
   return status == HEX_OK ? status : emit();
 }
@@ -1328,9 +1730,78 @@ uint32_t hex_engine_callee_code_missing(
   const uint64_t base = base_lo | (static_cast<uint64_t>(base_hi) << 32u);
   const uint32_t n = hex::decompiler::ir::collect_arm64_direct_targets(words, word_count, base, targets, kMaxTargets);
   const auto& code = g_default_decomp_session.callee_code;
+  const auto& ctx = hex::decompiler::get_user_decompile_context();
+  hex::decompiler::ir::Arm64KnownCallee* known = nullptr;
+  uint32_t known_count = 0u;
+  const uint32_t extra_cnt = (ctx.extra_known_callees && ctx.extra_known_callee_count)
+                                 ? ctx.extra_known_callee_count
+                                 : 0u;
+  if (ctx.call_proto_count > 0u || extra_cnt > 0u || ctx.name_count > 0u) {
+    known = g_scratch_arena.alloc<hex::decompiler::ir::Arm64KnownCallee>(
+        ctx.call_proto_count + extra_cnt + ctx.name_count);
+    if (known) {
+      for (uint32_t pi = 0u; pi < ctx.call_proto_count; ++pi) {
+        if (hex::decompiler::passes::summarize_explicit_arm64_callee(ctx, ctx.call_protos[pi], known[known_count]))
+          ++known_count;
+      }
+      if (extra_cnt > 0u) {
+        const auto* extras = static_cast<const hex::decompiler::ir::Arm64KnownCallee*>(ctx.extra_known_callees);
+        for (uint32_t ei = 0u; ei < extra_cnt; ++ei) {
+          if (!extras[ei].target) continue;
+          bool dup = false;
+          for (uint32_t ki = 0u; ki < known_count; ++ki) {
+            if (known[ki].target == extras[ei].target) { dup = true; break; }
+          }
+          if (!dup) known[known_count++] = extras[ei];
+        }
+      }
+      for (uint32_t ni = 0u; ni < ctx.name_count; ++ni) {
+        const auto& ne = ctx.names[ni];
+        // #10312 test_round1_hardening_negative_controls: a user label
+        // such as "_printf" alone cannot override the mapped instructions.
+        const auto* evidence = ctx.lookup_call_proto(ne.addr);
+        if (!evidence || !(evidence->proto_flags & 4u)) continue;
+        if (!ne.addr || !ne.name[0]) continue;
+        if (!hex::decompiler::ir::is_known_noreturn_symbol(ne.name, 0u)) continue;
+        bool dup = false;
+        for (uint32_t ki = 0u; ki < known_count; ++ki) {
+          if (known[ki].target == ne.addr) { dup = true; break; }
+        }
+        if (dup) continue;
+        hex::abi::CallPrototype np{};
+        hex::abi::TypeDesc nargs[8]{};
+        if (!hex::decompiler::passes::resolve_known_library_call_proto(ne.name, &np, nargs, 8u, true)) continue;
+        if (np.variadic || np.ret.indirect_result || (!np.has_args && np.arg_count > 0u) || np.arg_count > 8u) continue;
+        uint64_t rmask = 0u;
+        uint16_t widths = 0u;
+        uint32_t gp_i = 0u, fp_i = 0u;
+        bool ok = true;
+        for (uint32_t a = 0u; a < np.arg_count; ++a) {
+          const auto& ad = np.args[a];
+          if (!ad.type_name || !ad.type_name[0] || ad.swift_role != hex::abi::SwiftParamRole::NONE) { ok = false; break; }
+          const hex::StringView tn(ad.type_name);
+          if (ad.is_vector == hex::abi::TriBool::TRUE_VAL || tn == "double" || tn == "float") {
+            if (fp_i >= 8u) { ok = false; break; }
+            widths |= static_cast<uint16_t>((tn == "float" ? 1u : tn == "double" ? 2u : 3u) << (fp_i * 2u));
+            rmask |= 1ULL << (32u + fp_i++);
+          } else {
+            if (gp_i >= 8u) { ok = false; break; }
+            rmask |= 1ULL << gp_i++;
+          }
+        }
+        if (!ok) continue;
+        known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, 0u, true, 0u, false, false, widths};
+      }
+    }
+  }
+  const auto* callee_ro = (ctx.callee_rodata && ctx.callee_rodata_count)
+      ? static_cast<const hex::decompiler::ir::Arm64RodataRegion*>(ctx.callee_rodata)
+      : nullptr;
+  const uint32_t callee_ro_n = callee_ro ? ctx.callee_rodata_count : 0u;
   uint32_t missing = 0u;
   if (hex::decompiler::ir::analyze_arm64_callee_reads(
-          g_scratch_arena, code.regions, code.count, targets, n, reads, out, cap, &missing) != HEX_OK) return 0u;
+          g_scratch_arena, code.regions, code.count, targets, n, reads, out, cap, &missing,
+          known, known_count, callee_ro, callee_ro_n) != HEX_OK) return 0u;
   return missing;
 }
 

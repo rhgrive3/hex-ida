@@ -1128,6 +1128,21 @@ test('#10212 a prepared D0 never replaces the forwarded receiver', async () => {
   }
 });
 
+// Receiver loads may remain staged when the consumer is an Objective-C
+// display expression. Verify the single exact renamed receiver load and
+// its immediately following message, not just occurrence of its spelling.
+function assertCustomerClearReceiver(code) {
+  assert.match(code,/void __Bag_clear_\(uint64_t\s*\*\s*customer\)/,code);
+  assert.equal(code.match(/customer\[1\]/g)?.length,1,code);
+  assert.equal(code.match(/removeAllObjects\]/g)?.length,1,code);
+  // #10314 + #10308: v1 holds the one alias load. Execute the actual
+  // operand selected immediately before this send, with no intervening use.
+  const staged = code.match(/uint64_t\s+(\w+)\s*=\s*([^;\n]+);\s*\[\1 removeAllObjects\];/);
+  const direct = code.match(/\[([^;\n]+) removeAllObjects\];/);
+  assert.ok(direct, code);
+  checkAliasReceiver(code, staged ? staged[2] : direct[1], 'customer');
+}
+
 // #10212: a variable name changes spelling, never the verified IMP ABI.
 test('#10212 current variable names preserve verified Objective-C arguments and returns', async () => {
   const {BASE} = await import('../helpers/objc-macho-image.mjs');
@@ -1147,9 +1162,7 @@ test('#10212 current variable names preserve verified Objective-C arguments and 
     assert.match(open.pseudocode, /return .*\[self openURL:customer options:a4\]/);
     const clear = await verifiedDispatch('clear', 'v16@0:8', '_objc_msgSend$removeAllObjects', false, {notes:notes('self')});
     assert.match(clear.pseudocode, /void __Bag_clear_/);
-    const receiver = clear.pseudocode.match(/\[([^;\n]+) removeAllObjects\];/);
-    assert.ok(receiver, clear.pseudocode);
-    checkAliasReceiver(clear.pseudocode, receiver[1], 'customer');
+    assertCustomerClearReceiver(clear.pseudocode);
     assert.equal(clear.completeness, 'partial');
     assert.ok(clear.lossReasons.includes('unknown-call-arguments'));
     assert.ok(clear.lossReasons.includes('dropped-tail-call'));
@@ -1163,9 +1176,7 @@ test('#10212 a new decimal Map rename supersedes a cached verified signature', a
   const notes = {vars:new Map([[BASE + ':self', 'receiver'], [BASE + ':a1', 'customer']])};
   const value = await verifiedDispatch('clear', 'v16@0:8', '_objc_msgSend$removeAllObjects', false, {notes, warm:true});
   assert.match(value.pseudocode, /void __Bag_clear_\(uint64_t\*customer\)/);
-  const receiver = value.pseudocode.match(/\[([^;\n]+) removeAllObjects\];/);
-  assert.ok(receiver, value.pseudocode);
-  checkAliasReceiver(value.pseudocode, receiver[1], 'customer');
+  assertCustomerClearReceiver(value.pseudocode);
   assert.equal(value.completeness, 'partial');
   assert.ok(value.lossReasons.includes('unknown-call-arguments'));
   assert.ok(value.lossReasons.includes('dropped-tail-call'));
@@ -1809,7 +1820,31 @@ test('REG-OBJC-MULTI-CLASS: link SEL/object and SEL/block declarations independe
   assert.ok(!result.lossReasons.includes('unknown-call-arguments'));
   assert.match(result.pseudocode, /load:a3 object:(?:a1|self)/);
   assert.match(result.pseudocode, /tell:a3 callback:a4/);
-  assert.equal(result.pseudocode.match(/\*\(uint64_t\*\)unk_100004108/g)?.length, 2);
+  const loadText=String.raw`\*\(uint64_t\s*\*\)unk_100004108`;
+  assert.equal(result.pseudocode.match(new RegExp(loadText,'g'))?.length,2);
+  // Both displayed receivers must be separate live loads in order: the
+  // later send must consume the second load *after* the first send, never
+  // reuse or hoist the earlier receiver. Formatting whitespace is immaterial.
+  const rows=result.pseudocode.split('\n').map(s=>s.trim()).filter(Boolean);
+  const sendRows=[rows.findIndex(s=>s.includes(' load:a3 object:')),rows.findIndex(s=>s.includes(' tell:a3 callback:'))];
+  assert.ok(sendRows[0]>=0 && sendRows[1]>sendRows[0],result.pseudocode);
+  let previous=-1;
+  const receivers=new Set();
+  for(const row of sendRows) {
+    const send=rows[row];
+    if (!new RegExp(loadText).test(send)) {
+      const receiver=/^\[([A-Za-z_]\w*)\s/.exec(send)?.[1];
+      assert.ok(receiver && !receivers.has(receiver),result.pseudocode);
+      receivers.add(receiver);
+      const def=new RegExp('\\b'+receiver+'\\s*=\\s*'+loadText+';');
+      const between=rows.slice(previous+1,row);
+      const defs=between.filter(s=>def.test(s));
+      assert.equal(defs.length,1,result.pseudocode);
+      const later=between.slice(between.indexOf(defs[0])+1).join('\n');
+      assert.doesNotMatch(later,new RegExp('\\b'+receiver+'\\s*='),result.pseudocode);
+    }
+    previous=row;
+  }
   tell.types = 'v32@0:8:16@?20'; // misaligned block argument
   const missingBlock = await run();
   assert.ok(missingBlock.lossReasons.includes('unknown-call-arguments'));

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assertFixtureC } from '../tools/decompiler/quality/fixture-c-oracle.mjs';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   getFallbackCount,
@@ -23,6 +25,35 @@ function assertValidC11(code, label) {
     0,
     `${label}: generated C failed strict -std=c11 syntax check:\n${res.stderr}\n--- CODE ---\n${code}`,
   );
+}
+
+// Direct native WASM Recompile intent, keeping the actual W carrier; the
+// ordinary bridge below intentionally asks for Display. No display-signature
+// substitution may satisfy this ABI check.
+function nativeRecompile(words, name) {
+  const ex = getHexEngineExports();
+  ex.hex_engine_scratch_reset();
+  const wordsPtr = ex.hex_engine_scratch_alloc(words.length*4);
+  const nameBytes = new TextEncoder().encode(name);
+  const namePtr = ex.hex_engine_scratch_alloc(nameBytes.length);
+  new Uint32Array(ex.memory.buffer,wordsPtr,words.length).set(words);
+  new Uint8Array(ex.memory.buffer,namePtr,nameBytes.length).set(nameBytes);
+  const status = ex.hex_engine_decompile_arm64(wordsPtr,words.length,0x1000n,namePtr,nameBytes.length,1<<9); // HEX_EMIT_FLAG_RECOMPILE_C
+  assert.equal(status,0,name);
+  const ptr = ex.hex_engine_decompile_get_text_ptr(), len = ex.hex_engine_decompile_get_text_len();
+  assert.ok(ptr && len,name);
+  return new TextDecoder().decode(new Uint8Array(ex.memory.buffer,ptr,len));
+}
+
+function assertRunsC11(code, label) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'hex-w-return-check-'));
+  try {
+    const exe = path.join(dir,'check');
+    const built = spawnSync('clang',['-x','c','-std=c11','-O2','-fsanitize=undefined','-fno-sanitize-recover=undefined','-','-o',exe], {input:code,encoding:'utf8'});
+    assert.equal(built.status,0,label + ': ' + built.stderr);
+    const executed = spawnSync(exe,[],{encoding:'utf8'});
+    assert.equal(executed.status,0,label + ': ' + executed.stderr);
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 }
 
 test('WASM 10-Swarm invariants: 0 external imports', async () => {
@@ -69,9 +100,38 @@ int main(int argc, char **argv) {
     funcName: 'fn_ldrsb_w',
   });
   assert.ok(ldrsbW?.pseudocode, 'LDRSB Wt should decompile');
-  assert.match(ldrsbW.pseudocode, /^uint32_t fn_ldrsb_w\(int8_t\* a1\)$/m);
-  assert.match(ldrsbW.pseudocode, /return \(int8_t\)a1\[1\];/, 'signed byte converted to unsigned W0');
+  // #10314: the signed source interpretation in Display must not alter
+  // native Recompile's zero-extended W0 carrier or the observed bits.
+  assert.match(ldrsbW.pseudocode, /^int32_t fn_ldrsb_w\(int8_t\* a1\)$/m);
+  assert.match(ldrsbW.pseudocode, /return \(int8_t\)a1\[1\];/, 'signed byte interpretation');
   assertValidC11(ldrsbW.pseudocode, 'LDRSB Wt');
+  const rawLdrsb = nativeRecompile([0x91000400,0x39c00000,0xd65f03c0], 'raw_ldrsb_w');
+  assert.match(rawLdrsb, /^uint32_t raw_ldrsb_w\(int8_t\* a1\)$/m);
+  assert.match(rawLdrsb,/a1\[1\]/);
+  assertValidC11(rawLdrsb,'LDRSB Wt Recompile');
+  // Same exact ADD W,SXTH W fixture as ida-supremacy-helper-cap: its old
+  // uint32_t signature requirement remains mandatory in Recompile mode.
+  const rawSxth = nativeRecompile([0x0b000020,0x13003c00,0xd65f03c0], 'raw_process_short');
+  assert.match(rawSxth,/^uint32_t raw_process_short\(uint64_t a1, uint64_t a2\)$/m);
+  assert.match(rawSxth,/\(int16_t\)\(/);
+  assertValidC11(rawSxth,'SXTH Wt Recompile');
+  assertRunsC11(ldrsbW.pseudocode+'\n'+rawLdrsb+'\n'+rawSxth+`
+int main(void) {
+  for (int n=-128;n<128;++n) {
+    int8_t data[2]={0,(int8_t)n};
+    if ((int64_t)fn_ldrsb_w(data) != n) return 1;
+    uint64_t expected = n<0 ? UINT64_C(0xffffff00)+(uint8_t)n : (uint64_t)n;
+    if ((uint64_t)raw_ldrsb_w(data) != expected) return 2;
+  }
+  for (uint32_t n=0;n<65536u;++n) {
+    uint64_t a=UINT64_C(0xffff00000000)+n;
+    uint64_t b=UINT64_C(0xffffffff0000)+1;
+    uint32_t low=(n+1)&65535u;
+    uint64_t expected = low>=32768u ? (UINT64_C(0xffff0000)|low) : low;
+    if ((uint64_t)raw_process_short(a,b) != expected) return 3;
+  }
+  return 0;
+}`, 'W carrier/display split');
 
   // 3) ADD X0, X0, #1; SDIV W0, W0, W1 = 0x1AC10C00; RET = 0xD65F03C0
   const sdiv32 = wasmDecompileArm64Function({

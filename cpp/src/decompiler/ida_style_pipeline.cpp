@@ -1832,7 +1832,7 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     }
 
     // 6. Pre-tidy optimization (decls, types, webs, copy/const prop, dead elim, rename)
-    run_pre_tidy_optimization(ctx, sig_rec, sig, body, renamed_float_names);
+    run_pre_tidy_optimization(ctx, sig_rec, sig, body, prelude, renamed_float_names);
     if (ctx.check_oom()) return -HEX_ERR_OOM;
     if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
                                all_input_recs, sig, renamed_float_names)) {

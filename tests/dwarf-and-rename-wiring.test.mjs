@@ -235,7 +235,10 @@ test('2. worker.js prefetchDwarfSections adds selected.fileOffset baseOffset for
   const workerSrc = fs.readFileSync(new URL('../js/platform/worker.js', import.meta.url), 'utf8');
   const start = workerSrc.indexOf('async function prefetchDwarfSections(selected, signal)');
   assert.ok(start >= 0, 'prefetchDwarfSections must exist');
-  const body = workerSrc.slice(start, start + 1800);
+  const end = workerSrc.indexOf('\n}', start);
+  assert.ok(end > start, 'check the complete prefetch function');
+  const body = workerSrc.slice(start, end);
+  assert.match(body, /readBoundedRange\(source, baseOffset, Number\(selected.fileSize\), signal\)/);
   assert.match(body, /const\s+baseOffset\s*=\s*BigInt\(selected\?\.fileOffset\s*\?\?\s*0\);/);
   assert.match(body, /readBoundedRange\(source,\s*baseOffset\s*\+\s*BigInt\(sec\.fileOffset\),\s*size,\s*signal\)/);
 

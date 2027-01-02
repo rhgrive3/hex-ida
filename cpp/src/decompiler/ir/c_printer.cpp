@@ -184,6 +184,7 @@ struct CallExternSet {
   CType inline_ret_types[kCap]{};
   const CFuncSig* inline_sigs[kCap]{};
   CallExternState inline_state[kCap]{};
+  const CFuncSig* inline_direct_shapes[kCap]{};
   bool inline_has_unproto_void[kCap]{};
   bool inline_indirect_x8_cast[kCap]{};
   hex::StringView* names = inline_names;
@@ -193,6 +194,7 @@ struct CallExternSet {
   // a direct site supplies the declaration.
   const CFuncSig** sigs = inline_sigs;
   CallExternState* state = inline_state;
+  const CFuncSig** direct_shapes = inline_direct_shapes;
   // At least one unprototyped void direct site was observed (conflicts with
   // any prototyped call_sig on the same symbol, regardless of visit order).
   bool* has_unproto_void = inline_has_unproto_void;
@@ -214,9 +216,10 @@ struct CallExternSet {
     auto* r = work_arena->alloc<CType>(kArenaCap);
     auto* sg = work_arena->alloc<const CFuncSig*>(kArenaCap);
     auto* st = work_arena->alloc<CallExternState>(kArenaCap);
+    auto* shapes = work_arena->alloc<const CFuncSig*>(kArenaCap);
     auto* uv = work_arena->alloc<bool>(kArenaCap);
     auto* ix = work_arena->alloc<bool>(kArenaCap);
-    if (!n || !r || !sg || !st || !uv || !ix) {
+    if (!n || !r || !sg || !st || !shapes || !uv || !ix) {
       work_arena->restore(mark);
       return false;
     }
@@ -225,6 +228,7 @@ struct CallExternSet {
       r[j] = ret_types[j];
       sg[j] = sigs[j];
       st[j] = state[j];
+      shapes[j] = direct_shapes[j];
       uv[j] = has_unproto_void[j];
       ix[j] = indirect_x8_cast[j];
     }
@@ -232,6 +236,7 @@ struct CallExternSet {
     ret_types = r;
     sigs = sg;
     state = st;
+    direct_shapes = shapes;
     has_unproto_void = uv;
     indirect_x8_cast = ix;
     cap = kArenaCap;
@@ -261,6 +266,19 @@ static CType normalize_decl_type(const CType& t) {
 
 static bool same_decl_type(const CType& a, const CType& b) {
   return normalize_decl_type(a).equals(normalize_decl_type(b));
+}
+
+static bool same_func_sig_params(const CFuncSig* a, const CFuncSig* b) {
+  if (!a || !b) return false;
+  if (a->param_count != b->param_count || a->is_variadic != b->is_variadic ||
+      a->indirect_result_x8 != b->indirect_result_x8 || a->x8_vector_inout != b->x8_vector_inout ||
+      a->swift_context_last != b->swift_context_last ||
+      a->bridge_gp_results != b->bridge_gp_results) return false;
+  for (uint32_t i = 0u; i < a->param_count; ++i) {
+    if (!a->param_types || !b->param_types) return false;
+    if (!same_decl_type(a->param_types[i], b->param_types[i])) return false;
+  }
+  return true;
 }
 
 static bool same_func_sig(const CFuncSig* a, const CFuncSig* b) {
@@ -496,6 +514,7 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     set.sigs[i] = nullptr;
     set.state[i] = CallExternState::Empty;
     set.has_unproto_void[i] = false;
+    set.direct_shapes[i] = nullptr;
     set.indirect_x8_cast[i] = false;
     ++set.count;
   }
@@ -552,6 +571,18 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     set.indirect_x8_cast[i] = true;
     return;
   }
+  // #10312 test_display_arity_permutations: widening void(T) and T(T)
+  // must not hide a later incompatible T(T,T) declaration, in any order.
+  if (func.display_abi_gaps && call_sig && !cur_x8_direct) {
+    const auto* prior = set.direct_shapes[i];
+    if (prior && (prior->param_count != call_sig->param_count ||
+                  prior->is_variadic != call_sig->is_variadic)) {
+      set.state[i] = CallExternState::Conflict;
+      set.sigs[i] = nullptr;
+      return;
+    }
+    set.direct_shapes[i] = call_sig;
+  }
   if (is_void_site && !call_sig) {
     // Unprototyped void direct site: conflicts if an existing signature requires
     // a prototype, otherwise degrades an optional prototype to unprototyped.
@@ -607,12 +638,40 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
         set.sigs[i] = nullptr;
         return;
       }
+      // Optional-proto void vs non-void GP sites (e.g. BL discarding X0 vs
+      // tailcall B or pointer view): widen to DirectX0Widened (or keep shared
+      // optional prototype when parameter types match) instead of conflicting.
+      if (func.display_abi_gaps && !sig_requires_proto(set.sigs[i]) && !sig_requires_proto(call_sig)) {
+        const bool prev_is_void =
+            set.ret_types[i].kind == CTYPE_VOID && set.ret_types[i].ptr_depth == 0u;
+        const bool cur_is_void = site.kind == CTYPE_VOID && site.ptr_depth == 0u;
+        if (prev_is_void != cur_is_void) {
+          const CType keep = prev_is_void ? site : set.ret_types[i];
+          const bool same_arity =
+              !set.sigs[i] || !call_sig ||
+              (set.sigs[i]->param_count == call_sig->param_count &&
+               set.sigs[i]->is_variadic == call_sig->is_variadic);
+          if (same_arity && is_x0_castable_ret(keep) && !is_scalar_bool(keep)) {
+            if (set.sigs[i] && call_sig && same_func_sig_params(set.sigs[i], call_sig)) {
+              set.ret_types[i] = keep;
+              set.sigs[i] = prev_is_void ? call_sig : set.sigs[i];
+            } else {
+              set.state[i] = CallExternState::DirectX0Widened;
+              set.ret_types[i] = CType::unknown();
+              set.sigs[i] = nullptr;
+            }
+            return;
+          }
+        }
+      }
       set.state[i] = CallExternState::Conflict;
       set.sigs[i] = nullptr;
       return;
     }
     case CallExternState::DirectX0Widened:
-      if (is_scalar_bool(site) || !is_x0_castable_ret(site) || sig_requires_proto(call_sig)) {
+      if (is_scalar_bool(site) ||
+          (!is_x0_castable_ret(site) && !(site.kind == CTYPE_VOID && site.ptr_depth == 0u)) ||
+          sig_requires_proto(call_sig)) {
         set.state[i] = CallExternState::Conflict;
         set.sigs[i] = nullptr;
       }

@@ -10,6 +10,7 @@
 #include "decompiler/ir/ir_library_inputs.hpp"
 #include "decompiler/ir/ir_fresh_return.hpp"
 #include "decompiler/ir/ir_sp_analysis.hpp"
+#include "decompiler/known_call_sigs_table.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -2102,12 +2103,115 @@ struct CallArgRootCtx {
   const SsaCallProtoLookup* protos;
 };
 
+static hex::abi::TypeDesc objc_site_param_desc(uint8_t pk) {
+  hex::abi::TypeDesc t{};
+  switch (pk) {
+    case hex_known_sigs::PK_INT:
+      t.type_name = "int"; t.bits = 32u; t.bytes = 4u; t.is_signed = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::PK_LONG:
+      t.type_name = "int64_t"; t.bits = 64u; t.bytes = 8u; t.is_signed = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::PK_SIZE:
+      t.type_name = "size_t"; t.bits = 64u; t.bytes = 8u; t.is_signed = hex::abi::TriBool::FALSE_VAL; break;
+    case hex_known_sigs::PK_PTR:
+      t.type_name = "void *"; t.bits = 64u; t.bytes = 8u; t.is_pointer = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::PK_DOUBLE:
+      t.type_name = "double"; t.bits = 64u; t.bytes = 8u; break;
+    case hex_known_sigs::PK_FLOAT:
+      t.type_name = "float"; t.bits = 32u; t.bytes = 4u; break;
+    case hex_known_sigs::PK_UINT:
+      t.type_name = "uint32_t"; t.bits = 32u; t.bytes = 4u; t.is_signed = hex::abi::TriBool::FALSE_VAL; break;
+    case hex_known_sigs::PK_CHAR:
+      t.type_name = "int8_t"; t.bits = 8u; t.bytes = 1u; t.is_signed = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::PK_UINT64:
+    default:
+      t.type_name = "uint64_t"; t.bits = 64u; t.bytes = 8u; t.is_signed = hex::abi::TriBool::FALSE_VAL; break;
+  }
+  return t;
+}
+
+static hex::abi::TypeDesc objc_site_ret_desc(uint8_t rk, uint8_t proto_flags) {
+  hex::abi::TypeDesc t{};
+  if (proto_flags == 8u && rk == hex_known_sigs::RET_UINT) {
+    t.type_name = "bool"; t.bits = 8u; t.bytes = 1u; t.is_signed = hex::abi::TriBool::FALSE_VAL;
+    return t;
+  }
+  switch (rk) {
+    case hex_known_sigs::RET_VOID:
+      t.type_name = "void"; t.is_void = true; break;
+    case hex_known_sigs::RET_INT:
+      t.type_name = "int"; t.bits = 32u; t.bytes = 4u; t.is_signed = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::RET_LONG:
+      t.type_name = "int64_t"; t.bits = 64u; t.bytes = 8u; t.is_signed = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::RET_SIZE:
+      t.type_name = "size_t"; t.bits = 64u; t.bytes = 8u; t.is_signed = hex::abi::TriBool::FALSE_VAL; break;
+    case hex_known_sigs::RET_PTR:
+      t.type_name = "void *"; t.bits = 64u; t.bytes = 8u; t.is_pointer = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::RET_DOUBLE:
+      t.type_name = "double"; t.bits = 64u; t.bytes = 8u; break;
+    case hex_known_sigs::RET_FLOAT:
+      t.type_name = "float"; t.bits = 32u; t.bytes = 4u; break;
+    case hex_known_sigs::RET_UINT:
+      t.type_name = "uint32_t"; t.bits = 32u; t.bytes = 4u; t.is_signed = hex::abi::TriBool::FALSE_VAL; break;
+    case hex_known_sigs::RET_UINT64:
+    default:
+      t.type_name = "uint64_t"; t.bits = 64u; t.bytes = 8u; t.is_signed = hex::abi::TriBool::FALSE_VAL; break;
+  }
+  return t;
+}
+
+static bool fill_objc_callsite_proto(const UserDecompileContext* uctx, const SsaFunction* fn,
+                                     uint32_t call_inst_id, hex::abi::TypeDesc* arg_buf,
+                                     hex::abi::CallPrototype* out) {
+  if (!uctx || !uctx->objc_callsite_proto_count || !fn || call_inst_id >= fn->num_insts ||
+      !arg_buf || !out) return false;
+  const auto* p = uctx->lookup_objc_callsite_proto(fn->insts[call_inst_id].pc);
+  const uint8_t min_args = p && p->is_verified_nslog ? 1u : 2u;
+  if (!p || p->arg_count < min_args || p->arg_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) return false;
+  *out = hex::abi::CallPrototype{};
+  out->has_args = true;
+  out->arg_count = p->arg_count;
+  out->variadic = p->is_verified_nslog;
+  out->fixed_param_count = p->is_verified_nslog ? 1 : -1;
+  out->library_proto = true;
+  for (uint32_t i = 0u; i < p->arg_count; ++i) {
+    arg_buf[i] = objc_site_param_desc(p->arg_kinds[i]);
+  }
+  out->args = arg_buf;
+  out->has_return = true;
+  out->ret = objc_site_ret_desc(p->ret_kind, p->proto_flags);
+  return true;
+}
+
+struct ObjcCallSiteProtoAdapter {
+  const SsaCallProtoLookup* inner;
+  const UserDecompileContext* uctx;
+  const SsaFunction* fn;
+  hex::abi::TypeDesc arg_buf[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
+  static bool resolve(void* user, uint64_t target, uint32_t call_inst_id,
+                      hex::abi::CallPrototype* out) {
+    auto* self = static_cast<ObjcCallSiteProtoAdapter*>(user);
+    if (!self) return false;
+    if (fill_objc_callsite_proto(self->uctx, self->fn, call_inst_id, self->arg_buf, out)) {
+      return true;
+    }
+    return self->inner && self->inner->resolve &&
+           self->inner->resolve(self->inner->user, target, call_inst_id, out);
+  }
+};
+
 static uint64_t resolve_call_arg_roots(void* user, uint32_t call_inst_id, uint64_t target) {
   const CallArgRootCtx* ctx = static_cast<const CallArgRootCtx*>(user);
-  if (!ctx || !ctx->protos || !ctx->protos->resolve) return 0ULL;
+  if (!ctx) return 0ULL;
 
+  hex::abi::TypeDesc site_args[HEX_USER_CTX_MAX_CALL_PROTO_ARGS]{};
   hex::abi::CallPrototype proto{};
-  if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto) || !proto.has_args) {
+  const bool from_site = ctx->display && ctx->display->output_intent == IrV2OutputIntent::Display &&
+      ctx->display->fold_global_addresses && ctx->display->user_ctx &&
+      !ctx->display->user_ctx->objc_c_syntax &&
+      fill_objc_callsite_proto(ctx->display->user_ctx, ctx->fn, call_inst_id, site_args, &proto);
+  if (!from_site &&
+      (!ctx->protos || !ctx->protos->resolve ||
+       !ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto) || !proto.has_args)) {
     return 0ULL;
   }
 
@@ -2136,9 +2240,14 @@ static bool resolve_call_arg_roots_v2(void* user,
   const CallArgRootCtx* ctx = static_cast<const CallArgRootCtx*>(user);
   if (!ctx) return true;
 
+  hex::abi::TypeDesc site_args[HEX_USER_CTX_MAX_CALL_PROTO_ARGS]{};
   hex::abi::CallPrototype proto{};
-  if (!ctx->protos || !ctx->protos->resolve ||
-      !ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto)) {
+  const bool from_site = ctx->display && ctx->display->output_intent == IrV2OutputIntent::Display &&
+      ctx->display->fold_global_addresses && ctx->display->user_ctx &&
+      !ctx->display->user_ctx->objc_c_syntax &&
+      fill_objc_callsite_proto(ctx->display->user_ctx, ctx->fn, call_inst_id, site_args, &proto);
+  if (!from_site && (!ctx->protos || !ctx->protos->resolve ||
+      !ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto))) {
     // REG-CALLEE-FORWARDED-GP (test_forwarded_gp_inputs): an observed
     // X0,X1 pair can extend MOV X0,#7; BL add. Require agreement with
     // every possible input except LR. A hole, X8, Vn or stack read does
@@ -2150,10 +2259,17 @@ static bool resolve_call_arg_roots_v2(void* user,
         out->replaces_x0 = r->replaces_x0;
         out->overwrites_void_x0 = r->overwrites_void_x0;
       }
+      if (r && !r->stack && r->reads != ~0ULL) {
+        out->callee_unread_gp = static_cast<uint8_t>(~r->reads & 0xFFu);
+        out->callee_unread_vec = r->never_reads_vec_args();
+      }
       if (r && !r->stack) {
         uint32_t mask = r->entry_gp_inputs;
         if (mask && !(mask & (mask + 1u)) && (r->reads & ~(1ULL << 30u)) == mask) {
           for (; mask; mask >>= 1u) ++out->callee_gp_end;
+        } else if (r->proven_sparse_gp_contract && r->proven_gp_mask != 0u &&
+                   (r->reads & ~(1ULL << 30u)) == r->proven_gp_mask) {
+          out->callee_sparse_gp_mask = r->proven_gp_mask;
         }
       }
     }
@@ -2306,7 +2422,10 @@ static bool mapped_leaf_layout(const IrV2Inputs& in, const SsaFunction& fn,
   if (!target || target == in.base_addr || (target & 3u) ||
       site.call_inst_id >= fn.num_insts || fn.call_snaps[0].call_inst != site.call_inst_id ||
       site.library_proto || site.ret_only_bound || site.gp_return_only ||
-      (site.has_proto && !site.proto_inferred && !site.callee_inferred && !site.word_accessor))
+      // #10312: a proven GP contract comes from the mapped instructions,
+      // just like a word accessor. It is not an external declaration.
+      (site.has_proto && !site.proto_inferred && !site.callee_inferred &&
+       !site.word_accessor && !site.proven_gp_contract))
     return false;
   const auto& call = fn.insts[site.call_inst_id];
   const uint64_t word = (call.pc - in.base_addr) / 4u;
@@ -2508,6 +2627,182 @@ static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite&
 static bool same_return_type(const CType& a, const CType& b) {
   return a.kind == b.kind && a.width_bits == b.width_bits && a.ptr_depth == b.ptr_depth &&
          a.is_const == b.is_const;
+}
+
+// REG-GP-RETURN-SIGN (tests/decompiler/arm64-signature-recovery.test.mjs):
+// SDIV W0,W0,W1 has signed operands but formerly returned uint32_t;
+// UDIV X0,X0,X1 formerly returned int64_t. Neither register width alone
+// determines signedness. Use the actual reaching scalar operations, keeping
+// the register-width ABI carrier unchanged. A sign extension proves a signed
+// interpretation at the carrier width, not the original narrower C return
+// declaration. Mixed evidence, arbitrary arithmetic and unknown paths retain
+// the conservative existing type. No inference from names or constant tests.
+static CType inferred_local_gp_return_type(const SsaFunction& fn, const IrTypeMap& types,
+                                            uint8_t width) {
+  if ((width != 32u && width != 64u) || fn.ret_abi_ambiguous ||
+      fn.ret_gp_x1 != kNoVal || fn.hfa_count) return CType::unknown();
+  constexpr uint32_t cap = 128u;
+  uint32_t defs[cap]{};
+  uint32_t count = 0u;
+  auto append = [&](uint32_t id) -> bool {
+    if (id >= fn.num_insts) return false;
+    for (uint32_t i = 0u; i < count; ++i) if (defs[i] == id) return true;
+    if (count == cap) return false;
+    defs[count++] = id;
+    return true;
+  };
+  for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+    if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+    if (!append(fn.terms[b].val)) return CType::unknown();
+  }
+  // Signedness evidence: 1 signed, 2 unsigned. A forwarded input is neutral
+  // only if the same SSA value is independently an operand of a reaching div.
+  uint8_t evidence = 0u;
+  uint32_t neutral[cap]{};
+  uint32_t neutral_count = 0u;
+  uint32_t operands[cap * 2u]{};
+  uint32_t operand_count = 0u;
+  auto base = [&](uint32_t id) -> uint32_t {
+    for (uint32_t i = 0u; i < cap && id < fn.num_insts; ++i) {
+      const auto& v = fn.insts[id];
+      if (v.op != OP_COPY) return id;
+      if (v.reg_class != REG_CLASS_GP || v.width != width) break;
+      id = v.src0;
+    }
+    return kNoVal;
+  };
+  // O0 stack spills can make identical incoming values appear as distinct
+  // loads. Match only nonvolatile full-width loads of the same address in
+  // the very same memory SSA state. Never infer an alias from a type, symbol,
+  // offset alone, or a later store. These comparisons do not rewrite IR.
+  auto same_address = [&](auto&& self, uint32_t a, uint32_t b, uint32_t depth) -> bool {
+    if (a >= fn.num_insts || b >= fn.num_insts || depth == 0u) return false;
+    if (a == b) return true;
+    const auto& x = fn.insts[a];
+    const auto& y = fn.insts[b];
+    if (x.dead || y.dead || x.width != 64u || y.width != 64u) return false;
+    if (x.op == OP_COPY) return self(self, x.src0, b, depth - 1u);
+    if (y.op == OP_COPY) return self(self, a, y.src0, depth - 1u);
+    if (x.op != y.op) return false;
+    if (x.op == OP_CONST) return x.imm == y.imm;
+    if (x.op != OP_ADD && x.op != OP_SUB) return false;
+    return self(self, x.src0, y.src0, depth - 1u) &&
+           self(self, x.src1, y.src1, depth - 1u);
+  };
+  auto plain_load = [&](const IrInst& v) -> bool {
+    return v.op == OP_MEM_LOAD && v.width == width && v.mem_bytes == width / 8u &&
+           v.mem_flags == IR_MEM_NONE && v.call_arg_flags == 0u && v.is_signed_hint == 0u &&
+           v.mem_token < fn.num_insts;
+  };
+  auto same_value = [&](uint32_t a, uint32_t b) -> bool {
+    a = base(a);
+    b = base(b);
+    if (a >= fn.num_insts || b >= fn.num_insts) return false;
+    if (a == b) return true;
+    const auto& x = fn.insts[a];
+    const auto& y = fn.insts[b];
+    return plain_load(x) && plain_load(y) && x.mem_token == y.mem_token &&
+           same_address(same_address, x.src0, y.src0, 8u);
+  };
+  auto division = [&](uint32_t id) -> const IrInst* {
+    id = base(id);
+    if (id >= fn.num_insts) return nullptr;
+    const auto& d = fn.insts[id];
+    return d.width == width && (d.op == OP_SDIV || d.op == OP_UDIV) ? &d : nullptr;
+  };
+  // Remainder lowered as a - (a / b) * b has the same signedness evidence
+  // as its division, including alternate raw-load SSA ids. Do not change
+  // the arithmetic or recognize a different multiply/subtraction as modulo.
+  auto remainder_division = [&](const IrInst& v) -> const IrInst* {
+    if (v.op != OP_SUB || v.width != width) return nullptr;
+    const uint32_t m = base(v.src1);
+    if (m >= fn.num_insts) return nullptr;
+    const auto& mul = fn.insts[m];
+    if (mul.op != OP_MUL || mul.width != width) return nullptr;
+    for (uint32_t which = 0u; which < 2u; ++which) {
+      const auto* d = division(which == 0u ? mul.src0 : mul.src1);
+      if (d && same_value(v.src0, d->src0) &&
+          same_value(which == 0u ? mul.src1 : mul.src0, d->src1)) return d;
+    }
+    return nullptr;
+  };
+  for (uint32_t i = 0u; i < count; ++i) {
+    const uint32_t id = defs[i];
+    const auto& v = fn.insts[id];
+    if (v.dead || v.reg_class != REG_CLASS_GP || v.block >= fn.num_blocks ||
+        !fn.cfg.reachable_mask[v.block]) return CType::unknown();
+    const auto inferred = types.type_of(id);
+    if (inferred.ptr_depth || inferred.kind == TypeKind::PTR ||
+        inferred.kind == TypeKind::STRUCT_OFFSET || inferred.kind == TypeKind::FUNC ||
+        inferred.kind == TypeKind::FLOAT || inferred.kind == TypeKind::DOUBLE ||
+        inferred.kind == TypeKind::VEC) return CType::unknown();
+    if (v.op == OP_COPY) {
+      if (v.width != width || !append(v.src0)) return CType::unknown();
+      continue;
+    }
+    if (v.op == OP_PHI) {
+      if (v.width != width || !v.phi_cnt || v.phi_off > fn.num_phi_args ||
+          v.phi_cnt > fn.num_phi_args - v.phi_off) return CType::unknown();
+      for (uint32_t j = 0u; j < v.phi_cnt; ++j) {
+        if (!append(fn.phi_args[v.phi_off + j].val)) return CType::unknown();
+      }
+      continue;
+    }
+    if (v.op == OP_SELECT) {
+      if (v.width != width || !append(v.src1) || !append(v.src2)) return CType::unknown();
+      continue;
+    }
+    if (v.op == OP_CONST) {
+      // Only a value representable in both signed and unsigned carriers
+      // contributes no sign conflict.
+      if (v.imm >= (uint64_t{1u} << (width - 1u))) return CType::unknown();
+      continue;
+    }
+    if (v.op == OP_PARAM || plain_load(v)) {
+      if (v.width != width && !(v.width == 64u && width == 32u)) return CType::unknown();
+      neutral[neutral_count++] = id;
+      continue;
+    }
+    if (v.width != width) return CType::unknown();
+    uint8_t sign = 0u;
+    const auto* d = division(id);
+    if (!d) d = remainder_division(v);
+    if (d) {
+      sign = d->op == OP_SDIV ? 1u : 2u;
+      operands[operand_count++] = base(d->src0);
+      operands[operand_count++] = base(d->src1);
+    } else if ((v.op == OP_SEXT || v.op == OP_ZEXT) && v.imm < width &&
+               (v.imm == 8u || v.imm == 16u || v.imm == 32u)) {
+      sign = v.op == OP_SEXT ? 1u : 2u;
+    } else if (v.op == OP_MEM_LOAD && v.mem_flags == IR_MEM_SIGNED &&
+               (v.mem_bytes == 1u || v.mem_bytes == 2u) && !v.call_arg_flags) {
+      // REG-FUSED-NARROW-RETURN (test_ir_c_pointer_sext_native):
+      // LDRSB W0,[X0]; RET of -1 has the same W result as LDRB followed
+      // by SXTB. The extension is encoded in the load, not in a separate
+      // SSA operation. Infer its signed carrier, never an 8/16-bit ABI.
+      sign = 1u;
+    } else {
+      return CType::unknown();
+    }
+    if (evidence != 0u && sign != evidence) return CType::unknown();
+    evidence = sign;
+  }
+  if (evidence == 0u) return CType::unknown();
+  for (uint32_t i = 0u; i < neutral_count; ++i) {
+    bool seen = false;
+    for (uint32_t j = 0u; j < operand_count; ++j) seen |= same_value(operands[j], neutral[i]);
+    if (!seen) return CType::unknown();
+  }
+  // Exact external type evidence takes precedence over an inferred sign;
+  // do not select a candidate incompatible with any typed reaching value.
+  for (uint32_t i = 0u; i < count; ++i) {
+    const auto id = defs[i];
+    const auto t = types.type_of(id);
+    if (types.source_of(id) > TypeSource::INFERRED &&
+        ((t.kind == TypeKind::INT_N && evidence != 1u) ||
+         (t.kind == TypeKind::UINT_N && evidence != 2u))) return CType::unknown();
+  }
+  return evidence == 1u ? CType::i(width) : CType::u(width);
 }
 
 // PR #10186, test_verified_bl_returns: BL memcmp; LDP X29,X30,[SP],#16;
@@ -3254,6 +3549,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   ssa_opts.call_arg_roots_user = &root_ctx;
   ssa_opts.read_mem = in.read_mem;
   ssa_opts.read_mem_user = in.read_mem_user;
+  ssa_opts.callee_code_regions = in.callee_code_regions;
+  ssa_opts.callee_code_count = in.callee_code_count;
 
   ssa_opts.is_noreturn_target = [](void* user, uint64_t target) -> bool {
     const IrV2Inputs* inp = static_cast<const IrV2Inputs*>(user);
@@ -3271,6 +3568,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       uint32_t len = 0u;
       const char* s = find_til_addr_sym(inp->til_syms, target, &len);
       if (s && is_known_noreturn_symbol(s, len)) return true;
+    }
+    if (inp->callee_reads && inp->callee_reads_count > 0u) {
+      if (const auto* r = find_callee_reads(inp->callee_reads, inp->callee_reads_count, target)) {
+        if (r->proven_noreturn) return true;
+      }
     }
     return false;
   };
@@ -3645,9 +3947,21 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
 
   // (2) Materialize caller-side call ABI bindings.
+  ObjcCallSiteProtoAdapter site_adapter{};
+  SsaCallProtoLookup site_lookup{};
+  const SsaCallProtoLookup* call_protos = root_ctx.protos;
+  if (in.output_intent == IrV2OutputIntent::Display && in.fold_global_addresses &&
+      in.user_ctx && !in.user_ctx->objc_c_syntax && in.user_ctx->objc_callsite_proto_count) {
+    site_adapter.inner = root_ctx.protos;
+    site_adapter.uctx = in.user_ctx;
+    site_adapter.fn = &fn;
+    site_lookup.resolve = ObjcCallSiteProtoAdapter::resolve;
+    site_lookup.user = &site_adapter;
+    call_protos = &site_lookup;
+  }
   SsaCallAbiTable table{};
   const HexStatus abi_st =
-      materialize_ssa_call_sites(fn, in.abi_variant, root_ctx.protos, scratch_arena, &table, nullptr,
+      materialize_ssa_call_sites(fn, in.abi_variant, call_protos, scratch_arena, &table, nullptr,
                                  in.output_intent == IrV2OutputIntent::Recompile, in.error_transfer,
                                  in.callee_reads, in.callee_reads_count,
                                  in.output_intent == IrV2OutputIntent::Display && in.fold_global_addresses &&
@@ -4699,6 +5013,20 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         }
         if (facts.allocation && backend_cfg.ret_type.equals(CType::i(64u)))
           backend_cfg.ret_type = CType::ptr_to(CType::void_t());
+      }
+      if (!forwarded_gp.is_known() && !has_reachable_tailcall &&
+          backend_cfg.ret_type.ptr_depth == 0u &&
+          (backend_cfg.ret_type.kind == CTYPE_INT || backend_cfg.ret_type.kind == CTYPE_UINT)) {
+        const CType inferred_gp = inferred_local_gp_return_type(fn, types, rw);
+        // REG-W-RETURN-CARRIER (test_arm64_semantic_diff_exec_native):
+        // SDIV W0,W0,W1 with -10/2 leaves X0=0x00000000fffffffb.
+        // Display may hypothesize int32_t, but an executable raw result
+        // converted to uint64_t would then be 0xfffffffffffffffb. Keep
+        // the unsigned W carrier for inferred-only Recompile signatures.
+        // Verified/explicit return prototypes are handled separately.
+        if (inferred_gp.is_known() &&
+            !((in.raw_gp_return_carrier || in.output_intent == IrV2OutputIntent::Recompile) &&
+              rw == 32u && inferred_gp.kind == CTYPE_INT)) backend_cfg.ret_type = inferred_gp;
       }
     }
   } else {

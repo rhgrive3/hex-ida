@@ -102,6 +102,9 @@ struct SsaCallSite {
   uint64_t target;                     // 0 for OP_ICALL
   bool has_proto;
   bool word_accessor;                  // Display-only X0 -> X0 machine contract.
+  bool proven_gp_contract;             // Display-only proven GP prefix contract.
+  bool proven_sret_x8;                 // Display-only pure leaf X8 indirect-result contract.
+  bool proven_leaf;                    // Display-only pure leaf machine contract.
   bool callee_inferred;                // target body supplied the scalar ABI, still an estimate
   uint8_t leaf_gp_defined;             // inferred leaf writes on every return path
   bool proto_inferred;                 // has_proto from a caller-inferred arity (a guess)
@@ -203,6 +206,7 @@ struct SsaCallSite {
   bool callee_unread_x8;        // No indirect result pointer.
   bool callee_unread_vec;       // V0..V7 are never read.
   bool callee_unread_stack;     // No stack arguments.
+  uint8_t proven_sparse_gp_mask; // Non-zero when proven_sparse_gp_contract supplies 0ULL for gap slots.
 };
 
 struct SsaCallBridgeOverrides {

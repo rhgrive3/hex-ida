@@ -1215,6 +1215,7 @@ bool run_pre_tidy_optimization(
     StyleRec& sig_rec,
     SigInfo& sig,
     AVec<StyleRec>& body,
+    const AVec<StyleRec>& prelude,
     StrSet& renamed_float_names);
 
 

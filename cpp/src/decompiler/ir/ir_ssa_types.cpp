@@ -589,6 +589,241 @@ struct SsaSolverCtx {
     }
   }
 
+  // Shared explicit comparison sign evidence. Equality-only comparisons
+  // are neutral; contradictory or other flag consumers cannot establish a
+  // sign for the source. The latter is also a veto in early spill inference.
+  uint8_t comparison_sign(uint32_t iid) const {
+    const IrInst& ins = fn->insts[iid];
+    if (ins.op != OP_FLAG_SUB || ins.reg_class != REG_CLASS_FLAGS ||
+        (ins.width != 32u && ins.width != 64u) ||
+        (flag_term_kind == nullptr && fn->terms != nullptr && fn->num_blocks != 0u)) return 0u;
+    uint8_t mask = 0u;
+    auto classify = [&](uint8_t raw) {
+      const uint8_t cc = raw & 0xfu;
+      if (cc >= 0xau && cc <= 0xdu) mask |= 1u;
+      else if (cc == 0x2u || cc == 0x3u || cc == 0x8u || cc == 0x9u) mask |= 2u;
+      else if (cc != 0x0u && cc != 0x1u) mask |= 4u;
+    };
+    for (uint32_t u = use_off[iid]; u < use_off[iid + 1u]; ++u) {
+      const IrInst& use = fn->insts[use_ids[u]];
+      if ((use.op == OP_SELECT || use.op == OP_FP_SELECT) && use.src0 == iid) classify(use.subop);
+      else mask |= 4u;
+    }
+    if (flag_term_kind) mask |= flag_term_kind[iid];
+    return mask;
+  }
+
+  // REG-GP-SPILL-SIGN: raw STR W / LDR W do not establish unsignedness.
+  // When a private entry spill is reloaded and used as a signed/unsigned
+  // arithmetic operand, preserve that evidence before the width-only memory
+  // seed wins the equal-ranked lattice join. Resolve only a bounded chain of
+  // exact, nonvolatile SP-relative stores; abort on overlap, unknown memory
+  // versions, wider consumers, contradictory sign evidence or explicit types.
+  // See arm64-signature-recovery.test.mjs, guarded quotient/remainder fixtures.
+  void seed_entry_spill_signs() {
+    // REG-SPILL-FLAG-EVIDENCE: without the optional terminator-use table,
+    // comparison_sign cannot distinguish B.LO from an equality-only consumer.
+    // Do not seed a signed spill from SDIV while its conflicting use is unknown.
+    if (fn->terms && fn->num_blocks && !flag_term_kind) return;
+    if (value_count > 1024u || work_budget < value_count * 2u + 1024u ||
+        has_any_call_snap || (config && config->call_site_count)) return;
+    auto frame_offset = [&](uint32_t v, int32_t& off) -> bool {
+      off = 0;
+      for (uint32_t step = 0u; step < 8u && valid_val(v); ++step) {
+        const IrInst& x = fn->insts[v];
+        if (x.op == OP_PARAM && x.block == 0u && x.slot == kSlotSP) return true;
+        if (x.width != 64u) return false;
+        if (x.op == OP_COPY) { v = x.src0; continue; }
+        uint32_t next = v;
+        int64_t delta = 0;
+        decompose_addr(v, &next, &delta);
+        if (next == v || !add_i32_checked(off, delta, &off)) return false;
+        v = next;
+      }
+      return false;
+    };
+    auto entry_param = [&](uint32_t v) -> bool {
+      if (!valid_val(v)) return false;
+      const IrInst& p = fn->insts[v];
+      return p.op == OP_PARAM && p.block == 0u && p.reg_class == REG_CLASS_GP &&
+             p.slot < kImplicitParamRegs && p.imm == p.slot;
+    };
+    auto origin = [&](uint32_t v, uint8_t width, bool& spill, bool signed_load = false) -> uint32_t {
+      spill = false;
+      for (uint32_t step = 0u; step < 8u && valid_val(v); ++step) {
+        if (entry_param(v)) return v;
+        const IrInst& x = fn->insts[v];
+        if (x.op != OP_COPY) break;
+        if (x.reg_class != REG_CLASS_GP ||
+            (x.width != width && !(x.width == 64u && width == 32u) &&
+              !(width < 32u && (x.width == 32u || x.width == 64u)))) return kNoVal;
+        v = x.src0;
+      }
+      if (entry_param(v)) return v;
+      if (!valid_val(v)) return kNoVal;
+      const IrInst& ld = fn->insts[v];
+      const uint8_t bytes = width / 8u;
+      // REG-NARROW-SIGNED-SPILL: STRB/H W0 followed by LDRSB/SH (or
+      // LDRB/H and SXTB/H) supplies sign evidence for the incoming 8/16
+      // low bits, not the extended 32/64-bit load result. Preserve all
+      // existing exact-size and no-clobber requirements.
+      const bool narrow = width == 8u || width == 16u;
+      const bool signed_read = ld.mem_flags == IR_MEM_SIGNED;
+      if (ld.op != OP_MEM_LOAD || ld.reg_class != REG_CLASS_GP ||
+          (ld.width != width && !(narrow && (ld.width == 32u || ld.width == 64u))) ||
+          ld.mem_bytes != bytes || ld.call_arg_flags ||
+          (signed_load ? (!narrow || !signed_read) :
+                         (!(narrow && signed_read) &&
+                          (ld.mem_flags != IR_MEM_NONE || ld.is_signed_hint)))) return kNoVal;
+      int32_t target = 0;
+      if (!frame_offset(ld.src0, target) || target >= 0 ||
+          static_cast<int64_t>(target) + bytes > 0) return kNoVal;
+      uint32_t mem = ld.mem_token;
+      for (uint32_t step = 0u; step < 16u && valid_val(mem); ++step) {
+        const IrInst& st = fn->insts[mem];
+        if (st.op != OP_MEM_STORE || st.mem_flags != IR_MEM_NONE ||
+            st.call_arg_flags || !st.mem_bytes) return kNoVal;
+        int32_t offset = 0;
+        if (!frame_offset(st.src0, offset)) return kNoVal;
+        const int64_t end = static_cast<int64_t>(offset) + st.mem_bytes;
+        const int64_t target_end = static_cast<int64_t>(target) + bytes;
+        if (offset == target && st.mem_bytes == bytes && entry_param(st.src1) &&
+            st.block == 0u) {
+          spill = true;
+          return st.src1;
+        }
+        if (offset < target_end && target < end) return kNoVal;
+        mem = st.mem_token;
+      }
+      return kNoVal;
+    };
+    uint8_t signs[kImplicitParamRegs]{};
+    uint8_t widths[kImplicitParamRegs]{};
+    bool has_spill[kImplicitParamRegs]{};
+    uint32_t ids[kImplicitParamRegs]{};
+    uint32_t attempts = 0u;
+    auto note = [&](uint32_t v, uint8_t width, uint8_t sign, bool signed_load = false) {
+      if (!sign || !is_int_bits(width)) return;
+      if (++attempts > 128u) return;
+      bool via_spill = false;
+      const uint32_t p = origin(v, width, via_spill, signed_load);
+      if (p == kNoVal) return;
+      const uint32_t slot = fn->insts[p].slot;
+      if (widths[slot] && widths[slot] != width) signs[slot] |= 4u;
+      widths[slot] = width;
+      signs[slot] |= sign;
+      ids[slot] = p;
+      has_spill[slot] |= via_spill;
+    };
+    for (uint32_t i = 0u; i < value_count && attempts <= 128u; ++i) {
+      const IrInst& ins = fn->insts[i];
+      if (ins.dead) continue;
+      if (ins.op == OP_SDIV || ins.op == OP_UDIV) {
+        const uint8_t sign = ins.op == OP_SDIV ? 1u : 2u;
+        note(ins.src0, ins.width, sign);
+        note(ins.src1, ins.width, sign);
+      } else if (ins.op == OP_FLAG_SUB) {
+        const uint8_t sign = comparison_sign(i);
+        note(ins.src0, ins.width, sign);
+        note(ins.src1, ins.width, sign);
+      } else if (ins.op == OP_ASR || ins.op == OP_LSR) {
+        note(ins.src0, ins.width, ins.op == OP_ASR ? 1u : 2u);
+      } else if (ins.op == OP_SEXT || ins.op == OP_ZEXT ||
+                 ins.op == OP_FP_SCVTF || ins.op == OP_FP_UCVTF) {
+        if (is_int_bits(ins.imm)) {
+          const bool sgn = ins.op == OP_SEXT || ins.op == OP_FP_SCVTF;
+          // An explicit unsigned conversion of a narrow incoming value
+          // is not sufficient to replace its existing inferred type.
+          // It does veto a new signed seed from another consumer.
+          note(ins.src0, static_cast<uint8_t>(ins.imm),
+               sgn ? 1u : (ins.imm < 32u ? 4u : 2u));
+        }
+      } else if (ins.op == OP_MEM_LOAD && (ins.mem_bytes == 1u || ins.mem_bytes == 2u)) {
+        const uint8_t width = static_cast<uint8_t>(ins.mem_bytes * 8u);
+        if (ins.mem_flags == IR_MEM_SIGNED) {
+          note(i, width, 1u, true);
+        } else if (ins.mem_flags == IR_MEM_NONE && !ins.is_signed_hint) {
+          // A raw narrow load used directly is competing evidence, even
+          // if another load of the same entry spill is sign-extended.
+          // Raw LDRB followed only by SXTB is one signed interpretation,
+          // not two conflicting interpretations.
+          bool only_sext = use_off[i] != use_off[i + 1u];
+          for (uint32_t k = use_off[i]; k < use_off[i+1u] && only_sext; ++k) {
+            const auto& u = fn->insts[use_ids[k]];
+            only_sext = u.op == OP_SEXT && u.src0 == i && u.imm == width;
+          }
+          if (only_sext && fn->terms) {
+            for (uint32_t b = 0u; b < fn->num_blocks; ++b)
+              if (fn->terms[b].val == i) { only_sext = false; break; }
+          }
+          if (!only_sext) note(i, width, 4u);
+        }
+      }
+    }
+    if (attempts > 128u) return;  // No partial consensus on truncated input.
+    // REG-SPILL-POINTER-ROLE (test_ir_decompile_e2e_native): GCC's
+    // intptr_t copy=(intptr_t)p; *p + copy/divisor uses p in two roles. A
+    // spill-derived integer seed must not pre-empt structural pointer evidence
+    // at the same rank. Walk actual address operands, not all values of a
+    // function that happens to touch memory; preserve unrelated scalar inputs.
+    bool needs_address_check = false;
+    for (uint32_t r = 0u; r < kImplicitParamRegs; ++r)
+      needs_address_check |= has_spill[r] && (signs[r] == 1u || signs[r] == 2u);
+    if (!needs_address_check) return;
+    // Reuse exact spill provenance; copies, merged values and address arithmetic
+    // may have different SSA ids. Collect only an exclusion, never a pointer
+    // type. Abstain on a truncated graph. No allocation or recursion.
+    uint32_t pending[128];
+    uint32_t pending_count = 0u;
+    uint8_t visited[1024]{};
+    auto add_address = [&](uint32_t v) -> bool {
+      if (!valid_val(v) || visited[v]) return true;
+      if (pending_count == 128u) return false;
+      visited[v] = 1u;
+      pending[pending_count++] = v;
+      return true;
+    };
+    for (uint32_t i = 0u; i < value_count; ++i) {
+      const IrInst& u = fn->insts[i];
+      if (u.dead) continue;
+      switch (u.op) {
+        case OP_LOAD: case OP_MEM_LOAD: case OP_MEM_STORE:
+        case OP_ATOMIC_LOAD: case OP_ATOMIC_STORE: case OP_ATOMIC_RMW: case OP_ATOMIC_CAS:
+        case OP_ICALL:
+          if (!add_address(u.src0)) return;
+          break;
+        default: break;
+      }
+    }
+    for (uint32_t j = 0u; j < pending_count; ++j) {
+      const uint32_t v = pending[j];
+      const IrInst& u = fn->insts[v];
+      bool spill = false;
+      const uint32_t p = origin(v, 64u, spill);
+      if (p != kNoVal) { signs[fn->insts[p].slot] |= 4u; continue; }
+      if (u.reg_class != REG_CLASS_GP || u.width != 64u) continue;
+      if (u.op == OP_COPY) {
+        if (!add_address(u.src0)) return;
+      } else if (u.op == OP_ADD || u.op == OP_SUB) {
+        if (!add_address(u.src0) || !add_address(u.src1)) return;
+      } else if (u.op == OP_SELECT) {
+        if (!add_address(u.src1) || !add_address(u.src2)) return;
+      } else if (u.op == OP_PHI) {
+        if (u.phi_off > fn->num_phi_args || u.phi_cnt > fn->num_phi_args - u.phi_off ||
+            u.phi_cnt > 128u) return;
+        for (uint32_t k = 0u; k < u.phi_cnt; ++k)
+          if (!add_address(fn->phi_args[u.phi_off + k].val)) return;
+      }
+    }
+    for (uint32_t r = 0u; r < kImplicitParamRegs; ++r) {
+      if (!has_spill[r] || (signs[r] != 1u && signs[r] != 2u)) continue;
+      const uint32_t p = ids[r];
+      if (sources[p] > TypeSource::INFERRED || !type_at(p).is_unknown()) continue;
+      const IrType t = signs[r] == 1u ? IrType::int_n(widths[r]) : IrType::uint_n(widths[r]);
+      if (can_constrain_inferred_int(p, t)) constrain(p, t, TypeSource::INFERRED);
+    }
+  }
+
   // Memory access: `addr` is the address value, `val` the loaded (dst) or stored
   // value, `is_store` selects Resident LOAD vs STORE value rules.
   void propagate_mem(const IrInst& ins, uint32_t addr, uint32_t val, bool is_store) {
@@ -1031,47 +1266,22 @@ struct SsaSolverCtx {
         // Guard PR2-CMP-SIGN: infer signedness from unanimous signed (GE/LT/GT/LE: 0xA..0xD)
         // or unsigned (HS/LO/HI/LS: 0x2,0x3,0x8,0x9) consumers of OP_FLAG_SUB.
         // Never narrow a wider value read at full width or carried in a call snapshot.
-        if (ins.reg_class == REG_CLASS_FLAGS && (ins.width == 32u || ins.width == 64u) &&
-            (flag_term_kind != nullptr || fn->terms == nullptr || fn->num_blocks == 0u)) {
-          bool saw_signed = false;
-          bool saw_unsigned = false;
-          bool saw_unknown = false;
-          auto classify_cc = [&](uint8_t raw_cc) {
-            const uint8_t cc = raw_cc & 0xFu;
-            if (cc == 0xAu || cc == 0xBu || cc == 0xCu || cc == 0xDu) saw_signed = true;
-            else if (cc == 0x2u || cc == 0x3u || cc == 0x8u || cc == 0x9u) saw_unsigned = true;
-            else if (cc != 0x0u && cc != 0x1u) saw_unknown = true;
-          };
-          for (uint32_t u = use_off[iid]; u < use_off[iid + 1u] && !saw_unknown; ++u) {
-            const IrInst& use = fn->insts[use_ids[u]];
-            if ((use.op == OP_SELECT || use.op == OP_FP_SELECT) && use.src0 == iid) {
-              classify_cc(use.subop);
-            } else {
-              saw_unknown = true;
+        const uint8_t sign = comparison_sign(iid);
+        if (sign == 1u || sign == 2u) {
+          const IrType cmp_ty = sign == 1u ? IrType::int_n(ins.width) : IrType::uint_n(ins.width);
+          auto constrain_cmp_op = [&](uint32_t op) {
+            if (!valid_val(op) || is_const(op)) return;
+            const IrInst& oins = fn->insts[op];
+            if (oins.reg_class != REG_CLASS_GP) return;
+            const IrType& cur_t = type_at(op);
+            if (is_pointer_or_func(cur_t) || cur_t.kind == TypeKind::FLOAT) return;
+            if (ins.width < oins.width && (value_read_wider(op, ins.width) || value_in_call_snap(op))) {
+              return;
             }
-          }
-          if (!saw_unknown && flag_term_kind != nullptr) {
-            const uint8_t tk = flag_term_kind[iid];
-            if ((tk & 1u) != 0u) saw_signed = true;
-            if ((tk & 2u) != 0u) saw_unsigned = true;
-            if ((tk & 4u) != 0u) saw_unknown = true;
-          }
-          if (!saw_unknown && (saw_signed != saw_unsigned)) {
-            const IrType cmp_ty = saw_signed ? IrType::int_n(ins.width) : IrType::uint_n(ins.width);
-            auto constrain_cmp_op = [&](uint32_t op) {
-              if (!valid_val(op) || is_const(op)) return;
-              const IrInst& oins = fn->insts[op];
-              if (oins.reg_class != REG_CLASS_GP) return;
-              const IrType& cur_t = type_at(op);
-              if (is_pointer_or_func(cur_t) || cur_t.kind == TypeKind::FLOAT) return;
-              if (ins.width < oins.width && (value_read_wider(op, ins.width) || value_in_call_snap(op))) {
-                return;
-              }
-              constrain(op, cmp_ty, TypeSource::INFERRED);
-            };
-            constrain_cmp_op(a0);
-            constrain_cmp_op(a1);
-          }
+            constrain(op, cmp_ty, TypeSource::INFERRED);
+          };
+          constrain_cmp_op(a0);
+          constrain_cmp_op(a1);
         }
         break;
       }
@@ -2685,6 +2895,8 @@ HexStatus propagate_ssa_types(
   // ==========================================================================
   // Phase 2: Initial structural pass + deterministic FIFO fixed point
   // ==========================================================================
+
+  ctx.seed_entry_spill_signs();
 
   // As in the Resident solver, structural constraints of all non-PHI insts are
   // generated before PHIs are joined (SSA PHIs have the lowest inst ids).

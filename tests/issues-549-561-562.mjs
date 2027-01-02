@@ -50,7 +50,12 @@ const platformWorker = fs.readFileSync(new URL('../js/platform/worker.js', impor
 const legacyWorker = fs.readFileSync(new URL('../js/worker-legacy.js', import.meta.url), 'utf8');
 const chained = fs.readFileSync(new URL('../js/chained.js', import.meta.url), 'utf8');
 // #549: exercise the actual platform producer, including sorting before transport.
-assert.match(platformWorker, /return analysisFromBinaryImage\(selected,/);
+// The worker annotates DWARF prototypes before returning the same symbol arrays.
+const analyzeImage = platformWorker.match(/async function analyzeImage\([^)]*\) \{[\s\S]*?\n\}/)?.[0];
+assert.ok(analyzeImage);
+assert.match(analyzeImage, /const analysis = analysisFromBinaryImage\(selected,/);
+assert.match(analyzeImage, /return analysis;\s*\}$/);
+assert.doesNotMatch(analyzeImage, /analysis\.(?:names|addrs|flags|kinds)\b/);
 const original = ['a\nb', '日本語', 'a\rb', '\tend'];
 const symbols = original.map((name,i)=>({ name, defined:true, address:0x1000n + BigInt(i*4) })).reverse();
 const produced = analysisFromBinaryImage({symbols});

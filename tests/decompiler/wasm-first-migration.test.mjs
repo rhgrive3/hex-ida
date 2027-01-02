@@ -1263,7 +1263,7 @@ test('REG-CALLEE-DISPLAY-MAP: linked ARM64 text supplies a forwarded X1 across c
   });
   const linked = run([section]);
   assert.match(linked.pseudocode, /sub_100004100\(7, a2\)/);
-  assert.ok(linked.lossReasons.includes('unknown-call-arguments'));
+  assert.ok(!linked.lossReasons.includes('unknown-call-arguments'));
   assert.equal(reads, 0);
   const noProof = result => assert.match(result.pseudocode, /sub_100004100\(7\)/);
   noProof(run([{ ...section, exec: false }]));
@@ -1380,11 +1380,13 @@ test('REG-CALLEE-DISPLAY-RANGES: a distant branch must also preserve the forward
     code[far] = 0xd65f03c0;
     const mapped = run();
     assert.match(mapped.pseudocode, /sub_100004100\(7, a2\)/);
-    assert.ok(mapped.lossReasons.includes('unknown-call-arguments'));
+    assert.ok(!mapped.lossReasons.includes('unknown-call-arguments'));
     assert.match(run((far - 64) * 4).pseudocode, /sub_100004100\(7\)/);
     // A reachable load above entry SP invalidates the register-only proof.
     code.set([0xf94003e0, 0xd65f03c0], far);
-    assert.match(run().pseudocode, /sub_100004100\(7\)/);
+    const spLoad = run();
+    assert.match(spLoad.pseudocode, /sub_100004100\(7\)/);
+    assert.ok(spLoad.lossReasons.includes('unknown-call-arguments'));
   }
 });
 
@@ -1578,6 +1580,28 @@ test('REG-MACHO-DELETE-BIND: the linked stub proves operator delete without a sy
     assert.equal(result.pseudocode.split('typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;').length, 2);
     assert.match(result.pseudocode, linkedWordCallPattern('__ZdlPv', true));
     assertLinkedWordCall(result.pseudocode, '__ZdlPv', true);
+  }
+});
+
+// REG-DISPLAY-VWT-IDENTITY: ordinary C container_of and a callback table
+// have no Swift runtime identity. Clang 18 -O2 -fno-optimize-sibling-calls:
+// typedef void (*Callback)(long,const unsigned long*,long);
+// struct Ops { Callback reserved, apply; };
+// struct Numeric { const struct Ops *ops; unsigned long value; };
+// numeric(a,value,b): container_of(value)->ops->apply(a,value,b).
+test('REG-DISPLAY-VWT-IDENTITY: ordinary numeric callback stays an uncertain indirect call', () => {
+  const words = [0xa9bf7bfd, 0x910003fd, 0xf85f8028, 0xf9400508,
+    0xd63f0100, 0xa8c17bfd, 0xd65f03c0];
+  for (const globalDataDisplay of [false, true]) {
+    const result = wasmDecompileArm64Function({
+      words, baseAddr:0x1000n, funcName:'numeric', autoWasm:true, engineOnly:true, globalDataDisplay,
+    });
+    assert.ok(result);
+    assert.equal(result.partial, true);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+    assert.doesNotMatch(result.pseudocode, /vwt_/);
+    assert.match(result.pseudocode, /- 8/);
+    assert.match(result.pseudocode, /\+ 8/);
   }
 });
 

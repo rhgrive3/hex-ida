@@ -373,6 +373,30 @@ void test_invalid_inputs_and_edge_lengths(void) {
 
 // REG-AUTO-TYPE-BIND: use the actual wasm wire, including duplicate source
 // spellings of the same slot, declarations with zero fields and shared rdx.
+void test_integer_formal_batch() {
+  // UCT1 row kind 4 carries declaration types, never an SSA variable override.
+  uint32_t packet[] = {0u, 4u, 0u, 0u, 0u, 160u, 4u, 0u, 0u, 1u, 16u};
+  auto submit = [&] {
+    return hex_engine_user_ctx_bind_var_struct(nullptr, 0x31544355u,
+        reinterpret_cast<const char*>(packet), sizeof(packet));
+  };
+  auto& ctx = active_user_decompile_context();
+  hex_engine_user_ctx_reset();
+  assert(submit() == HEX_OK);
+  assert(ctx.integer_formal_count == 2u && ctx.integer_formal_kind[0] == 160u &&
+      ctx.integer_formal_kind[1] == 16u && !ctx.lookup_var_type("a1"));
+  hex_engine_user_ctx_reset();
+  packet[9] = 0u; // duplicate slot; no partial authority may survive.
+  assert(submit() == HEX_ERR_INVALID_ARG && ctx.integer_formal_count == 0u);
+  packet[9] = 1u;
+  packet[10] = 15u; // malformed width
+  assert(submit() == HEX_ERR_INVALID_ARG && ctx.integer_formal_count == 0u);
+  packet[10] = 64u;
+  assert(submit() == HEX_OK);
+  hex_engine_user_ctx_reset();
+  assert(ctx.integer_formal_count == 0u);
+}
+
 void test_type_batch() {
   char packet[16384]{};
   uint32_t used = 0;
@@ -496,6 +520,7 @@ int main(void) {
   test_reset_clears_all_state();
   test_invalid_inputs_and_edge_lengths();
   test_type_batch();
+  test_integer_formal_batch();
   printf("test_user_context_native: PASS\n");
   return 0;
 }

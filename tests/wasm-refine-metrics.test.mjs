@@ -693,14 +693,41 @@ test('Lane 6: dead pre-call store elimination positive & negative cases with C++
     '    return (int)t3;',
     '}',
   ];
-  // WASM inlines the single-use return temporary. Check the exact
-  // assignment chain before comparing the full result across engines.
+  // Both engines can conserve the call without a temporary; JS retains
+  // only an exact redundant root int cast. Check every other line and
+  // independently execute the call/return data flow below.
   const jsOut = idaStyleLines(posLines, { reexecutable: true, _engine: 'js' });
   resetAllTelemetry();
   const posOut = idaStyleLines(posLines, { reexecutable: true, _engine: 'wasm' });
   assert.deepEqual(Object.keys(getFallbackCounts()).filter(k => k.startsWith('ida_style')), []);
-  assert.deepEqual(jsOut.lines.slice(4), ['    int r;', '', '    r = sink_call(a, 16);', '    return r;', '}']);
+  assert.deepEqual(jsOut.lines.slice(4), ['    return (int)sink_call(a, 16);', '}']);
   assert.deepEqual(posOut, { ...jsOut, lines: [...jsOut.lines.slice(0, 4), '    return sink_call(a, 16);', '}'] });
+  const runDir=mkdtempSync(join(tmpdir(),'hex-lane6-call-'));
+  try {
+    const source=`#include <stdint.h>
+#include <limits.h>
+static int calls,arg;
+int sink_call(int a,int b) { ++calls; arg=b; return a; }
+${jsOut.lines.join('\n').replace('lane6_pos','lane6_js')}
+${posOut.lines.join('\n')}
+int main(void) {
+  const int v[]={INT_MIN,-1,0,1,INT_MAX};
+  for(unsigned i=0;i<sizeof(v)/sizeof(v[0]);++i) {
+    calls=0; if(lane6_js(v[i])!=v[i] || calls!=1 || arg!=16) return 1;
+    calls=0; if(lane6_pos(v[i])!=v[i] || calls!=1 || arg!=16) return 2;
+  }
+  return 0;
+}`;
+    const cc=['clang','gcc'].find(bin=>spawnSync(bin,['--version'],{timeout:3000}).status===0);
+    assert.ok(cc);
+    for(const opt of ['-O0','-O2']) {
+      const exe=join(runDir,opt.slice(1));
+      const built=spawnSync(cc,['-std=c11',opt,'-fsanitize=undefined','-fno-sanitize-recover=undefined','-x','c','-','-o',exe],{input:source,encoding:'utf8'});
+      assert.equal(built.status,0,built.stderr);
+      const run=spawnSync(exe,[],{encoding:'utf8'});
+      assert.equal(run.status,0,run.stderr);
+    }
+  } finally { rmSync(runDir,{recursive:true,force:true}); }
   compiledSnippets.push({ label: 'lane6_pos_js', code: jsOut.lines.join('\n') });
   const posText = posOut.lines.join('\n');
   assert.doesNotMatch(posText, /\bt2\s*=\s*16\s*;/, 'zero-read pre-call store t2 = 16 must be eliminated');

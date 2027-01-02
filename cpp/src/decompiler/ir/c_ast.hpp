@@ -470,6 +470,7 @@ struct CFuncAst {
   bool arm64_entry_fp_register_helper = false;  // Display only; the same for D8..D15.
   bool arm64_save_registers_helper = false;     // Display only; prologue saves stated as one call.
   bool diagnostic_unsupported_calls = false;  // backend validation must reject these diagnostics
+  bool display_abi_gaps = false;
   CResumeSite* resume_sites = nullptr;
   uint32_t resume_count = 0u;
   uint32_t resume_write_count = 0u;

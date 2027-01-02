@@ -31,6 +31,18 @@ function assertCompilesC11(code, label = 'snippet') {
   }
 }
 
+function assertRunsC11(code, label) {
+  const dir=mkdtempSync(join(tmpdir(),'hex-c11-exec-'));
+  try {
+    const file=join(dir,'case.c'),exe=join(dir,'case');
+    writeFileSync(file,code,'utf8');
+    for(const opt of ['-O0','-O2']) {
+      execFileSync('gcc',['-std=c11',opt,'-fsanitize=undefined','-fno-sanitize-recover=undefined',file,'-o',exe],{stdio:'pipe'});
+      assert.match(execFileSync(exe,[],{encoding:'utf8',stdio:'pipe'}),/ok\s*$/,label+opt);
+    }
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+}
+
 function liftWithParity(src, label, options = {}, projectJs = code => code) {
   const jsRes = liftReexecutableText(src, { ...options, _engine: 'js' });
   const wasmRes = liftReexecutableText(src, { ...options, _engine: 'wasm' });
@@ -294,12 +306,11 @@ test('r2/c5: loop-carried pointer induction variable on stack_buf is never mis-f
     '}',
   ].join('\n');
 
+  // Both engines now prove the load's exact uint32_t type. Compare all
+  // lines directly (no engine-specific temporary normalization).
   const { code } = liftWithParity(src, 'r2-loop-ptr-induction', {}, js => {
-    // WASM folds this single-use load into the accumulator. Compare every
-    // other line, including the position and stride of the increment.
-    assert.match(js, /t1 = \*sum;\n        acc \+= t1;\n        \+\+sum;/);
-    return js.replace('uint32_t t1, acc', 'uint32_t acc')
-      .replace('t1 = *sum;\n        acc += t1;', 'acc += *sum;');
+    assert.match(js, /acc \+= \*sum;\n        \+\+sum;/);
+    return js;
   });
   assert.doesNotMatch(code, /__hex_stack_frame/, 'constant stack frame should promote to stack_buf');
   assert.match(
@@ -315,6 +326,16 @@ test('r2/c5: loop-carried pointer induction variable on stack_buf is never mis-f
     'loop deref through stepped pointer must remain intact',
   );
   assertCompilesC11(code, 'r2-loop-ptr-induction');
+  assertRunsC11(code+`\n#include <stdio.h>
+int main(void) {
+  const uint32_t a[4]={UINT32_MAX,2,3,4};
+  uint32_t sum=0;
+  for(int n=0;n<=8;++n) {
+    if(n>0 && n<=4) sum+=a[n-1];
+    if(scan_stack_words(a[0],a[1],a[2],a[3],n)!=sum) return 1;
+  }
+  puts("ok"); return 0;
+}`, 'r2-loop-ptr-induction');
 });
 
 test('r2/c5: general escaped stack pointer with in-frame negative offset promotes to stack_buf without frame[] (JS + WASM parity)', () => {
@@ -395,11 +416,39 @@ test('r2/c2+c3: dead memcpy return assign removal and single-use uint128 temp-co
     '}',
   ].join('\n');
 
-  const { code } = liftWithParity(src, 'r2-dead-memcpy-and-u128-fold');
+  let jsCode;
+  const { code } = liftWithParity(src, 'r2-dead-memcpy-and-u128-fold', {}, js => {
+    jsCode=js;
+    // The core may preserve a staged 16-byte load/store in JS, whereas
+    // WASM's dedicated bulk-copy pass recognizes exactly this pair. Check
+    // the destination, source, width, order and every other output line.
+    assert.match(js,/uint128 tmp128;\n\n    memcpy\(dst, src, n\);\n    tmp128 = \*\(uint128 \*\)src;\n    \*\(uint128 \*\)dst = tmp128;/);
+    return js.replace('    uint128 tmp128;\n\n','')
+      .replace('    tmp128 = *(uint128 *)src;\n    *(uint128 *)dst = tmp128;','    memmove(dst, src, 16);');
+  });
   assert.match(code, /\bmemcpy\s*\(/, 'memcpy side-effecting call must be preserved');
   assert.doesNotMatch(code, /=\s*\(uintptr_t\)\s*memcpy\s*\(/, 'dead `(uintptr_t)memcpy(...)` LHS assignment should be stripped');
   assert.doesNotMatch(code, /\btmp128\b/, 'single-use uint128 temp variable should be folded away');
   assertCompilesC11(code, 'r2-dead-memcpy-and-u128-fold');
+  assertRunsC11(src.replace('copy_helpers','raw_copy')+'\n'+jsCode.replace('copy_helpers','js_copy')+'\n'+code+`
+#include <stdio.h>
+int main(void) {
+  uint128 input[3],orig[3],host[3],wasm[3];
+  unsigned char *src=(unsigned char *)input;
+  for(unsigned i=0;i<48;++i) src[i]=(unsigned char)(i*17+3);
+  for(size_t n=0;n<=48;++n) {
+    memset(orig,0xee,48); memset(host,0xee,48); memset(wasm,0xee,48);
+    if(raw_copy(orig,input,n)||js_copy(host,input,n)||copy_helpers(wasm,input,n)) return 1;
+    if(memcmp(orig,host,48)||memcmp(orig,wasm,48)) return 2;
+    for(size_t i=0;i<48;++i) {
+      unsigned char want=i<(n>16?n:16)?src[i]:0xee;
+      if(((unsigned char *)wasm)[i]!=want) return 3;
+    }
+  }
+  if(raw_copy(input,input,0)||js_copy(input,input,0)||copy_helpers(input,input,0)) return 4;
+  for(unsigned i=0;i<48;++i) if(src[i]!=(unsigned char)(i*17+3)) return 5;
+  puts("ok"); return 0;
+}`, 'r2-dead-memcpy-and-u128-fold');
 });
 
 test('r2/c3: strips redundant (uint32_t)/(void *)/(int32_t) casts while preserving float/double, const T *, and variadic printf (JS + WASM parity)', () => {
@@ -427,9 +476,10 @@ test('r2/c3: strips redundant (uint32_t)/(void *)/(int32_t) casts while preservi
   ].join('\n');
 
   const { code } = liftWithParity(src, 'r2-cast-cleanup-guards', {}, js => {
-    // Only the single-use int temporary is inlined by WASM.
+    // si+1 is evaluated before other live calls. Do not require a move
+    // across those records: retain staging and exact engine parity.
     assert.match(js, /int s_out = si \+ 1;/);
-    return js.replace('    int s_out = si + 1;\n\n', '').replace(' + s_out;', ' + (si + 1);');
+    return js;
   });
   assert.doesNotMatch(code, /\bu\s*=\s*\(uint32_t\)\s*\(\s*a\s*\+\s*b\s*\)/, 'redundant outer (uint32_t) on uint32_t LHS should be stripped');
   assert.doesNotMatch(code, /\bmemset\s*\(\s*\(void\s*\*\)\s*buf\b/, 'redundant (void *) on non-const pointer arg to memset should be stripped');
@@ -438,6 +488,18 @@ test('r2/c3: strips redundant (uint32_t)/(void *)/(int32_t) casts while preservi
   assert.match(code, /\btake_mut\s*\(\s*\(void\s*\*\)\s*cptr\b/, 'const T * must keep (void *) cast to avoid -Wdiscarded-qualifiers');
   assert.match(code, /\bprintf\s*\([^;]*\(void\s*\*\)\s*buf\b/, 'variadic printf must preserve (void *) cast');
   assertCompilesC11(code, 'r2-cast-cleanup-guards');
+  assertRunsC11(code+`
+static const uint32_t target=123;
+static int observed;
+void take_mut(void *p) { observed = p == (const void *)&target; }
+int main(void) {
+  for(int si=-3;si<=4;si++) {
+    uint32_t *buf=malloc(16);
+    if(!buf) return 1;
+    if(cast_cleanup_guards(7,9,si,6.5,1.5f,buf,&target)!=25+si || !observed) return 2;
+  }
+  puts("ok"); return 0;
+}`, 'r2-cast-cleanup-guards');
 });
 
 test('r3/c3: prunes unused NEON static inline helpers and simplifies used NEON helpers to 0-cast C11', () => {

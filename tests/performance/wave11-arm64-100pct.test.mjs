@@ -77,7 +77,7 @@ const REAL_X86_64_SPECS = [
 const EXPECTED_ARM64_FUNCTION_COUNT = 40;
 
 const EXCLUSIVE_HELPERS = {
-  'arm64-semantic-holdout::unsupported_pair_exclusive': ['return __hex_ldaxp('],
+  'arm64-semantic-holdout::unsupported_pair_exclusive': ['__hex_ldaxp('],
   'arm64-fpsimd-holdout::exclusive_pair': ['= __hex_ldxr(', '__hex_stxr('],
 };
 
@@ -363,6 +363,12 @@ test('Wave 11 ARM64 gate: 40/40 functions produce valid C and use WASM including
         if (exclusives) {
           for (const helper of exclusives) assert.ok(wasmCode.includes(helper), `${label}: must show ${helper}\n${wasmCode}`);
           assert.match(wasmCode, /unresolved:/, `${label}: must say that exclusives are not modeled`);
+          if (fnKey === 'arm64-semantic-holdout::unsupported_pair_exclusive') {
+            // The unmodeled helper's result must still reach the return,
+            // even when a local preserves the original result conversion.
+            assert.equal(wasmCode.match(/\b__hex_ldaxp\s*\(/g)?.length,1,label);
+            assert.match(wasmCode, /(?:return __hex_ldaxp\([^;]+;|\b([A-Za-z_]\w*)\s*=\s*__hex_ldaxp\([^;]+;\s*return \1;)/,label);
+          }
         }
         if (fnKey === 'arm64_32-objc::-[Foo value]') {
           assert.equal(fn.address, 0n, 'the real ObjC name replaces ltmp0 at the same entry');

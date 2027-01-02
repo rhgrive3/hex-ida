@@ -69,6 +69,11 @@ test('REG-WASM-PROFILE: both tiers and broker overrides respect the unified link
     assert.equal(profile.cppLimits.type_arena_max_bytes, profile.wasm.typeArenaMaxBytes);
   }
   const memory = getHexEngineExports({ _engine: 'wasm' }).memory;
+  memory.grow(1);
+  for (const tier of ['mobile', 'desktop']) {
+    assert.equal(getRuntimeProfile(tier).wasm.initialMemoryBytes, limits.initial * 65536,
+      'profile must not confuse dynamic arena growth with the declared minimum');
+  }
   const options = { softLimitBytes: 256 * 1024 ** 2 };
   const broker = getPageBroker(memory, options);
   assert.equal(broker.softLimitBytes, ceiling);

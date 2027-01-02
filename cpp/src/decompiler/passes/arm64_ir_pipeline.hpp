@@ -23,6 +23,10 @@ bool resolve_known_library_call_proto(
     uint32_t max_args,
     bool verified_import = false);
 
+// Share the fixed-ABI contract between callee mapping and session emission.
+bool summarize_explicit_arm64_callee(const UserDecompileContext& ctx, const CallProtoEntry& pe,
+                                     ir::Arm64KnownCallee& out);
+
 // Session-contextualized ARM64 IR pipeline entrypoint (Phase 1).
 // Uses session.emit, session.scratch (falls back to session.emit if null), and
 // session.emit_flags; writes outputs into session.result.
