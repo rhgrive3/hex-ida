@@ -2459,6 +2459,16 @@ static void test_pointer_inputs() {
   check(heap, "void* probe(", {{9u, 0xf869da60u}});  // w9,sxtw #3
   check(heap, "void* probe(", {{9u, 0xf8695a60u}});  // w9,uxtw #3
 
+  // PR #10308 / 5120583464: a post-index LD1 with a lane-sized immediate
+  // advances X19 by 1, 2, 4, or 8 bytes, not by the register width. Only
+  // a complete aligned heap pointer cell can establish a pointer result.
+  for (uint32_t op : {0x0ddf0260u, 0x0ddf4260u, 0x0ddf8260u}) {
+    check(heap, "int64_t probe(", {{8u, op}, {9u, enc_ldr_uoff_x(0, 19, 0)}});
+  }
+  for (uint32_t op : {0x0ddf8660u, 0x4ddfce60u}) {  // LD1 single D / LD1R .2d, #8
+    check(heap, "void* probe(", {{8u, op}, {9u, enc_ldr_uoff_x(0, 19, 0)}});
+  }
+
   // REG-HEAP-STRIDE. STR X0,[X19,X9] with X9 = 0, 8 fills two
   // complete cells. A stride of four overwrites half the first cell.
   const uint32_t stride[] = {

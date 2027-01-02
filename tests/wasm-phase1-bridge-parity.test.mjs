@@ -376,6 +376,8 @@ test('hex_parse_format_specifiers: printf/scanf registers, flags, widths, scanse
     ['%*m %f', 'printf', 0, { args: ['(int)x1', 'd0'], regs: ['x1', 'd0'], needUintptr: false }],
     ['%d %*.*', 'printf', 0, { args: ['(int)x1'], regs: ['x1'], needUintptr: false }],
     ['%1$d %1$d', 'printf', 0, { args: ['(int)x1'], regs: ['x1'], needUintptr: false }],
+    ...['%1$p %1$s', '%1$s %1$p', '%1$p %1$s %1$p'].map(fmt =>
+      [fmt, 'printf', 0, { args: ['(const char *)(uintptr_t)x1'], regs: ['x1'], needUintptr:true }]),
     ['truncated %', 'printf', 0, none],
     ['truncated %12', 'printf', 0, none],
     ['truncated %l', 'printf', 0, none],
@@ -436,7 +438,9 @@ test('REG-CALL-REWRITE: disabled and over-budget operations cannot supply guesse
   unavailable('auto', rewrite, () => tail(' '.repeat(524288) + 'return foo();'));
   assert.equal(withEngineMode('js', () => tail('return other();')), 'return other();');
   assert.equal(getWasmCallCount('analysis'), before);
-  unavailable('auto', parse, () => parseFormatSpecifiers('%1$d %1$f', 'printf', 0));
+  for (const fmt of ['%1$d %1$f', '%1$p %1$d', '%1$n %1$s', '%1$ls %1$p', '%1$p %1$ls', '%1$s %1$p %1$ls']) {
+    unavailable('auto', parse, () => parseFormatSpecifiers(fmt, 'printf', 0));
+  }
   for (const fmt of ['%65$d', '%3$d', '%1$d %s', '%Q']) {
     unavailable('auto', parse, () => parseFormatSpecifiers(fmt, 'scanf', 0));
   }

@@ -1678,7 +1678,10 @@ class PointerFlow {
           smash(base | kIndexed);
         }
         if (d.addr_mode == ADDR_POST_INDEX) {
-          const V next = d.rm == 31u ? moved(base, 16) : plus(base, reg(d.rm));
+          // PR #10308 / 5120583464: LD1 {v0.b}[0],[x19],#1 advances
+          // one byte, so an ensuing pointer-width load spans two cells.
+          // All SIMD structure forms supply the immediate stride in imm_u.
+          const V next = d.rm == 31u ? moved(base, static_cast<int64_t>(d.imm_u)) : plus(base, reg(d.rm));
           if (d.rn == kSp) failed = true;
           else set(d.rn, next);
         }

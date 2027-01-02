@@ -1307,6 +1307,9 @@ int32_t hex_parse_format_specifiers(
   bool seen_sequential = false;
 
   constexpr uint32_t kMaxPosSlots = 64u;
+  // Distinguish a length-qualified pointer conversion during compatibility
+  // checks without changing the existing public argument-kind ABI.
+  constexpr uint8_t kModifiedPointer = 0x80u;
   uint8_t pos_slots[kMaxPosSlots];
   for (uint32_t k = 0u; k < kMaxPosSlots; ++k) pos_slots[k] = HEX_FMT_ARG_NONE;
   uint32_t max_pos_idx = 0u;
@@ -1335,7 +1338,13 @@ int32_t hex_parse_format_specifiers(
     // REG-CALL-REWRITE (wasm-phase1-bridge-parity): %1$d %1$f
     // cannot name a single register in two different argument banks.
     auto& slot = pos_slots[one_based_idx - 1u];
-    if (slot != HEX_FMT_ARG_NONE && slot != kind) {
+    // PR #10308 / 5120583430: in either order, printf("%1$p %1$s", s)
+    // uses one GP word and the same narrow-character pointer (C23 %p).
+    // Do not treat %ls, %n or an arbitrary pointer kind as a string.
+    if ((slot == HEX_FMT_ARG_PTR_CSTR && kind == HEX_FMT_ARG_PTR_VOID) ||
+        (slot == HEX_FMT_ARG_PTR_VOID && kind == HEX_FMT_ARG_PTR_CSTR)) {
+      kind = HEX_FMT_ARG_PTR_CSTR;
+    } else if (slot != HEX_FMT_ARG_NONE && slot != kind) {
       status |= HEX_FMT_STATUS_MALFORMED;
       return;
     }
@@ -1488,6 +1497,7 @@ int32_t hex_parse_format_specifiers(
       }
     }
 
+    const uint32_t length_start = i;
     bool is_wide = false;
     while (i < fmt_len) {
       uint8_t c = fmt_utf8[i];
@@ -1539,8 +1549,10 @@ int32_t hex_parse_format_specifiers(
       else emit_seq(HEX_FMT_ARG_INT32);
     }
     if (arg_kind == HEX_FMT_ARG_NONE) continue;
-    if (has_pos_arg) emit_pos(pos_arg_idx, arg_kind);
-    else emit_seq(arg_kind);
+    if (has_pos_arg) {
+      if ((conv == 's' || conv == 'p') && i - length_start > 1u) arg_kind |= kModifiedPointer;
+      emit_pos(pos_arg_idx, arg_kind);
+    } else emit_seq(arg_kind);
   }
 
   uint32_t total = seq_count;
@@ -1556,7 +1568,7 @@ int32_t hex_parse_format_specifiers(
         status |= HEX_FMT_STATUS_POSITIONAL_HOLE;
         if (k < written) out_kinds[k] = HEX_FMT_ARG_INT64;
       } else if (k < written) {
-        out_kinds[k] = pos_slots[k];
+        out_kinds[k] = static_cast<uint8_t>(pos_slots[k] & ~kModifiedPointer);
       }
     }
   }
