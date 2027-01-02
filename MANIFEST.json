@@ -1,23 +1,23 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2027-01-02T16:37:38.000Z",
-  "baseCommit": "8dfac7cf52ad",
+  "generatedAt": "2027-01-02T17:44:06.000Z",
+  "baseCommit": "7cefbb75e634",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "a2edfd8e94c5098af2891a07eb0bce88fc18e1797f1752041a125ecc162f47f6",
+    "sourceFingerprint": "dc29c2d69d33bb7facf10b916dcea8394835567f95949ea4dcf85a099ace5aee",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "da87be905be99dc8303b8cfa24c28cd676af78b8",
-      "js/core/hex-engine-wasm.js": "952a3af2272a6f1e07d0b75be09a1dadddad577b",
-      "userscript/hex.user.template.js": "121b67eb7c8917a61b3cac1e5c96db5d0db8bdcf",
-      "userscript/release-version.json": "43c386315c5087b89c388dddba5254e0ccc9c81b"
+      "wasm/hex_engine.wasm": "6c76f1bf941459d68df6fb54a426acc26461c60f",
+      "js/core/hex-engine-wasm.js": "9a8296b84f046c8e8b1854c3141a7afbac9d87f0",
+      "userscript/hex.user.template.js": "4c8e1e1474cc75028658709f16184001739df394",
+      "userscript/release-version.json": "369a323cdcce27cc40e105d0a63eca27faf5b42f"
     }
   },
   "summary": {
     "totalFiles": 1413,
-    "totalLines": 668095,
-    "totalFunctions": 17442,
+    "totalLines": 668447,
+    "totalFunctions": 17447,
     "totalClasses": 328,
-    "totalConstants": 8486,
+    "totalConstants": 8487,
     "totalExports": 8516,
     "totalGlobals": 291,
     "parseErrors": 0,
@@ -102,8 +102,8 @@
       },
       "core": {
         "files": 69,
-        "lines": 28381,
-        "functions": 727,
+        "lines": 28733,
+        "functions": 732,
         "classes": 26
       },
       "debug": {
@@ -26115,7 +26115,7 @@
       "path": "js/core/hex-engine-bridge.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 13354,
+      "lines": 13706,
       "dependencies": [
         "js/core/bridge-hexsig.js",
         "js/core/bridge-swift.js",
@@ -26175,6 +26175,9 @@
         "getCalleeArgRegCache",
         "setBoundedCacheEntry",
         "usableElfSymbolName",
+        "elf64DynamicRelocations",
+        "readElf64Relocations",
+        "scanElf64Relocations",
         "parseElf64SectionsAndSyms",
         "parseElf64SectionsAndRelocs",
         "verifiedElfPointerImports",
@@ -26221,6 +26224,8 @@
         "unkReadWidth",
         "cElemByteSizeForUnkCast",
         "escapeCStringLiteral",
+        "irV2UnkExterns",
+        "irV2DeclarationStart",
         "isElfRelocatableObject",
         "loaderMatchesGuard",
         "mayLoadIrV2StackGuard",
@@ -26372,7 +26377,7 @@
         "C_RESERVED_IDENTIFIERS",
         "STANDARD_C_POSIX_DECLARED",
         "STANDARD_C_VOID_RETURN_FUNCS",
-        "ELF64_INFO_CACHE",
+        "ELF64_SYMBOL_CACHE",
         "MAX_INLINE_HELPER_WORDS",
         "MAX_INLINE_HELPER_LINES_PER_CALLER",
         "MAX_CACHED_HELPERS_PER_BINARY",
@@ -26408,6 +26413,7 @@
         "PROTO_STD_TYPEDEFS",
         "C_TYPE_QUALIFIERS",
         "IR_V2_UNK_EXTERN_LINE_RE",
+        "IR_V2_LINE_SPLICE_RE",
         "IR_V2_STACK_GUARD_SYMBOL",
         "R_AARCH64_GLOB_DAT",
         "IR_V2_TYPED_GUARD_LOAD",
