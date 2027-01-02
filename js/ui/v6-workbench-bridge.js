@@ -947,6 +947,7 @@ export class V6Workbench {
     this._wasmIndex = null;
     this._progressiveVirtualTree = null;
     this._progressiveVirtualTreeKey = null;
+    this._progressiveOwners = null;
 
     this._activePopoverCleanup = null;
     this._activePopoverKind = null;
@@ -1567,6 +1568,7 @@ export class V6Workbench {
     if (!hasInputs) {
       this._progressiveVirtualTree = null;
       this._progressiveVirtualTreeKey = null;
+      this._progressiveOwners = null;
       return null;
     }
     const key = [
@@ -1579,22 +1581,40 @@ export class V6Workbench {
       Boolean(cxxRtti),
       Boolean(objcSwift),
       Boolean(unifiedMetadata),
+      app?.fields?.classes?.size ?? 0,
+      app?.fields?.methodOwner?.size ?? 0,
     ].join(':');
-    if (!force && this._progressiveVirtualTree && this._progressiveVirtualTreeKey === key) {
+    if (!force && this._progressiveVirtualTree && this._progressiveVirtualTreeKey === key && this._progressiveOwners === app?.fields?.methodOwner) {
       return this._progressiveVirtualTree;
     }
     try {
+      // Progressive indexing can already have method metadata even when
+      // the full language pass has not been requested. Preserve shared IMPs
+      // as unclassified instead of arbitrarily picking one of their owners.
+      let languages = objcSwift;
+      const fields = app?.fields;
+      if (!unifiedMetadata && !objcSwift?.objcClasses?.length && fields?.methodOwner?.size) {
+        const grouped = new Map();
+        for (const [addr, owners] of fields.methodOwner) {
+          const name = owners[0]?.className;
+          if (!name || !owners.every(owner => owner.className === name)) continue;
+          if (!grouped.has(name)) grouped.set(name, {name, methods:[]});
+          grouped.get(name).methods.push({addr});
+        }
+        languages = {...objcSwift, objcClasses:[...grouped.values()]};
+      }
       const tree = buildVirtualFolderTree({
         symbols: sym,
         functions: funcs,
         cxxRtti,
-        objcSwift,
+        objcSwift:languages,
         unifiedMetadata,
       });
       if (tree && typeof tree.getChildren === 'function' && ((tree.nodes?.size ?? 0) > 1 || (tree.functionToFolderId?.size ?? 0) > 0)) {
         tree.isProgressive = true;
         this._progressiveVirtualTree = tree;
         this._progressiveVirtualTreeKey = key;
+        this._progressiveOwners = app?.fields?.methodOwner;
         return tree;
       }
     } catch {
@@ -1605,8 +1625,10 @@ export class V6Workbench {
 
   getVirtualTree() {
     const full = this._wasmIndex?.virtualTree ?? this._wasmAnalysis?.virtualTree ?? null;
-    if (full) return full;
-    return this.refreshProgressiveVirtualTree();
+    if (full && !(full.stats?.totalFunctions > 0 && full.stats.tier4Count === full.stats.totalFunctions
+        && this.app?.fields?.methodOwner?.size)) return full;
+    const progressive = this.refreshProgressiveVirtualTree();
+    return progressive?.stats?.tier1Count ? progressive : full ?? progressive;
   }
 
   getTinyFunctions() {
@@ -2780,6 +2802,7 @@ export class V6Workbench {
   _resetBinaryScopedState({ clearInjectedHexSigLoader = false } = {}) {
     this._progressiveVirtualTree = null;
     this._progressiveVirtualTreeKey = null;
+    this._progressiveOwners = null;
     this._clearRecoveryStores();
     // Transactions and the viewer retain these objects across document changes.
     this.dirtyCone.clear();
@@ -3062,6 +3085,7 @@ export class V6Workbench {
       this._wasmIndex = null;
       this._progressiveVirtualTree = null;
       this._progressiveVirtualTreeKey = null;
+      this._progressiveOwners = null;
       this._resetBinaryScopedState({ clearInjectedHexSigLoader: false });
 
       if (typeof this.tilPackManager?.purgeAllSlots === 'function') {
@@ -3317,7 +3341,14 @@ export class V6Workbench {
     try {
       if (await this._openSessionClient(client, payload.binaryKey, () => true)) {
         let bytes = payload.bytes;
-        if (payload.deferred && typeof client.get === 'function') {
+        // #10298 REG-SESSION-ONLY-BACKUP-READ: the detached owner must
+        // re-read its only durable backup even after previous hydration.
+        const requiresBackupRead = payload.pendingNotesMirror || payload.sessionOnlyNotes;
+        if (requiresBackupRead && typeof client.get !== 'function') {
+          recordFallback('workbench:pending-notes-backup-read-unavailable');
+          return;
+        }
+        if ((payload.deferred || requiresBackupRead) && typeof client.get === 'function') {
           const raw = await client.get(payload.shard, payload.key);
           if (raw != null) bytes = this.sessionPersistence.mergePendingSave(payload, decodeSessionSnapshot(raw));
         }

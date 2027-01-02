@@ -482,6 +482,9 @@ test('REG-FEATURE-SOURCES: metadata is separate and the display cap does not tru
   assert.equal(gacha.items.length, 200);
   assert.equal(gacha.items[0].addr, 305n, 'late strongest hit must survive');
   assert.equal(manual.count, 206);
+  assert.equal(manual.count + manual.metadataCount, strings.length);
+  assert.equal(manual.classified + manual.overlaps, manual.features.reduce((sum, f) => sum + f.matched, 0));
+  assert.ok(manual.classified >= 204 && manual.classified <= 206);
   assert.deepEqual(manual.metadata.map(f => f.items[0].addr), [303n, 304n]);
   assert.equal(manual.features.some(f => f.id === 'login'), false);
   const wasm = await classifyFeaturesAndEngineAsync(strings, { chunkSize: 100, scanner: createFeatureScanner() });

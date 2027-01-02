@@ -11,6 +11,9 @@ import assert from 'node:assert/strict';
 import { DwarfDebugInfoProvider } from '../../../js/analysis/debug/dwarf.js';
 import { strpAliasReproducer } from './issue-8733-strp-alias-fixture.mjs';
 
+// Start the probe after collecting transient module-loading allocations.
+// #8733 keeps the full fixture, provider and results within the same limit.
+globalThis.gc?.();
 const aliases = Number(process.env.HEX_ALIASES || 1000);
 const stringLength = Number(process.env.HEX_STRING_LENGTH || 65_535);
 const debugSections = strpAliasReproducer({ aliases, stringLength });

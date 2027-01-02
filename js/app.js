@@ -55,7 +55,7 @@ import { isNotesIdbAvailable, NotesIdbBackend } from './platform/notes-idb.js';
 import { formatProjectError } from './project/errors.js';
 import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter.js';
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
-import { appProducerAbortError, onSignalAbort, waitForAppDependency, waitForAppProducer, waitForInteractive } from './analysis/producer-wait.js';
+import { appProducerAbortError, onSignalAbort, questionGateFor, waitForAppDependency, waitForAppProducer, waitForInteractive } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
 import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, bindCheckpointSource, noProgramRegionsRead, hasStaleDiscoveryReason, reusableProgramScan, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
 import {
@@ -113,6 +113,7 @@ const showAccuracyNotes = lazyPanel('showAccuracyNotes');
 
 const $ = (id) => document.getElementById(id);
 const FUNCTION_DISCOVERY_GLOBAL_CAP = 400_000;
+const pendingCheckpoints = new WeakMap();
 
 // #9993 B195: reject unknown menu values before saving; stale stored values
 // must retain the default theme, font size and note style (audit-9993-app-state).
@@ -509,6 +510,31 @@ const isStubRegion = (r) => r.stubs === true || [r.section, r.name].some((n) => 
 /** @type {WeakMap<object, any[]>} what the Objective-C names in these symbols were read from */
 const objcReads = new WeakMap();
 
+// REG-ORDINARY-MEMO-RECOVERY-BADGE: a separately retained recovery
+// warning does not by itself mean the current primary autosave failed.
+// Only classify the active note store's own recovery warning this way.
+function ordinaryMemoRecoveryWarning(app,error) {
+  const notes=app.notes;
+  // Recovery reads may replace the warning object with a fresh instance.
+  // The active note store must still own the same recovery category, and
+  // any actual primary save error takes precedence in the caller.
+  const matches=warning=>!!(warning&&(error===warning||(typeof error?.code==='string'&&error.code===warning.code)));
+  return !!(error&&notes&&(matches(notes.legacyMigrationRecoveryError)||matches(notes.ordinaryMemoRecoveryError)));
+}
+function currentPrimarySaveError(app) {
+  // REG-DELTA-RECOVERY-STATUS (#10298): validation/size failures have no
+  // pending fallback. Keep the receipt scoped to the active file and slice.
+  const failure = app._deltaSaveFailure;
+  return app._pendingFallbackError?.() || app.notes?.lastSaveError || app.workspace?.lastAutosaveError ||
+    (failure && failure.epoch === app.backend?.gen && failure.key === app._currentDeltaKey() ? failure.error : null);
+}
+function ordinaryMemoRecoveryOnly(app,error=app._lastSaveError) {
+  return ordinaryMemoRecoveryWarning(app,error)&&!currentPrimarySaveError(app);
+}
+function saveErrorBadgeLabel(app) {
+  return t(ordinaryMemoRecoveryOnly(app)?'status.memoRecovery':'status.saveFailed');
+}
+
 export class App {
   get analysisEpoch() { return this.backend ? this.backend.analysisEpoch : -1; }
 
@@ -581,6 +607,7 @@ export class App {
     this._lastSaveError = null;
     this._lastSaveErrorMessage = '';
     this._saveErrorBadgeText = '';
+    this._saveErrorRecoveryOnly = false;
     this._deltaSaveTimer = null;
     this._welcomeTimer = null;
     this._resizeTimer = null;
@@ -903,7 +930,7 @@ export class App {
         const top = this.viewer.topRow();
         const rowStatus = rowStatusText(this, top, total);
         if (this._saveErrorActive) {
-          const badge = t('status.saveFailed');
+          const badge = saveErrorBadgeLabel(this);
           this._saveErrorBadgeText = badge;
           this.dom.stRight.textContent = `${rowStatus} · ${badge}`;
         } else {
@@ -912,7 +939,7 @@ export class App {
       }
     }
     if (this._saveErrorActive && this.dom?.stRight) {
-      const nextBadge = t('status.saveFailed');
+      const nextBadge = saveErrorBadgeLabel(this);
       const prevBadge = this._saveErrorBadgeText;
       let currentText = String(this.dom.stRight.textContent || '');
       if (prevBadge && prevBadge !== nextBadge) {
@@ -930,7 +957,8 @@ export class App {
         const msg = formatProjectError(this._lastSaveError, lang());
         this._lastSaveErrorMessage = msg;
         this.dom.stRight.title = msg;
-        this.store?.set?.({ saveError: msg || null });
+        this._saveErrorRecoveryOnly = ordinaryMemoRecoveryOnly(this);
+        this.store?.set?.({ saveError: msg || null, saveErrorRecoveryOnly: this._saveErrorRecoveryOnly });
       }
     }
   }
@@ -1327,16 +1355,18 @@ export class App {
   }
 
   _reportSaveError(error) {
+    if(ordinaryMemoRecoveryWarning(this,error)) error=currentPrimarySaveError(this)||error;
     const msg = formatProjectError(error, lang());
     this._saveErrorActive = true;
     this._lastSaveError = error;
     this._lastSaveErrorMessage = msg;
-    this.store?.set?.({ saveError: msg || null });
+    this._saveErrorRecoveryOnly = ordinaryMemoRecoveryOnly(this,error);
+    this.store?.set?.({ saveError: msg || null, saveErrorRecoveryOnly: this._saveErrorRecoveryOnly });
     const stRight = this.dom?.stRight;
     if (stRight) {
       stRight.classList?.add('status-save-error');
       stRight.title = msg;
-      const badge = t('status.saveFailed');
+      const badge = saveErrorBadgeLabel(this);
       const prevBadge = this._saveErrorBadgeText;
       let currentText = String(stRight.textContent || '');
       if (prevBadge && prevBadge !== badge) {
@@ -1391,26 +1421,39 @@ export class App {
 
   _hasPendingFallbackError() { return Boolean(this._pendingFallbackError()); }
 
+  // REG-ORDINARY-MEMO-JOURNAL: a fallback recovery receipt can be
+  // discovered while constructing a fresh note store, before its App
+  // callbacks own the current attachment. Report only the active store.
+  _syncOrdinaryNoteRecoveryStatus(notes = this.notes) {
+    if (!notes || notes !== this.notes) return;
+    const recovery = notes.ordinaryMemoRecoveryError || notes.legacyMigrationRecoveryError;
+    if (recovery) this._reportSaveError(currentPrimarySaveError(this) || recovery);
+    else this._clearSaveError();
+  }
+
   _clearSaveError({ force = false } = {}) {
+    if (force) this._deltaSaveFailure = null;
     // #10273 (browser-rtti-wiring): lightweight hosts also use this
     // badge reset without the optional delta-session binding.
-    const pending = !force && (this._pendingFallbackError?.() || this.notes?.lastSaveError);
+    const pending = !force && (currentPrimarySaveError(this) || this.notes?.legacyMigrationRecoveryError || this.notes?.ordinaryMemoRecoveryError);
     if (pending) {
       // Another mirror can report success, even after an unrelated error
       // replaced the status text. Restore the current file's unresolved
       // fallback warning instead of clearing it.
-      if (!this._saveErrorActive || this._lastSaveError !== pending) this._reportSaveError(pending);
+      if (!this._saveErrorActive || this._lastSaveError !== pending ||
+          this._saveErrorRecoveryOnly !== ordinaryMemoRecoveryOnly(this,pending)) this._reportSaveError(pending);
       return;
     }
     if (!this._saveErrorActive) return;
     this._saveErrorActive = false;
     this._lastSaveError = null;
     this._lastSaveErrorMessage = '';
-    this.store?.set?.({ saveError: null });
+    this._saveErrorRecoveryOnly = false;
+    this.store?.set?.({ saveError: null, saveErrorRecoveryOnly: false });
     const badges = [];
     if (this._saveErrorBadgeText) badges.push(this._saveErrorBadgeText);
-    const currentBadge = t('status.saveFailed');
-    if (currentBadge && !badges.includes(currentBadge)) badges.push(currentBadge);
+    for (const currentBadge of [t('status.saveFailed'),t('status.memoRecovery')])
+      if (currentBadge && !badges.includes(currentBadge)) badges.push(currentBadge);
     this._saveErrorBadgeText = '';
     const stRight = this.dom?.stRight;
     if (stRight) {
@@ -1668,7 +1711,7 @@ export class App {
       : this.viewer.totalRows;
     const rowStatus = rowStatusText(this, row, total);
     if (this._saveErrorActive) {
-      const badge = t('status.saveFailed');
+      const badge = saveErrorBadgeLabel(this);
       this._saveErrorBadgeText = badge;
       this.dom.stRight.textContent = rowStatus ? `${rowStatus} · ${badge}` : badge;
     } else {
@@ -2149,7 +2192,7 @@ export class App {
       sym.functionStartsCapped=sym.functionDiscovery.capped || reasons.some((x)=>x.includes('budget'));
       this.viewer.setSymbols(sym);
       this.syncSymbolsStore();
-      void this.persistAnalysisSession(['symbols']);
+      void this.persistAnalysisSession(['symbols'], { automatic:true });
       return sym;
     })().finally(()=>{
       fnControl.settled=true;
@@ -2350,7 +2393,7 @@ export class App {
       }
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
-      if (scans.length) void this.persistAnalysisSession(['symbols', 'programScan', 'programKey']);
+      if (scans.length) void this.persistAnalysisSession(['symbols', 'programScan', 'programKey'], { automatic:true });
       return this.program;
     })().finally(()=>{
       control.settled=true;
@@ -2419,7 +2462,7 @@ export class App {
         const { foldShapes } = await import('./shapes.js');
         if (epoch === this.backend.gen) {
           this.shapes = foldShapes(scan);
-          void this.persistAnalysisSession(['shapes']);
+          void this.persistAnalysisSession(['shapes'], { automatic:true });
         }
       } catch {
         if (epoch === this.backend.gen) this.shapes = null;
@@ -2469,7 +2512,7 @@ export class App {
           limit:maxSchemas, isCancelled: () => epoch !== this.backend.gen });
         if (epoch === this.backend.gen && boundGeneration === schemaDependencyGeneration(this)) {
           this.schemas = annotateSchemaResult(schemas, dependencyCompleteness(strings, program), { epoch, maxSchemas, dependencyGeneration: boundGeneration });
-          void this.persistAnalysisSession(['schemas']);
+          void this.persistAnalysisSession(['schemas'], { automatic:true });
         }
       } catch {
         if (epoch === this.backend.gen && boundGeneration === schemaDependencyGeneration(this)) {
@@ -2650,7 +2693,7 @@ export class App {
         backendIncomplete: res.backendIncomplete,
       };
       this.stringIndex = out;
-      void this.persistAnalysisSession(['strings']);
+      void this.persistAnalysisSession(['strings'], { automatic:true });
       return out;
     })();
     const first = await this.stringsBusy;
@@ -2746,7 +2789,7 @@ export class App {
       out.estimatedHeapBytes = state.table.estimatedHeapBytes;
       out.epochReset = false;
       this.stringIndex = out;
-      void this.persistAnalysisSession(['strings']);
+      void this.persistAnalysisSession(['strings'], { automatic:true });
       return out;
     })();
     return this.stringsBusy;
@@ -3844,6 +3887,10 @@ export class App {
         return { count, partial: strings.complete === false || strings.truncated === true };
       },
       indexCallGraph: async ({ signal, onProgress } = {}) => {
+        // REG-QUESTION-GRAPH (tests/ux-review-51-staged-auto-analysis.test.mjs):
+        // discovery can publish new names before its graph is bound. A second
+        // staged request in that gap repeated all three scans on bainary-test.
+        // Only the staged consumer waits. The shared producer stays runnable.
         if (!isCurrent() || signal?.aborted) return null;
         const regions = this.store?.get?.('regions') || [];
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
@@ -3856,10 +3903,13 @@ export class App {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
             // Retry stale symbols only while the same file and slice are open.
             const { ensureCurrentProgram } = await import('./analysis/shared-app-artifacts.js');
-            program = await onCurrentBytes(() => ensureCurrentProgram(this, {
-              autoWasm:true, signal, priority:'background',
-              onProgress: scanProgress(signal, onProgress),
-            }, isCurrent), signal);
+            program = await onCurrentBytes(() => questionGateFor(this).whenIdle(signal, () => {
+              if (signal?.aborted || !isCurrent()) return null;
+              return ensureCurrentProgram(this, {
+                autoWasm:true, signal, priority:'background',
+                onProgress: scanProgress(signal, onProgress),
+              }, isCurrent);
+            }), signal);
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;
             throw error;
@@ -3879,14 +3929,28 @@ export class App {
       },
       rankGoalCandidates: async ({ signal } = {}) => {
         if (!isCurrent() || signal?.aborted) return null;
-        let libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
-        // Two halves of about 65 ms each on a 6 MB file, right after it was opened:
-        // let the page answer in between.
-        const { symbols } = this, generation = symbols?.gen;
+        // REG-QUESTION-GUIDE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+        // scanning 175k names for the starter guide delayed the first answer.
+        // No question depends on this stage. Check again after its yield.
+        const gate = questionGateFor(this);
+        const prepared = await gate.whenIdle(signal, () => {
+          if (!isCurrent() || signal?.aborted) return null;
+          const { symbols, fields } = this;
+          return { symbols, generation:symbols?.gen, fields,
+            classes:libraryClassesOf(symbols?.functionList?.() || [], fields) };
+        });
+        if (!prepared) return null;
+        // Two halves of about 65 ms each on a 6 MB file. Let the page
+        // answer in between, then recheck names and fields after waiting.
         await (await import('./core/steps.js')).nextTurn();
+        const guide = await gate.whenIdle(signal, () => {
+          if (!isCurrent() || signal?.aborted) return null;
+          const { symbols, fields } = this;
+          const libraryClasses = symbols === prepared.symbols && symbols?.gen === prepared.generation && fields === prepared.fields
+            ? prepared.classes : libraryClassesOf(symbols?.functionList?.() || [], fields);
+          return this.getBeginnerAutoGuide?.({ limit: 12, autoWasm:true, libraryClasses });
+        });
         if (!isCurrent() || signal?.aborted) return null;
-        if (this.symbols !== symbols || symbols?.gen !== generation) libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
-        const guide = this.getBeginnerAutoGuide?.({ limit: 12, autoWasm:true, libraryClasses });
         if (!Array.isArray(guide?.starterFunctions)) throw new Error('starter-functions-unavailable');
         const candidates = guide.starterFunctions.map((item) => ({
           vaHex: normalizeVaHex(item?.vaHex ?? item?.va ?? item?.addr ?? item?.start) || '',
@@ -3934,7 +3998,7 @@ export class App {
           snapshotId: result.snapshotId,
         };
         try { this._syncAutoReportWasmAnalysis?.(result.report); } catch { recordFallback('app:catch_auto_overview_sync'); }
-        try { void this.persistAnalysisSession?.(['autoReport', 'lastGoal']); } catch { recordFallback('app:catch_auto_overview_persist'); }
+        try { void this.persistAnalysisSession?.(['autoReport', 'lastGoal'], { automatic:true }); } catch { recordFallback('app:catch_auto_overview_persist'); }
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_auto_overview_chrome'); }
         if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
           try {
@@ -3959,7 +4023,7 @@ export class App {
         // the 400 ms delay after the last stage lost the record of all four.
         try { if (stageId === 'goals') void this.flushDeltaSave?.(); else this.scheduleDeltaSave?.(); } catch { recordFallback('app:catch_L2805'); /* non-fatal */ }
         if (stageId === 'names' || stageId === 'goals') {
-          try { void this.persistAnalysisSession?.(); } catch { recordFallback('app:catch_L2807'); /* non-fatal */ }
+          try { void this.persistAnalysisSession?.(null, { automatic:true }); } catch { recordFallback('app:catch_L2807'); /* non-fatal */ }
         }
       },
     };
@@ -4069,25 +4133,64 @@ export class App {
     return this.v6Workbench?.mountBeginnerWorkflowPanel?.(container, opts) ?? null;
   }
 
-  async persistAnalysisSession(fields = null) {
+  async persistAnalysisSession(fields = null, { automatic = false } = {}) {
     this._syncAutoReportWasmAnalysis();
     const fileInfo = this.store.get('fileInfo');
     if (this.sampleOpen || !fileInfo || Boolean(this._isEphemeralMode?.())) return false;
     const epoch = this.backend?.gen;
     const sliceIndex = this.store.get('sliceIndex');
     if (!Number.isSafeInteger(sliceIndex) || sliceIndex < 0) return false;
+    const resume = this.analysisResume;
+    const source = automatic ? artifactSourceGeneration(this) : null;
     let binaryId = this.backend?.binaryId || null;
     if (!binaryId) {
       try { binaryId = await this.backend.ensureBinaryId(); }
       catch { return false; }
     }
-    if (!binaryId || epoch !== this.backend?.gen || this.store.get('fileInfo') !== fileInfo || this.store.get('sliceIndex') !== sliceIndex) return false;
-    try {
-      if (!fields || fields.includes('autoReport')) void this._persistOverview(binaryId, sliceIndex).catch(() => recordFallback('app:persist_overview'));
-      return await this.analysisResume.save(binaryId, sliceIndex, captureAppAnalysisState(this, fields));
-    } catch {
-      return false;
+    const current = () => epoch === this.backend?.gen && this.store.get('fileInfo') === fileInfo
+      && this.store.get('sliceIndex') === sliceIndex && this.analysisResume === resume
+      && (!this.backend?.binaryId || binaryId === this.backend.binaryId)
+      && (!automatic || source === artifactSourceGeneration(this));
+    if (!binaryId || !current()) return false;
+    const save = async selected => {
+      try {
+        if (!selected || selected.includes('autoReport')) void this._persistOverview(binaryId, sliceIndex).catch(() => recordFallback('app:persist_overview'));
+        return await resume.save(binaryId, sliceIndex, captureAppAnalysisState(this, selected));
+      } catch {
+        return false;
+      }
+    };
+    const pending = pendingCheckpoints.get(this);
+    if (!automatic) {
+      // REG-QUESTION-CHECKPOINT: a failed page-hide save or a newer
+      // publication during the write still needs the deferred checkpoint.
+      if (fields || !pending?.current() || pending.binaryId !== binaryId) return save(fields);
+      const version = pending.version;
+      const saved = await save(fields);
+      if (saved && pending.version === version && pendingCheckpoints.get(this) === pending) pendingCheckpoints.delete(this);
+      return saved;
     }
+
+    // REG-QUESTION-CHECKPOINT (tests/analysis-resume-persistence.test.mjs):
+    // symbols, strings and graph each copied the entire session during one search.
+    // Hold only the field names until idle. Never wait in a shared producer, or
+    // capture a different file or patched bytes under the original identity.
+    if (pending?.current() && pending.binaryId === binaryId) {
+      pending.version++;
+      if (!fields) pending.fields = null;
+      else for (const field of fields) pending.fields?.add(field);
+      return pending.done;
+    }
+    const signal = this._lifecycleController?.signal;
+    const batch = { current, binaryId, version:0, fields:fields && new Set(fields), done:null };
+    pendingCheckpoints.set(this, batch);
+    batch.done = questionGateFor(this).whenIdle(signal, () => {
+      if (pendingCheckpoints.get(this) !== batch) return false;
+      pendingCheckpoints.delete(this);
+      if (signal?.aborted || !current() || this.sampleOpen || this._isEphemeralMode?.()) return false;
+      return save(batch.fields && [...batch.fields]);
+    });
+    return batch.done;
   }
 
   async restoreAnalysisSession(binaryId, sliceIndex, epoch = this.backend.gen) {
@@ -4249,12 +4352,17 @@ export class App {
       // REG-COMMENT-UNDO-RECEIPT (#10285, tests/fe-sweep-r3-track-04.test.mjs):
       // a replay already committed before an unrelated edit interrupted its
       // confirmation. Move history without submitting the same write twice.
-      if (before === value && canonical === value) return true;
+      // REG-ORDINARY-HISTORY-RETRY: fallback can hold the intended value
+      // in memory after a failed point write. Retry that dirty row, never
+      // advance Undo/Redo on a matching value alone.
+      const retryFallback = !notes.requiresAtomicMirrorSeed &&
+        (notes.hasUnconfirmedComment?.(addr) ?? notes._localDirty?.has?.('comments:'+String(addr))) === true;
+      if (before === value && canonical === value && !retryFallback) return true;
       // REG-COMMENT-UNDO-RECEIPT: an older local draft must not overwrite an
       // unrelated peer value. A failed replay can be retried only if its
       // primary predecessor is still the expected text. Undo can also cancel
       // an uncommitted draft whose canonical text already equals the target.
-      if ((before !== expected && !(before === value && canonical === expected)) ||
+      if ((before !== expected && !(before === value && (canonical === expected || retryFallback))) ||
           (canonical !== expected && canonical !== value)) {
         toast(pick('メモが別の編集で変更されたため、履歴を適用していません。', 'The comment was changed by another edit. History was not applied.'));
         return false;
@@ -4859,6 +4967,13 @@ export class App {
     }
   }
 
+  // REG-BOOKMARK-RESTORING: ordinary bookmark controls must wait until
+  // both project metadata and the automatic backup have settled.
+  canEditBookmarks() {
+    if(this.workspace?.canEditBookmarkMetadata?.()===false)return false;
+    return Boolean(this._isEphemeralMode?.() || this.sampleOpen || this._isDeltaReady());
+  }
+
   _isDeltaReady() {
     return this._deltaReadyEpoch === this.backend.gen && this._deltaReadySlice === this.store.get('sliceIndex');
   }
@@ -4932,9 +5047,16 @@ export class App {
       if (sourceEdits) reset.latestSourceSaveRequest = Promise.resolve(pending).then(Boolean, () => false);
       const saved = await pending;
       if (isCurrent()) {
-        if (!saved && this.deltaSession.lastError) this._reportSaveError(this.deltaSession.lastError);
-        else if (saved && (this._lastSaveError?.code === 'DELTA_FALLBACK_CONFLICT'
-            || this._lastSaveError?.code === 'DELTA_FALLBACK_UNVERIFIED')) this._clearSaveError();
+        if (!saved && this.deltaSession.lastError) {
+          this._deltaSaveFailure = { key: deltaKey, epoch, error: this.deltaSession.lastError };
+          this._reportSaveError(this.deltaSession.lastError);
+        } else if (saved) {
+          const previous = this._deltaSaveFailure;
+          this._deltaSaveFailure = null;
+          if ((previous && this._lastSaveError === previous.error) ||
+              this._lastSaveError?.code === 'DELTA_FALLBACK_CONFLICT' ||
+              this._lastSaveError?.code === 'DELTA_FALLBACK_UNVERIFIED') this._clearSaveError();
+        }
       }
       return saved;
     } catch (error) {
@@ -5327,6 +5449,13 @@ export class App {
       }
       if (!removed) return false;
       reset.hasNewEdits = null;
+      // REG-DELTA-RESET-STATUS (#10298): the discarded draft no longer
+      // needs a retry. Settle it before the mirror wait allows new edits.
+      const failure = this._deltaSaveFailure;
+      if (failure?.key === deltaKey && failure.epoch === epoch) {
+        this._deltaSaveFailure = null;
+        if (this._lastSaveError === failure.error) this._clearSaveError();
+      }
     }
     if (!isCurrent()) return false;
     this._deltaReadyEpoch = epoch;
@@ -5551,7 +5680,7 @@ export class App {
       if (!sampleOpen && restored) await this.restoreOverviewReport?.(binaryId, sliceIndex, openEpoch);
       if (openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
       this._startV6AutoAnalysis(openEpoch, sliceIndex);
-      if (!restored && !sampleOpen && !ephemeralMode) void this.persistAnalysisSession(['symbols']);
+      if (!restored && !sampleOpen && !ephemeralMode) void this.persistAnalysisSession(['symbols'], { automatic:true });
       if (!sampleOpen) this._announceAnalysisRestore(restored);
       return restored;
     }).catch(() => false);
@@ -5597,6 +5726,10 @@ export class App {
         return null;
       }
       notes.onChange = (event) => {
+        if (event?.kind === 'ordinary-memo-recovery' || event?.kind === 'legacy-memo-recovery') {
+          this._syncOrdinaryNoteRecoveryStatus(notes);
+          return;
+        }
         if (event?.remote || event?.kind === 'remote-sync') {
           if (this.symbols && this.symbols !== EMPTY_INDEX) {
             this._applySymbolRenames(notes.nameEntries(), { replace: true });
@@ -5614,6 +5747,7 @@ export class App {
       };
       if (this.notes && this.notes !== notes) this.notes.dispose?.();
       this.notes=notes;
+      if (notes.ordinaryMemoRecoveryError || notes.legacyMigrationRecoveryError) this._syncOrdinaryNoteRecoveryStatus(notes);
       if (this.symbols && this.symbols !== EMPTY_INDEX) {
         this._applySymbolRenames(notes.nameEntries(), { replace: true });
         this.viewer.setSymbols(this.symbols);
@@ -5949,7 +6083,7 @@ export class App {
           this.viewer.setSymbols(this.symbols);
           this.syncSymbolsStore();
           this.updateChrome();
-          void this.persistAnalysisSession(['symbols']);
+          void this.persistAnalysisSession(['symbols'], { automatic:true });
           if (added) {
             toast(pick(
               `関数名が ${added.toLocaleString()} 件見つかりました。`,
@@ -6140,7 +6274,7 @@ export class App {
           this.symbols.addFunctions(names.map((x) => x.addr));
           this.viewer.setSymbols(this.symbols);
           this.syncSymbolsStore();
-          void this.persistAnalysisSession(['symbols']);
+          void this.persistAnalysisSession(['symbols'], { automatic:true });
         }
         return model;
       } catch (error) {
@@ -6304,7 +6438,7 @@ export class App {
       if (!this.sampleOpen && restored) await this.restoreOverviewReport?.(binaryId, index, epoch);
       if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return false;
       this._startV6AutoAnalysis(epoch, index);
-      if (!restored) void this.persistAnalysisSession(['symbols']);
+      if (!restored) void this.persistAnalysisSession(['symbols'], { automatic:true });
       return restored;
     }).catch(() => false);
   }
@@ -6322,6 +6456,24 @@ export class App {
         throw Object.assign(new Error('workspace-binding-changed'),{code:'HEX_WORKSPACE_STALE'});
       }
       this.activeProject=project;
+    }
+    // REG-EXPORT-FIRST-EDIT (tests/workspace-resilience.test.mjs): the
+    // first pending note write temporarily prevents both mirror restore
+    // and export. Wait for its receipt, then recheck the actual snapshot.
+    const notes=this.notes;
+    if(notes?.canCaptureNotesMirror && !notes.hasAuthoritativeNoteSnapshot &&
+       notes.canRestoreNotesFromMirror===false && notes.confirmPrimarySave){
+      const {guard}=ws.historyBinding();
+      const confirmed=await notes.confirmPrimarySave();
+      guard();
+      if(this.workspace!==ws || this.notes!==notes || this.store.get('sliceIndex')!==slice){
+        throw Object.assign(new Error('workspace-binding-changed'),{code:'HEX_WORKSPACE_STALE'});
+      }
+      // A newer edit may have superseded this receipt even though the
+      // first write already made the primary authoritative.
+      if(!confirmed){
+        throw Object.assign(new Error('Project backup could not confirm the first edit.'),{code:'HEX_PROJECT_BACKUP_INCOMPLETE'});
+      }
     }
     return ws.exportProject();
   }

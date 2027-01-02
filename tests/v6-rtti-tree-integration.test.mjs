@@ -478,3 +478,16 @@ it('RMW range cache is reused within one index and released on reset or replacem
   ownsCacheOnlyThroughIndex();
   assert.equal(countAt(), 0);
 });
+
+it('REG-PROGRESSIVE-OWNERS: a class is searchable before full RTTI, shared methods stay unassigned', () => {
+  const app = {symbols:{funcs:[1n,2n,3n]},fields:{methodOwner:new Map()}};
+  const wb = new V6Workbench(app);
+  assert.equal(wb.getVirtualTree().search('Director').matches.length, 0);
+  wb._wasmIndex = {virtualTree:wb.getVirtualTree()};
+  app.fields.methodOwner.set('1', [{className:'FADDirectory'}]);
+  app.fields.methodOwner.set('2', [{className:'CCDirectorCaller'}]);
+  app.fields.methodOwner.set('3', [{className:'A'}, {className:'B'}]);
+  const tree = wb.getVirtualTree();
+  assert.equal(tree.search('Director', {limit:1}).matches[0].fullPath, 'ObjC/CCDirectorCaller');
+  assert.equal(tree.functionToFolderId.get(3n), 'Unclassified');
+});

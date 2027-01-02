@@ -2178,12 +2178,13 @@ export function proofText(item) {
       return pick('保存された時間を減らして0と比べている（何の時間かは未確認）',
         'it counts a stored time down and compares it with zero (which time is unverified)');
     case 'fn-string-exclusive':
-      return pick('「' + trim(d.text, 30) + '」を参照しているのは、' +
+      // PR #10307 (tests/ui/result-evidence.test.mjs): the answer must quote the same record as the evidence list.
+      return pick('「' + evidenceExcerpt(d.text, 30, d.term) + '」を参照しているのは、' +
         (d.of ? d.of.toLocaleString() + ' 個の処理のうち' : '') +
         (d.users === 1 ? 'この処理だけ' : 'この処理を含む ' + d.users + ' 個だけ'),
       'of ' + (d.of ? d.of.toLocaleString() + ' functions, ' : '') +
         (d.users === 1 ? 'only this one' : 'only ' + d.users) +
-        ' references “' + trim(d.text, 30) + '”');
+        ' references “' + evidenceExcerpt(d.text, 30, d.term) + '”');
     case 'fn-formula-verified':
       return pick('その文言が書いている計算式の ' + d.value +
         ' が、この処理の命令の中に即値として ' + d.count + ' 個ある',

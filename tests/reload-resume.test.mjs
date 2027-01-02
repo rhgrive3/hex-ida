@@ -474,3 +474,275 @@ test('REG-BOOKMARK-NOTE-SAVE-FEEDBACK: rejected new note does not evict an exist
     assert.equal(overlay.querySelector('input'),null);
   } finally{closeAllSheets();}
 });
+
+test('REG-BOOKMARK-MULTILINE: unchanged ordinary bookmark edits preserve imported line separators', async()=>{
+  const {editBookmarkNote}=await import('../js/ui/product-base.js');
+  const {BookmarkStore}=await import('../js/cache/delta-session.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const overlay=document.getElementById('overlays');
+  try {
+    for(const note of ['alpha\nbeta','alpha\r\nbeta','alpha\rbeta']){
+      const bookmarks=new BookmarkStore();
+      bookmarks.setNote(17n,{note});
+      editBookmarkNote({bookmarks},17n,'Sample');
+      const field=overlay.querySelector('textarea');
+      assert.ok(field,'multiline memo must have an editable multiline surface');
+      overlay.querySelector('.chip').click();
+      assert.equal(bookmarks.get(17n).note,note);
+      await new Promise(r=>setTimeout(r,0));
+    }
+  } finally { closeAllSheets(); }
+});
+
+test('REG-BOOKMARK-KEYBOARD: single-line Enter saves; multiline Enter allows a newline unless modified', async()=>{
+  const {editBookmarkNote}=await import('../js/ui/product-base.js');
+  const {BookmarkStore}=await import('../js/cache/delta-session.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const overlay=document.getElementById('overlays');
+  const enter=(field,extra={})=>{
+    const event={type:'keydown',key:'Enter',defaultPrevented:false,
+      preventDefault(){this.defaultPrevented=true;},...extra};
+    field.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  try {
+    for(const [original,multiline,modifier] of [['plain',false,{}],['alpha\nbeta',true,{ctrlKey:true}],['alpha\nbeta',true,{metaKey:true}]]){
+      const bookmarks=new BookmarkStore();
+      bookmarks.setNote(17n,{note:original});
+      editBookmarkNote({bookmarks},17n,'Sample');
+      const field=overlay.querySelector(multiline?'textarea':'input');
+      assert.ok(field);
+      field.value=multiline?'new\nline':'new line';
+      for(const composition of [{isComposing:true},{keyCode:229}]){
+        assert.equal(enter(field,{...modifier,...composition}),false,'IME Enter is never a save');
+        assert.equal(bookmarks.get(17n).note,original);
+      }
+      if(multiline){
+        assert.equal(enter(field),false,'allow browser default newline');
+        assert.equal(bookmarks.get(17n).note,original,'plain Enter does not save multiline draft');
+      }
+      assert.equal(enter(field,modifier),true);
+      assert.equal(bookmarks.get(17n).note,field.value);
+      await new Promise(r=>setTimeout(r,0));
+    }
+  } finally { closeAllSheets(); }
+});
+
+test('REG-BOOKMARK-RESTORING: pending project restore must not accept a new ordinary bookmark note', async()=>{
+  const {editBookmarkNote}=await import('../js/ui/product-base.js');
+  const {BookmarkStore}=await import('../js/cache/delta-session.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const overlay=document.getElementById('overlays'),bookmarks=new BookmarkStore();
+  let ready=false;
+  const app={bookmarks,canEditBookmarks:()=>ready};
+  try {
+    editBookmarkNote(app,17n,'Sample');
+    assert.equal(overlay.querySelector('input'),null);
+    assert.equal(bookmarks.count,0);
+    ready=true;editBookmarkNote(app,17n,'Sample');
+    assert.ok(overlay.querySelector('input'));
+    ready=false;overlay.querySelector('input').value='draft';
+    overlay.querySelector('.chip').click();
+    assert.equal(bookmarks.count,0);
+    assert.equal(overlay.querySelector('input').value,'draft');
+  } finally {closeAllSheets();}
+});
+
+// REG-BOOKMARK-EDIT-WITNESS: an editor opened while a portable project
+// is still being read must not overwrite the imported bookmark after apply.
+for(const mode of ['unchanged stale draft','edited stale draft','open after import'])test('REG-BOOKMARK-EDIT-WITNESS: '+mode,async()=>{
+  const [{editBookmarkNote},{ProductWorkspace},{NoteStore},{BookmarkStore},{NavigationHistory},{createHexProject,serializeHexProject},{closeAllSheets}]=await Promise.all([
+    import('../js/ui/product-base.js'),import('../js/workspace.js'),import('../js/names.js'),
+    import('../js/cache/delta-session.js'),import('../js/navigation.js'),import('../js/project/index.js'),import('../js/ui.js')]);
+  const rows=new Map(),storage={get length(){return rows.size},key:i=>[...rows.keys()][i]??null,getItem:k=>rows.get(k)??null,setItem:(k,v)=>rows.set(k,v),removeItem:k=>rows.delete(k)};
+  const fileInfo={name:'ordinary bookmark sample.txt',size:1},state={fileInfo,sliceIndex:-1,fileLoading:false};
+  const changes=[],bookmarks=new BookmarkStore({onChange:event=>changes.push(event)});
+  const app={bookmarks,notes:new NoteStore('ordinary bookmark sample',[],{storage,enableSync:false}),patches:{list:()=>[],clear(){}},
+    navigation:new NavigationHistory(),prefs:{},store:{get:k=>state[k],set:v=>Object.assign(state,v)},
+    backend:{binaryId:BINARY,gen:1},canEditBookmarks:App.prototype.canEditBookmarks,_isDeltaReady:()=>true,
+    clearUndoHistory(){},updateChrome(){},scheduleDeltaSave(){}};
+  const ws=app.workspace=new ProductWorkspace(app,{storage});
+  const overlay=document.getElementById('overlays');
+  try{
+    await ws.bind();assert.equal(app.notes.save({replace:true}),true);
+    bookmarks.setNote(17n,{name:'Sample bookmark',note:'old confirmed note'});
+    const raw=serializeHexProject(createHexProject({binaryHash:BINARY,binaryMetadata:ws.identity.metadata,
+      bookmarks:[{addr:'17',name:'Sample bookmark',note:'imported confirmed note'}]}));
+    const blob=new Blob([raw]),read=blob.arrayBuffer.bind(blob);let release,entered;
+    const started=new Promise(r=>{entered=r;});
+    blob.arrayBuffer=()=>new Promise(r=>{release=async()=>r(await read());entered();});
+    const pending=App.prototype.importProjectFile.call(app,blob);await started;
+    assert.equal(app.canEditBookmarks(),true,'input read is not the restore commit');
+    const draft=mode==='edited stale draft'?'new user draft':'old confirmed note';
+    if(mode!=='open after import'){
+      editBookmarkNote(app,17n,'Sample bookmark');assert.ok(overlay.querySelector('input'));
+      overlay.querySelector('input').value=draft;
+    }
+    await release();const project=await pending;
+    assert.equal(await ws.confirmImportedProjectSave(project),true);
+    assert.equal(bookmarks.get(17n).note,'imported confirmed note');
+    assert.equal(app.canEditBookmarks(),true);
+    if(mode==='open after import')editBookmarkNote(app,17n,'Sample bookmark');
+    changes.length=0;
+    const field=overlay.querySelector('input');assert.ok(field);
+    assert.equal(field.value,mode==='open after import'?'imported confirmed note':draft);
+    overlay.querySelector('.chip').click();
+    assert.equal(bookmarks.get(17n).note,'imported confirmed note','stale editor must not change imported text');
+    if(mode!=='open after import'){
+      assert.equal(changes.length,0,'rejected stale note cannot publish an autosave observer event');
+      assert.equal(field.value,draft,'keep unsaved input intact');
+      assert.match(overlay.querySelector('.bookmark-note-warning').textContent,/The bookmark changed|ブックマークが変更されました/);
+    }else{assert.equal(changes.length,1);}
+    assert.equal(ws.autosave({immediate:true}),true);
+    bookmarks.clear({silent:true});await ws.bind();
+    assert.equal(bookmarks.get(17n).note,'imported confirmed note','independent workspace rebind preserves confirmed import');
+  }finally{closeAllSheets();app.notes.dispose();}
+});
+
+test('REG-BOOKMARK-EDIT-WITNESS: compare only this bookmark and reject unseen membership changes',async()=>{
+  const {editBookmarkNote}=await import('../js/ui/product-base.js');
+  const {BookmarkStore}=await import('../js/cache/delta-session.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const overlay=document.getElementById('overlays'),bookmarks=new BookmarkStore();
+  const app={bookmarks,canEditBookmarks:()=>true};
+  try{
+    bookmarks.setNote(17n,{note:'original',name:'Sample bookmark'});
+    editBookmarkNote(app,17n,'Sample bookmark');
+    bookmarks.setNote(19n,{note:'unrelated',name:'Another bookmark'});
+    overlay.querySelector('input').value='corrected';
+    overlay.querySelector('.chip').click();
+    assert.equal(bookmarks.get(17n).note,'corrected','unrelated bookmark edit cannot block this draft');
+    assert.equal(bookmarks.get(19n).note,'unrelated');
+    await new Promise(r=>setTimeout(r,0));closeAllSheets();
+    editBookmarkNote(app,23n,'Missing bookmark');
+    overlay.querySelector('input').value='new draft';
+    bookmarks.setNote(23n,{name:'Peer-created bookmark',note:'confirmed peer'});
+    overlay.querySelector('.chip').click();
+    assert.equal(bookmarks.get(23n).note,'confirmed peer');
+    assert.equal(overlay.querySelector('input').value,'new draft');
+    assert.match(overlay.querySelector('.bookmark-note-warning').textContent,/The bookmark changed|ブックマークが変更されました/);
+  }finally{closeAllSheets();}
+});
+
+// The alternate ordinary bookmark note sheet must enforce the same
+// per-entry witness as the primary editor; surrounding UI is not exercised.
+for(const mode of ['replacement','deletion','unrelated','missing-created','store-swapped','unchanged multiline'])test('REG-BOOKMARK-ALTERNATE-WITNESS: '+mode,async()=>{
+  const [{editInstructionBookmarkNote},{BookmarkStore},{closeAllSheets}]=await Promise.all([
+    import('../js/panels-base.js'),import('../js/cache/delta-session.js'),import('../js/ui.js')]);
+  const changes=[],bookmarks=new BookmarkStore({onChange:e=>changes.push(e)}),app={bookmarks,canEditBookmarks:()=>true};
+  const overlay=document.getElementById('overlays'),addr=17n,original='alpha\r\nbeta';
+  if(mode!=='missing-created')bookmarks.setNote(addr,{name:'Sample bookmark',note:original});
+  try{
+    editInstructionBookmarkNote(app,addr);
+    const field=overlay.querySelector(mode==='missing-created'?'input':'textarea');assert.ok(field);
+    const draft=mode==='unchanged multiline'?field.value:'ordinary user draft';field.value=draft;
+    let focused=0;field.focus=()=>focused++;
+    if(mode==='replacement')bookmarks.restore([{addr:'17',name:'Imported bookmark',note:'imported confirmed memo'}]);
+    if(mode==='deletion')bookmarks.restore([]);
+    if(mode==='unrelated')bookmarks.setNote(19n,{name:'Other bookmark',note:'unrelated edit'});
+    if(mode==='missing-created')bookmarks.setNote(addr,{name:'Peer-created bookmark',note:'confirmed peer memo'});
+    if(mode==='store-swapped'){
+      const next=new BookmarkStore({onChange:e=>changes.push(e)});next.restore(bookmarks.list());app.bookmarks=next;
+    }
+    const expected=app.bookmarks.get(addr)?.note??null;changes.length=0;
+    overlay.querySelector('.chip').click();
+    if(mode==='unrelated'||mode==='unchanged multiline'){
+      assert.equal(app.bookmarks.get(addr).note,mode==='unrelated'?draft:original);
+      assert.equal(changes.length,1);if(mode==='unrelated')assert.equal(bookmarks.get(19n).note,'unrelated edit');
+    }else{
+      assert.equal(app.bookmarks.get(addr)?.note??null,expected,'stale editor must not overwrite or resurrect the current bookmark');
+      assert.equal(changes.length,0,'blocked draft must not publish a mutation');assert.equal(field.value,draft);
+      assert.ok(focused>0,'the preserved draft remains focused');assert.equal(overlay.querySelector(mode==='missing-created'?'input':'textarea'),field);
+      assert.match(overlay.querySelector('.bookmark-note-warning').textContent,/The bookmark changed|ブックマークが変更されました/);
+    }
+  }finally{closeAllSheets();}
+});
+
+// REG-BOOKMARK-ALTERNATE-ACTION: a result's ordinary user bookmark button
+// must not mutate during restore, nor toggle opposite an old displayed state.
+test('REG-BOOKMARK-ALTERNATE-ACTION actual Save button waits for restore and refreshes stale membership',async()=>{
+  const [{saveButton},{ProductWorkspace},{NoteStore},{BookmarkStore},{NavigationHistory}]=await Promise.all([
+    import('../js/ui/result-view.js'),import('../js/workspace.js'),import('../js/names.js'),import('../js/cache/delta-session.js'),import('../js/navigation.js')]);
+  const rows=new Map(),storage={getItem:k=>rows.get(k)??null,setItem:(k,v)=>rows.set(k,v)};
+  const fileInfo={name:'ordinary bookmark sample.txt',size:1},state={fileInfo,sliceIndex:-1,fileLoading:false};
+  const changes=[],bookmarks=new BookmarkStore({onChange:event=>changes.push(event)});
+  const app={bookmarks,notes:new NoteStore('ordinary bookmark sample',[],{memoryOnly:true}),patches:{list:()=>[],clear(){}},
+    navigation:new NavigationHistory(),prefs:{},store:{get:k=>state[k],set:v=>Object.assign(state,v)},
+    backend:{binaryId:BINARY,gen:1},canEditBookmarks:App.prototype.canEditBookmarks,_isDeltaReady:()=>true};
+  const ws=app.workspace=new ProductWorkspace(app,{storage});
+  try{
+    await ws.bind();bookmarks.setNote(17n,{name:'Sample bookmark',note:'confirmed ordinary bookmark'});
+    assert.equal(ws.autosave({immediate:true}),true);bookmarks.clear({silent:true});changes.length=0;
+    const control=saveButton(app,17n,'Sample bookmark');assert.equal(control.getAttribute('aria-pressed'),'false');
+    const originalLoad=ws._loadLocal.bind(ws);let release,entered;
+    const gate=new Promise(r=>{release=r;}),started=new Promise(r=>{entered=r;});
+    ws._loadLocal=async(...args)=>{entered();await gate;return originalLoad(...args);};
+    const restoring=ws.bind();await started;
+    assert.equal(app.canEditBookmarks(),false);control.click();
+    assert.equal(bookmarks.count,0,'pending restore must not accept user toggle');assert.equal(changes.length,0);
+    assert.match(document.getElementById('overlays').querySelector('.toast').textContent,/Bookmarks are still being restored|ブックマークの復元中/);
+    assert.equal(control.getAttribute('aria-pressed'),'false');release();await restoring;
+    assert.equal(app.canEditBookmarks(),true);assert.equal(bookmarks.get(17n).note,'confirmed ordinary bookmark');
+    changes.length=0;control.click();
+    assert.equal(bookmarks.get(17n).note,'confirmed ordinary bookmark','stale Save label must not remove restored bookmark');
+    assert.equal(changes.length,0);assert.equal(control.getAttribute('aria-pressed'),'true');
+    assert.match(document.getElementById('overlays').querySelector('.toast').textContent,/The bookmark changed|ブックマークが変更されました/);
+    control.click();assert.equal(bookmarks.count,0);assert.equal(changes.length,1);assert.equal(control.getAttribute('aria-pressed'),'false');
+    control.click();assert.equal(bookmarks.count,1);assert.equal(changes.length,2);assert.equal(control.getAttribute('aria-pressed'),'true');
+  }finally{app.notes.dispose();}
+});
+
+test('REG-BOOKMARK-ALTERNATE-ACTION both panel ordinary bookmark callbacks reject pending or opposite intent',async()=>{
+  // Execute only the actual ordinary bookmark callback bodies, without
+  // constructing any surrounding instruction/detail/result surfaces.
+  const [{readFile},{guardBookmarkMutation},{BookmarkStore}]=await Promise.all([
+    import('node:fs/promises'),import('../js/ui/bookmark-admission.js'),import('../js/cache/delta-session.js')]);
+  const source=await readFile(new URL('../js/panels-base.js',import.meta.url),'utf8');
+  for(const [marker,opening,closing] of [['const bmName =','onTap: () => {','\n        },'],
+    ['const added = app.bookmarks.toggle?.(d.address, { name });','action: () => {','\n      },']]){
+    const at=source.indexOf(marker);assert.ok(at>=0);
+    const start=source.lastIndexOf(opening,at)+opening.length,end=source.indexOf(closing,at);assert.ok(end>start);
+    const body=source.slice(start,end);
+    for(const expected of [false,true]){
+      const bookmarks=new BookmarkStore(),changes=[];let ready=false,closed=0,updates=0;
+      if(expected)bookmarks.setNote(17n,{name:'Sample bookmark',note:'old confirmed bookmark'});
+      bookmarks.onChange=e=>changes.push(e);
+      const app={bookmarks,canEditBookmarks:()=>ready,updateChrome:()=>updates++};
+      const run=new Function('app','d','hasBm','hasBookmark','guardBookmarkMutation','addrHex','toast','pick','sheet',body);
+      const click=()=>run(app,{address:17n},expected,expected,guardBookmarkMutation,()=> 'Sample bookmark',()=>{},(_j,e)=>e,{close:()=>closed++});
+      click();assert.equal(bookmarks.has(17n),expected);assert.equal(changes.length,0);assert.equal(closed+updates,0);
+      ready=true;bookmarks.toggle(17n,{name:'Sample bookmark'});changes.length=0;
+      click();assert.equal(bookmarks.has(17n),!expected);assert.equal(changes.length,0);assert.equal(closed+updates,0);
+      bookmarks.toggle(17n,{name:'Sample bookmark'});changes.length=0;
+      click();assert.equal(bookmarks.has(17n),!expected);assert.equal(changes.length,1);assert.equal(updates,1);
+    }
+  }
+});
+
+test('REG-ORDINARY-HISTORY-RETRY: fallback Undo and Redo retry the same rejected ordinary memo write', async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  try {
+    for(const direction of ['undo','redo']){
+      const records=new Map();
+      let fail=false;
+      const storage={get length(){return records.size;},key:i=>[...records.keys()][i]??null,
+        getItem:k=>records.get(k)??null,setItem(k,v){if(fail&&k.includes('.delta.comments.')){fail=false;throw Object.assign(new Error('quota'),{name:'QuotaExceededError'});}records.set(k,String(v));},removeItem:k=>records.delete(k)};
+      const id='ordinary-history-retry-'+direction, notes=new NoteStore(id,[],{storage,enableSync:false});
+      const before=direction==='undo'?'After':'Before', target=direction==='undo'?'Before':'After';
+      notes.setComment(7n,before);
+      const entry={type:'comment',addr:7n,before:'Before',after:'After',_seq:1};
+      const info={name:'sample'},app=Object.assign(Object.create(App.prototype),{notes,_undoStack:direction==='undo'?[entry]:[],_redoStack:direction==='redo'?[entry]:[],_undoLimit:20,_editHistorySeq:1,_notifyUndoStateChanged(){},updateChrome(){},viewer:{invalidate(){}},backend:{gen:1},store:{get:k=>k==='fileInfo'?info:-1}});
+      const durable=()=>{const fresh=new NoteStore(id,[],{storage,enableSync:false});const value=fresh.comment(7n);fresh.dispose();return value;};
+      try {
+        fail=true;
+        const action=()=>direction==='undo'?app.undoEdit():app.redoEdit();
+        assert.equal(await action(),false);
+        assert.equal(durable(),before);
+        assert.equal(await action(),true);
+        assert.equal(durable(),target);
+        assert.equal(notes.dirty,false);
+      } finally {notes.dispose();}
+    }
+  } finally {closeAllSheets();}
+});

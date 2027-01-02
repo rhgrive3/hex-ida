@@ -1367,3 +1367,24 @@ for (const times of [[12, 11], [11, 11], [11, 12]]) {
   assert.equal(tx.abortedAgain, undefined, 'the request failure is already terminal');
   assert.equal(localStorage.getItem(store._lsKey('old')), 'still needed');
 }
+
+// REG-DELTA-REMOVE-ATOMIC: a synchronous second-store request failure
+// cannot commit the first queued delete. A real transaction abort is required.
+{
+  const records=new Set(['ordinary-backup']);
+  let aborted=false,queued=false;
+  const db={transaction(){
+    const tx={
+      abort(){aborted=true;queueMicrotask(()=>tx.onabort?.());},
+      objectStore(name){return {delete(){if(name==='recents')throw Error('second store delete rejected');queued=true;}};}
+    };
+    setTimeout(()=>{if(!aborted){if(queued)records.delete('ordinary-backup');tx.oncomplete?.();}},0);
+    return tx;
+  }};
+  const store=new DeltaSessionStore({indexedDB:null,localStorage:null});
+  store._openDb=async()=>db;
+  assert.equal(await store.remove('ordinary-backup'),false);
+  await new Promise(r=>setTimeout(r,10));
+  assert.equal(aborted,true);
+  assert.equal(records.has('ordinary-backup'),true);
+}

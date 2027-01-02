@@ -1,6 +1,7 @@
 // Exercise the browser's search decoration, the virtual listing and the real
 // sample's direct calls through the same routes as the workbench.
 import assert from 'node:assert/strict';
+import { stat } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import { serve } from '../ai-ui-support.mjs';
 
@@ -76,6 +77,14 @@ async function editRow(page, { x, y, row }) {
 async function listing(page) {
   const viewport = page.locator('#viewport.mode-asm');
   await viewport.waitFor();
+  // REG-MAP-TARGET: the tablet width fell between the phone and desktop
+  // display rules. Test the hit area as well as the painted stripe.
+  const map = await page.locator('.ui-file-map').evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return {height:r.height, painted:el.querySelector('canvas').clientHeight,
+      hit:el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + 1)), width:innerWidth};
+  });
+  assert.ok(map.hit && map.painted >= 12 && map.height >= (map.width < 1000 ? 44 : 24), JSON.stringify(map));
   // Exactly one CSS pixel short is still a partial row at normal scale.
   const beforeEnd = await viewport.evaluate(el => el.scrollHeight - el.clientHeight - 1);
   for (const offset of [0, 13, beforeEnd, Number.MAX_SAFE_INTEGER]) {
@@ -277,7 +286,9 @@ async function roundedViewportFit(page) {
     [766, 1.25, 20, 0], [986, 1.75, 20, 0],
   ]) {
     await viewport.evaluate((el, scale) => { el.style.zoom = scale; }, zoom);
-    await resizeListing(page, height);
+    // Keep the same half-pixel fixture after enlarging the map hit area.
+    const mapHeight = await page.locator('.ui-file-map').evaluate(el => el.getBoundingClientRect().height);
+    await resizeListing(page, height + (mapHeight ? mapHeight - 8 : 0));
     if (count === 3) await selectListing(page, '__stubs');
     else await selectListing(page, '__text', count);
     const before = await lastRow(viewport);
@@ -551,6 +562,69 @@ async function toastClearance(page, main) {
 
 // REG-NARROW-TOOLS: exercise the shipped cascade, overlay stack and keyboard
 // routing. Examples are selected only; their code is never run.
+// REG-SEARCH-RECEIPTS: a narrow screen must still show the decimal syntax,
+// the file that was saved and the distinction between scanned and shown.
+async function searchReceipts(page) {
+  const input = page.locator('.ui-command-center > .ui-global-command');
+  // REG-PHONE-SEARCH-HIT: fill() alone missed the adjacent menu stealing a click.
+  const bounds = await input.boundingBox();
+  assert.ok(bounds, 'the compact search field must be visible');
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  assert.ok(await input.evaluate(node => node === document.activeElement));
+  const digits = '4294968384';
+  await input.fill(digits);
+  const row = page.locator('.ui-command-result').filter({hasText:'#' + digits});
+  await row.waitFor({timeout:5000});
+  assert.ok(await row.evaluate(el => [el, ...el.querySelectorAll('span')].every(node => {
+    const box = node.getBoundingClientRect();
+    return box.left >= 0 && box.right <= innerWidth && node.scrollWidth <= node.clientWidth + 1;
+  })), 'the number and decimal jump syntax fit');
+  await input.press('Escape');
+  for (const command of ['export', 'markdown', 'export changes']) {
+    await input.fill('> ' + command);
+    const [download] = await Promise.all([page.waitForEvent('download', {timeout:8000}), input.press('Enter')]);
+    const name = download.suggestedFilename();
+    const {size} = await stat(await download.path());
+    const sizeText = await page.evaluate(async n => (await import('/js/format.js')).sizeText(n), size);
+    const toast = page.locator('.toast').filter({hasText:name});
+    await toast.waitFor({timeout:5000});
+    assert.ok((await toast.innerText()).includes(sizeText));
+    assert.ok(await toast.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  }
+  // REG-DEMANGLED-JUMP: the dedicated jump sheet has its own submit path.
+  const target = await page.evaluate(async () => {
+    const app = window.__app, symbols = app.symbols;
+    const addr = symbols.funcs[0];
+    const i = Array.from(symbols.addrs).findIndex(value => value === addr);
+    if (i < 0) throw new Error('missing fixture symbol');
+    symbols.names[i] = '_ZN6Widget4tickEv';
+    symbols.gen++;
+    const {showJump} = await import('/js/ui/panels/navigation.js');
+    showJump(app);
+    return String(addr);
+  });
+  const jump = page.locator('.sheet:not(.parked) .field input').last();
+  await jump.fill('Widget::tick()');
+  await jump.press('Enter');
+  await jump.waitFor({state:'hidden',timeout:5000});
+  assert.equal(await page.evaluate(() => {
+    const a = window.__app;
+    return String(a.viewer.rowAddress(a.store.get('selectedRow')));
+  }), target);
+  await page.evaluate(async () => {
+    const {classifyFeaturesAndEngineAsync} = await import('/js/features.js');
+    const strings = Array.from({length:260}, (_, i) => ({text:'user_login_token_reward_' + i}));
+    const index = await classifyFeaturesAndEngineAsync(strings);
+    (await import('/js/panels-base.js')).showFeatures({
+      store:window.__app.store, backend:{}, stringIndex:strings, featureIndex:{...index,source:strings},
+    });
+  });
+  const sheet = page.locator('.sheet:not(.parked)').last();
+  await sheet.getByText(/260 strings scanned.*Groups can overlap/).waitFor({timeout:5000});
+  assert.ok(await sheet.getByText('200 shown / 260 matched', {exact:true}).count() >= 2);
+  assert.match(await sheet.locator('.feature-totals').innerText(), /260 total = 260 classified \+ 0 unclassified \+ 0 metadata/);
+}
+
 async function narrowToolSheets(page, main) {
   await page.evaluate(async () => {
     (await import('/js/i18n.js')).setLang('en');
@@ -575,7 +649,12 @@ async function narrowToolSheets(page, main) {
       analyzeFunctionAt:async()=>({model:{instructions:[]}}),
       notes:{typeOf:(_a,k)=>k==='ret'?('CUSTOM_T'.repeat(12)+' *'):null}}, 1n);
   });
-  await current.getByRole('button',{name:/CUSTOM_T/}).click();
+  const customReturn = current.getByRole('button',{name:/CUSTOM_T/});
+  assert.match(await customReturn.innerText(), /Custom type/);
+  assert.doesNotMatch(await customReturn.innerText(), /\b(?:High|Medium|Low)\b/);
+  assert.doesNotMatch(await current.innerText(), /Confidence for all inferred types/);
+  assert.equal(await current.locator('details.type-evidence').count(), 0);
+  await customReturn.click();
   const checked=page.getByRole('menuitemcheckbox',{checked:true,name:'CUSTOM_T'.repeat(12)+' *',exact:true});
   await checked.waitFor();
   const picker=await page.locator('.menu').boundingBox();
@@ -583,6 +662,27 @@ async function narrowToolSheets(page, main) {
   await page.keyboard.press('Escape');
   assert.equal(await current.locator('.sheet-title').textContent(), 'Arguments, Return & Variables');
   assert.equal(await page.locator('.menu').count(),0);
+  // REG-TYPE-OVERRIDE: the method encoding is shared by all declared rows.
+  for (const allCustom of [false, true]) {
+    await page.evaluate(async all => {
+      (await import('/js/ui.js')).closeAllSheets();
+      const {showTypes} = await import('/js/tools-base.js');
+      const method = {imp:1n, raw:{implementationProven:true}, selector:'take:', types:'v24@0:8@16'};
+      await showTypes({
+        store:{get:key=>({architecture:'arm64',currentRegion:{}})[key]},
+        objcRuntime:{methodsByIMP:new Map([['1',[method]]])},
+        analyzeFunctionAt:async()=>({model:{startAddress:1n,instructions:[]}}),
+        notes:{typeOf:(_a,k)=>all || k==='ret' ? 'CUSTOM_T' : null},
+      }, 1n);
+    }, allCustom);
+    const evidence = current.locator('details.type-evidence');
+    assert.equal(await current.getByRole('button',{name:/Custom type/}).count(), allCustom ? 4 : 1);
+    if (allCustom) assert.equal(await evidence.count(), 0);
+    else {
+      assert.equal(await evidence.locator('p').count(), 1);
+      assert.match(await evidence.textContent(), /Method encoding.*v24@0:8@16/);
+    }
+  }
   await page.evaluate(async () => {
     (await import('/js/ui.js')).closeAllSheets();
     (await import('/js/ui/panels/search.js')).showSearch(window.__app,{kind:'hex'});
@@ -640,6 +740,7 @@ async function samplePage(browser, server, locale, width, height, check) {
 const browser = await chromium.launch();
 const server = await serve();
 try {
+  await samplePage(browser, server, 'en', 320, 740, searchReceipts);
   await samplePage(browser, server, 'en', 360, 740, narrowToolSheets);
   for (const locale of ['ja-JP', 'en']) {
     for (const [width, height] of [[1440, 900], [820, 1180]]) {

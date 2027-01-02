@@ -549,7 +549,15 @@ function standaloneIndex(html, loaderPath, cssPath = null) {
   if (cssPath) {
     out = out.replace('</head>', `<link rel="stylesheet" href="${cssPath}">\n</head>`);
   }
-  return out.replace('</body>', `<script type="module" src="${loaderPath}"></script>\n</body>`);
+  // REG-STATIC-STARTUP-NOTICE (tests/ui/static-product-reliability.test.mjs):
+  // The first loader request itself may fail (404/offline); its own error UI
+  // cannot run then. Keep this readable even if CSS is missing or JS is off.
+  // The live standalone launcher removes it after taking over status.
+  const notice = `<aside id="hex-standalone-startup" role="status" style="position:fixed;top:env(safe-area-inset-top, 0px);left:0;right:0;z-index:2147483646;max-width:38rem;margin:12px auto;padding:12px;box-sizing:border-box;background:Canvas;color:CanvasText;border:1px solid GrayText;border-radius:8px;font:15px/1.4 system-ui,sans-serif">
+  <div lang="ja">Hex を起動しています。この表示が消えない場合は、接続と JavaScript の設定を確認し、ブラウザーでページを再読み込みしてください。</div>
+  <div lang="en">Starting Hex. If this message stays, check your connection and JavaScript settings, then use your browser's reload command.</div>
+</aside>`;
+  return out.replace('</body>', `${notice}\n<script type="module" src="${loaderPath}"></script>\n</body>`);
 }
 function scopeCss(source) {
   const translated = source

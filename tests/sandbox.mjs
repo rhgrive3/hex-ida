@@ -29,6 +29,59 @@ page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
 try {
   await page.goto(`http://127.0.0.1:${server.address().port}/index.html`);
+  // REG-STRINGS-QUERY: an unfiltered answer would exceed the 16 MiB limit.
+  await page.evaluate(async () => {
+    const { createApi } = await import('/js/script.js');
+    const { runInSandbox } = await import('/js/sandbox.js');
+    const rows = [{text:'GoldCoin'}, ...Array.from({length:22000}, () => ({text:'x'.repeat(860)}))];
+    const { api } = createApi({stringIndex:rows}, () => {});
+    const source = `const rows = await hex.strings('coin');
+      print(rows.length, rows[0].text, rows.scanned, rows.reason);`;
+    const lines = [];
+    const run = src => runInSandbox({source:src,api,out:(...a) => lines.push(a),timeout:15000});
+    rows.push({text:'LateCoin'});
+    const language = document.documentElement.lang;
+    document.documentElement.lang = 'ja';
+    try {
+      for (const expr of ['1n + 1', 'BigInt("bad")', 'JSON.stringify(1n)']) {
+        const r = await run(expr);
+        if (!/BigInt.*[ぁ-ん]/u.test(r.error)) throw new Error(JSON.stringify(r));
+      }
+    } finally { document.documentElement.lang = language; }
+    const late = await run(source);
+    if (!late.ok || JSON.stringify(lines.pop()) !== '[2,"GoldCoin",22002,null]') throw new Error('REG-LATE-STRING');
+    const filtered = await run(source.replace("'coin'", "'coin', {maxScanned:10000}"));
+    if (!filtered.ok || JSON.stringify(lines) !== '[[1,"GoldCoin",10000,"scan-budget-exhausted"]]') {
+      throw new Error(JSON.stringify({filtered,lines}));
+    }
+    rows.length = 1;
+    rows.push({text:'coin' + 'x'.repeat(8 * 1024 * 1024)});
+    const capped = await run(source);
+    if (!capped.ok || JSON.stringify(lines[1]) !== '[1,"GoldCoin",2,"output-budget-exhausted"]') {
+      throw new Error(JSON.stringify({capped,lines}));
+    }
+    // PR #10307: both calls cross a yield and initially see the same budget.
+    rows.length = 0;
+    for (let i = 0; i < 260; i++) rows.push({text:'coin' + 'y'.repeat(16500)});
+    // Hold both replies until both scans have finished so timing cannot
+    // serialize the test on slow workers.
+    let release;
+    const ready = new Promise(resolve => { release = resolve; });
+    let done = 0;
+    const search = api.findStrings;
+    api.findStrings = async (...args) => {
+      const page = await search(...args);
+      if (++done === 2) release();
+      await ready;
+      return page;
+    };
+    const concurrent = await run(`const pages = await Promise.all([hex.strings('coin', 300), hex.findStrings('coin', 300)]);
+      const full = pages.find(page => page.complete), partial = pages.find(page => !page.complete);
+      print(full?.length, partial?.length > 0 && partial.length < 260, partial?.reason);`);
+    if (!concurrent.ok || JSON.stringify(lines[2]) !== '[260,true,"output-budget-exhausted"]') {
+      throw new Error(JSON.stringify({concurrent,lines}));
+    }
+  });
   const result = await page.evaluate(async () => {
     const { runInSandbox } = await import('/js/sandbox.js');
     const lines = [];

@@ -859,3 +859,56 @@ test('runtime: named snapshot recovery errors are localized and preserve edits',
     assert.deepEqual(observed,observed.map(row=>({...row,message:row.expected})));
   } finally{restore();}
 });
+
+test('REG-NAMED-DB-REOPEN reacquires the connection and keeps failure feedback alongside Save', async()=>{
+  const {openProjectHistory}=await import('../js/ui/project-history.js');
+  const {createHexProject}=await import('../js/project/index.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const {settle,restore}=mockHistoryDom();
+  const records=new Map();
+  let opens=0,oldClosed=false;
+  const db=closed=>({transaction(){
+    if(closed&&oldClosed)throw new Error('connection closing');
+    let pending=0;
+    const tx={objectStore(){return store;}};
+    const enqueue=fn=>{pending++;queueMicrotask(()=>{fn();if(--pending===0)tx.oncomplete();});};
+    const store={get(k){const req={};enqueue(()=>{req.result=records.get(k);req.onsuccess();});return req;},
+      put(v){enqueue(()=>records.set(v.projectKey,v));}};
+    return tx;
+  }});
+  try {
+    const workspace={historyBinding:()=>({owner:'ordinary',guard(){}}),idb:{async open(){opens++;return db(opens===1);}},
+      snapshot:()=>createHexProject({binaryHash:'ordinary',comments:[{address:'1',value:'ordinary memo'}]})};
+    const sheet=openProjectHistory({workspace},(_j,e)=>e);await settle();
+    const body=sheet.body,save=body.querySelectorAll('button').find(b=>b.textContent==='Save current state');
+    const status=body.querySelectorAll('p').find(n=>n.getAttribute('role')==='status');
+    const list=body.querySelector('.ui-list');
+    const nearby=body.childNodes.indexOf(status)<body.childNodes.indexOf(list);
+    oldClosed=true;body.querySelector('input').value='draft after reconnect';save.click();
+    for(let i=0;i<500&&body.getAttribute('aria-busy')!==null;i++)await new Promise(r=>setTimeout(r,1));
+    assert.equal(status.textContent,'Saved.');
+    assert.equal(body.querySelector('input').value,'');
+    assert.equal(opens,2);
+    assert.equal(nearby,true,'visible status must precede a potentially full named list');
+  } finally {closeAllSheets();restore();}
+});
+
+test('REG-BULK-HISTORY-VISIBILITY closing a sheet after the first receipt completes the ordinary selected range', async()=>{
+  const {openProjectHistory}=await import('../js/ui/project-history.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const {settle,restore}=mockHistoryDom();
+  try {
+    let value='third',release, calls=0;
+    const entries=[{type:'comment',addr:1n,before:'first',after:'second',_seq:1},{type:'comment',addr:1n,before:'second',after:'third',_seq:2}];
+    const app={workspace:{historyBinding:()=>({owner:'ordinary',guard(){}})},notes:{comment:()=>value},_undoStack:entries.slice(),_redoStack:[],_undoLimit:20,_shouldUseTypeUndo:()=>false,
+      undoEdit(){const entry=this._undoStack.at(-1);const commit=()=>{value=entry.before;this._undoStack.pop();this._redoStack.push(entry);return true;};if(++calls===1)return new Promise(r=>{release=()=>r(commit());});return commit();}};
+    const sheet=openProjectHistory(app,(_j,e)=>e),body=sheet.body;
+    body.querySelector('select').value='2';
+    body.querySelectorAll('button').find(b=>b.textContent==='Undo to selected point').click();
+    assert.equal(calls,1);
+    sheet.close();await settle();release();await settle();
+    assert.equal(value,'first');
+    assert.equal(app._undoStack.length,0);
+    assert.equal(app._redoStack.length,2);
+  } finally {closeAllSheets();restore();}
+});

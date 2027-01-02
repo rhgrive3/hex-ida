@@ -13,13 +13,13 @@
 import { pick } from '../i18n.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { toBigIntAddress } from '../core/address.js';
-import { menu } from '../ui.js';
+import { menu, toast } from '../ui.js';
 import { attachTouchLongPress, h, uiButton } from './primitives.js';
 import { icon } from './icons.js';
 import { EXPLORER_SCOPES, functionTabPath } from './registry.js';
 import { bookmarkLabel } from './product-base.js';
 import {
-  PLACES, SECTIONS, WIDTH_MAX, WIDTH_MIN, defaultSourceList, readSourceList, resetSourceList, saveSourceList,
+  PLACES, SECTIONS, WIDTH_MAX, WIDTH_MIN, defaultSourceList, readSourceList, reconcileSourceListPending, resetSourceList, retrySourceList,
 } from './source-list-layout.js';
 
 /** As long as the transition in css/screens/shell.css. */
@@ -59,17 +59,56 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   /** @type {import('./source-list-layout.js').SourceList} */
   let list = defaultSourceList();
   let unreadable = false;
+  // REG-JAN01-R08 (general-settings-reliability.browser): a failed map
+  // write stays in this visit and is retried together with the next change,
+  // not overwritten by the older stored map. Merge only locally dirty
+  // fields into the latest validated storage. Never replace unreadable data.
+  let pending = {};
+  let pendingBasis = {};
+  let conflicted = false;
   const read = () => {
-    try { list = readSourceList(storage); unreadable = false; } catch { unreadable = true; }
+    try {
+      const latest = readSourceList(storage);
+      // REG-JAN01-REV03: convergence on a validated peer read retires
+      // only satisfied/withdrawn pending fields; a real conflict survives.
+      const reconciled = reconcileSourceListPending(latest, pending, pendingBasis);
+      pending = reconciled.change;
+      for (const key of Object.keys(pendingBasis)) {
+        if (!Object.hasOwn(pending, key)) delete pendingBasis[key];
+      }
+      conflicted = reconciled.blocked.length > 0;
+      list = { ...latest, ...pending };
+      unreadable = false;
+    } catch { unreadable = true; }
   };
   read();
   const save = (change) => {
+    const retries = { ...pendingBasis };
+    for (const key of Object.keys(change)) {
+      if (!Object.hasOwn(pending, key)) pendingBasis[key] = list[key];
+    }
+    pending = { ...pending, ...change };
     list = { ...list, ...change };
-    // Kept for this visit even where the browser refuses to store it, and
-    // never written over data this version cannot read.
-    if (unreadable) return false;
-    try { list = saveSourceList(storage, change); return true; } catch { return false; }
+    try {
+      const { list: saved, blocked } = retrySourceList(storage, pending, retries);
+      for (const key of Object.keys(pending)) {
+        if (!blocked.includes(key)) { delete pending[key]; delete pendingBasis[key]; }
+      }
+      list = { ...saved, ...pending };
+      unreadable = false;
+      conflicted = blocked.length > 0;
+      return !conflicted;
+    } catch {
+      // REG-SIDEBAR-WITHDRAW (#10298): a failed independent write must
+      // not pin a withdrawn collection over the peer's confirmed value.
+      read();
+      return false;
+    }
   };
+  const warnNotSaved = () => toast(pick(
+    'サイドバーの設定を保存できませんでした。変更は今回の表示にのみ適用しました。',
+    'Could not save the sidebar settings. Changes apply for this visit only.'));
+
 
   /* ── one column ─────────────────────────────────────────────────────── */
   const side = h('div', 'nt-source');
@@ -254,16 +293,22 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     for (const [node, width] of held) node.style.width = width + 'px';
     return () => { for (const [node] of held) node.style.width = ''; };
   };
+  // REG-JAN01-R43 (general-settings-reliability.browser): a saved desired
+  // width can exceed the viewport's current adjustable maximum. Clamp the
+  // rendered width, not the preference, and announce the actual width.
+  const widthLimit = () => Math.max(WIDTH_MIN, Math.min(WIDTH_MAX, wide.matches ? Math.round(innerWidth * .45) : innerWidth - 40));
+  const clampWidth = width => Math.max(WIDTH_MIN, Math.min(widthLimit(), Math.round(width)));
   const apply = () => {
     const shown = list.open || !wide.matches;
     root.classList.toggle('nt-side-hidden', !shown);
     if (wide.matches) { side.hidden = !shown; side.inert = !shown; }
-    if (list.width == null) root.style.removeProperty('--nt-side-user'); else root.style.setProperty('--nt-side-user', list.width + 'px');
+    if (list.width == null) root.style.removeProperty('--nt-side-user'); else root.style.setProperty('--nt-side-user', clampWidth(list.width) + 'px');
     root.classList.toggle('nt-map-off', !list.map);
     toggle.setAttribute('aria-expanded', String(list.open));
     toggle.title = (list.open ? pick('サイドバーを隠す', 'Hide sidebar') : pick('サイドバーを表示', 'Show sidebar')) + (/Mac|iP(ad|hone)/.test(navigator.platform) ? '（⌃⌘S）' : '（Ctrl+Alt+S）');
     toggle.setAttribute('aria-label', list.open ? pick('サイドバーを隠す', 'Hide sidebar') : pick('サイドバーを表示', 'Show sidebar'));
-    edge.setAttribute('aria-valuenow', String(Math.round(list.width ?? (side.offsetWidth || WIDTH_MIN))));
+    edge.setAttribute('aria-valuemax', String(widthLimit()));
+    edge.setAttribute('aria-valuenow', String(side.offsetWidth || clampWidth(list.width ?? WIDTH_MIN)));
   };
   const setShown = (open, { animate = true } = {}) => {
     if (!wide.matches) return;
@@ -272,8 +317,12 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     const hadFocus = side.contains(document.activeElement);
     side.hidden = false;
     const width = side.offsetWidth;
-    save({ open });
-    const moving = animate && !reduced?.matches && width > 0;
+    const wasOpen = list.open;
+    if (!save({ open })) warnNotSaved();
+    // REG-SIDEBAR-OPEN-RETRY (#10298): a withdrawn toggle can adopt the
+    // stored value. Visibility, focus and aria-expanded must agree.
+    open = list.open;
+    const moving = open !== wasOpen && animate && !reduced?.matches && width > 0;
     const release = moving ? holdContent(open ? 0 : width) : () => {};
     side.inert = !open;
     if (moving) {
@@ -299,15 +348,28 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
 
   /* ── its width ──────────────────────────────────────────────────────── */
   const setWidth = (width, { keep = true } = {}) => {
-    const next = Math.round(Math.max(WIDTH_MIN, Math.min(WIDTH_MAX, innerWidth * .45, width)));
+    const next = clampWidth(width);
     root.style.setProperty('--nt-side-user', next + 'px');
     edge.setAttribute('aria-valuenow', String(next));
-    if (keep) save({ width: next });
+    if (keep) {
+      if (!save({ width: next })) warnNotSaved();
+      apply();
+    }
     return next;
   };
   let stopResize = null;
+  // REG-SOURCE-LIST-RESIZE-ABORT (general-settings-reliability.browser):
+  // an owner abort during native pointer capture must cancel the dynamic
+  // listeners/frame and restore the saved (or automatic) width, not wait
+  // for a later pointer event or imply that the drag preview was saved.
+  const abortResize = () => {
+    if (!stopResize) return;
+    stopResize();
+    apply();
+  };
+  signal.addEventListener('abort', abortResize, { once: true });
   edge.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0 || !wide.matches || stopResize || !side.offsetWidth) return;
+    if (event.button !== 0 || stopResize || !side.offsetWidth) return;
     // REG-SOURCE-LIST-POINTER-LIFETIME (#10280): synthetic/lost pointers cannot own a resize.
     try { edge.setPointerCapture(event.pointerId); }
     catch {
@@ -315,19 +377,24 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
       return;
     }
     event.preventDefault();
-    const start = side.offsetWidth - event.clientX;
+    const original = side.offsetWidth;
+    const startX = event.clientX;
     let frame = 0;
-    let width = side.offsetWidth;
+    let width = original;
     root.classList.add('nt-side-resizing');
     const move = (next) => {
       if (next.pointerId !== event.pointerId) return;
-      width = start + next.clientX;
+      width = original + next.clientX - startX;
       frame ||= requestAnimationFrame(() => { frame = 0; if (!signal.aborted) setWidth(width, { keep: false }); });
     };
     const end = (next) => {
       if (next.pointerId !== event.pointerId) return;
       stopResize?.();
-      if (!signal.aborted) setWidth(width);
+      if (signal.aborted) return;
+      // A click or a cancelled drag does not turn the auto width into a
+      // stored pixel value (or shrink a remembered wider preference).
+      if (next.type === 'pointerup' && clampWidth(width) !== original) setWidth(width);
+      else apply();
     };
     stopResize = () => {
       cancelAnimationFrame(frame);
@@ -344,13 +411,18 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     edge.addEventListener('pointercancel', end);
     edge.addEventListener('lostpointercapture', end);
   }, { signal });
-  edge.addEventListener('dblclick', () => { save({ width: null }); apply(); }, { signal });
+  edge.addEventListener('dblclick', () => { if (!save({ width: null })) warnNotSaved(); apply(); }, { signal });
   edge.addEventListener('keydown', (event) => {
     const by = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
     if (!by) return;
     event.preventDefault();
-    setWidth(side.offsetWidth + by);
+    const current = side.offsetWidth;
+    if (current > 0 && clampWidth(current + by) !== current) setWidth(current + by);
   }, { signal });
+  window.addEventListener('resize', () => {
+    stopResize?.();
+    apply();
+  }, { signal, passive: true });
 
   /* ── the same column as a drawer ────────────────────────────────────── */
   const sideButton = h('button', 'nt-side-button');
@@ -412,7 +484,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   };
   for (const node of [side, scrim]) {
     node.addEventListener('pointerdown', (event) => {
-      if (drawerOpen && event.isPrimary && event.pointerType !== 'mouse') push = { id: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp, by: 0, held: false };
+      if (event.target !== edge && drawerOpen && event.isPrimary && event.pointerType !== 'mouse') push = { id: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp, by: 0, held: false };
     }, { signal });
     node.addEventListener('pointermove', (event) => {
       if (!push || event.pointerId !== push.id || !drawerOpen) return;
@@ -459,16 +531,36 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   }), { signal, passive: true });
 
   /* ── editing it ─────────────────────────────────────────────────────── */
+  let editor = null;
+  let editorRequest = 0;
   const openEditor = () => {
+    if (editor?.root.isConnected && !editor.root.classList.contains('parked')) return;
     setDrawer(false, { focus: false });
     setShown(true); // the column itself is the preview
+    const request = ++editorRequest;
+    const source = router.current;
+    const generation = router.renderGeneration;
+    const current = () => !signal.aborted && request === editorRequest
+      && router.current === source && router.renderGeneration === generation;
+    // REG-JAN01-R09 (general-settings-reliability.browser): a lazy editor
+    // from Settings must not cover Help after navigation. An actual current
+    // load error is visible and a later click may retry.
     void import('./source-list-editor.js').then(({ openSourceListEditor }) => {
-      if (signal.aborted) return;
-      openSourceListEditor({
-        read: () => ({ ...list, unreadable }),
-        change(next) { save(next); arrange(); apply(); sync(); },
-        reset() { resetSourceList(storage); read(); arrange(); apply(); sync(); },
+      if (!current()) return;
+      const opened = openSourceListEditor({
+        onClose: () => { if (editor === opened) editor = null; },
+        read: () => ({ ...list, unreadable, pending: Object.keys(pending).length > 0, conflicted }),
+        change(next) { const ok = save(next); arrange(); apply(); sync(); return ok; },
+        reset() {
+          try { list = resetSourceList(storage); pending = {}; pendingBasis = {}; conflicted = false; unreadable = false; }
+          catch { return false; }
+          arrange(); apply(); sync();
+          return true;
+        },
       });
+      editor = opened;
+    }).catch(() => {
+      if (current()) toast(pick('サイドバーの編集を開けませんでした。もう一度お試しください。', 'Could not open the sidebar editor. Try again.'));
     });
   };
   const contextMenu = (x, y) => menu([
@@ -483,6 +575,9 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     side.setAttribute('aria-label', pick('サイドバー', 'Sidebar'));
     edit.textContent = pick('サイドバーを編集', 'Edit sidebar');
     edge.setAttribute('aria-label', pick('サイドバーの幅', 'Sidebar width'));
+    edge.title = pick('ドラッグか左右キーで幅を変更。ダブルクリックで自動幅に戻す',
+      'Drag or use the arrow keys to resize. Double-click for automatic width.');
+    edge.setAttribute('aria-description', edge.title);
     const open = pick('一覧を開く', 'Show the source list');
     sideButton.setAttribute('aria-label', open);
     sideButton.title = open;
@@ -504,7 +599,14 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   document.addEventListener('hex:notes-attached', sync, { signal });
   const unsubscribe = app.bookmarks?.subscribe?.(() => syncBookmarks());
   // Another window changed it.
-  window.addEventListener('storage', (event) => { if (event.key?.startsWith('hexviewer.source-list')) { read(); arrange(); apply(); sync(); } }, { signal });
+  window.addEventListener('storage', (event) => {
+    if (!event.key || event.key.startsWith('hexviewer.source-list')) {
+      read(); arrange(); apply(); sync();
+      // REG-JAN01-R15 (general-settings-reliability.browser): the open
+      // editor must reflect the same state as the actual sidebar.
+      if (editor?.root.isConnected) editor.refresh();
+    }
+  }, { signal });
 
   return {
     side, sideButton,
@@ -523,6 +625,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     },
     destroy() {
       detachLongPress();
+      signal.removeEventListener('abort', abortResize);
       stopResize?.();
       finish?.();
       clearTimeout(drawerTimer);

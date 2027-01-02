@@ -26,6 +26,244 @@ import {
   MAX_TYPE_LENGTH,
 } from './project/limits.js';
 import { recordFallback } from './core/wasm-telemetry.js';
+// REG-ORDINARY-MEMO-JOURNAL: synchronous NoteStore fallback operations own
+// this private receipt helper. Keep its namespace local and avoid another
+// eager startup module (#2622: tests/issue-2622-startup-module-graph.mjs).
+const {
+  readOrdinaryMemoJournal, beginOrdinaryMemoReceipt, confirmOrdinaryMemoReceipt,
+  ackOrdinaryMemoReceipt, ordinaryMemoJournalKey, readOrdinaryMemoPoint, retireSupersededOrdinaryMemoReceipts,
+} = (() => {
+  // Ordinary localStorage memo recovery receipts (not a primary store).
+  // Immutable unique intent and confirmation records remain outside legacy
+  // .delta.* cleanup. Confirmation is a separate append, never a rewrite.
+  // No automatic replay, precedence choice or record deletion.
+  const PREFIX = 'hex.ordinary-memo-receipt.v1:';
+  const LIMIT = 2048;
+  // Same logical byte ceiling as ordinary notes. Actual origin quota may
+  // be lower; every write/readback still fails closed on native quota.
+  const MAX_BYTES = 16 * 1024 * 1024;
+  const encoder = new TextEncoder();
+  const size = raw => encoder.encode(raw).byteLength;
+  const prefix = id => PREFIX + encodeURIComponent(id) + ':';
+  const recordKey = (id, token) => prefix(id) + token;
+  const error = (code, message) => ({code,message,recoveryRequired:true});
+  const sameValue = (a,b) => a === b;
+  const stableRows = obj => Object.entries(obj || {}).sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0);
+  const sameRows = (a,b) => JSON.stringify(stableRows(a)) === JSON.stringify(stableRows(b));
+  const validRows = o => o && typeof o==='object' && !Array.isArray(o) && Object.values(o).every(v=>typeof v==='string');
+  const validValue = v => v===null || typeof v==='string';
+  const validBeforePatch = o => o&&typeof o==='object'&&!Array.isArray(o)&&Object.values(o).every(validValue);
+  function compactSnapshotBefore(r){
+    if(r.kind==='point')return r;
+    const before=r.before,after=r.after,patch={};
+    for(const key of new Set([...Object.keys(before),...Object.keys(after)]))
+      if((before[key]??null)!==(after[key]??null))patch[key]=Object.hasOwn(before,key)?before[key]:null;
+    return {...r,before:patch,beforeMode:'patch-from-after'};
+  }
+  function expandedBefore(r){
+    if(r.beforeMode!=='patch-from-after')return r.before;
+    const before={...r.after};
+    for(const [key,value] of Object.entries(r.before))if(value===null)delete before[key];else before[key]=value;
+    return before;
+  }
+
+  function validRecord(r,token) {
+    return r?.v===1 && r.id===token && ['point','snapshot','clear'].includes(r.kind)
+      && ['pending','confirmed'].includes(r.phase) && typeof r.writer==='string'
+      && typeof r.generation==='string' && !!r.generation
+      && Array.isArray(r.supersedes) && r.supersedes.every(x=>typeof x==='string'&&x!==token)
+      && (r.kind==='point' ? typeof r.key==='string' && validValue(r.before) && validValue(r.after)
+        : (r.beforeMode==='patch-from-after'?validBeforePatch(r.before):validRows(r.before))&&validRows(r.after));
+  }
+
+  function readPrimary(storage,id) {
+    const raw=storage.getItem('hex.notes.'+id);
+    if(raw===null) return {generation:null,cleared:false,comments:{}};
+    const base=JSON.parse(raw);
+    if(!base || typeof base!=='object' || (base.comments!=null&&!validRows(base.comments))) throw Error('ordinary memo base unreadable');
+    return {generation:typeof base.generation==='string'?base.generation:null,cleared:base.cleared===true,comments:base.comments||{}};
+  }
+
+  function readPoint(storage,id,base,key) {
+    if(base.cleared)return null;
+    const raw=storage.getItem('hex.notes.'+id+'.delta.comments.'+encodeURIComponent(key));
+    if(raw!==null){
+      const row=JSON.parse(raw);
+      if(row?.kind!=='comments'||row.key!==key)throw Error('ordinary memo row unreadable');
+      if((row.generation??null)===base.generation){
+        if(row.deleted===true)return null;
+        if(typeof row.value!=='string')throw Error('ordinary memo value unreadable');
+        return row.value;
+      }
+    }
+    return Object.hasOwn(base.comments,key)?String(base.comments[key]):null;
+  }
+
+  /** Inspect exact records and the current ordinary canonical projection. */
+  function readOrdinaryMemoJournal(storage,id) {
+    const records=[];
+    let bytes=0,physical=0;
+    const capacity=()=>({count:records.length,physical,limit:LIMIT,bytes,maxBytes:MAX_BYTES});
+    if(!storage||!id)return {records,error:null,capacity:capacity()};
+    try {
+      const p=prefix(id),keys=[];
+      for(let i=0;i<storage.length;i++){
+        const key=storage.key(i);
+        if(key?.startsWith(p))keys.push(key);
+      }
+      if(new Set(keys).size!==keys.length)throw Error('duplicate recovery receipt keys');
+      const grouped=new Map();
+      for(const key of keys.sort()){
+        const raw=storage.getItem(key);
+        if(raw===null)throw Error('recovery receipt changed during read');
+        const tokenKey=key.slice(p.length),confirmed=tokenKey.endsWith(':confirmed');
+        const token=confirmed?tokenKey.slice(0,-10):tokenKey;
+        const r=JSON.parse(raw);
+        if(!validRecord(r,token)||r.phase!==(confirmed?'confirmed':'pending'))throw Error('invalid ordinary recovery receipt');
+        bytes+=size(key)+size(raw);physical++;
+        const pair=grouped.get(token)||{};
+        if(pair[r.phase])throw Error('duplicate ordinary recovery record');
+        pair[r.phase]={...r,before:expandedBefore(r),witness:raw,conflict:false,superseded:false};
+        grouped.set(token,pair);
+      }
+      for(const pair of grouped.values()){
+        if(pair.pending&&pair.confirmed){
+          const a=JSON.parse(pair.pending.witness),b=JSON.parse(pair.confirmed.witness);
+          if(JSON.stringify({...a,phase:'confirmed'})!==JSON.stringify(b))throw Error('ordinary recovery confirmation mismatch');
+        }
+        records.push(pair.confirmed||pair.pending);
+      }
+      if(!records.length)return {records,error:null,capacity:capacity()};
+      const present=new Set(records.map(r=>r.id));
+      const covered=new Set(records.filter(r=>r.phase==='confirmed').flatMap(r=>r.supersedes));
+      const base=readPrimary(storage,id);
+      const points=new Map();
+      for(const record of records){
+        record.superseded=covered.has(record.id);
+        record.blockedBy=record.phase==='confirmed'?record.supersedes.filter(token=>present.has(token)):[];
+        record.acknowledgeable=record.blockedBy.length===0;
+        if(record.superseded)continue;
+        if(record.phase==='pending'){record.conflict=true;continue;}
+        if(record.generation!==base.generation){record.conflict=true;continue;}
+        if(record.kind==='point'){
+          if(!points.has(record.key))points.set(record.key,readPoint(storage,id,base,record.key));
+          record.conflict=base.cleared||!sameValue(points.get(record.key),record.after);
+        } else {
+          record.conflict=(record.kind==='clear')!==base.cleared || !sameRows(base.comments,record.after);
+        }
+      }
+      const mismatch=records.some(r=>!r.superseded&&r.conflict&&(r.phase==='confirmed'||r.unseenPrior||r.unseenRows?.length));
+      const pending=records.some(r=>!r.superseded&&r.phase==='pending');
+      const problem=mismatch ? error('ORDINARY_MEMO_JOURNAL_CONFLICT','A confirmed ordinary memo receipt differs from current browser storage.')
+        : pending ? error('ORDINARY_MEMO_JOURNAL_PENDING','An ordinary memo recovery receipt is not confirmed.')
+        : records.length>=LIMIT||bytes>=MAX_BYTES ? error('ORDINARY_MEMO_JOURNAL_CAPACITY','Ordinary memo recovery storage is full.') : null;
+      return {records,error:problem,capacity:capacity()};
+    }catch(err){
+      return {records,error:error('ORDINARY_MEMO_JOURNAL_READ',err?.message||'Could not read ordinary memo recovery receipts.'),capacity:capacity()};
+    }
+  }
+
+  /** The caller still owns the mutable canonical commit; journal admission is
+   * not itself a primary save receipt. Each id is single-writer and unique. */
+  function beginOrdinaryMemoReceipt(storage,id,scan,receipt) {
+    if(scan.error?.code==='ORDINARY_MEMO_JOURNAL_READ')return {error:scan.error};
+    const r=compactSnapshotBefore({v:1,...receipt,phase:'pending'});
+    const key=recordKey(id,r.id),raw=JSON.stringify(r);
+    const verifiedConsolidation=r.kind!=='point'&&scan.records.length>0&&scan.records.every(previous=>
+      previous.phase==='confirmed'&&!previous.conflict&&(previous.superseded||r.supersedes.includes(previous.id)));
+    const newBytes=size(key)+size(raw)+14;
+    if(!validRecord(r,r.id)||newBytes>MAX_BYTES||(!verifiedConsolidation&&
+        (scan.capacity.count>=LIMIT||scan.capacity.bytes+newBytes>MAX_BYTES)))
+      return {error:error('ORDINARY_MEMO_JOURNAL_CAPACITY','Ordinary memo recovery storage is full.')};
+    try {
+      if(storage.getItem(key)!==null||storage.getItem(key+':confirmed')!==null)throw Error('recovery receipt identity already exists');
+      storage.setItem(key,raw);
+      if(storage.getItem(key)!==raw)throw Error('recovery receipt could not be verified');
+      return {key,raw,record:r};
+    }catch(err){
+      return {error:error('ORDINARY_MEMO_JOURNAL_CAPACITY',err?.message||'Could not preserve ordinary memo recovery receipt.')};
+    }
+  }
+
+  function confirmOrdinaryMemoReceipt(storage,ticket) {
+    try {
+      if(!ticket || storage.getItem(ticket.key)!==ticket.raw)return false;
+      const key=ticket.key+':confirmed',raw=JSON.stringify({...ticket.record,phase:'confirmed'});
+      if(storage.getItem(key)!==null)return false;
+      storage.setItem(key,raw);
+      if(storage.getItem(key)!==raw)return false;
+      // Confirmation contains the whole exact intent. The now redundant
+      // intent can be retired only after this separate immutable append is
+      // verified; a failed removal leaves both copies.
+      try {if(storage.getItem(ticket.key)===ticket.raw)storage.removeItem(ticket.key);}
+      catch(error){recordFallback('ordinary-memo-journal:retire-confirmed-intent',error);}
+      return storage.getItem(key)===raw;
+    }catch{return false;}
+  }
+
+  function ackOrdinaryMemoReceipt(storage,id,token,witness) {
+    try {
+      const key=recordKey(id,token),confirmedKey=key+':confirmed';
+      if(typeof witness!=='string')return false;
+      const record=JSON.parse(witness);
+      if(!validRecord(record,token))return false;
+      if(record.phase==='pending'){
+        if(storage.getItem(confirmedKey)!==null||storage.getItem(key)!==witness)return false;
+        // A concurrent confirmation is a distinct immutable key. It cannot
+        // be erased by acknowledging the older pending intent.
+        storage.removeItem(key);
+        return storage.getItem(key)===null&&storage.getItem(confirmedKey)===null;
+      }
+      if(storage.getItem(confirmedKey)!==witness)return false;
+      // A superseder remains as evidence while its predecessors exist.
+      // Acknowledging it first would resurrect already covered history.
+      for(const prior of record.supersedes){
+        const previous=recordKey(id,prior);
+        if(storage.getItem(previous)!==null||storage.getItem(previous+':confirmed')!==null)return false;
+      }
+      const pending=storage.getItem(key);
+      if(pending!==null&&JSON.stringify({...JSON.parse(pending),phase:'confirmed'})!==witness)return false;
+      if(pending!==null)storage.removeItem(key);
+      if(storage.getItem(key)!==null)return false;
+      storage.removeItem(confirmedKey);
+      return storage.getItem(confirmedKey)===null;
+    }catch{return false;}
+  }
+
+  // Retire only confirmed redundant receipts reachable from a currently
+  // matching confirmed successor. Each predecessor must have no extant
+  // dependencies before removal, and ackOrdinaryMemoReceipt verifies exact
+  // immutable bytes and prohibits deleting a superseder before its ancestors.
+  // Pending/unobserved/conflicting records are never retired automatically.
+  function retireSupersededOrdinaryMemoReceipts(storage,id,scan) {
+    if(scan.error?.code==='ORDINARY_MEMO_JOURNAL_READ')return;
+    const byId=new Map(scan.records.map(r=>[r.id,r])), proven=new Set();
+    const visit=r=>{
+      if(!r||r.phase!=='confirmed'||r.beforeIncomplete)return;
+      for(const token of r.supersedes){
+        const previous=byId.get(token);
+        if(previous?.phase!=='confirmed'||proven.has(token))continue;
+        proven.add(token);visit(previous);
+      }
+    };
+    for(const record of scan.records)if(!record.superseded&&!record.conflict&&record.phase==='confirmed')visit(record);
+    // DFS insertion above records ancestors after their children; retire
+    // oldest first. Exact dependency checking also protects shared branches.
+    for(const token of [...proven].reverse()){
+      const record=byId.get(token);
+      if(record?.superseded&&!record.conflict)ackOrdinaryMemoReceipt(storage,id,token,record.witness);
+    }
+  }
+
+  function ordinaryMemoJournalKey(id,key) {return typeof key==='string'&&key.startsWith(prefix(id));}
+  function readOrdinaryMemoPoint(storage,id,key) {return readPoint(storage,id,readPrimary(storage,id),key);}
+  return {
+    readOrdinaryMemoJournal, beginOrdinaryMemoReceipt, confirmOrdinaryMemoReceipt,
+    ackOrdinaryMemoReceipt, ordinaryMemoJournalKey, readOrdinaryMemoPoint, retireSupersededOrdinaryMemoReceipts,
+  };
+})();
+// Maintain the existing direct receipt contract test on these helpers.
+export { beginOrdinaryMemoReceipt, confirmOrdinaryMemoReceipt, readOrdinaryMemoJournal };
 
 // Both the history picker and one-step Undo must use the same ordering.
 export function typeBeforeEdit(edit, type, revision) {
@@ -37,6 +275,8 @@ export function typeBeforeEdit(edit, type, revision) {
 }
 
 const PREFIX = 'hex.notes.';
+const LEGACY_RECOVERY_PREFIX = 'hex.notes-migration-recovery.v1:';
+const LEGACY_MEMO_RETAINED_PREFIX = 'hex.notes-migration-retained.v1:';
 export const MAX_NOTES_BYTES = MAX_PROJECT_BYTES;   // 16 MiB（MAX_PROJECT_BYTES と統一）
 export { MAX_NAME_LENGTH, MAX_COMMENT_LENGTH, MAX_TYPE_LENGTH };
 const SYNC_CHANNEL_NAME = 'hex.notes.sync.v1';
@@ -333,6 +573,7 @@ export class NoteStore {
     this._enableSync = !this.memoryOnly && opts.enableSync !== false && Boolean(this.id);
     this._tabId = nextNoteGeneration();
     this._revCounter = 0;
+    this._remoteVisibleRevision = 0;
     this._idbRevision = 0;
     this._confirmedMissingPrimary = false;
     this._authoritativeNotes = false;
@@ -371,8 +612,19 @@ export class NoteStore {
     this.onSaveSuccess = typeof opts.onSaveSuccess === 'function' ? opts.onSaveSuccess : null;
     this.migratedFrom = null;
     this.legacyCandidate = null;
+    this._legacyCandidateSourceRaw=null;
+    this._legacyCandidateMemoSnapshot=null;
+    this._ordinaryLegacyImportWitness=null;
     this.lastSaveError = null;
     this.lastMutationSaved = true;
+    this._legacyMigrationRecoveryError = null;
+    this._legacyMigrationSourceWasSeeded = false;
+    this._skipOrdinaryMemoJournal = 'skipOrdinaryMemoJournal' in opts && opts.skipOrdinaryMemoJournal === true;
+    this._ordinaryMemoRecoveryError = null;
+    this._ordinaryMemoRecoveryPublishedCode = null;
+    this._ordinaryMemoJournalWriteError = null;
+    this._ordinaryMemoNeedsLegacyReload = false;
+    this._ordinaryMemoAdoptedRecovery = null;
     this._snapshotBytes = 0;
     this._snapshotState = SNAPSHOT_MISSING;
     this._snapshotLoadError = null;
@@ -392,6 +644,11 @@ export class NoteStore {
     this.onChange = null;
     this._listeners = new Set();
     this.load();
+    if (!this._skipOrdinaryMemoJournal && !this.memoryOnly) {
+      const initialRecovery=this._refreshOrdinaryMemoJournal(false);
+      // App explicitly synchronizes the initial current attachment status.
+      this._ordinaryMemoRecoveryPublishedCode=initialRecovery.error?.code??null;
+    }
     this._legacyRows = this.count > 0 || this.structs.length > 0;
     // REG-NOTES-CLEAR-BASE (#10282, tests/notes-idb.test.mjs): a delta
     // or merged write receipt advances _idbRevision without refreshing
@@ -471,6 +728,20 @@ export class NoteStore {
     return () => { this._listeners.delete(fn); };
   }
 
+  // Observational only: a resolved remote notification need not represent
+  // an edit. Keep its actual visible map changes separate from local save
+  // tickets/dirty state, so delayed project replacement can fence them.
+  get remoteVisibleRevision() { return this._remoteVisibleRevision; }
+
+  _setRemoteVisibleEntry(map,k,value) {
+    if(!map.has(k)||map.get(k)!==value)this._remoteVisibleRevision++;
+    map.set(k,value);
+  }
+
+  _deleteRemoteVisibleEntry(map,k) {
+    if(map.delete(k))this._remoteVisibleRevision++;
+  }
+
   _notifyChange(kind, detail = null) {
     const event = { kind, detail, count: this.count, remote: kind === 'remote-sync' };
     if (typeof this.onChange === 'function') {
@@ -483,7 +754,7 @@ export class NoteStore {
     }
   }
 
-  _markLocalDirty(kind, recordKey, value, { deferFence = false } = {}) {
+  _markLocalDirty(kind, recordKey, value, { deferFence = false, pendingSeed = this._waitingForInitialMirror } = {}) {
     const rev = ++this._revCounter;
     const updatedAt = Date.now();
     const commentBasis = this._useIdb && kind === 'comments' ? {
@@ -495,7 +766,7 @@ export class NoteStore {
     const dirty = {
       // #10290 (notes-idb.test.mjs): transactions and save:false setters
       // bypass _persistDelta. Include their rows in the same initial seed.
-      ...(this._waitingForInitialMirror ? { pendingSeed:true } : {}),
+      ...(pendingSeed ? { pendingSeed:true } : {}),
       ...(commentBasis ? { commentBasis } : {}),
       kind,
       key: String(recordKey),
@@ -508,7 +779,11 @@ export class NoteStore {
     return { rev, updatedAt, ...(commentBasis?{commentBasis}:{}) };
   }
 
-  get hasAuthoritativeNoteSnapshot() { return this._useIdb && this._authoritativeNotes && !this._fullNoteReadFailed && !this._mirrorRefreshRequired; }
+  get hasAuthoritativeNoteSnapshot() {
+    if (!this._useIdb) return this._deltaScanComplete &&
+      (this._snapshotState === SNAPSHOT_VALID || this._snapshotState === SNAPSHOT_TOMBSTONE);
+    return this._authoritativeNotes && !this._fullNoteReadFailed && !this._mirrorRefreshRequired;
+  }
   get hasPendingProjectMirror() { return this._pendingProjectMirror != null; }
   get hasPendingPointWrites() {
     for (const edit of this._localDirty.values()) if (edit.pendingSeed) return true;
@@ -531,15 +806,365 @@ export class NoteStore {
   }
   get needsMirrorSeedRecovery() { return !!this._legacyReadError || this.hasPendingProjectMirror || this.hasPendingMirrorEdits || this._fullNoteReadFailed || this._mirrorSeedFailed || this._mirrorRefreshRequired; }
   get requiresAtomicMirrorSeed() { return this._useIdb; }
+
+  // REG-ORDINARY-LEGACY-RECOVERY: a completed primary migration can
+  // coexist with later confirmed legacy edits. Keep that warning separate
+  // from primary write receipts; neither source is overwritten or removed.
+  get legacyMigrationRecoveryError() { return this._legacyMigrationRecoveryError; }
+  _legacyRecoveryMarkerKey() { return LEGACY_RECOVERY_PREFIX + this.id; }
+  _legacyMemoRetainedKey() { return LEGACY_MEMO_RETAINED_PREFIX + this.id; }
+
+  _rememberRetainedLegacyMemos(snapshot) {
+    const storage = this._storage();
+    if (!storage || !snapshot || new TextEncoder().encode(snapshot.witness).byteLength > this._maxBytes ||
+        !this._sameLegacyMemoRecoverySource(snapshot.observed)) return false;
+    try {
+      storage.setItem(this._legacyMemoRetainedKey(), snapshot.witness);
+      return storage.getItem(this._legacyMemoRetainedKey()) === snapshot.witness
+        && this._sameLegacyMemoRecoverySource(snapshot.observed);
+    } catch (error) { recordFallback('names:legacy-memo-retained',error); return false; }
+  }
+  _markLegacyMigrationRecovery() {
+    let persisted = false;
+    try {
+      const storage = this._storage();
+      if (storage) {
+        storage.setItem(this._legacyRecoveryMarkerKey(),'pending');
+        persisted = storage.getItem(this._legacyRecoveryMarkerKey()) === 'pending';
+      }
+    } catch (error) { recordFallback('names:legacy-recovery-marker',error); }
+    const error = {
+      code: persisted ? 'LEGACY_MIGRATION_RECOVERY' : 'LEGACY_MIGRATION_RECOVERY_VOLATILE',
+      message:'The confirmed primary and preserved legacy copy require separate recovery.',
+      recoveryRequired:true,
+    };
+    this._legacyMigrationRecoveryError = error;
+    return error;
+  }
+
+  _restoreLegacyMigrationWarning() {
+    const previous = this._legacyMigrationRecoveryError;
+    if ((previous && previous.code !== 'LEGACY_MIGRATION_RECOVERY_READ') || !this.id || !this._useIdb) return;
+    try {
+      // REG-ORDINARY-LEGACY-RECOVERY: a denied global property access is
+      // an unverified reminder, not the same thing as intentionally absent
+      // storage. Keep the exception here so ordinary primary receipt remains
+      // independent and the same recovery retry can report the denied read.
+      const storage = this._hasCustomStorage || this.memoryOnly
+        ? this._storage() : globalThis.localStorage;
+      if (!storage) return;
+      if (storage.getItem(this._legacyRecoveryMarkerKey()) !== 'pending') {
+        const retained = storage.getItem(this._legacyMemoRetainedKey());
+        if (retained !== null) {
+          const current = this._readLegacyMemoRecoverySnapshot();
+          if (!current) throw new Error('legacy memo source unreadable or changed during read');
+          if (current.witness !== retained) {
+            const error = this._markLegacyMigrationRecovery();
+            this.onSaveError?.(error);
+            return;
+          }
+        } else if (this._legacyMigrationSourceWasSeeded && storage.getItem(PREFIX + this.id) !== null) {
+          // The IDB seed flag is durable with the primary. A prior version,
+          // crash after seed, or quota failure can leave no retained witness.
+          // Do not assume that an untracked ordinary memo copy agreed with
+          // the primary: retain it and ask for explicit comparison.
+          const current = this._readLegacyMemoRecoverySnapshot();
+          if (!current) throw new Error('legacy memo source unreadable or changed during read');
+          const ordinaryEvidence=Object.keys(current.comments).length ||
+            [...current.observed.keys()].some(k=>k.startsWith(this._deltaPrefix+'comments.')) ||
+            (this.comments.size&&JSON.parse(current.observed.get(PREFIX+this.id))?.cleared===true);
+          if (ordinaryEvidence) {
+            const error = this._markLegacyMigrationRecovery();
+            this.onSaveError?.(error);
+            return;
+          }
+        }
+        if (previous) {
+          this._legacyMigrationRecoveryError = null;
+          this.onSaveSuccess?.();
+        }
+        return;
+      }
+      this._legacyMigrationRecoveryError = {
+        code:'LEGACY_MIGRATION_RECOVERY',
+        message:'Preserved legacy copy requires separate recovery.',
+        recoveryRequired:true,
+      };
+      this.onSaveError?.(this._legacyMigrationRecoveryError);
+    } catch (error) {
+      recordFallback('names:legacy-recovery-read',error);
+      this._legacyMigrationRecoveryError = {
+        code:'LEGACY_MIGRATION_RECOVERY_READ',
+        message:'The legacy recovery reminder could not be read.',
+        recoveryRequired:true,
+      };
+      this.onSaveError?.(this._legacyMigrationRecoveryError);
+    }
+  }
+
+  _sameLegacyMemoRecoverySource(observed, sourceId = this.id) {
+    const storage = this._storage();
+    const base = PREFIX + sourceId;
+    const prefix = base + '.delta.comments.';
+    try {
+      if (!storage || storage.getItem(base) !== observed.get(base)) return false;
+      const seen = new Set();
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (!key?.startsWith(prefix)) continue;
+        if (seen.has(key) || !observed.has(key) || storage.getItem(key) !== observed.get(key)) return false;
+        seen.add(key);
+      }
+      return seen.size === observed.size - 1 && storage.getItem(base) === observed.get(base);
+    } catch (error) { recordFallback('names:legacy-recovery-source-read',error); return false; }
+  }
+
+  _sameAdoptedMemoRecoverySource(adopted) {
+    if(!adopted)return false;
+    const storage=this._storage();
+    try {
+      if(!storage||storage.getItem(PREFIX+this.id)!==adopted.baseRaw)return false;
+      for(const [key,raw] of adopted.rows)if(storage.getItem(key)!==raw)return false;
+      return storage.getItem(PREFIX+this.id)===adopted.baseRaw;
+    }catch(error){recordFallback('names:ordinary-adopted-recovery-read',error);return false;}
+  }
+
+  _readLegacyMemoRecoverySnapshot({allowMissing=false,adoptedRecovery=null,sourceId=this.id}={}) {
+    const storage = this._storage();
+    if (!storage) return null;
+    // Witness the exact bytes used by the ordinary memo reader, not a
+    // different snapshot taken before it; require an unchanged readback.
+    const observed = new Map();
+    const base = PREFIX + sourceId;
+    const prefix = base + '.delta.comments.';
+    const reader = new NoteStore(sourceId,[],{storage:{
+      getItem(key) {
+        const raw = storage.getItem(key);
+        if (key === base || key.startsWith(prefix)) observed.set(key,raw);
+        return raw;
+      },
+      get length() { return storage.length; },
+      key(i) { return storage.key(i); },
+    },enableSync:false,skipOrdinaryMemoJournal:true});
+    try {
+      if (!(allowMissing && reader._snapshotState === SNAPSHOT_MISSING && reader._deltaScanComplete) && reader._snapshotState !== SNAPSHOT_TOMBSTONE &&
+          (reader._snapshotState !== SNAPSHOT_VALID || !reader._deltaScanComplete)) {
+        // #7160: only an explicit successful adoption can authorize an
+        // otherwise unbound orphan overlay as ordinary source evidence.
+        // Revalidate the same complete raw rows and base, never guess a
+        // missing generation or ignore an additional unknown delta.
+        if(!allowMissing||!adoptedRecovery||
+            !(reader._snapshotState===SNAPSHOT_MISSING ||
+              (reader._snapshotState===SNAPSHOT_VALID&&reader._snapshotGeneration==null))||
+            observed.get(base)!==adoptedRecovery.baseRaw||!reader._unreadableDeltaKeys.size||
+            [...reader._unreadableDeltaKeys].some(k=>!adoptedRecovery.rows.has(k))||
+            !this._sameAdoptedMemoRecoverySource(adoptedRecovery))return null;
+        for(const [key,raw] of [...adoptedRecovery.rows].sort(([a],[b])=>a<b?-1:a>b?1:0)){
+          if(!key.startsWith(prefix))continue;
+          if(observed.get(key)!==raw)return null;
+          const row=JSON.parse(raw);
+          if(row?.kind!=='comments'||typeof row.key!=='string')return null;
+          if(row.deleted)reader.comments.delete(row.key);
+          else reader.comments.set(row.key,String(row.value??''));
+        }
+      }
+      if (!this._sameLegacyMemoRecoverySource(observed, sourceId)) return null;
+      // A separate complete ordinary memo snapshot for manual comparison.
+      // A missing key represents absence, not an instruction to merge/delete.
+      const entries = [...reader.comments].sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0);
+      return {observed, witness:JSON.stringify(entries), comments:Object.fromEntries(entries)};
+    } finally { reader.dispose(); }
+  }
+
+  legacyMemoRecoveryBackup({withWitness=false} = {}) {
+    this._legacyMemoRecoveryWitness = null;
+    this._legacyMemoRecoveryWitnessToken = null;
+    if (this._legacyMigrationRecoveryError?.code === 'LEGACY_MIGRATION_RECOVERY_READ') this._restoreLegacyMigrationWarning();
+    if (!this._legacyMigrationRecoveryError || this._legacyMigrationRecoveryError.code === 'LEGACY_MIGRATION_RECOVERY_READ') return null;
+    const snapshot = this._readLegacyMemoRecoverySnapshot();
+    if (!snapshot) return null;
+    this._legacyMemoRecoveryWitness = snapshot;
+    // REG-ORDINARY-LEGACY-COPY-RECEIPT: another sheet may read a new
+    // snapshot while clipboard copying is pending. Only its opaque token
+    // identifies the exact source witness; never expose raw mixed fields.
+    const token = this._legacyMemoRecoveryWitnessToken = Object.freeze({});
+    const text = JSON.stringify({format:'hex-legacy-memo-recovery-v1',id:this.id,comments:snapshot.comments});
+    return withWitness ? {text,token} : text;
+  }
+
+  acknowledgeLegacyMigrationRecovery(expectedToken = undefined) {
+    const error = this._legacyMigrationRecoveryError;
+    if (!error) return expectedToken === undefined;
+    if (expectedToken !== undefined && expectedToken !== this._legacyMemoRecoveryWitnessToken) return false;
+    if (error.code === 'LEGACY_MIGRATION_RECOVERY_READ' || !this._legacyMemoRecoveryWitness ||
+        !this._sameLegacyMemoRecoverySource(this._legacyMemoRecoveryWitness.observed)) return false;
+    // Acknowledgement retires the visible reminder, not the legacy copy.
+    // Remember the exact reviewed memo value so a later old-tab edit can
+    // raise a new reminder rather than silently disappearing on reopen.
+    if (!this._rememberRetainedLegacyMemos(this._legacyMemoRecoveryWitness)) return false;
+    try {
+      const storage = this._storage();
+      if (storage) {
+        storage.removeItem(this._legacyRecoveryMarkerKey());
+        if (storage.getItem(this._legacyRecoveryMarkerKey()) !== null) return false;
+      }
+    } catch (err) { recordFallback('names:legacy-recovery-acknowledge',err); return false; }
+    // Acknowledge only the reminder. Never modify the legacy source.
+    this._legacyMemoRecoveryWitness = null;
+    this._legacyMemoRecoveryWitnessToken = null;
+    this._legacyMigrationRecoveryError = null;
+    if (this.lastSaveError === error) this.lastSaveError = null;
+    if (this._mirrorSaveError === error) this._mirrorSaveError = null;
+    this.onSaveSuccess?.();
+    return true;
+  }
+  // REG-ORDINARY-MEMO-JOURNAL: the fallback's legacy mutable key cannot
+  // atomically protect another tab's confirmed memo. Keep a separate bounded
+  // recovery receipt; mismatch is explicit, not an automatic winner/replay.
+  get ordinaryMemoRecoveryError() { return this._ordinaryMemoRecoveryError; }
+  _refreshOrdinaryMemoJournal(notify = true, update = true) {
+    let scan;
+    try {
+      // A denied getter differs from intentionally absent/custom storage.
+      // The browser may have a prior recovery receipt we cannot inspect.
+      const storage=this._hasCustomStorage||this.memoryOnly?this._storage():globalThis.localStorage;
+      scan=readOrdinaryMemoJournal(storage,this.id);
+    } catch(error) {
+      if(this._useIdb&&!this._authoritativeNotes)this._ordinaryMemoNeedsLegacyReload=true;
+      scan={...readOrdinaryMemoJournal(null,this.id),error:{code:'ORDINARY_MEMO_JOURNAL_READ',
+        message:error?.message||'Could not access ordinary memo recovery storage.',recoveryRequired:true}};
+    }
+    if(!update)return scan;
+    this._ordinaryMemoRecoveryError = scan.error || this._ordinaryMemoJournalWriteError;
+    const code=this._ordinaryMemoRecoveryError?.code??null;
+    if (notify && this._ordinaryMemoRecoveryPublishedCode!==code) {
+      this._ordinaryMemoRecoveryPublishedCode=code;
+      if (this._ordinaryMemoRecoveryError) this.onSaveError?.(this._ordinaryMemoRecoveryError);
+      else if(!this.dirty&&!this._localDirty.size&&!this.lastSaveError)this.onSaveSuccess?.();
+    }
+    return scan;
+  }
+
+  ordinaryMemoRecoveryRecords({notify=false,readOnly=false}={}) {
+    // REG-ORDINARY-MEMO-RECOVERY-REFRESH: rendering/copy verification may
+    // scan without changing the published recovery status. An explicit
+    // user refresh separately synchronizes the existing App recovery badge,
+    // not a primary save receipt or autosave event.
+    const scan=this._refreshOrdinaryMemoJournal(false,!readOnly||notify);
+    if(notify){
+      const code=this._ordinaryMemoRecoveryError?.code??null;
+      if(this._ordinaryMemoRecoveryPublishedCode!==code){
+        this._ordinaryMemoRecoveryPublishedCode=code;
+        this._notifyChange('ordinary-memo-recovery');
+      }
+    }
+    return {...scan,error:scan.error||this._ordinaryMemoJournalWriteError};
+  }
+
+  acknowledgeOrdinaryMemoRecovery(id,witness) {
+    if (!ackOrdinaryMemoReceipt(this._storage(),this.id,id,witness)) return false;
+    this._ordinaryMemoJournalWriteError = null;
+    const old=this.lastSaveError;
+    const scan=this._refreshOrdinaryMemoJournal();
+    if (old?.code?.startsWith('ORDINARY_MEMO_JOURNAL_') && !scan.error && !this._localDirty.size && !this.dirty) {
+      this.lastSaveError=null;
+      this.lastMutationSaved=true;
+      this.onSaveSuccess?.();
+    }
+    this._notifyChange('ordinary-memo-recovery');
+    return true;
+  }
+
+  _ordinaryMemoJournalFailure(error) {
+    this._ordinaryMemoJournalWriteError=error;
+    this._ordinaryMemoRecoveryError=error;
+    this._ordinaryMemoRecoveryPublishedCode=error.code??null;
+    return this._saveFailure(error.code,error,{recoveryRequired:true});
+  }
+
+  _ordinaryMemoJournalRelevantConflict(scan,kind,key) {
+    return scan.records.some(r=>r.conflict&&!r.superseded && r.phase==='confirmed' &&
+      (kind!=='point'||r.kind!=='point'||r.key===key));
+  }
+
+  _beginOrdinaryMemoJournal(storage,kind,generation,after,before,key=null,scan=null,detail={}) {
+    scan ||= this._refreshOrdinaryMemoJournal(false);
+    if (scan.error?.code==='ORDINARY_MEMO_JOURNAL_READ' || (kind==='point'&&scan.error?.code==='ORDINARY_MEMO_JOURNAL_CAPACITY') ||
+        this._ordinaryMemoJournalRelevantConflict(scan,kind,key)) {
+      return {error:scan.error||{code:'ORDINARY_MEMO_JOURNAL_CONFLICT',message:'Unresolved ordinary memo recovery receipt.'}};
+    }
+    const supersedes=scan.records.filter(r=>!r.superseded &&
+      (kind!=='point'||(r.kind==='point'&&r.key===key&&r.generation===generation&&
+        (r.after===before||r.phase==='pending'))) &&
+      (!r.conflict||(r.phase==='pending'&&r.writer===this._tabId))).map(r=>r.id);
+    return beginOrdinaryMemoReceipt(storage,this.id,scan,{
+      id:nextNoteGeneration(),writer:this._tabId,kind,generation,before,after,supersedes,...detail,
+      ...(kind==='point'?{key}:{}),
+    });
+  }
+
+  _confirmOrdinaryMemoJournal(storage,ticket) {
+    if (!confirmOrdinaryMemoReceipt(storage,ticket)) return this._ordinaryMemoJournalFailure({
+      code:'ORDINARY_MEMO_JOURNAL_CAPACITY',message:'Could not confirm the preserved ordinary memo receipt.',
+    });
+    this._ordinaryMemoJournalWriteError=null;
+    const scan=this._refreshOrdinaryMemoJournal();
+    if (this._ordinaryMemoJournalRelevantConflict(scan,ticket.record.kind,ticket.record.key) ||
+        scan.error?.code==='ORDINARY_MEMO_JOURNAL_READ')
+      return this._ordinaryMemoJournalFailure(scan.error||{code:'ORDINARY_MEMO_JOURNAL_CONFLICT',message:'Ordinary memo commit could not be verified.'});
+    retireSupersededOrdinaryMemoReceipts(storage,this.id,scan);
+    // REG-ORDINARY-MEMO-JOURNAL-FINAL-SCAN: retirement can overlap a
+    // peer completion or another denied read. The last verification, not
+    // just the pre-retirement scan, must permit this exact primary receipt.
+    const finalScan=this._refreshOrdinaryMemoJournal();
+    if(this._ordinaryMemoJournalRelevantConflict(finalScan,ticket.record.kind,ticket.record.key)||
+        finalScan.error?.code==='ORDINARY_MEMO_JOURNAL_READ')
+      return this._ordinaryMemoJournalFailure(finalScan.error||{code:'ORDINARY_MEMO_JOURNAL_CONFLICT',message:'Ordinary memo commit could not be verified after receipt retirement.'});
+    return true;
+  }
+
+  // #10298 REG-SESSION-ONLY-OWNER (ordinary-session-persistence-regressions):
+  // A caller that explicitly disables the primary adapter, or deliberately
+  // supplies an unkeyed store, has no primary namespace to overwrite. The
+  // session owner may capture/merge its live draft without claiming a primary
+  // receipt. An inaccessible implicit adapter is NOT an intentional omission.
+  get hasSessionOnlyNotesMirror() {
+    return !this._idb && !this.memoryOnly && !this._enableSync && !this.legacyIds.length &&
+      (!this.id || (this._hasCustomStorage && this._customStorage === null));
+  }
+
   get canCaptureNotesMirror() {
-    return !this._useIdb || (!this._restoringMirror && !this.needsMirrorSeedRecovery
+    // REG-ORDINARY-FALLBACK-PRIMARY: an unreadable local primary is not
+    // a complete automatic backup, nor a license to replace it with an older mirror.
+    if (!this._useIdb) return this.memoryOnly || ((this.hasSessionOnlyNotesMirror || this._storage() != null) &&
+      this._deltaScanComplete &&
+      !['ORDINARY_MEMO_JOURNAL_CONFLICT','ORDINARY_MEMO_JOURNAL_PENDING','ORDINARY_MEMO_JOURNAL_READ'].includes(this._ordinaryMemoRecoveryError?.code) &&
+      !this.legacyCandidate && this._snapshotState !== SNAPSHOT_INVALID && this._snapshotState !== SNAPSHOT_UNAVAILABLE);
+    return (!this._restoringMirror && !this.needsMirrorSeedRecovery
       && !this._commentClearTicket && !this._noteReplacePending && (this._authoritativeNotes || this._confirmedMissingPrimary));
+  }
+
+  // A complete, genuinely absent fallback primary may have an ordinary
+  // unsaved draft worth backing up. This is never a primary receipt or a
+  // license to restore an older mirror into the live, dirty store.
+  get canCapturePendingNotesMirror() {
+    if(this._useIdb||this.memoryOnly||this._snapshotState!==SNAPSHOT_MISSING||
+        !this.canCaptureNotesMirror||!this._localDirty.size||!this.dirty||
+        [...this._localDirty.values()].some(edit=>edit.kind!=='comments'))return false;
+    const storage=this._storage();
+    if(!storage)return false;
+    const source=this._readLegacyMemoRecoverySnapshot({allowMissing:true});
+    return !!source&&source.observed.get(PREFIX+this.id)===null&&
+      !readOrdinaryMemoJournal(storage,this.id).error;
   }
 
   // A read failure (or an in-flight first load) is not a confirmed empty
   // primary. Only a successful "not found" may seed IDB from an old mirror.
   get canRestoreNotesFromMirror() {
-    return !this._useIdb || (!this._legacyReadError && this._confirmedMissingPrimary && !this._authoritativeNotes && !this._restoringMirror
+    if (!this._useIdb) return this.memoryOnly || ((this.hasSessionOnlyNotesMirror || this._storage() != null) &&
+      this._snapshotState === SNAPSHOT_MISSING &&
+      this._deltaScanComplete && !this._ordinaryMemoRecoveryError && !this.legacyCandidate && !this.dirty && !this._localDirty.size);
+    return (!this._legacyReadError && this._confirmedMissingPrimary && !this._authoritativeNotes && !this._restoringMirror
       && this._idbPendingWrites === 0 && [...this._localDirty.values()].every(edit => edit.pendingSeed));
   }
 
@@ -553,10 +1178,26 @@ export class NoteStore {
     // Keep the staged rows until a complete primary read or explicit clear.
     if (project) this._pendingProjectMirror = snapshot;
     if (!this.canRestoreNotesFromMirror) return { seeded:false, refreshed:false };
+    const ordinaryJournal=this._refreshOrdinaryMemoJournal();
+    const ordinaryError=ordinaryJournal.error&&(ordinaryJournal.records.length||ordinaryJournal.error.code==='ORDINARY_MEMO_JOURNAL_READ')
+      ? ordinaryJournal.error : this._ordinaryMemoNeedsLegacyReload?{code:'ORDINARY_MEMO_JOURNAL_READ',
+        message:'Recheck the previously inaccessible ordinary memo source before restoring.',recoveryRequired:true}:null;
+    if(ordinaryError){
+      this._confirmedMissingPrimary=false;
+      this._mirrorSaveError=this.lastSaveError=ordinaryError;
+      this.onSaveError?.(ordinaryError);
+      return {seeded:false,refreshed:false,error:ordinaryError};
+    }
     if (!migration && this.hasPendingProjectMirror) snapshot = this._pendingProjectMirror;
     const revision = this._revCounter;
     const epoch = this._commentClearEpoch;
+    const ordinarySourceStillReadable=()=>{
+      const latest=this._refreshOrdinaryMemoJournal(false);
+      return !this._ordinaryMemoNeedsLegacyReload &&
+        !(latest.error&&(latest.records.length||latest.error.code==='ORDINARY_MEMO_JOURNAL_READ'));
+    };
     const current = () => !this._disposed && revision === this._revCounter && guard()
+      && ordinarySourceStillReadable()
       && (!migration || this._sameMigrationSource(this._migrationSource));
     this._restoringMirror = true;
     this._confirmedMissingPrimary = false;
@@ -611,7 +1252,10 @@ export class NoteStore {
     }
     // Read primary again even when another tab won the seed race. Never
     // treat a stale miss as proof of emptiness after a known receipt.
-    const loaded = await this.hydrateFromIdb({ migrate:false });
+    // The migration owner will compare and remember its exact retained
+    // ordinary memo source immediately after this seed refresh. A different
+    // (including losing) client must still diagnose an untracked source.
+    const loaded = await this.hydrateFromIdb({ migrate:false, deferLegacyRecoveryCheck:migration && result.seeded });
     if (this._disposed || !guard()) return { ...result, detached:true, refreshed:false };
     // A valid empty mirror needs no insert, but cancellation and incomplete
     // reads can also return "not found"; require the current confirmed miss.
@@ -623,7 +1267,27 @@ export class NoteStore {
   // A later mirror receipt does not acknowledge a failed or queued primary
   // edit. Await exactly the captured writer queue and reject newer edits.
   async confirmPrimarySave({commentAddr = null} = {}) {
-    if (!this._useIdb) return !this.lastSaveError && this.lastMutationSaved !== false;
+    if (!this._useIdb) {
+      // REG-SESSION-ONLY-OWNER (#10298): a successful session backup is
+      // never a receipt for a deliberately absent primary adapter.
+      if (this.hasSessionOnlyNotesMirror) return false;
+      // REG-ORDINARY-RECEIPT (ordinary-notes-persistence-regressions.test.mjs):
+      // B's successful point write does not confirm A's retained failed draft.
+      if (this._disposed || this.lastMutationSaved === false || this._cleanupPending) return false;
+      // A restored secondary memo is not a receipt from an absent primary.
+      if (!this.memoryOnly && this._snapshotState === SNAPSHOT_MISSING &&
+          (commentAddr==null ? this.comments.size>0 : this.comments.has(key(commentAddr)))) return false;
+      if (!this.memoryOnly && !this._skipOrdinaryMemoJournal) {
+        const scan=this._refreshOrdinaryMemoJournal();
+        if (scan.error?.code==='ORDINARY_MEMO_JOURNAL_READ' ||
+            (commentAddr==null ? this._ordinaryMemoJournalRelevantConflict(scan,'snapshot',null)
+              || scan.records.some(r=>!r.superseded&&r.phase==='pending'&&r.writer===this._tabId)
+            : this._ordinaryMemoJournalRelevantConflict(scan,'point',key(commentAddr)))) return false;
+      }
+      if (commentAddr != null) return !this._localDirty.has('comments:' + key(commentAddr))
+        && (!this.lastSaveError || this._localDirty.size > 0);
+      return !this.lastSaveError && !this.dirty && !this._localDirty.size;
+    }
     const edit = commentAddr == null ? null : this._localDirty.get('comments:' + key(commentAddr));
     const receipt = this._commentReceipts.get(edit) ?? this._idbQueue;
     const rev = this._revCounter, epoch = this._commentClearEpoch;
@@ -780,7 +1444,7 @@ export class NoteStore {
     return committed === true && this._localDirty.size === 0 && !this.lastSaveError;
   }
 
-  async hydrateFromIdb({ migrate = true, recoverClear = null, guard = () => true } = {}) {
+  async hydrateFromIdb({ migrate = true, recoverClear = null, guard = () => true, deferLegacyRecoveryCheck = false } = {}) {
     if (!this._useIdb || !this._idb || this._disposed || this._restoringMirror) return { found: false, migrated: false };
     const recovering=()=>recoverClear!=null&&recoverClear===this._commentClearTicket&&recoverClear.recovering===true;
     if (recoverClear&&!recovering() || this._commentClearTicket?.recovering&&!recovering())
@@ -813,6 +1477,7 @@ export class NoteStore {
       this._snapshotState=SNAPSHOT_MISSING;
     }
     if (loaded?.found) {
+      this._legacyMigrationSourceWasSeeded = loaded.meta?.migratedFromLocalStorage === true;
       this._migrationSource = null;
       this._authoritativeNotes = true;
       this._mirrorRefreshRequired = false;
@@ -836,7 +1501,7 @@ export class NoteStore {
         for (const kind of STORE_KINDS) {
           const map = this._mapForDelta(kind);
           for (const k of [...map.keys()]) {
-            if (!this._localDirty.has(`${kind}:${k}`)) map.delete(k);
+            if (!this._localDirty.has(`${kind}:${k}`)) this._deleteRemoteVisibleEntry(map,k);
           }
         }
         this._snapshotState = SNAPSHOT_TOMBSTONE;
@@ -854,21 +1519,21 @@ export class NoteStore {
           const dirtyKey = `${kind}:${keyStr}`;
           if (this._localDirty.has(dirtyKey)) continue;
           if (tombstones.has(dirtyKey)) {
-            map.delete(keyStr);
+            this._deleteRemoteVisibleEntry(map,keyStr);
             continue;
           }
-          map.set(keyStr, String(v));
+          this._setRemoteVisibleEntry(map,keyStr,String(v));
         }
         if (!loaded.meta?.cleared) {
           for (const k of [...map.keys()]) {
             if (!incomingKeys.has(k) && !this._localDirty.has(`${kind}:${k}`)) {
-              map.delete(k);
+              this._deleteRemoteVisibleEntry(map,k);
             }
           }
         }
         for (const [tKey] of tombstones) {
           if (!tKey.startsWith(`${kind}:`) || this._localDirty.has(tKey)) continue;
-          map.delete(tKey.slice(kind.length + 1));
+          this._deleteRemoteVisibleEntry(map,tKey.slice(kind.length+1));
         }
       }
       // REG-NOTES-STRUCT-SYNC (#10282, tests/notes-idb.test.mjs): dirty
@@ -934,8 +1599,45 @@ export class NoteStore {
         if (this._disposed || seq !== this._hydrateSeq || !guard()) return { found:false, migrated:false };
       }
       this._durableOwnSeedNames.clear();
+      this._refreshOrdinaryMemoJournal();
+      if (!deferLegacyRecoveryCheck) this._restoreLegacyMigrationWarning();
       this._notifyChange('remote-sync', { source: 'idb-hydrate' });
       return { found: true, migrated: false };
+    }
+    let ordinaryJournal=this._refreshOrdinaryMemoJournal();
+    if(this._ordinaryMemoNeedsLegacyReload&&!ordinaryJournal.error){
+      if(this.dirty||this._localDirty.size||this._deferredSnapshot){
+        ordinaryJournal={...ordinaryJournal,error:{code:'ORDINARY_MEMO_JOURNAL_READ',
+          message:'Keep the local draft and reopen to check the previously inaccessible memo source.',recoveryRequired:true}};
+      }else{
+        // The constructor could not load the legacy source. A healthy
+        // property retry is not a confirmed missing legacy primary until
+        // that source has actually been loaded, without replacing drafts.
+        this.load();
+        this._legacyRows=this.count>0||this.structs.length>0;
+        ordinaryJournal=this._refreshOrdinaryMemoJournal();
+        if(!ordinaryJournal.error)this._ordinaryMemoNeedsLegacyReload=false;
+      }
+    }
+    if(ordinaryJournal.error && (ordinaryJournal.records.length ||
+        ordinaryJournal.error.code==='ORDINARY_MEMO_JOURNAL_READ')) {
+      // An unreadable first receipt can make the record list empty; that
+      // is not evidence that no confirmed ordinary recovery copy exists.
+      // Never seed a possibly stale fallback into a missing IDB primary.
+      this._confirmedMissingPrimary=false;
+      // REG-MIGRATION-READ: unreadable ordinary recovery receipts are
+      // themselves part of the migration source. Preserve the existing
+      // diagnostic distinction between denied reads and concurrent edits.
+      if(ordinaryJournal.error.code==='ORDINARY_MEMO_JOURNAL_READ')
+        recordFallback('names:migration-source-read',ordinaryJournal.error);
+      this._mirrorSaveError=this.lastSaveError=ordinaryJournal.error;
+      this.onSaveError?.(ordinaryJournal.error);
+      return {found:false,migrated:false,error:ordinaryJournal.error};
+    }
+    if(!ordinaryJournal.error && this._mirrorSaveError===this.lastSaveError &&
+        this.lastSaveError?.code?.startsWith('ORDINARY_MEMO_JOURNAL_') && !this.dirty&&!this._localDirty.size){
+      this._mirrorSaveError=this.lastSaveError=null;
+      this.onSaveSuccess?.();
     }
     if (this._legacyReadError) {
       this._confirmedMissingPrimary = false;
@@ -963,10 +1665,35 @@ export class NoteStore {
         if (!res.seeded && (res.primaryPresent || res.error)) {
           return { found:res.primaryPresent===true, migrated:false, ...(res.error ? { error:res.error } : {}) };
         }
-        if (!this._sameMigrationSource(source) || (res.seeded && source && !this._clearDeltas(source).ok)) {
+        // REG-ORDINARY-LEGACY-RETAINED: copying a legacy memo into IDB
+        // does not authorize deleting the legacy delta. A peer may write
+        // that same key between compare and remove; localStorage has no CAS.
+        // Retain ordinary memo rows and remember a complete observed memo
+        // value so a later divergence raises a separate recovery reminder.
+        if (res.seeded && source) this._legacyMigrationSourceWasSeeded = true;
+        const retainedMemos = res.seeded && source ? this._readLegacyMemoRecoverySnapshot() : null;
+        let sourceUncertain=!this._sameMigrationSource(source);
+        if(res.seeded&&source&&!sourceUncertain){
+          sourceUncertain=!retainedMemos||!this._clearDeltas(source).ok;
+          const hasOrdinarySource=retainedMemos&&(Object.keys(retainedMemos.comments).length||
+            [...retainedMemos.observed.keys()].some(k=>k.startsWith(this._deltaPrefix+'comments.')));
+          if(!sourceUncertain&&hasOrdinarySource&&!this._rememberRetainedLegacyMemos(retainedMemos)){
+            // A committed, unchanged primary is not a failed save merely
+            // because an old/read-only browser denies recovery metadata.
+            // Keep the separate warning; actual source uncertainty still
+            // follows the conflict path below.
+            sourceUncertain=!this._sameLegacyMemoRecoverySource(retainedMemos.observed);
+            if(!sourceUncertain){
+              const warning=this._markLegacyMigrationRecovery();
+              this.onSaveError?.(warning);
+            }
+          }
+        }
+        if (sourceUncertain) {
           this._deltaScanComplete = false;
           this._confirmedMissingPrimary = false;
-          const error = { code:'DELTA_SCAN_INCOMPLETE', message:'Legacy notes changed during migration', recoveryRequired:true };
+          const error = res.seeded ? this._markLegacyMigrationRecovery()
+            : { code:'DELTA_SCAN_INCOMPLETE', message:'Legacy notes changed during migration', recoveryRequired:true };
           this._mirrorSaveError = this.lastSaveError = error;
           this.onSaveError?.(error);
           return { found:false, migrated:!!res.seeded, error };
@@ -980,7 +1707,17 @@ export class NoteStore {
     }
     // #10290: a confirmed miss after an error can unblock a pending backup
     // restore too. Ordinary empty reads must not trigger another restore.
-    if (recoveringRead && loaded?.found === false) this._notifyChange('remote-sync', { source: 'idb-hydrate' });
+    if (recoveringRead && loaded?.found === false) {
+      // REG-ORDINARY-EMPTY-RETRY: a complete, confirmed empty primary with
+      // no pending work has recovered; keep all other unresolved failures.
+      if (!this.needsMirrorSeedRecovery && !hasLocalData && !this._localDirty.size &&
+          !this._deferredSnapshot && !this.dirty && this._mirrorSaveError === this.lastSaveError) {
+        this.lastSaveError = null;
+        this._mirrorSaveError = null;
+        this.onSaveSuccess?.();
+      }
+      this._notifyChange('remote-sync', { source: 'idb-hydrate' });
+    }
     return { found: false, migrated: false };
   }
 
@@ -992,7 +1729,7 @@ export class NoteStore {
       for (const kind of STORE_KINDS) {
         const map = this._mapForDelta(kind);
         for (const k of [...map.keys()]) {
-          if (!this._localDirty.has(`${kind}:${k}`)) map.delete(k);
+          if (!this._localDirty.has(`${kind}:${k}`)) this._deleteRemoteVisibleEntry(map,k);
         }
       }
       if (!this.dirty) this.structs = [];
@@ -1005,16 +1742,18 @@ export class NoteStore {
       const section = o[kind];
       const remoteObj = section && typeof section === 'object' && !Array.isArray(section) ? section : {};
       if (replace) {
+        const incoming=Object.entries(remoteObj).map(([k,v])=>[k,String(v)]);
+        if(map.size!==incoming.length || incoming.some(([k,v])=>!map.has(k)||map.get(k)!==v))this._remoteVisibleRevision++;
         map.clear();
-        for (const [k, v] of Object.entries(remoteObj)) map.set(k, String(v));
+        for (const [k,v] of incoming) map.set(k,v);
       } else {
         for (const k of [...map.keys()]) {
           if (!Object.prototype.hasOwnProperty.call(remoteObj, k) && !this._localDirty.has(`${kind}:${k}`)) {
-            map.delete(k);
+            this._deleteRemoteVisibleEntry(map,k);
           }
         }
         for (const [k, v] of Object.entries(remoteObj)) {
-          if (!this._localDirty.has(`${kind}:${k}`)) map.set(k, String(v));
+          if (!this._localDirty.has(`${kind}:${k}`)) this._setRemoteVisibleEntry(map,k,String(v));
         }
       }
     }
@@ -1028,6 +1767,11 @@ export class NoteStore {
   _handleStorageEvent(event) {
     if (this._disposed || !this.id || !event) return;
     const changedKey = event.key;
+    if (ordinaryMemoJournalKey(this.id,changedKey)) {
+      this._refreshOrdinaryMemoJournal();
+      this._notifyChange('ordinary-memo-recovery');
+      return;
+    }
     if (changedKey === this._pingKey) {
       if (!event.newValue) return;
       let ping = null;
@@ -1043,7 +1787,26 @@ export class NoteStore {
       }
       return;
     }
-    if (this._useIdb) return;
+    if (changedKey === PREFIX + this.id || changedKey?.startsWith(this._deltaPrefix + 'comments.'))
+      this._refreshOrdinaryMemoJournal();
+    if (this._useIdb) {
+      if (this._authoritativeNotes && (changedKey === PREFIX + this.id ||
+          changedKey?.startsWith(this._deltaPrefix + 'comments.') ||
+          changedKey === this._legacyRecoveryMarkerKey() || changedKey === this._legacyMemoRetainedKey())) {
+        const previous = this._legacyMigrationRecoveryError?.code;
+        this._restoreLegacyMigrationWarning();
+        if (previous !== this._legacyMigrationRecoveryError?.code)
+          this._notifyChange('legacy-memo-recovery');
+      }
+      return;
+    }
+    // REG-ORDINARY-NOTICE: only apply a notification still represented
+    // by durable storage; delayed duplicate deliveries can be older than
+    // a newer local commit or a subsequent clear/compaction.
+    if (changedKey === PREFIX + this.id || (this._deltaPrefix && changedKey?.startsWith?.(this._deltaPrefix))) {
+      try { if (this._storage()?.getItem(changedKey) !== event.newValue) return; }
+      catch (error) { recordFallback('names:ordinary-notice-read',error); return; }
+    }
     if (changedKey === PREFIX + this.id) {
       if (!event.newValue) return;
       try {
@@ -1071,8 +1834,8 @@ export class NoteStore {
         if (!map || typeof delta.key !== 'string') return;
         if (delta.generation != null && this._snapshotGeneration != null && delta.generation !== this._snapshotGeneration) return;
         const dirtyKey = `${delta.kind}:${delta.key}`;
-        if (delta.deleted) map.delete(delta.key);
-        else map.set(delta.key, String(delta.value ?? ''));
+        if (delta.deleted) this._deleteRemoteVisibleEntry(map,delta.key);
+        else this._setRemoteVisibleEntry(map,delta.key,String(delta.value ?? ''));
         this._localDirty.delete(dirtyKey);
         const remoteBytes = new TextEncoder().encode(event.newValue).byteLength;
         const prevDeltaBytes = this._deltaBytes.get(changedKey) || 0;
@@ -1091,6 +1854,21 @@ export class NoteStore {
   _handleBroadcastMessage(msg) {
     if (this._disposed || !msg || typeof msg !== 'object') return;
     if (msg.tabId === this._tabId || msg.storeId !== this.id) return;
+    if (!this._useIdb) {
+      try {
+        const storage = this._storage();
+        const primary = JSON.parse(storage?.getItem(PREFIX + this.id) || 'null');
+        if (!primary || (primary.generation ?? null) !== (msg.generation ?? null)) return;
+        if (msg.op === 'delta') {
+          const row = JSON.parse(storage?.getItem(this._deltaKey(msg.kind,msg.key)) || 'null');
+          if (primary.cleared || !row || row.kind !== msg.kind || row.key !== msg.key ||
+              (row.generation ?? null) !== (msg.generation ?? null) ||
+              Boolean(row.deleted) !== Boolean(msg.deleted || msg.value == null) ||
+              (!row.deleted && String(row.value ?? '') !== String(msg.value ?? ''))) return;
+        } else if (msg.op === 'clear' && !primary.cleared) return;
+        else if (msg.op === 'save' && primary.cleared) return;
+      } catch (error) { recordFallback('names:ordinary-notice-read',error); return; }
+    }
     if (this._useIdb && msg.op==='delta' && msg.kind==='comments') {
       if (typeof msg.key!=='string') return;
       // An unversioned localStorage notice is not a primary receipt.
@@ -1105,16 +1883,16 @@ export class NoteStore {
       this._updateIdbRevision(msg.idbRev);
       const value=msg.deleted||msg.value==null?null:String(msg.value);
       if(this._localDirty.has('comments:'+msg.key)) this._commentCanonical.set(msg.key,value);
-      else if(value===null)this.comments.delete(msg.key);
-      else this.comments.set(msg.key,value);
+      else if(value===null)this._deleteRemoteVisibleEntry(this.comments,msg.key);
+      else this._setRemoteVisibleEntry(this.comments,msg.key,value);
       this._notifyChange('remote-sync',{op:'delta',kind:'comments',key:msg.key,value});
       return;
     }
     if (msg.op === 'delta') {
       const map = this._mapForDelta(msg.kind);
       if (!map || typeof msg.key !== 'string') return;
-      if (msg.deleted || msg.value == null) map.delete(msg.key);
-      else map.set(msg.key, String(msg.value));
+      if (msg.deleted || msg.value == null) this._deleteRemoteVisibleEntry(map,msg.key);
+      else this._setRemoteVisibleEntry(map,msg.key,String(msg.value));
       this._localDirty.delete(`${msg.kind}:${msg.key}`);
       if (!this._useIdb && this._deltaPrefix) {
         const storageKey = this._deltaKey(msg.kind, msg.key);
@@ -1147,6 +1925,7 @@ export class NoteStore {
         void this._idbQueue.then(()=>this.hydrateFromIdb());
         return;
       }
+      const visibleCount=this.count;
       const commentDrafts = this._useIdb ? [...this._localDirty].filter(([,edit])=>edit.kind==='comments') : [];
       if(this._useIdb){
         this._commentRevisions.clear();
@@ -1180,6 +1959,7 @@ export class NoteStore {
         this._deltaTotalBytes = 0;
       }
       if (Number.isFinite(msg.idbRev)) this._updateIdbRevision(msg.idbRev);
+      if(this.count!==visibleCount)this._remoteVisibleRevision++;
       this._notifyChange('remote-sync', { op: 'clear', generation: msg.generation || null });
       return;
     }
@@ -1248,9 +2028,20 @@ export class NoteStore {
   }
 
   load() {
+    this._ordinaryMemoAdoptedRecovery=null;
+    this._ordinaryLegacyImportWitness=null;
+    this._legacyCandidateSourceRaw=null;
+    this._legacyCandidateMemoSnapshot=null;
     if (!this.id) return;
     const storage = this._storage();
-    if (!storage) return;
+    if (!storage) {
+      // #10298 REG-SESSION-ONLY-OWNER: reappearance of an ambient adapter
+      // cannot turn an unattempted primary read into a confirmed miss.
+      if (!this._useIdb && !this.memoryOnly && !this.hasSessionOnlyNotesMirror) {
+        this._snapshotFailure(SNAPSHOT_UNAVAILABLE, new Error('Note storage unavailable'));
+      }
+      return;
+    }
     this._cleanupPending = false;
     let raw = null;
     try { raw = storage.getItem(PREFIX + this.id); }
@@ -1311,15 +2102,55 @@ export class NoteStore {
         const payload = JSON.parse(legacyRaw);
         if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.cleared === true) continue;
         this.legacyCandidate = { sourceId: old, payload };
+        this._legacyCandidateSourceRaw=legacyRaw;
+        // The ordinary memo projection includes matching point overlays,
+        // not merely the old base JSON presented by a weak identity. Bind
+        // it to this preview and refuse a changed or unreadable source.
+        if (!this._useIdb && !this.memoryOnly) {
+          const snapshot=this._readLegacyMemoRecoverySnapshot({sourceId:old});
+          if (snapshot?.observed.get(PREFIX+old)===legacyRaw) {
+            this._legacyCandidateMemoSnapshot=snapshot;
+            if (payload.comments || Object.keys(snapshot.comments).length) payload.comments=snapshot.comments;
+          }
+        }
         return;
       } catch { continue; }
     }
   }
 
+  _sameOrdinaryLegacyImportSource(witness) {
+    const storage=this._storage();
+    try {
+      return !!storage&&!!witness.sourceObserved&&
+        storage.getItem(PREFIX+witness.sourceId)===witness.sourceRaw&&
+        this._sameLegacyMemoRecoverySource(witness.sourceObserved,witness.sourceId)&&
+        storage.getItem(PREFIX+this.id)===witness.destinationRaw;
+    }catch(error){recordFallback('names:ordinary-legacy-import-read',error);return false;}
+  }
+
   importLegacyCandidate({ save = true } = {}) {
     const candidate = this.legacyCandidate;
     if (!candidate?.payload) return false;
+    // #478 / #2572: explicit weak-identity import authorizes ordinary
+    // memo changes, not overwriting a newly created current primary.
+    const ordinary=!this._useIdb&&!this.memoryOnly;
+    const beforeMemos=ordinary?new Map(this.comments):null;
+    if(ordinary){
+      const witness={sourceId:candidate.sourceId,sourceRaw:this._legacyCandidateSourceRaw,
+        sourceObserved:this._legacyCandidateMemoSnapshot?.observed,destinationRaw:null};
+      if(!this._sameOrdinaryLegacyImportSource(witness))
+        return this._saveFailure('DELTA_SCAN_INCOMPLETE',null,{recoveryRequired:true});
+      this._ordinaryLegacyImportWitness=witness;
+    }
     this._applyPayload(candidate.payload);
+    if(beforeMemos){
+      for(const [key,value] of this.comments){
+        const before=beforeMemos.get(key)??null;
+        if(before===value)continue;
+        this._markLocalDirty('comments',key,value);
+        this._localDirty.get('comments:'+key).ordinaryMemoBefore=before;
+      }
+    }
     this.dirty = true;
     if (save && !this.save()) return false;
     this.migratedFrom = candidate.sourceId;
@@ -1425,16 +2256,37 @@ export class NoteStore {
    * local deletion tombstones) wins for keys edited in this tab.
    */
   _mergeStorageBeforeSave(storage) {
-    if (!storage || !this.id) return;
-    let remoteRaw = null;
-    try { remoteRaw = storage.getItem(PREFIX + this.id); }
-    catch { return; }
+    if (!storage || !this.id) return false;
+    // REG-ORDINARY-COMPACTION: no publish or cleanup until the whole
+    // localStorage source is readable. An unread peer delta may be its only copy.
+    let remoteRaw = null, remote = null;
+    const rows = [];
+    try {
+      remoteRaw = storage.getItem(PREFIX + this.id);
+      if (remoteRaw !== null) {
+        remote = JSON.parse(remoteRaw);
+        this._validatePayload(remote);
+      }
+      if (this._deltaPrefix) {
+        for (let i = 0; i < storage.length; i++) {
+          const sk = storage.key(i);
+          if (!sk?.startsWith(this._deltaPrefix)) continue;
+          const raw = storage.getItem(sk);
+          if (raw === null) return false;
+          // An explicit committed clear superseded every older overlay,
+          // including malformed bytes left by a failed cleanup. They must not
+          // block the checked first ordinary save after that clear.
+          if (remote?.cleared === true) continue;
+          const delta = JSON.parse(raw);
+          if (!delta || typeof delta !== 'object' || !this._mapForDelta(delta.kind) || typeof delta.key !== 'string') return false;
+          rows.push({sk,raw,delta});
+        }
+      }
+    } catch (error) { recordFallback('names:ordinary-compaction-read',error); return false; }
     let remoteGen = this._snapshotGeneration;
     let remoteChanged = false;
-    if (remoteRaw !== null) {
+    if (remote !== null) {
       try {
-        const remote = JSON.parse(remoteRaw);
-        this._validatePayload(remote);
         const parsedGen = typeof remote.generation === 'string' ? remote.generation : null;
         if (parsedGen !== this._snapshotGeneration) {
           remoteChanged = true;
@@ -1465,22 +2317,11 @@ export class NoteStore {
             }
           }
         }
-      } catch { return; }
+      } catch (error) { recordFallback('names:ordinary-compaction-merge',error); return false; }
     }
-    // Also incorporate any live deltas written by another tab under remoteGen.
-    if (!this._deltaPrefix) return;
-    const keys = [];
-    try {
-      for (let i = 0; i < storage.length; i++) {
-        const sk = storage.key(i);
-        if (sk?.startsWith(this._deltaPrefix)) keys.push(sk);
-      }
-    } catch { return; }
-    keys.sort();
-    for (const sk of keys) {
-      let raw = null;
-      try { raw = storage.getItem(sk); } catch { continue; }
-      if (raw == null) continue;
+    // Incorporate only the fully read source in deterministic key order.
+    rows.sort((a,b) => a.sk < b.sk ? -1 : a.sk > b.sk ? 1 : 0);
+    for (const {sk,raw,delta} of rows) {
       if (!this._deltaBytes.has(sk)) {
         try {
           const bytes = new TextEncoder().encode(raw).byteLength;
@@ -1489,8 +2330,6 @@ export class NoteStore {
         } catch { recordFallback('names:catch_L1084'); /* ignore */ }
       }
       try {
-        const delta = JSON.parse(raw);
-        if (!delta || typeof delta !== 'object') continue;
         const deltaGen = Object.prototype.hasOwnProperty.call(delta, 'generation') ? delta.generation : null;
         if (deltaGen !== remoteGen) continue;
         const map = this._mapForDelta(delta.kind);
@@ -1502,8 +2341,9 @@ export class NoteStore {
         } else {
           map.set(delta.key, String(delta.value ?? ''));
         }
-      } catch { recordFallback('names:catch_L1100'); /* ignore */ }
+      } catch (error) { recordFallback('names:ordinary-compaction-delta',error); return false; }
     }
+    return true;
   }
 
   /**
@@ -1556,7 +2396,11 @@ export class NoteStore {
     const pending = [...this._unreadableDeltaKeys];
     const failed = [];
     const reloadRequired = [];
-    const reconstructed = new Map();
+    const priorAdoption=this._ordinaryMemoAdoptedRecovery;
+    const retainedAdoption=priorAdoption&&this._sameAdoptedMemoRecoverySource(priorAdoption)?priorAdoption:null;
+    const reconstructed = new Map(retainedAdoption?.rows);
+    let adoptionBaseRead=!!retainedAdoption,adoptionBaseRaw=retainedAdoption?.baseRaw??null;
+    this._ordinaryMemoAdoptedRecovery=null;
     const dirtyAtStart = this.dirty;
     const quarantinePrefix = PREFIX + this.id + '.quarantine.';
     for (const storageKey of pending) {
@@ -1580,6 +2424,12 @@ export class NoteStore {
         continue;
       }
       if (status === 'reconstructable') {
+        if(!adoptionBaseRead){
+          try{
+            adoptionBaseRaw=storage.getItem(PREFIX+this.id);
+            adoptionBaseRead=true;
+          }catch(error){recordFallback('names:ordinary-adopted-recovery-read',error);failed.push(storageKey);continue;}
+        }
         if (dirtyAtStart) {
           failed.push(storageKey);
           continue;
@@ -1622,9 +2472,18 @@ export class NoteStore {
         this._unreadableDeltaKeys.size === 0) {
       this._deltaScanComplete = true;
     }
-    const ok = failed.length === 0 && reloadRequired.length === 0 &&
+    let ok = failed.length === 0 && reloadRequired.length === 0 &&
       !scanReloadRequired &&
       this._deltaScanComplete && this._unreadableDeltaKeys.size === 0;
+    if(ok&&reconstructed.size){
+      const adopted={baseRaw:adoptionBaseRaw,rows:reconstructed};
+      // The source may have changed after the explicit adoption. Keep
+      // the raw evidence and require a fresh recovery rather than save it.
+      if(!adoptionBaseRead||!this._sameAdoptedMemoRecoverySource(adopted)){
+        for(const key of reconstructed.keys())reloadRequired.push(key);
+        this._deltaScanComplete=false;ok=false;
+      }else this._ordinaryMemoAdoptedRecovery=adopted;
+    }
     if (ok) {
       if (!this._cleanupPending) this.lastSaveError = null;
       return true;
@@ -1683,6 +2542,12 @@ export class NoteStore {
       } catch { recordFallback('names:catch_L1254'); /* fallback to tracked delta keys */ }
     }
     for (const [storageKey, bytes] of keysToDelete) {
+      // Migration copies ordinary legacy memo rows; it never removes them.
+      // An old client may still be writing this physical key.
+      if (source && storageKey.startsWith(this._deltaPrefix + 'comments.')) {
+        remaining.set(storageKey, bytes);
+        continue;
+      }
       try {
         if (source && storage.getItem(storageKey) !== source.deltas.get(storageKey)) {
           remaining.set(storageKey, bytes);
@@ -1854,15 +2719,46 @@ export class NoteStore {
     if (projected > this._maxBytes) return this.save();
     const dirtyKey = `${kind}:${recordKey}`;
     try {
+      // REG-ORDINARY-CLEAR: a point under an unseen old generation is not
+      // replayable. Preserve the draft and require a full checked save retry.
+      const primary = JSON.parse(storage.getItem(PREFIX + this.id) || 'null');
+      if (!primary || primary.cleared || primary.generation !== this._snapshotGeneration)
+        return this._saveFailure('DELTA_SCAN_INCOMPLETE', null, {recoveryRequired:true});
+      let ticket=null;
+      if (kind==='comments'&&!this._skipOrdinaryMemoJournal) {
+        const before=readOrdinaryMemoPoint(storage,this.id,String(recordKey));
+        const scan=this._refreshOrdinaryMemoJournal(false);
+        const visible=meta?.ordinaryMemoBefore??null;
+        // Healthy active point receipts can be consolidated into one
+        // verified full ordinary snapshot at the count/byte boundary.
+        // Never use this to evict an unresolved draft or conflict.
+        if(scan.error?.code==='ORDINARY_MEMO_JOURNAL_CAPACITY'&&
+            scan.records.every(r=>r.phase==='confirmed'&&!r.conflict))return this.save();
+        const unseen=before!==visible && (value==null?null:String(value))!==before && scan.records.some(r=>!r.superseded&&r.phase==='confirmed'&&
+          r.writer!==this._tabId&&r.generation===this._snapshotGeneration&&
+          (r.kind==='point'?r.key===String(recordKey)&&r.after===before:(r.after[String(recordKey)]??null)===before));
+        ticket=this._beginOrdinaryMemoJournal(storage,'point',this._snapshotGeneration,
+          value==null?null:String(value),before,String(recordKey),scan,{visibleBefore:visible,unseenPrior:unseen});
+        if (ticket.error) return this._ordinaryMemoJournalFailure(ticket.error);
+        if(unseen)return this._ordinaryMemoJournalFailure({code:'ORDINARY_MEMO_JOURNAL_CONFLICT',message:'A different ordinary memo was confirmed before this edit was observed.'});
+      }
       storage.setItem(storageKey, text);
+      const currentPrimary = JSON.parse(storage.getItem(PREFIX + this.id) || 'null');
+      if (!currentPrimary || currentPrimary.cleared || currentPrimary.generation !== this._snapshotGeneration) {
+        if(ticket)this._refreshOrdinaryMemoJournal();
+        return this._saveFailure('DELTA_SCAN_INCOMPLETE', null, {recoveryRequired:true});
+      }
+      if(ticket&&!this._confirmOrdinaryMemoJournal(storage,ticket))return false;
       this._deltaBytes.set(storageKey, bytes);
       this._deltaTotalBytes += bytes - previousBytes;
       const cur = this._localDirty.get(dirtyKey);
       if (cur && cur.rev === rev) this._localDirty.delete(dirtyKey);
       this.dirty = this._localDirty.size > 0;
-      if (!this._cleanupPending) this.lastSaveError = null;
+      // REG-ORDINARY-RECEIPT: one acknowledged row must not dismiss a
+      // different row's pending error/draft.
+      if (!this._cleanupPending && !this.dirty) this.lastSaveError = null;
       this.lastMutationSaved = true;
-      this.onSaveSuccess?.();
+      if (!this.lastSaveError && !this.dirty) this.onSaveSuccess?.();
       this._broadcastSync({
         op: 'delta',
         kind,
@@ -2110,8 +3006,11 @@ export class NoteStore {
     if (!this._deltaScanComplete && this._snapshotState !== SNAPSHOT_TOMBSTONE) {
       return this._saveFailure('DELTA_SCAN_INCOMPLETE', null, { recoveryRequired: true });
     }
-    if (!replace) {
-      this._mergeStorageBeforeSave(storage);
+    if((this._ordinaryMemoAdoptedRecovery&&!this._sameAdoptedMemoRecoverySource(this._ordinaryMemoAdoptedRecovery))||
+        (this._ordinaryLegacyImportWitness&&!this._sameOrdinaryLegacyImportSource(this._ordinaryLegacyImportWitness)))
+      return this._saveFailure('DELTA_SCAN_INCOMPLETE',null,{recoveryRequired:true});
+    if (!replace && !this._mergeStorageBeforeSave(storage)) {
+      return this._saveFailure('DELTA_SCAN_INCOMPLETE', null, {recoveryRequired:true});
     }
     const generation = nextNoteGeneration();
     const o = this._snapshotObject(generation);
@@ -2119,22 +3018,61 @@ export class NoteStore {
     try { text = JSON.stringify(o); } catch (error) { return this._saveFailure('SERIALIZE_ERROR', error); }
     const bytes = new TextEncoder().encode(text).byteLength;
     if (bytes > this._maxBytes) return this._saveFailure('TOO_LARGE', null, { bytes, maxBytes: this._maxBytes });
+    const memoBefore = !this._skipOrdinaryMemoJournal ? this._readLegacyMemoRecoverySnapshot({allowMissing:true,adoptedRecovery:this._ordinaryMemoAdoptedRecovery}) : null;
+    let memoTicket=null;
+    if (!this._skipOrdinaryMemoJournal && (this.comments.size || (memoBefore&&Object.keys(memoBefore.comments).length) ||
+        [...this._localDirty.values()].some(edit=>edit.kind==='comments') || this._ordinaryMemoRecoveryError)) {
+      if (!memoBefore)return this._ordinaryMemoJournalFailure({code:'ORDINARY_MEMO_JOURNAL_READ',message:'Could not read the ordinary memo source.'});
+      if (!replace) {
+        const keys=new Set([...Object.keys(memoBefore.comments),...this.comments.keys()]);
+        for(const k of keys)if(!this._localDirty.has('comments:'+k) &&
+          (memoBefore.comments[k]??null)!==(this.comments.get(k)??null))
+          return this._saveFailure('DELTA_SCAN_INCOMPLETE',null,{recoveryRequired:true});
+      }
+      const scan=this._refreshOrdinaryMemoJournal(false);
+      const unseenRows=!replace?[...this._localDirty.values()].filter(edit=>edit.kind==='comments' &&
+        Object.hasOwn(edit,'ordinaryMemoBefore') && edit.ordinaryMemoBefore!==(memoBefore.comments[edit.key]??null) &&
+        edit.value!==(memoBefore.comments[edit.key]??null) && scan.records.some(r=>!r.superseded&&r.phase==='confirmed'&&r.writer!==this._tabId&&
+          (r.kind==='point'?r.key===edit.key&&r.after===(memoBefore.comments[edit.key]??null)
+            : (r.after[edit.key]??null)===(memoBefore.comments[edit.key]??null))))
+        .map(edit=>edit.key):[];
+      memoTicket=this._beginOrdinaryMemoJournal(storage,'snapshot',generation,o.comments,memoBefore.comments,null,scan,{unseenRows});
+      if(memoTicket.error)return this._ordinaryMemoJournalFailure(memoTicket.error);
+      if(unseenRows.length)return this._ordinaryMemoJournalFailure({code:'ORDINARY_MEMO_JOURNAL_CONFLICT',message:'A different ordinary memo was confirmed before a draft was observed.'});
+      if(!this._sameLegacyMemoRecoverySource(memoBefore.observed)||
+          (this._ordinaryMemoAdoptedRecovery&&!this._sameAdoptedMemoRecoverySource(this._ordinaryMemoAdoptedRecovery))||
+          (this._ordinaryLegacyImportWitness&&!this._sameOrdinaryLegacyImportSource(this._ordinaryLegacyImportWitness)))
+        return this._ordinaryMemoJournalFailure({code:'ORDINARY_MEMO_JOURNAL_CONFLICT',message:'Ordinary memo source changed before compaction.'});
+    }
     try {
       storage.setItem(PREFIX + this.id, text);
+      if(memoTicket&&storage.getItem(PREFIX+this.id)!==text)return this._ordinaryMemoJournalFailure({code:'ORDINARY_MEMO_JOURNAL_CONFLICT',message:'Ordinary memo compaction was superseded before confirmation.'});
+      if(memoTicket&&!this._confirmOrdinaryMemoJournal(storage,memoTicket))return false;
       this._snapshotBytes = bytes;
       this._snapshotState = SNAPSHOT_VALID;
       this._snapshotGeneration = generation;
       this._snapshotLoadError = null;
+      this._ordinaryMemoAdoptedRecovery=null;
+      this._ordinaryLegacyImportWitness=null;
       const cleanup = this._clearDeltas();
       this._cleanupPending = !cleanup.ok;
       this.dirty = false;
       this._localDirty.clear();
       this.lastSaveError = this._cleanupStatus(cleanup);
       this.lastMutationSaved = true;
+      // REG-JOURNAL-POST-CLEANUP (#10298): a denied final read cannot
+      // confirm the journal any more than a conflicting receipt can.
+      const verification = memoTicket && this._refreshOrdinaryMemoJournal().error;
+      // A pending peer ticket may still be in its own preflight.
+      if (verification?.code === 'ORDINARY_MEMO_JOURNAL_CONFLICT' ||
+          verification?.code === 'ORDINARY_MEMO_JOURNAL_READ') {
+        this.lastSaveError = verification;
+        this.lastMutationSaved = false;
+      }
       if (!this.lastSaveError) this.onSaveSuccess?.();
       this._broadcastSync({ op: 'save', replace, generation });
       this._notifyChange('save');
-      return true;
+      return this.lastMutationSaved;
     } catch (error) {
       return this._saveFailure(error?.name || 'STORAGE_ERROR', error);
     }
@@ -2173,11 +3111,17 @@ export class NoteStore {
 
   transaction(fn) {
     this._transactionDepth = (this._transactionDepth || 0) + 1;
+    let succeeded = false;
     try {
-      return fn();
+      const result = fn();
+      succeeded = true;
+      return result;
     } finally {
       this._transactionDepth--;
-      if (this._transactionDepth === 0 && this.dirty) {
+      // REG-ORDINARY-TRANSACTION-THROW: a failed callback may leave only a
+      // partial memo edit. Keep its draft for explicit retry, as in the
+      // async transaction, instead of confirming it on the failure path.
+      if (succeeded && this._transactionDepth === 0 && this.dirty) {
         this.save();
       }
     }
@@ -2234,6 +3178,16 @@ export class NoteStore {
 
   // For an explicit retry of a conflicted draft, undo must start from the
   // actual prior confirmed text, not the locally preserved uncommitted text.
+  hasUnconfirmedComment(addr) {
+    const k=key(addr);
+    if(this._localDirty.has('comments:'+k))return true;
+    if(!this._useIdb&&this._ordinaryMemoRecoveryError){
+      const scan=this._refreshOrdinaryMemoJournal(false);
+      return scan.error?.code==='ORDINARY_MEMO_JOURNAL_READ'||this._ordinaryMemoJournalRelevantConflict(scan,'point',k);
+    }
+    return false;
+  }
+
   confirmedComment(addr) {
     const k=key(addr);
     return this._commentCanonical.has(k)?this._commentCanonical.get(k):this.comment(addr);
@@ -2243,12 +3197,17 @@ export class NoteStore {
     const k = key(addr);
     if (!k) return this._saveFailure('INVALID_KEY');
     const clean = cleanComment(text);
+    const ordinaryMemoBefore = !this._useIdb
+      ? (this._localDirty.has('comments:'+k)&&Object.hasOwn(this._localDirty.get('comments:'+k),'ordinaryMemoBefore')
+        ? this._localDirty.get('comments:'+k).ordinaryMemoBefore : this.comments.get(k)??null) : null;
     if(this._useIdb&&!this._localDirty.has('comments:'+k))this._commentCanonical.set(k,this.comments.get(k)??null);
     if(this._useIdb)this.lastMutationSaved=false;
     if (clean) this.comments.set(k, clean);
     else this.comments.delete(k);
     const deferFence=save&&!this._transactionDepth&&!this._idbPendingWrites&&typeof this._idb?.tryReserveCommentDelta==='function';
-    const meta = this._markLocalDirty('comments', k, clean || null,{deferFence});
+    const meta = {...this._markLocalDirty('comments', k, clean || null,{deferFence}),
+      ...(!this._useIdb?{ordinaryMemoBefore}:{})};
+    if(!this._useIdb)this._localDirty.get('comments:'+k).ordinaryMemoBefore=ordinaryMemoBefore;
     this.dirty = true;
     if (this._transactionDepth > 0 || !save) {
       this._notifyChange('comment', { key: k, value: clean || null });
@@ -2393,6 +3352,16 @@ export class NoteStore {
   get count() { return this.names.size + this.comments.size + this.vars.size + this.types.size; }
 
   clear({durable = false} = {}) {
+    // An explicitly requested clear still supersedes an unreadable old
+    // overlay. Journal the locally observed memo map with an incomplete
+    // before witness rather than blocking that deliberate clear.
+    const memoBeforeClear=!this._useIdb&&!this.memoryOnly?Object.fromEntries(this.comments):null;
+    const memoDirtyBeforeClear=memoBeforeClear?new Map([...this._localDirty].filter(([k])=>k.startsWith('comments:'))):null;
+    const restoreMemoDraft=()=>{
+      if(!memoBeforeClear)return;
+      this.comments.clear();for(const [k,v] of Object.entries(memoBeforeClear))this.comments.set(k,v);
+      for(const [k,edit] of memoDirtyBeforeClear)this._localDirty.set(k,edit);
+    };
     this.names.clear(); this.comments.clear(); this.vars.clear(); this.types.clear();
     // REG-NOTES-STRUCT-SYNC: TypeStore.add retains this array across clear.
     this.structs.length = 0;
@@ -2468,19 +3437,37 @@ export class NoteStore {
     }
     const storage = this._storage();
     if (!storage) {
+      restoreMemoDraft();
       this._notifyChange('clear');
       return this._saveFailure('STORAGE_ERROR');
     }
     // Keep the legacy payload intact for old app versions, but atomically write
     // a primary-key tombstone so this version never migrates it again.
+    let tombstoneWritten=false;
     try {
       const generation = nextNoteGeneration();
       const tombstone = JSON.stringify({ v: 2, cleared: true, generation });
+      let memoTicket=null;
+      if(!this._skipOrdinaryMemoJournal){
+        const memoBefore=this._readLegacyMemoRecoverySnapshot({allowMissing:true});
+        const scan=this._refreshOrdinaryMemoJournal(false);
+        if((memoBefore&&Object.keys(memoBefore.comments).length)||scan.records.length||scan.error){
+          memoTicket=this._beginOrdinaryMemoJournal(storage,'clear',generation,{},memoBefore?.comments??memoBeforeClear,null,scan,
+            {beforeIncomplete:!memoBefore});
+          if(memoTicket.error){restoreMemoDraft();return this._ordinaryMemoJournalFailure(memoTicket.error);}
+          if(memoBefore&&!this._sameLegacyMemoRecoverySource(memoBefore.observed)){restoreMemoDraft();return this._ordinaryMemoJournalFailure({code:'ORDINARY_MEMO_JOURNAL_CONFLICT',message:'Ordinary memo source changed before clear.'});}
+        }
+      }
       storage.setItem(PREFIX + this.id, tombstone);
+      tombstoneWritten=true;
+      if(memoTicket&&storage.getItem(PREFIX+this.id)!==tombstone)return this._ordinaryMemoJournalFailure({code:'ORDINARY_MEMO_JOURNAL_CONFLICT',message:'Ordinary memo clear was superseded before confirmation.'});
+      if(memoTicket&&!this._confirmOrdinaryMemoJournal(storage,memoTicket))return false;
       this._snapshotBytes = new TextEncoder().encode(tombstone).byteLength;
       this._snapshotState = SNAPSHOT_TOMBSTONE;
       this._snapshotGeneration = generation;
       this._snapshotLoadError = null;
+      this._ordinaryMemoAdoptedRecovery=null;
+      this._ordinaryLegacyImportWitness=null;
       this._deltaScanComplete = true;
       this._unreadableDeltaKeys.clear();
       const cleanup = this._clearDeltas();
@@ -2494,6 +3481,7 @@ export class NoteStore {
       this._notifyChange('clear');
       return true;
     } catch (error) {
+      if(!tombstoneWritten)restoreMemoDraft();
       this._notifyChange('clear');
       return this._saveFailure(error?.name || 'STORAGE_ERROR', error);
     }
@@ -2543,6 +3531,10 @@ export class NoteStore {
       }
     }
     if (comments) {
+      // REG-ORDINARY-IMPORT: the synchronous ordinary memo batch cannot
+      // change whether it awaits initial recovery; avoid rescanning preceding
+      // dirty rows for each newly imported memo.
+      const pendingSeed = !!this._waitingForInitialMirror;
       for (const [k, v] of Object.entries(comments)) {
         if (typeof v !== 'string') continue;
         const nk = key(k);
@@ -2550,8 +3542,11 @@ export class NoteStore {
         const clean = cleanComment(v);
         if (!clean) continue;
         if(this._useIdb&&!this._localDirty.has('comments:'+nk))this._commentCanonical.set(nk,this.comments.get(nk)??null);
+        const ordinaryMemoBefore=!this._useIdb?(this._localDirty.has('comments:'+nk)&&Object.hasOwn(this._localDirty.get('comments:'+nk),'ordinaryMemoBefore')
+          ? this._localDirty.get('comments:'+nk).ordinaryMemoBefore : this.comments.get(nk)??null):null;
         this.comments.set(nk, clean);
-        this._markLocalDirty('comments', nk, clean);
+        this._markLocalDirty('comments', nk, clean, {pendingSeed});
+        if(!this._useIdb)this._localDirty.get('comments:'+nk).ordinaryMemoBefore=ordinaryMemoBefore;
         n++;
       }
     }

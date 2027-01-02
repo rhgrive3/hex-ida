@@ -456,7 +456,7 @@ export class ProductRouter {
     this.depth = nextDepth;
     this.maxDepth = nextMaxDepth;
     try {
-      const rendered = this._render(path, { replace, forcePush, restoredState: null });
+      const rendered = this._render(path, { replace, forcePush, restoredState: null, deferState: true });
       if (!rendered || this._commitGeneration === commitGenerationBefore) {
         if (this._commitGeneration === commitGenerationBefore) {
           this.depth = previousDepth;
@@ -490,6 +490,11 @@ export class ProductRouter {
           const state = { ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: pending.depth, maxDepth: this.maxDepth, viewState: null };
           try { history[pending.replace ? 'replaceState' : 'pushState'](state, '', routeHistoryUrl(pending.path, window.location)); }
           catch { window.location.hash = pending.path; }
+          // REG-ROUTER-COMMITTED-AFFORDANCE (static-product-reliability):
+          // the first Settings → Help push changes native canGoBack only
+          // after history commits. Announce once, after that commit, so the
+          // chrome and owned entry agree without duplicate route-shown work.
+          this._notifyState();
         }
       }
     }
@@ -497,8 +502,24 @@ export class ProductRouter {
 
   back() { if (this._popRecovery || !this.canBack()) return false; this.capture(); this._pendingHistoryDelta = -1; history.back(); return true; }
   forward() { if (this._popRecovery || !this.canForward()) return false; this.capture(); this._pendingHistoryDelta = 1; history.forward(); return true; }
-  canBack() { return this.depth > 0; }
-  canForward() { return this.depth < this.maxDepth; }
+  // REG-BROWSER-HISTORY-EXHAUSTED (tests/ui/static-product-reliability.test.mjs):
+  // Browsers can discard old session-history entries (Chromium retains 50).
+  // The app's logical depth is still useful for ownership, but it cannot make
+  // a discarded entry traversable. Where supported, intersect it with the
+  // browser's actual traversal availability; never use browser availability
+  // alone to navigate outside our app. Older browsers keep the depth check.
+  // REG-OPAQUE-ROUTER-HISTORY: Chromium exposes Navigation API in an opaque
+  // srcdoc frame with a null currentEntry and false traversal flags, even
+  // though the owned History API entries still work. Only trust the flags
+  // when Navigation API entries/events are enabled (a current entry exists).
+  _browserAllowsHistory(direction) {
+    try {
+      const navigation = window.navigation;
+      return !navigation?.currentEntry || navigation[direction] !== false;
+    } catch { return true; }
+  }
+  canBack() { return this.depth > 0 && this._browserAllowsHistory('canGoBack'); }
+  canForward() { return this.depth < this.maxDepth && this._browserAllowsHistory('canGoForward'); }
 
   disposeView(view = this.view) { if (view && typeof view.dispose === 'function') { try { view.dispose(); } catch (error) { this._handleError(error, { phase: 'dispose' }); } } if (view === this.view) { this.view = null; this._pendingRestore = false; } }
   _handleError(error, meta = {}) { try { this.onError(error, meta); } catch { recordFallback('router:catch_L273'); } }
@@ -578,6 +599,11 @@ export class ProductRouter {
         try { nextView.restoreState(state); } catch (error) { this._handleError(error, { phase: 'restore', current: nextCurrent }); }
       });
     }
+    if (!meta.deferState) this._notifyState();
+    return true;
+  }
+
+  _notifyState() {
     try {
       this.onState({
         current: this.current,
@@ -587,6 +613,5 @@ export class ProductRouter {
         forwardLabel: this.forwardLabel(),
       });
     } catch (error) { this._handleError(error, { phase: 'state', current: this.current }); }
-    return true;
   }
 }

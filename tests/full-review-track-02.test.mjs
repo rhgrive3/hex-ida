@@ -521,7 +521,10 @@ test('T2-M4: all text input Enter keydown handlers guard IME composition (isComp
   }
   assert.ok(total >= 10, `expected at least 10 IME Enter guards across Track 2 files, found ${total}`);
   const pb = readText('js/ui/product-base.js');
-  assert.match(pb, /input\.addEventListener\('keydown',\s*\(e\)\s*=>\s*\{\s*if\s*\(e\.isComposing \|\| e\.keyCode === 229\) return; if \(e\.key === 'Enter'\) save\(\); \}\);/);
+  // REG-BOOKMARK-MULTILINE: ordinary single-line Enter still saves, but
+  // multiline text must allow a newline. Ctrl/Cmd+Enter explicitly saves;
+  // composing Enter (including keyCode 229) must never submit either field.
+  assert.match(pb, /input\.addEventListener\('keydown',\s*\(e\)\s*=>\s*\{\s*if\s*\(e\.isComposing \|\| e\.keyCode === 229\) return;\s*if \(e\.key === 'Enter' && \(!multiline \|\| e\.ctrlKey \|\| e\.metaKey\)\)\s*\{\s*e\.preventDefault\?\.\(\);\s*save\(\);\s*\}\s*\}\);/);
   assert.match(pb, /findInput\.addEventListener\('keydown',\s*\(event\)\s*=>\s*\{\s*if\s*\(event\.isComposing \|\| event\.keyCode === 229\) return;/);
   const panels = readText('js/panels-base.js');
   const goMatches = panels.match(/input\.addEventListener\('keydown',\s*\(e\)\s*=>\s*\{\s*if\s*\(e\.isComposing \|\| e\.keyCode === 229\) return; if \(e\.key === 'Enter'\) go\(\); \}\);/g) || [];

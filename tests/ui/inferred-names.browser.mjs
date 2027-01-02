@@ -154,6 +154,18 @@ for (const [width, height] of [[1440, 900], [320, 720]]) {
         page:document.documentElement.scrollWidth <= innerWidth };
     });
     assert.deepEqual(at, { above:true, apart:true, inside:true, page:true });
+    if (width < 744) {
+      // REG-PHONE-INFERRED-LINE: a compact header still opens the full name on every tab.
+      await page.waitForFunction(name => document.querySelector('.nt-title-sub')?.textContent.includes('推定 ' + name), NAME);
+      const info = label.locator('.ui-note-button');
+      const size = await info.boundingBox();
+      assert.ok(size.width >= 44 && size.height >= 44);
+      assert.ok((await page.locator('.ui-workspace-head').boundingBox()).height <= 52);
+      await info.click();
+      assert.equal(await label.locator('.ui-inferred-whole').innerText(), NAME);
+      assert.match(await label.locator('.ui-inferred-grounds').innerText(), /Coin::Abstruct/);
+      await page.keyboard.press('Escape');
+    }
   });
   await check(`${width}: 「この名前を使う」 opens the editor with the name, and saves it only when asked`, async () => {
     await label.locator('.ui-note-button').click();
@@ -173,6 +185,20 @@ for (const [width, height] of [[1440, 900], [320, 720]]) {
     await row.waitFor();
     assert.ok(await row.locator('.ui-inferred-name').evaluate(node => node.getBoundingClientRect().top >= node.previousElementSibling.getBoundingClientRect().bottom - 1));
     assert.match(await row.getAttribute('title'), new RegExp(NAME));
+  });
+  if (width > 900) await check('REG-SIDEBAR-PREFIX: PC retains the actual sub_ symbol beside the suggestion', async () => {
+    // Clear the preceding search to measure the normal, single-line list.
+    await page.locator('.ui-function-filter').fill('');
+    const row = page.locator('.ui-function-list-body:not(.show-inferred-names) .ui-function-list-row.has-inferred').first();
+    await row.waitFor();
+    assert.ok((await row.innerText()).startsWith('sub_'));
+    assert.match(await row.getAttribute('title'), new RegExp(NAME));
+    const bounds = await row.evaluate(el => {
+      const symbol = el.querySelector('.ui-fn-symbol'), guess = el.querySelector('.ui-inferred-name');
+      return [symbol.scrollWidth <= symbol.clientWidth + 1, guess.clientWidth];
+    });
+    assert.equal(bounds[0], true);
+    assert.ok(bounds[1] >= 100, JSON.stringify(bounds));
   });
   await close();
 }

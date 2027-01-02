@@ -16,6 +16,7 @@ export class SessionAdminAuthProvider {
 }
 export function createSessionClient({ apiOrigin, privilegedManifest, manager = null, fetchRef, web = false, timeoutMs } = {}) {
   let bearer = null, storageGeneration = null, identity = ANONYMOUS_IDENTITY, closed = false, epoch = 0, sequence = 0, applied = 0;
+  let pendingWebLogout = 0;
   const listeners = new Set();
   const request = createAuthTransport({ apiOrigin, manager, fetchRef, web, timeoutMs, token: () => bearer });
   const emit = (value) => {
@@ -46,10 +47,24 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
       throw error;
     }
   };
+  const readAccount = async (signal) => {
+    try {
+      return await readAuthority(async () => {
+        const value = await request('/api/auth/me', { signal });
+        if (signal?.aborted) throw new Error('Login was cancelled.');
+        return value;
+      });
+    } catch { return identity; }
+  };
   const refresh = async () => {
     if (closed) return ANONYMOUS_IDENTITY;
+    // REG-ORDINARY-LOGOUT-RECEIPT: a cookie-backed read started while logout
+    // awaits its receipt may describe the old session. Keep the local display
+    // anonymous until that mutation settles; pre-existing reads already have
+    // their epoch invalidated. No server authorization semantics change.
+    if (pendingWebLogout) return ANONYMOUS_IDENTITY;
     if (!web && !bearer) return emit(ANONYMOUS_IDENTITY);
-    try { return await readAuthority(() => request('/api/auth/me')); } catch { return identity; }
+    return readAccount();
   };
   let mutationTail = Promise.resolve(), mutationCount = 0;
   function mutation(path, body, { tokenOverride } = {}) {
@@ -117,13 +132,16 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
       // while this revoke is in flight.
       const token = bearer;
       const generation = storageGeneration;
+      if (web) pendingWebLogout++;
       bearer = null;
       storageGeneration = null;
       invalidate();
       try { await mutation('/auth/logout', {}, { tokenOverride: token }); }
       finally {
-        if (token && bearer === token) { bearer = null; storageGeneration = null; invalidate(); }
-        if (!web && token && manager?.deleteValue) await privateStorageDeleteIfValue(manager, generation, token);
+        try {
+          if (token && bearer === token) { bearer = null; storageGeneration = null; invalidate(); }
+          if (!web && token && manager?.deleteValue) await privateStorageDeleteIfValue(manager, generation, token);
+        } finally { if (web) pendingWebLogout--; }
       }
     },
     // Parent-only pairing API. It is never exposed through the child RPC.
@@ -160,9 +178,14 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
         }
         throw new Error('Unable to save the private HEX session.');
       }
-      if (closed || signal?.aborted || pairingEpoch !== epoch) {
+      const cancelStoredPairing = async () => {
         // Cancellation during asynchronous GM storage must not survive reload,
         // unless a newer lifecycle generation already owns the same storage.
+        if (bearer === token) {
+          bearer = null;
+          if (storageGeneration === persistence.generation) storageGeneration = null;
+          invalidate();
+        }
         try { await mutation('/auth/logout', {}, { tokenOverride: token }); } catch { recordFallback('client:catch_L165'); }
         try { await privateStorageCleanup(manager, persistence.generation, () => manager.deleteValue(STORAGE_KEY)); }
         finally {
@@ -173,8 +196,13 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
           }
         }
         throw new Error('Login was cancelled.');
-      }
-      await refresh();
+      };
+      if (closed || signal?.aborted || pairingEpoch !== epoch) await cancelStoredPairing();
+      // REG-ORDINARY-LOGIN-CANCEL-READ: completion is not accepted until the
+      // final account read settles. Keep this existing ordinary read bound to
+      // the dialog's cancellation, then apply the same owned-token cleanup.
+      await readAccount(signal);
+      if (closed || signal?.aborted) await cancelStoredPairing();
     },
     close() { closed = true; bearer = null; storageGeneration = null; invalidate(); listeners.clear(); },
   });

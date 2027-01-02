@@ -122,7 +122,7 @@
 }
 .rs-code-head { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 14px; font-size: 13px; }
 .rs-code-head > * { min-width: 0; }
-.rs-code-head > strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rs-code-head > strong { font-weight: 600; white-space: normal; overflow-wrap: anywhere; }
 .rs-code-head > .mono:not(strong) { flex: none; color: var(--nt-label-2); }
 .rs-code-head > .ui-chevron { flex: none; margin-left: auto; color: var(--nt-label-3); }
 .ui-finding-excerpt { display: block; }
@@ -131,7 +131,7 @@
   display: grid; grid-template-columns: 11ch 7ch minmax(0, 1fr); align-items: center; gap: 1ch; min-height: 24px; padding: 0 14px;
   font: 13px/20px var(--ui-mono);
 }
-.ui-finding-insn > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-finding-insn > * { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ui-finding-insn .asm-addr { color: var(--nt-label-3); }
 .ui-finding-insn .asm-mn { color: var(--syntax-op); }
 .ui-finding-insn .asm-reg { color: var(--syntax-reg); }
@@ -193,12 +193,23 @@
   display: grid; grid-template-columns: minmax(0, 1fr) auto; flex: 1; align-items: start; gap: 0 10px; width: 100%; min-width: 0; min-height: 60px; height: auto; margin: 0; padding: 10px 12px;
   border: 0; border-radius: 8px; background: none; box-shadow: none; text-align: left; align-content: center;
 }
-.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main { display: block; min-width: 0; }
+/* The line under the name goes on below the badge: 「AnalyticsPaymentPro…」 had
+   the width the badge left, in the lines where there is no badge. */
+.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main { display: contents; }
+.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main > * { grid-column: 1 / -1; min-width: 0; }
+.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main > .ui-list-row-title { grid-area: 1 / 1; }
+.app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-tail { grid-area: 1 / 2; height: 21px; }
 .app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-main > * { display: block; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-title { font: 600 15px/1.4 var(--ui-sans); color: var(--nt-label); }
 .app .ui-screen[data-screen="results"] .ui-finding-row :is(.ui-list-row-subtitle, .ui-finding-clue) { font: 400 13px/1.5 var(--ui-sans); color: var(--nt-label-2); }
 .app .ui-screen[data-screen="results"] .ui-finding-row .ui-list-row-tail { display: flex; flex: none; align-items: center; width: auto; min-width: 0; margin: 0; padding: 0; line-height: 21px; }
-.app .ui-screen[data-screen="results"] .ui-finding-row .evidence-badge { font-size: 13px; line-height: 21px; }
+.app .ui-screen[data-screen="results"] .ui-finding-row .evidence-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; line-height: 21px; }
+/* REG-LEAD-TITLE (tests/ui/results-screens.browser.mjs): keep the text
+   and ring for uncertain results even while the row is selected. */
+.app .ui-screen[data-screen="results"] .ui-finding-row .evidence-badge::before { content: ""; flex: none; width: 7px; height: 7px; margin: 0; border: 0; border-radius: 50%; background: none; box-shadow: inset 0 0 0 1.5px var(--nt-label-3); }
+.app .ui-screen[data-screen="results"] .ui-finding-row .evidence-badge:is(.evidence-likely, .evidence-confirmed)::before { background: var(--nt-tint); box-shadow: none; }
+.app .ui-screen[data-screen="results"] .ui-finding-row .is-chosen .evidence-badge:not(.evidence-likely, .evidence-confirmed)::before { box-shadow: inset 0 0 0 1.5px currentColor; }
+.app .ui-screen[data-screen="results"] .ui-finding-row .is-chosen .evidence-badge:is(.evidence-likely, .evidence-confirmed)::before { background: currentColor; }
 /* the name of the folded part already says this of every row in it */
 .app .ui-screen[data-screen="results"] .auto-secondary .evidence-badge { display: none; }
 .app .ui-screen[data-screen="results"] .ui-finding-row .ui-chevron { display: none; }

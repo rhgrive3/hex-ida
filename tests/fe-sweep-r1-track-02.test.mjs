@@ -7,10 +7,10 @@ import {
   applyWorkspaceProject,
   binaryIdentity,
 } from '../js/workspace.js';
-import { createHexProject } from '../js/project/index.js';
+import { createHexProject, parseHexProject } from '../js/project/index.js';
 import { formatProjectError } from '../js/project/errors.js';
 import { PatchSet } from '../js/patch.js';
-import { DeltaSessionStore } from '../js/cache/delta-session.js';
+import { DeltaSessionStore, BookmarkStore } from '../js/cache/delta-session.js';
 import { t, setLang, lang } from '../js/i18n.js';
 
 function makeClassList() {
@@ -982,4 +982,147 @@ test('reset publishes its captured project only after the note tombstone commits
       assert.equal(writes.length,0);
     }
   }
+});
+
+// REG-ORDINARY-RESET-RECOVERY: a deliberately confirmed reset replaces an
+// unread prior mirror only after its own primary and mirror receipts.
+for(const mode of ['local','queued'])for(const outcome of ['ok','primary-fail','mirror-fail']){
+  test(`REG-ORDINARY-RESET-RECOVERY ${mode} ${outcome}`,async()=>{
+    const rows=new Map(), mirrors=new Map();let unread=null,failMirror=false;
+    const read=k=>{if(k===unread){unread=null;throw Error('one transient mirror read failure');}return mirrors.get(k)??null;};
+    const write=(k,v)=>{if(failMirror)throw Error('mirror write refused');mirrors.set(k,v);};
+    const storage={get length(){return rows.size;},key:i=>[...rows.keys()][i]??null,
+      getItem:k=>rows.get(k)??null,setItem:(k,v)=>rows.set(k,String(v)),removeItem:k=>rows.delete(k)};
+    const mirrorStorage={getItem:read,setItem:write};
+    const idb=mode==='queued'?{loadProject:async k=>read(k),saveProject:async(k,v)=>write(k,v)}:null;
+    const make=()=>{
+      const app=resetHarness();app.notes.dispose();app.notes=new NoteStore('reset-recovery',[],{storage,enableSync:false});
+      app.bookmarks=new BookmarkStore();app.workspace=new ProductWorkspace(app,{storage:mirrorStorage,idb});return app;
+    };
+    const first=make();await first.workspace.bind();
+    assert.equal(first.notes.setComment(7n,'prior ordinary memo'),true);
+    first.bookmarks.setNote(9n,{note:'prior ordinary bookmark'});
+    assert.equal(first.workspace.autosave({immediate:true}),true);
+    if(idb)assert.equal(await first.workspace.flushAutosave(),true);
+    const key=first.workspace._localKey(first.workspace.identity), prior=mirrors.get(key);first.notes.dispose();
+    unread=key;const app=make(),ws=app.workspace;await ws.bind();
+    assert.equal(ws.canEditBookmarkMetadata(),false);
+    const clear=app.notes.clear.bind(app.notes);
+    if(mode==='queued')app.notes.clear=opts=>Promise.resolve(outcome==='primary-fail'?false:clear(opts));
+    else if(outcome==='primary-fail')app.notes.clear=()=>false;
+    failMirror=outcome==='mirror-fail';
+    try{
+      if(outcome==='ok'){
+        assert.equal(await app.resetDeltaSession(),true);
+        assert.equal(ws.canEditBookmarkMetadata(),true);
+        assert.deepEqual(parseHexProject(mirrors.get(key)).user.bookmarks,[]);
+        assert.equal(app.notes.setComment(7n,'new ordinary memo'),true);
+        assert.equal(ws.autosave({immediate:true}),true);
+        if(idb)assert.equal(await ws.flushAutosave(),true);
+        assert.equal(parseHexProject(mirrors.get(key)).user.comments[0].value,'new ordinary memo');
+      }else{
+        await assert.rejects(app.resetDeltaSession(),{code:'HEX_RESET_PERSISTENCE'});
+        assert.equal(ws.canEditBookmarkMetadata(),false);assert.equal(mirrors.get(key),prior);
+      }
+    }finally{app.notes.dispose();}
+    failMirror=false;const fresh=make();await fresh.workspace.bind();
+    try{
+      assert.equal(fresh.notes.comment(7n),outcome==='ok'?'new ordinary memo':outcome==='primary-fail'?'prior ordinary memo':null);
+      assert.equal(fresh.bookmarks.get(9n)?.note??null,outcome==='ok'?null:'prior ordinary bookmark');
+    }finally{fresh.notes.dispose();}
+  });
+}
+
+test('REG-ORDINARY-RESET-RECOVERY exact old mirror receipt cannot release a later binding guard',async()=>{
+  const rows=new Map();let unread=null,held=false;
+  const entered=resetSignal(),gate=resetSignal();
+  const idb={loadProject:async k=>{if(k===unread){unread=null;throw Error('transient read');}return rows.get(k);},
+    saveProject:async(k,v)=>{if(held){held=false;entered.release();await gate.pending;}rows.set(k,v);}};
+  const app=resetHarness(idb),ws=app.workspace;
+  const clear=app.notes.clear.bind(app.notes);app.notes.clear=opts=>Promise.resolve(clear(opts));
+  await ws.bind();app.notes.setComment(7n,'old source memo');
+  ws.autosave({immediate:true});await ws.flushAutosave();
+  const aKey=ws._localKey(ws.identity);unread=aKey;await ws.bind();
+  assert.equal(ws.canEditBookmarkMetadata(),false);
+  held=true;const resetting=app.resetDeltaSession();await entered.pending;
+  const next=new NoteStore('new ordinary scope',[],{memoryOnly:true});next.setComment(7n,'next memo');
+  app.notes.dispose();app.notes=next;app.backend={gen:2,contentHash:'b'.repeat(64)};
+  app.store.set({fileInfo:{name:'next.txt',size:100},sliceIndex:-1});
+  // New binding independently observes another unread project mirror.
+  unread=ws._localKey(binaryIdentity(app));await ws.bind();
+  assert.equal(ws.canEditBookmarkMetadata(),false);
+  gate.release();assert.equal(await resetting,true);
+  assert.equal(ws.canEditBookmarkMetadata(),false);
+  assert.equal(app.notes.comment(7n),'next memo');
+  assert.deepEqual(parseHexProject(rows.get(aKey)).user.comments,[]);
+  next.dispose();
+});
+
+test('REG-ORDINARY-RESET-RECOVERY new ordinary edit retains its own mirror receipt after delayed reset',async()=>{
+  const rows=new Map(), entered=resetSignal(),gate=resetSignal();let unread=false,held=false;
+  const idb={loadProject:async k=>{if(unread){unread=false;throw Error('transient read');}return rows.get(k);},
+    saveProject:async(k,v)=>{if(held){held=false;entered.release();await gate.pending;}rows.set(k,v);}};
+  const app=resetHarness(idb),ws=app.workspace;
+  const clear=app.notes.clear.bind(app.notes);app.notes.clear=opts=>Promise.resolve(clear(opts));
+  await ws.bind();app.notes.setComment(7n,'prior');ws.autosave({immediate:true});await ws.flushAutosave();
+  const key=ws._localKey(ws.identity);unread=true;await ws.bind();assert.equal(ws.canEditBookmarkMetadata(),false);
+  held=true;const resetting=app.resetDeltaSession();await entered.pending;
+  app.notes.setComment(7n,'new ordinary edit');
+  assert.equal(parseHexProject(rows.get(key)).user.comments[0].value,'prior');
+  gate.release();assert.equal(await resetting,true);
+  assert.equal(app.notes.comment(7n),'new ordinary edit');assert.equal(ws.canEditBookmarkMetadata(),true);
+  assert.equal(await ws.flushAutosave(),true);
+  assert.equal(parseHexProject(rows.get(key)).user.comments[0].value,'new ordinary edit');
+});
+
+// #10298 REG-DELTA-RESET-STATUS: a confirmed removal retires the old
+// failure before the independently persisted project mirror can settle.
+test('REG-DELTA-RESET-STATUS: only a confirmed removal clears the discarded draft warning', async () => {
+  const { app, saved } = pendingEditableReset();
+  await app.workspace.bind();
+  app.notes.setComment(16n, 'discard this draft');
+  const old = { code: 'ENTRY_TOO_LARGE' };
+  saved.save = async () => { saved.lastError = old; return false; };
+  assert.equal(await app.flushDeltaSave(), false);
+  assert.equal(app._lastSaveError, old);
+  const remove = saved.remove.bind(saved);
+  saved.remove = async () => false;
+  assert.equal(await app.resetDeltaSession(), false);
+  app._clearSaveError();
+  assert.equal(app._lastSaveError, old);
+  saved.remove = remove;
+  assert.equal(await app.resetDeltaSession(), true);
+  app._clearSaveError();
+  assert.equal(app._saveErrorActive, false);
+  assert.equal(app.store.get('saveError'), null);
+});
+
+test('REG-DELTA-RESET-STATUS: a newer write failure survives the late reset receipt', async () => {
+  const { app, saved } = pendingEditableReset();
+  await app.workspace.bind();
+  app.notes.setComment(16n, 'old');
+  const old = { code: 'ENTRY_TOO_LARGE' }, later = { code: 'STORAGE_UNAVAILABLE' };
+  let failure = old;
+  saved.save = async () => { saved.lastError = failure; return false; };
+  assert.equal(await app.flushDeltaSave(), false);
+  assert.equal(app._lastSaveError, old);
+  const started = resetSignal(), hold = resetSignal();
+  const persist = app.workspace.persistReset.bind(app.workspace);
+  app.workspace.persistReset = async receipt => {
+    const result = await persist(receipt);
+    started.release();
+    await hold.pending;
+    return result;
+  };
+  const reset = app.resetDeltaSession();
+  await started.pending;
+  try {
+    assert.equal(app._saveErrorActive, false);
+    app.notes.setComment(17n, 'new draft');
+    failure = later;
+    assert.equal(await app.flushDeltaSave(), false);
+  } finally { hold.release(); }
+  assert.equal(await reset, true);
+  app._clearSaveError();
+  assert.equal(app._lastSaveError, later);
 });

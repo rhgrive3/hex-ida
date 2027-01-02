@@ -153,6 +153,34 @@ const MESSAGES = {
     ja: '変更点に不正な書き換えが含まれているため、読み込みを中止しました。',
     en: 'Import cancelled because the changes include an invalid patch.',
   },
+  LEGACY_MIGRATION_RECOVERY: {
+    ja: '以前の保存領域に別のメモが残っています。現在のプロジェクトの書き出しには含まれません。「保存した名前とメモ」で旧メモを別にコピーして確認してください。',
+    en: 'A separate legacy copy is preserved but is not included in the current project export. Open Saved names & notes to copy and inspect the preserved legacy memos separately.',
+  },
+  LEGACY_MIGRATION_RECOVERY_READ: {
+    ja: '旧メモの回復状態を読み取れませんでした。「保存した名前とメモ」で読み取りを再試行してください。',
+    en: 'The legacy memo recovery reminder could not be checked. Retry reading it in Saved names & notes.',
+  },
+  LEGACY_MIGRATION_RECOVERY_VOLATILE: {
+    ja: '以前の保存領域のメモは保全されていますが、この回復通知を保存できませんでした。再読み込み前に「保存した名前とメモ」で旧メモを別にコピーしてください。',
+    en: 'A separate legacy copy is preserved, but this recovery reminder could not be saved. Before reloading, open Saved names & notes and copy the preserved legacy memos separately.',
+  },
+  ORDINARY_MEMO_JOURNAL_CONFLICT: {
+    ja: '現在のメモと別の保存記録が一致しません。「保存した名前とメモ」で回復用コピーを確認してください。現在の書き出しには別の記録は含まれません。',
+    en: 'A separate memo recovery record differs from current browser storage. Open Saved names & notes to inspect and copy it; the ordinary project export does not include that separate record.',
+  },
+  ORDINARY_MEMO_JOURNAL_PENDING: {
+    ja: '確定を確認できていないメモの回復用記録があります。「保存した名前とメモ」で別に確認・コピーしてください。',
+    en: 'A memo recovery record has not been confirmed. Open Saved names & notes to inspect and copy it separately.',
+  },
+  ORDINARY_MEMO_JOURNAL_READ: {
+    ja: 'メモの回復用記録を完全に読み取れません。上書きを避け、「保存した名前とメモ」で読み取りを再試行してください。',
+    en: 'Memo recovery records could not be read completely. Avoid overwriting them and retry reading in Saved names & notes.',
+  },
+  ORDINARY_MEMO_JOURNAL_CAPACITY: {
+    ja: 'メモの回復用記録を保存できません。入力を保持し、「保存した名前とメモ」で回復用コピーを確認したうえで再試行してください。',
+    en: 'Could not preserve the memo recovery record. Keep your draft, inspect separate recovery copies in Saved names & notes, then retry.',
+  },
   DELTA_SCAN_INCOMPLETE: {
     ja: '保存領域の一部の読み込みが完了できなかったため、安全のため上書きを停止しました。プロジェクトを書き出してバックアップしてください。',
     en: 'Could not read all saved delta entries; overwriting was paused for safety. Export your project as a backup.',
@@ -164,6 +192,18 @@ const MESSAGES = {
   SNAPSHOT_READ_ERROR: {
     ja: '保存されたデータの読み込みに失敗しました。ページを再読み込みするか、バックアップファイル（.hexproj）から復元してください。',
     en: 'Failed to read stored project snapshot data.',
+  },
+  HEX_PROJECT_EDIT_CHANGED: {
+    ja: '読み込み中に編集または別の読み込みが行われたため、上書きしませんでした。もう一度お試しください。',
+    en: 'Project edits changed during import. Nothing was replaced. Try again.',
+  },
+  HEX_PROJECT_BACKUP_INCOMPLETE: {
+    ja: '復元が完了していないため、完全なバックアップを作成できません。前のバックアップを保持し、ファイルを開き直して再試行してください。',
+    en: 'Project restoration is incomplete. Keep the previous backup and reopen the file before creating a new backup.',
+  },
+  PROJECT_RESTORE_INCOMPLETE: {
+    ja: 'プロジェクトの読み込みが完了していません。以前のバックアップを保持しました。ファイルを開き直してください。',
+    en: 'Project restoration is incomplete. The previous backup was kept. Reopen the file to retry.',
   },
   HEX_WORKSPACE_STALE: {
     ja: '別のファイルまたはスライスへ切り替わったため、処理を取り消しました。もう一度お試しください。',

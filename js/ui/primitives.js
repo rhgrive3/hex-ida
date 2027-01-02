@@ -905,9 +905,10 @@ function cappedMetrics(length, rowHeight, height, spacerHeight = MAX_SPACER_HEIG
 let nextVirtualListId = 0;
 
 export class VirtualList {
-  /** @param {{ items?: any, rowHeight?: number, overscan?: number, dense?: boolean, renderRow?: (item: any, index: number) => any, ariaLabel?: string }} [options] */
-  constructor({ items = [], rowHeight = 60, overscan = 6, dense = false, renderRow, ariaLabel = isJa() ? '一覧' : 'List' } = {}) {
+  /** @param {{ items?: any, rowHeight?: number, measureRowHeight?: () => number, overscan?: number, dense?: boolean, renderRow?: (item: any, index: number) => any, ariaLabel?: string }} [options] */
+  constructor({ items = [], rowHeight = 60, measureRowHeight, overscan = 6, dense = false, renderRow, ariaLabel = isJa() ? '一覧' : 'List' } = {}) {
     this.items = items;
+    this.measureRowHeight = measureRowHeight;
     // `dense` is for lists that only a mouse reaches (see dense-rows.js);
     // every other row stays a full touch target.
     const minimum = dense ? 20 : 44;
@@ -931,12 +932,26 @@ export class VirtualList {
     this.setItems(items);
     // The viewport can grow (e.g. after rotation) without a scroll event.
     this.resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
-      if (this.resizeObserver && this.root.isConnected && this.root.clientHeight !== this._renderedHeight) {
+      if (!this.resizeObserver || !this.root.isConnected || this.syncRowHeight()) return;
+      if (this.root.clientHeight !== this._renderedHeight) {
         this._syncScrollForResize(this._renderedHeight, this.root.clientHeight);
         this.render();
       }
     }) : null;
     this.resizeObserver?.observe(this.root);
+  }
+
+  // REG-INDEX-RESIZE (tests/ui/index-table.browser.mjs): 1440 → 412px
+  // makes a 24px row 44px tall even when the viewport height stays fixed.
+  // Reuse the current source and keep the top row, also for capped lists.
+  syncRowHeight() {
+    const next = this.measureRowHeight?.();
+    if (next == null || !Number.isFinite(next) || next < 20 || next === this.rowHeight) return false;
+    const anchor = this._renderedAnchorRow ?? this.root.scrollTop / this.rowHeight;
+    const index = Math.floor(anchor);
+    this.rowHeight = next;
+    this.setItems(this.items, { index, offset: (index - anchor) * next });
+    return true;
   }
 
   _syncScrollForResize(prevHeight, nextHeight) {
@@ -1084,7 +1099,9 @@ export class VirtualList {
     const frag = document.createDocumentFragment();
     for (let index = first; index < last; index++) {
       const row = this.renderRow(sourceItem(this.items, index), index);
-      const item = h('div', 'ui-virtual-row');
+      // REG-INDEX-STRIPES (tests/ui/index-table.browser.mjs): DOM positions
+      // shift during scrolling. Use the one-based row number for striping.
+      const item = h('div', index % 2 ? 'ui-virtual-row is-even' : 'ui-virtual-row');
       item.setAttribute('role', 'listitem');
       item.dataset.virtualIndex = String(index);
       item.id = this.rowIdPrefix + index;
@@ -1179,11 +1196,16 @@ export function attachTouchLongPress(el, onLongPress, { ms = 500, slop = 10 } = 
   let timer = 0;
   let start = null;
   let firedAt = 0;
+  let releaseGuard = null;
+  let releasePointerId = null;
+  const clearReleaseGuard = () => releaseGuard?.();
   const cancel = () => { if (timer) clearTimeout(timer); timer = 0; start = null; };
   const onDown = (event) => {
-    if (event.pointerType === 'mouse' || event.isPrimary === false) return;
+    if (event.isPrimary === false) return;
+    clearReleaseGuard();
+    if (event.pointerType === 'mouse') return;
     cancel();
-    start = { x: event.clientX, y: event.clientY, target: event.target };
+    start = { x: event.clientX, y: event.clientY, target: event.target, pointerId: event.pointerId };
     timer = setTimeout(() => { // clock-ok: long-press gesture timer (UI input only)
       timer = 0;
       if (!start) return;
@@ -1192,14 +1214,33 @@ export function attachTouchLongPress(el, onLongPress, { ms = 500, slop = 10 } = 
       start = null;
       // The release's click lands on whatever is under the finger after the
       // menu opened (its backdrop), so swallow it at the document level.
-      if (typeof document !== 'undefined') {
+      const doc = el.ownerDocument ?? globalThis.document;
+      if (doc) {
+        // REG-ORDINARY-LONG-PRESS-CANCEL (ordinary-gesture-lifetime.test.mjs):
+        // a cancelled touch cannot produce a release click, and a new press
+        // must not inherit an unconsumed click guard from the old gesture.
+        const clear = () => {
+          clearTimeout(expiry);
+          doc.removeEventListener('click', swallow, { capture: true });
+          doc.removeEventListener('pointerdown', nextPress, { capture: true });
+          doc.removeEventListener('pointercancel', cancelRelease, { capture: true });
+          if (releaseGuard === clear) { releaseGuard = null; releasePointerId = null; }
+        };
         const swallow = (event) => {
-          document.removeEventListener('click', swallow, true);
+          clear();
           event.preventDefault();
           event.stopPropagation();
         };
-        document.addEventListener('click', swallow, true);
-        setTimeout(() => document.removeEventListener('click', swallow, true), 800); // clock-ok: drops the release-click guard after the gesture (UI input only)
+        const cancelRelease = (event) => {
+          if (event.pointerId === fired.pointerId) clear();
+        };
+        const nextPress = (event) => { if (event.isPrimary !== false) clear(); };
+        releaseGuard = clear;
+        releasePointerId = fired.pointerId;
+        const expiry = setTimeout(clear, 800); // clock-ok: bounds the release-click guard (UI input only)
+        doc.addEventListener('click', swallow, { capture: true });
+        doc.addEventListener('pointerdown', nextPress, { capture: true });
+        doc.addEventListener('pointercancel', cancelRelease, { capture: true });
       }
       onLongPress({ target: fired.target, clientX: fired.x, clientY: fired.y, preventDefault() {}, touchLongPress: true });
     }, ms);
@@ -1207,6 +1248,10 @@ export function attachTouchLongPress(el, onLongPress, { ms = 500, slop = 10 } = 
   const onMove = (event) => {
     if (!start) return;
     if (Math.abs(event.clientX - start.x) > slop || Math.abs(event.clientY - start.y) > slop) cancel();
+  };
+  const onCancel = (event) => {
+    cancel();
+    if (event.pointerId === releasePointerId) clearReleaseGuard();
   };
   // Android Chrome sends its own contextmenu for a long press. If it comes
   // first, let it open the menu and drop our timer; if ours already fired,
@@ -1224,14 +1269,15 @@ export function attachTouchLongPress(el, onLongPress, { ms = 500, slop = 10 } = 
   el.addEventListener('pointerdown', onDown, { passive: true });
   el.addEventListener('pointermove', onMove, { passive: true });
   el.addEventListener('pointerup', cancel, { passive: true });
-  el.addEventListener('pointercancel', cancel, { passive: true });
+  el.addEventListener('pointercancel', onCancel, { passive: true });
   el.addEventListener('contextmenu', onContextMenu, true);
   return () => {
     cancel();
+    clearReleaseGuard();
     el.removeEventListener('pointerdown', onDown);
     el.removeEventListener('pointermove', onMove);
     el.removeEventListener('pointerup', cancel);
-    el.removeEventListener('pointercancel', cancel);
+    el.removeEventListener('pointercancel', onCancel);
     el.removeEventListener('contextmenu', onContextMenu, true);
   };
 }

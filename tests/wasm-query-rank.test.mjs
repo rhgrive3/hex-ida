@@ -164,9 +164,10 @@ test('REG-QUERY-HOMONYM: keep transport records and numbered effect assets as we
 
 test('REG-QUERY-NOISE: diagnostics and malformed short labels are not health or damage', () => {
   for (const [text, noise, wanted] of [
+    ['レベル', ['exp master', 'e exp master'], ['exp','playerLevel','experience','level up']],
     ['HP', ['Hp!v', 'GPR:HP`', 'ykʬHp', '$WHpPr[ZP#VHLE 1m =$'], ['HP', 'HP: %d', '残りHP', 'MaxHP', 'HP|MP', 'HP|%d', 'HP~100', 'HP^2', '$ HP + 3 $']],
     ['ダメージ', ['damaged LZ stream', 'sslv3 rollback attack', 'hitOrMissLogged',
-      'Number of redirects hit maximum amount'], ['criticalHit', 'EnemyDamaged', 'hitEnemy', 'base_damage']],
+      'LayerAttackMenu', 'hitType_HIT', 'Number of redirects hit maximum amount'], ['criticalHit', 'EnemyDamaged', 'hitEnemy', 'base_damage']],
   ]) {
     const { goal } = compileGoal(text);
     const lookup = automaticLookups(rankQueryDictionary(goal), [goal.id]).forGoal(autoQueryGoal(goal));

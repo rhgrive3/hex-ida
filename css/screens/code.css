@@ -67,6 +67,9 @@
   /* What someone wrote about a line is worth more than the end of it. */
   :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row.has-comment { grid-template-columns: var(--addr-w) var(--mn-w) fit-content(60%) minmax(0, 1fr); }
   .app .mode-asm .rows > .row.has-comment .c-note.c-note { display: block; grid-column: 4; font-size: 12px; }
+  .app .mode-asm .rows > .row :is(.c-ops, .c-note.c-note) {
+    overflow-x: auto; scrollbar-width: none; text-overflow: clip; touch-action: pan-x pan-y;
+  }
 }
 
 /* ── the arrows of the jumps ──────────────────────────────────────────────
@@ -276,4 +279,14 @@
 }
 @media (min-width: 1000px) {
   html.ai-docked.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip.ui-delta-strip:not([hidden]) { left: calc(var(--nt-side) + 12px); right: calc(var(--ai-panel-width) + 12px); bottom: 98px; width: auto; }
+}
+
+/* The inspector shares its height with the listing. Keep all text reachable
+   without pushing the selected instruction out of view. */
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .nt-inspector .nt-ins-code { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 4.2em; overflow: auto; }
+  .nt-inspector:not(.is-empty) .nt-ins-note.nt-ins-note {
+    display: block; white-space: pre-wrap; overflow-wrap: anywhere; -webkit-line-clamp: unset;
+    height: auto; max-height: 4.5em; overflow: auto; text-overflow: clip;
+  }
 }

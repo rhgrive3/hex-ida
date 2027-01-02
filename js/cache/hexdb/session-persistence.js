@@ -757,9 +757,34 @@ export class HexDbSessionPersistence {
     this._saveTimer?.unref?.();
   }
 
+  // #10298 REG-SESSION-ONLY-OWNER: dirty drafts in explicitly unbacked
+  // stores have no primary snapshot to merge or replace. Keep their session
+  // capture and per-entry, non-destructive restore independent of the primary
+  // seed gate. Ordinary memo-only pending backups retain their stricter path.
+  _sessionOnlyNotes(notes) {
+    return notes !== EMPTY_NOTES && notes?.hasSessionOnlyNotesMirror === true &&
+      notes.canCaptureNotesMirror !== false;
+  }
+
   _mirrorReady(attachedStores) {
     const notes = attachedStores ? this._subscribedNotesRef : this._app?.notes;
-    return notes?.canCaptureNotesMirror !== false && (notes?.canRestoreNotesFromMirror !== false || notes.hasAuthoritativeNoteSnapshot === true);
+    return notes?.canCaptureNotesMirror !== false && (this._sessionOnlyNotes(notes) ||
+      notes?.canRestoreNotesFromMirror !== false || notes.hasAuthoritativeNoteSnapshot === true);
+  }
+
+  _pendingNotesMirrorReady(attachedStores) {
+    const notes = attachedStores ? this._subscribedNotesRef : this._app?.notes;
+    return notes?.canCapturePendingNotesMirror === true && !this._notesCleared &&
+      !this._bookmarksCleared && !this._localDirtyBookmarks.size && !this._localDirtyV2Delta &&
+      [...this._localDirtyKeys].every(k=>k.startsWith('comments:'));
+  }
+
+  _pendingNotesMirrorSnapshot(snapshot) {
+    return {
+      version:snapshot.version, binaryKey:snapshot.binaryKey, updatedAt:snapshot.updatedAt,
+      notes:{comments:snapshot.notes.comments},
+      tombstones:{comments:snapshot.tombstones.comments},
+    };
   }
 
   captureSnapshot({ binaryKey = this._binaryKey, attachedStores = false, automaticNotes = false } = {}) {
@@ -779,6 +804,28 @@ export class HexDbSessionPersistence {
     const v2Delta = this._exportV2Delta ? this._exportV2Delta() : null;
     const meta = this._exportMeta ? this._exportMeta() : null;
 
+    // REG-SESSION-PREATTACH-DELETE (#10298, tests/ordinary-session-persistence-regressions.test.mjs):
+    // edits before attachBinary never reached our listener. Carry explicit
+    // deletes into both save paths without changing the live tombstones.
+    const deletedNotes = {
+      names: new Set(this._tombstones.names),
+      comments: new Set(this._tombstones.comments),
+      types: new Set(this._tombstones.types),
+      vars: new Set(this._tombstones.vars),
+    };
+    // REG-PENDING-PREATTACH-DELETE: a missing primary can only back up
+    // memos. Carry their deletions too so a conflicting prior memo blocks
+    // the merge instead of silently coming back on the next open.
+    const sessionOnly = this._sessionOnlyNotes(notes);
+    if (notes?._localDirty instanceof Map && (sessionOnly || notes.canCapturePendingNotesMirror === true)) {
+      for (const edit of notes._localDirty.values()) {
+        if (!sessionOnly && edit?.kind !== 'comments') continue;
+        if (edit?.deleted === true && Object.hasOwn(deletedNotes, edit.kind) &&
+            typeof edit.key === 'string' && edit.key && !UNSAFE_KEYS.has(edit.key)) {
+          deletedNotes[edit.kind].add(edit.key);
+        }
+      }
+    }
     const liveBookmarkKeys = new Set(bookmarks.map((b) => toBookmarkDecimalKey(b.addr)).filter(Boolean));
     return {
       version: SESSION_SCHEMA_VERSION,
@@ -787,10 +834,10 @@ export class HexDbSessionPersistence {
       notes: notesPayload,
       bookmarks,
       tombstones: {
-        names: Array.from(this._tombstones.names).filter((k) => !Object.hasOwn(notesPayload.names, k)),
-        comments: Array.from(this._tombstones.comments).filter((k) => !Object.hasOwn(notesPayload.comments, k)),
-        types: Array.from(this._tombstones.types).filter((k) => !Object.hasOwn(notesPayload.types, k)),
-        vars: Array.from(this._tombstones.vars).filter((k) => !Object.hasOwn(notesPayload.vars, k)),
+        names: Array.from(deletedNotes.names).filter((k) => !Object.hasOwn(notesPayload.names, k)),
+        comments: Array.from(deletedNotes.comments).filter((k) => !Object.hasOwn(notesPayload.comments, k)),
+        types: Array.from(deletedNotes.types).filter((k) => !Object.hasOwn(notesPayload.types, k)),
+        vars: Array.from(deletedNotes.vars).filter((k) => !Object.hasOwn(notesPayload.vars, k)),
         bookmarks: Array.from(this._tombstones.bookmarks).filter((k) => !liveBookmarkKeys.has(k)),
       },
       bookmarksCleared: Boolean(this._bookmarksCleared && bookmarks.length === 0),
@@ -799,12 +846,24 @@ export class HexDbSessionPersistence {
     };
   }
 
-  _savePayload(binaryKey, bytes) {
+  // REG-SESSION-CONFIRMED-SUPPLEMENT: the ordinary missing-primary restore
+  // gate is stricter than the existing non-destructive valid-primary
+  // supplement. Keep the latter only for an authoritative capturable
+  // non-atomic snapshot; its existing branch never restores ordinary memos.
+  _confirmedNotesSupplement(notes) {
+    return notes?._snapshotState === 'valid' && notes.requiresAtomicMirrorSeed !== true
+      && notes.hasAuthoritativeNoteSnapshot === true && notes.canCaptureNotesMirror === true;
+  }
+
+  _savePayload(binaryKey, bytes, pendingNotesMirror = false) {
     return {
       binaryKey, shard: SESSION_SHARD, key: sessionStorageKey(binaryKey), bytes,
-      deferred: this._pendingSnapshot?.binaryKey === binaryKey,
+      deferred: pendingNotesMirror || this._pendingSnapshot?.binaryKey === binaryKey,
+      pendingNotesMirror,
       snapshotState: this._subscribedNotesRef?._snapshotState,
       canRestoreNotesFromMirror: this._subscribedNotesRef?.canRestoreNotesFromMirror !== false,
+      sessionOnlyNotes: this._sessionOnlyNotes(this._subscribedNotesRef),
+      confirmedNotesSupplement: this._confirmedNotesSupplement(this._subscribedNotesRef),
       notesCleared: this._notesCleared,
       bookmarksCleared: this._bookmarksCleared,
       localDelta: this._localDirtyV2Delta,
@@ -816,6 +875,38 @@ export class HexDbSessionPersistence {
   mergePendingSave(payload, previous) {
     const local = decodeSessionSnapshot(payload.bytes);
     if (!local || !previous || (previous.binaryKey && previous.binaryKey !== payload.binaryKey)) return null;
+    // #10298 REG-SESSION-ONLY-BACKUP-READ: the only durable owner cannot
+    // adopt an unkeyed or unrelated prior envelope as a verified backup.
+    if (payload.sessionOnlyNotes && previous.binaryKey !== payload.binaryKey) return null;
+    if (payload.pendingNotesMirror) {
+      // The secondary-only receipt must never choose between two distinct
+      // ordinary memo values, nor silently discard a prior ordinary memo.
+      if (previous.binaryKey!==payload.binaryKey ||
+          (previous.notes!=null&&!isPlainObject(previous.notes)) ||
+          (previous.notes?.comments!=null&&!isPlainObject(previous.notes.comments)) ||
+          (previous.tombstones!=null&&!isPlainObject(previous.tombstones)) ||
+          (previous.tombstones?.comments!=null&&!Array.isArray(previous.tombstones.comments))) return null;
+      const prior = previous.notes?.comments || {};
+      if (Object.entries(prior).some(([k,v])=>UNSAFE_KEYS.has(k)||typeof v!=='string')) return null;
+      const current = local.notes?.comments || {};
+      const deleted = new Set(sanitizeKeyArray(local.tombstones?.comments));
+      for (const [k,v] of Object.entries(prior)) {
+        if (deleted.has(k) || (Object.hasOwn(current,k)&&current[k]!==v)) return null;
+      }
+      const priorDeleted = previous.tombstones?.comments || [];
+      const priorDeletedKeys = new Set(sanitizeKeyArray(priorDeleted));
+      if (Object.keys(current).some(k=>priorDeletedKeys.has(k))) return null;
+      // This receipt is strictly for ordinary memos. Keep the existing
+      // validated envelope and every other field verbatim; never use stale
+      // local non-memo values as input to the general detached merge.
+      const merged = {
+        ...previous, updatedAt:local.updatedAt,
+        notes:{...previous.notes, comments:{...prior,...current}},
+        tombstones:{...previous.tombstones, comments:[...new Set([...priorDeleted,...deleted])]},
+      };
+      const encoded = encodeSessionSnapshot(merged,{maxBytes:this._maxBytes});
+      return encoded.ok&&!encoded.trimmedMeta?encoded.bytes:null;
+    }
     const notes = { names: new Map(), comments: new Map(), types: new Map(), vars: new Map() };
     const app = { notes, bookmarks: { items: new Map() } };
     const scratch = new HexDbSessionPersistence({
@@ -828,6 +919,12 @@ export class HexDbSessionPersistence {
     scratch.applySessionSnapshot(local, context);
     notes._snapshotState = payload.snapshotState;
     notes.canRestoreNotesFromMirror = payload.canRestoreNotesFromMirror !== false;
+    // Carry the captured receipt, not a later live store's authority.
+    Object.assign(notes, {
+      hasAuthoritativeNoteSnapshot: payload.confirmedNotesSupplement === true,
+      hasSessionOnlyNotesMirror: payload.sessionOnlyNotes === true,
+      canCaptureNotesMirror: payload.confirmedNotesSupplement === true || payload.sessionOnlyNotes === true,
+    });
     scratch._notesCleared = payload.notesCleared;
     scratch._bookmarksCleared = payload.bookmarksCleared;
     scratch._localDirtyV2Delta = payload.localDelta;
@@ -844,15 +941,18 @@ export class HexDbSessionPersistence {
     this._queuedSaves.clear();
     if (latest && !this._dirtyPending) return latest;
     const binaryKey = this._binaryKey;
-    if (!this._mirrorReady(true)) {
+    const mirrorReady = this._mirrorReady(true);
+    const pendingNotesMirror = !mirrorReady && this._pendingNotesMirrorReady(true);
+    if (!mirrorReady && !pendingNotesMirror) {
       this._notifySaveFailure({ binaryKey, reason: 'notes_mirror_not_ready' });
       return latest;
     }
     const snapshot = this.captureSnapshot({ binaryKey, attachedStores: true, automaticNotes: true });
-    const encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
+    const backupSnapshot = pendingNotesMirror ? this._pendingNotesMirrorSnapshot(snapshot) : snapshot;
+    const encoded = encodeSessionSnapshot(backupSnapshot, { maxBytes: this._maxBytes });
     if (!encoded.ok || !encoded.bytes) return latest;
     this._dirtyPending = false;
-    return this._savePayload(binaryKey, encoded.bytes);
+    return this._savePayload(binaryKey, encoded.bytes, pendingNotesMirror);
   }
 
   async flush({ hexdb = null } = {}) {
@@ -863,7 +963,11 @@ export class HexDbSessionPersistence {
       return { ok: false, reason: 'inactive' };
     }
     const binaryKey = this._binaryKey;
-    if (!this._mirrorReady(attachedStores)) {
+    const pendingNotes = attachedStores ? this._subscribedNotesRef : this._app?.notes;
+    const sessionOnlyNotes = this._sessionOnlyNotes(pendingNotes);
+    const mirrorReady = this._mirrorReady(attachedStores);
+    const pendingNotesMirror = !mirrorReady && this._pendingNotesMirrorReady(attachedStores);
+    if (!mirrorReady && !pendingNotesMirror) {
       this._dirtyPending = true;
       this._notifySaveFailure({ binaryKey, reason: 'notes_mirror_not_ready' });
       return { ok: false, reason: 'notes_mirror_not_ready' };
@@ -881,7 +985,8 @@ export class HexDbSessionPersistence {
       }
       return { ok: false, reason: 'serialize_error', error: err };
     }
-    let encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
+    const backupSnapshot = pendingNotesMirror ? this._pendingNotesMirrorSnapshot(snapshot) : snapshot;
+    let encoded = encodeSessionSnapshot(backupSnapshot, { maxBytes: this._maxBytes });
     if (!encoded.ok || !encoded.bytes) {
       const reason = encoded.reason || 'encode_failed';
       if (isLatest()) {
@@ -891,7 +996,8 @@ export class HexDbSessionPersistence {
       return { ok: false, reason, byteLength: encoded.byteLength };
     }
     const storageKey = sessionStorageKey(binaryKey);
-    const queued = this._enqueueHexdbOp && !hexdb ? this._savePayload(binaryKey, encoded.bytes) : null;
+    const queued = this._enqueueHexdbOp && !hexdb ? this._savePayload(binaryKey, encoded.bytes, pendingNotesMirror) : null;
+    const sessionOnlyPayload = sessionOnlyNotes ? queued ?? this._savePayload(binaryKey, encoded.bytes) : null;
     const performPut = async (restoredAfterCapture = false) => {
       // Once started, a put is already ordered before close and must not replay.
       const retired = queued && !this._queuedSaves.delete(queued);
@@ -907,7 +1013,30 @@ export class HexDbSessionPersistence {
         return { ok: false, reason: 'hexdb_unavailable' };
       }
       let captured = queued;
-      if (restoredAfterCapture && isLatest() && this._mirrorReady(true)) {
+      const failed = () => {
+        if (isLatest()) {
+          this._dirtyPending = true;
+          this._notifySaveFailure({binaryKey,reason:'notes_mirror_not_ready'});
+        }
+        return {ok:false,reason:'notes_mirror_not_ready'};
+      };
+      if (pendingNotesMirror) {
+        // Required read-before-write for this secondary-only draft. No
+        // primary save callback, live restore or guessed conflict winner.
+        if(typeof client.get!=='function')return failed();
+        let raw;
+        try { raw=await client.get(SESSION_SHARD,storageKey); }
+        catch(error){recordFallback('session-persistence:pending-notes-backup-read',error);return failed();}
+        if(!isLatest()||pendingNotes?.canCapturePendingNotesMirror!==true)return failed();
+        if(raw!=null){
+          const previous=decodeSessionSnapshot(raw);
+          const merged=this.mergePendingSave(captured??this._savePayload(binaryKey,encoded.bytes,true),previous);
+          if(!merged)return failed();
+          encoded.bytes=merged;
+        }
+        captured=null;
+      }
+      if (!pendingNotesMirror && restoredAfterCapture && isLatest() && this._mirrorReady(true)) {
         // Only the last save may coalesce a later edit. On an oversized edit
         // keep the earlier encodable save and leave the new edit pending.
         const refreshed = this.captureSnapshot({ binaryKey, attachedStores: true, automaticNotes: true });
@@ -921,9 +1050,31 @@ export class HexDbSessionPersistence {
           this._dirtyPending = true;
         }
       }
-      const previous = captured?.previous ?? (this._pendingSnapshot?.binaryKey === binaryKey
+      let previous = captured?.previous ?? (this._pendingSnapshot?.binaryKey === binaryKey
         ? this._pendingSnapshot.snapshot : null);
-      if (previous) {
+      if (sessionOnlyNotes) {
+        // #10298 REG-SESSION-ONLY-BACKUP-READ: an intentionally unbacked
+        // note owner has only this session backup. A write-only or unreadable
+        // client cannot prove that replacing the previous envelope is safe.
+        // Capture the ownership/clear flags before awaiting I/O. Ordered
+        // workbench saves already started may finish on their old document;
+        // an unordered direct save must not proceed after a newer generation.
+        const payload = captured ?? (restoredAfterCapture && isLatest()
+          ? this._savePayload(binaryKey, encoded.bytes) : sessionOnlyPayload);
+        if (!payload?.sessionOnlyNotes || typeof client.get !== 'function') return failed();
+        let raw;
+        try { raw = await client.get(SESSION_SHARD, storageKey); }
+        catch (error) { recordFallback('session-persistence:session-only-backup-read', error); return failed(); }
+        if (!queued && !isLatest()) return failed();
+        if (raw != null) {
+          const merged = this.mergePendingSave(payload, decodeSessionSnapshot(raw));
+          if (!merged) return failed();
+          encoded.bytes = merged;
+        }
+        // The fresh read supersedes any envelope observed during hydration.
+        previous = null;
+      }
+      if (previous && !pendingNotesMirror) {
         const merged = this.mergePendingSave(captured ?? this._savePayload(binaryKey, encoded.bytes), previous);
         if (!merged) {
           if (isLatest()) {
@@ -1068,7 +1219,8 @@ export class HexDbSessionPersistence {
           }
         }
       }
-      if (notes && !this._notesCleared && notes.requiresAtomicMirrorSeed !== true && notes.canRestoreNotesFromMirror !== false) {
+      if (notes && !this._notesCleared && notes.requiresAtomicMirrorSeed !== true
+          && (notes.canRestoreNotesFromMirror !== false || this._sessionOnlyNotes(notes) || this._confirmedNotesSupplement(notes))) {
         const snapNotes = isPlainObject(snapshot.notes) ? snapshot.notes : {};
         const canApplyEntry = (section, k) => {
           if (UNSAFE_KEYS.has(k)) return false;

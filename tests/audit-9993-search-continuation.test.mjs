@@ -239,7 +239,7 @@ function openOrchardList(ctx, multi = false, snapshot = async () => ({}), initia
       snapshot,
       search:(_s, {regionId, kind}, {offset}, {onProgress, signal}) => new Promise((resolve, reject) => {
         calls.push({regionId, kind, offset, onProgress, signal, reject, respond(names, next = null, completeness = 'complete', page = {}, reason = null) {
-          resolve({value:names.map(text => ({text})), completeness, status:{completeness, reason}, page:{...page, next}});
+          resolve({value:names.map(text => typeof text === 'string' ? {text} : text), completeness, status:{completeness, reason}, page:{...page, next}});
         }});
       }),
     },
@@ -777,8 +777,9 @@ test('REG-NUMERIC-SEARCH: a malformed input retires the previous hits and shows 
     searchKind:'num', searchQuery:'9999999', architecture:'arm64',
   });
   go.click(); await flush();
-  calls[0].respond(['old result']); await flush();
+  calls[0].respond([{text:'old result',addr:0x1010n}]); await flush();
   assert.match(body.textContent, /old result/);
+  assert.match(body.textContent, /0x00001010/);
   body.querySelector('input').value = '1.2.3';
   go.click(); await flush();
   assert.equal(status(), t('search.badNum'));
@@ -953,6 +954,12 @@ test('#10273: number rows identify an indexed owner without guessing through unk
   symbols.functionAt = () => ({start:10n, end:null});
   assert.equal(numericResultOwner({symbols}, {addr:12n}), '');
   assert.match(numericResultOwner({symbols}, {addr:10n}), /drawTable/);
+  symbols.functionAt = () => null;
+  symbols.functionStartAt = () => 10n;
+  const hit = {addr:12n, instruction:'MOVZ W3, #0x64'};
+  assert.match(numericResultOwner({symbols}, hit), /(?:推定|Likely).*drawTable/);
+  assert.equal(numericResultOwner({symbols}, {...hit, region:{exec:false}}), '');
+  assert.equal(numericResultOwner({symbols}, {addr:12n, text:'64 00 00 00'}), '');
 });
 
 test('#10273: named BL text uses the displayed index, keeps scope, pagination and incomplete coverage', async () => {

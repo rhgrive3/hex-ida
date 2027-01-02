@@ -525,13 +525,40 @@ for (const mode of ['standalone', 'rename-note', 'rename-apply']) {
     }
     try {
       notes.setComment(addr, 'original note');
-      save(prefix + 'truncated tail');
+      // REG-ORDINARY-COMMENT-LIMIT: the standalone editor now rejects an
+      // overlength draft instead of silently discarding the submitted tail.
+      // Check rejection before mutation/history and correct the same editor.
+      if (mode === 'standalone') {
+        showComment(app, addr);
+        const sheet = env.overlays.querySelector('.sheet');
+        const memo = sheet.querySelector('textarea');
+        const submit = sheet.querySelectorAll('button').find(b => b.textContent === '保存');
+        memo.value = prefix + 'truncated tail';
+        submit.click();
+        assert.equal(notes.comment(addr), 'original note');
+        assert.equal(app._undoStack.length, 0);
+        assert.equal(memo.value, prefix + 'truncated tail');
+        assert.equal(memo.getAttribute('aria-invalid'), 'true');
+        assert.equal(sheet.isConnected, true);
+        memo.value = prefix;
+        submit.click();
+        assert.equal(memo.getAttribute('aria-invalid'), null);
+        closeAllSheets();
+      } else {
+        save(prefix + 'truncated tail');
+      }
       assert.equal(notes.comment(addr), expected);
       assert.equal(app._undoStack.find(e => e.type === 'comment')?.after, expected);
       const count = app._undoStack.length;
-      // A different tail discarded by storage must not add a phantom edit.
+      // A rejected standalone overlength draft, or a different tail
+      // discarded by the existing alternate editor, cannot add history.
       save(prefix + 'other discarded tail');
       assert.equal(app._undoStack.length, count);
+      assert.equal(notes.comment(addr), expected);
+      if (mode === 'standalone') {
+        save(prefix);
+        assert.equal(app._undoStack.length, count, 'repeating valid text cannot add history either');
+      }
       save('latest note', 'standalone');
       const history = captureEditHistory(app);
       // Independently changed text is still a conflict, never silently undone.

@@ -2,7 +2,7 @@ import { capturePanelBinary } from './binary-snapshot.js';
 import { cxxVirtualCount } from '../../class-methods.js';
 import { prettyName } from '../../rtti.js';
 import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, serverDecisionNote, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
-import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
+import { Sheet, el, list, groupRow, tapRow, para, toast } from '../../ui.js';
 import { addrHex, clipAround, evidenceExcerpt } from '../../format.js';
 import { goalLabel } from '../../goals.js';
 import { recordPinpointEvidence } from '../../analysis/pinpoint-evidence-store.js';
@@ -70,7 +70,7 @@ function safeAddrHex(value) {
 }
 function reasonLabel(code) {
   const entry = Object.hasOwn(REASON_LABELS, code) ? REASON_LABELS[code] : null;
-  return entry ? pick(entry[0], entry[1]) : structuralReason(code, pick) || String(code ?? '');
+  return entry ? pick(entry[0], entry[1]) : structuralReason(code, pick) || (code ? pick('分類未確認の手がかり', String(code)) : '');
 }
 
 // REG-TYPE-TEXT (tests/ui/type-name-reason.test.mjs): the name of a C++ type is
@@ -265,9 +265,11 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
     const reasonsSource = pin?.top?.reasons?.length
       ? pin.top.reasons
       : (pin?.reasons?.length ? pin.reasons : []);
-    const strongestReason = formatCandidateReasons(reasonsSource, 1)[0]
+    const identifyingProof = formOnlyReasons(reasonsSource) && hasIdentifyingEvidence(pin.top)
+      ? locationProof(pin.top) : '';
+    const strongestReason = identifyingProof || formatCandidateReasons(reasonsSource, 1)[0]
       || (topField ? pick(`フィールド候補 ${fieldLabel(topField)}`, `Field candidate ${fieldLabel(topField)}`) : '');
-    return { address: null, title: prettyName(String(title)), addrText: '', strongestReason, answerField: topField };
+    return { address: null, title: prettyName(String(title)), addrText: '', strongestReason, answerField: topField, formOnly: onlyFormBehind(pin.top, reasonsSource) };
   }
   let matchedCandidate = null;
   if (rawAddr != null && Array.isArray(rankedCandidates)) {
@@ -293,7 +295,7 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
     : (pin?.reasons?.length ? pin.reasons : (matchedCandidate?.reasons || []));
   const strongestReason = formatCandidateReasons(reasonsSource, 1)[0]
     || (answerField ? pick(`${fieldLabel(answerField)} のフィールド参照`, `Field access on ${fieldLabel(answerField)}`) : '');
-  return { address, title: prettyName(String(title)), addrText, strongestReason, answerField };
+  return { address, title: prettyName(String(title)), addrText, strongestReason, answerField, formOnly: onlyFormBehind(pin?.top, reasonsSource) };
 }
 // 全体解析の段階。worker から届く phase 名を、利用者に見せる 6 つの段階へまとめる。
 const ANALYSIS_STEPS = Object.freeze([
@@ -574,10 +576,16 @@ function locationProof(top) {
 // REG-FORM-ONLY: the headline x0 + 0xA8 of 所持金 in battlecats was also the
 // headline of HP. Its evidence is that a value is read, added to and written;
 // none of it (`id`) identifies the goal, and the card did not say so.
-function onlyFormBehind(top) {
-  if (top?.fromSave) return false;
-  if (top?.reasons?.length) return formOnlyReasons(top.reasons);
-  return Array.isArray(top?.evidence) && top.evidence.length > 0 && !top.evidence.some(row => row?.id === true);
+function hasIdentifyingEvidence(top) {
+  return Array.isArray(top?.evidence)
+    && top.evidence.some(row => row?.id === true && (row.lr == null || row.lr > 1));
+}
+function onlyFormBehind(top, reasons) {
+  // REG-HP-MIXED (tests/ui/investigation-candidate-presentation.test.mjs):
+  // the caption may come from the pin or the same-address ranked candidate.
+  if (top?.fromSave || hasIdentifyingEvidence(top)) return false;
+  if (reasons?.length) return formOnlyReasons(reasons);
+  return Array.isArray(top?.evidence) && top.evidence.some(row => row && (row.lr == null || row.lr > 1));
 }
 
 function fieldLabel(target) {
@@ -1110,7 +1118,7 @@ export function showCandidates(app, goal, previousCount = null) {
       const line = el('div', 'hint', [verdictLabel(shown.verdict), conclusion || strongestReason || locationProof(top)].filter(Boolean).join(pick('：', ': ')));
       line.setAttribute('data-verdict', String(shown.verdict));
       answer.append(line);
-      if (!confirmed && !answerField && onlyFormBehind(top)) {
+      if (!confirmed && !answerField && strongest.formOnly) {
         const caution = el('div', 'hint cand-caution', pick('質問との結び付きは見つかっていません。', 'Nothing found ties this to the question.'));
         caution.append(noteButton(pick('値の扱い方の形だけで選んだ候補です。', 'It was chosen only by how it handles a value.')));
         answer.append(caution);
@@ -1194,6 +1202,24 @@ export function showCandidates(app, goal, previousCount = null) {
         }
       }
       host.append(answer);
+    }
+    // Show the actual literal independently of the best function. The
+    // saved key in a reason is not itself proof of a string address.
+    const literals = new Map();
+    for (const match of result.ranked?.matchedStrings || []) {
+      if (typeof match?.text !== 'string' || !match.term || match.text.toLowerCase() !== String(match.term).toLowerCase()) continue;
+      const at = navigableAddress(match.addr);
+      if (at != null && !literals.has(match.text)) literals.set(match.text, at);
+      if (literals.size >= 3) break;
+    }
+    if (literals.size) {
+      const rows = list();
+      rows.append(groupRow(pick('一致した文字列', 'Matching strings')));
+      for (const [literal, addr] of literals) {
+        rows.append(tapRow(literal, {mono:true, sub:addrHex(addr),
+          onTap:() => openAddress(app, sheet, addr, isCurrentBinary)}));
+      }
+      host.append(rows);
     }
     // What is missing qualifies the answer and the list, so it stands between them.
     appendCompleteness(host, result, { app, previousCount, onContinue:actions.resume(result.context?.strings) });

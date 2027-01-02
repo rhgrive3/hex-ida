@@ -35,7 +35,7 @@ import {
 import { findGlobals, importInventory } from '../linkage.js';
 import { patchVirtualAddress } from '../patch.js';
 import { inlinePatchAddress } from './inline-patch-entry.js';
-import { findCxxClasses, demangleSwiftObjcBridgeName } from '../rtti.js';
+import { findCxxClasses, demangleSwiftObjcBridgeName, isMangled, readableName } from '../rtti.js';
 import { GOAL_BUTTON_LABELS } from '../goals.js';
 import { compileGoal } from '../goalc.js';
 import { arm64DisplayOptions, decompile, decompiledText } from '../decompile.js';
@@ -611,19 +611,64 @@ function bookmarkListOf(app) {
   } catch { return []; }
 }
 
+function guardBookmarkRestore(app) {
+  if (app.canEditBookmarks?.() !== false) return false;
+  toast(text('ブックマークの復元中です。完了を待つか、ファイルを開き直してください。',
+    'Bookmarks are still being restored. Wait for completion or reopen the file.'));
+  return true;
+}
+
 export function editBookmarkNote(app, addr, name) {
+  // REG-BOOKMARK-RESTORING: an accepted edit before automatic restoration
+  // can be overwritten by the old saved bookmark list.
+  if (guardBookmarkRestore(app)) return;
   const sheet = new Sheet(text('ブックマークメモを編集', 'Edit bookmark note'));
-  const existing = app.bookmarks?.get?.(addr)
+  const file=app.store?.get?.('fileInfo'), generation=app.backend?.gen, slice=app.store?.get?.('sliceIndex');
+  const bookmarkStore = app.bookmarks;
+  const readBookmark = () => app.bookmarks?.get?.(addr)
     ?? bookmarkListOf(app).find((b) => { try { return BigInt(b.addr) === BigInt(addr); } catch { return false; } });
+  const existing = readBookmark();
+  const bookmarkWitness = existing ? { ...existing } : null;
   const field = el('div', 'field');
-  const input = el('input');
-  input.type = 'text';
-  input.value = String(existing?.note || '');
+  const original = String(existing?.note || '');
+  // REG-BOOKMARK-MULTILINE (tests/reload-resume.test.mjs): a text input
+  // drops imported interior CR/LF. Keep a multiline note editable and
+  // preserve the original line endings if its displayed value is unchanged.
+  const multiline = /[\r\n]/.test(original);
+  const input = el(multiline ? 'textarea' : 'input');
+  if (!multiline) input.type = 'text';
+  else { input.rows = 3; input.style.flex = '1'; input.style.minWidth = '0'; }
+  input.value = original;
+  const displayedOriginal = input.value;
   input.placeholder = text('メモを入力…', 'Enter note…');
   const warning = el('div', 'hint warn bookmark-note-warning');
   warning.setAttribute('role', 'alert');
   const save = () => {
-    const note = input.value.trim();
+    if (file!==app.store?.get?.('fileInfo') || generation!==app.backend?.gen || slice!==app.store?.get?.('sliceIndex')) {
+      warning.textContent = text('ファイルが変わりました。入力は保持しています。','The file changed. Your draft is still here.');
+      return;
+    }
+    if (app.canEditBookmarks?.() === false) {
+      warning.textContent = text('ブックマークの復元が完了するまでお待ちください。入力は保持しています。',
+        'Wait for bookmark restoration to finish. Your draft is still here.');
+      return;
+    }
+    // REG-BOOKMARK-EDIT-WITNESS (reload-resume.test.mjs): after a delayed
+    // portable import finishes, readiness and file identity can be unchanged
+    // even though this particular bookmark was replaced. Don't overwrite a
+    // value the user never saw, or resurrect a removed bookmark. Unrelated
+    // bookmark edits are not a reason to reject this draft.
+    const currentBookmark = readBookmark();
+    const sameBookmark = bookmarkWitness && currentBookmark
+      ? ['addr', 'name', 'note', 'tag', 'folder', 'createdAt'].every(key => bookmarkWitness[key] === currentBookmark[key])
+      : !bookmarkWitness && !currentBookmark;
+    if (app.bookmarks !== bookmarkStore || !sameBookmark) {
+      warning.textContent = text('ブックマークが変更されました。入力は保持しています。必要ならコピーして、編集を開き直して確認してください。',
+        'The bookmark changed. Your draft is still here. Copy it if needed, then reopen the editor to review the current bookmark.');
+      input.focus();
+      return;
+    }
+    const note = (input.value === displayedOriginal ? original : input.value).trim();
     // REG-BOOKMARK-NOTE-LIMIT: keep the original input editable on overflow.
     if (note.length > MAX_BOOKMARK_NOTE_UNITS) {
       warning.textContent = text(
@@ -657,7 +702,7 @@ export function editBookmarkNote(app, addr, name) {
   input.addEventListener('input', () => { warning.textContent = ''; input.removeAttribute('aria-invalid'); });
   field.append(input, button(text('保存', 'Save'), 'chip', save));
   sheet.body.append(field, warning);
-  input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') save(); });
+  input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter' && (!multiline || e.ctrlKey || e.metaKey)) { e.preventDefault?.(); save(); } });
   setTimeout(() => input.focus(), 50);
 }
 
@@ -935,6 +980,7 @@ export function functionActionMenuItems(app, addr, { assistant = null, anchor = 
 }
 
 function toggleBookmark(app, address) {
+  if (guardBookmarkRestore(app)) return;
   const name = bookmarkLabel(app, address);
   app.bookmarks?.toggle?.(address, { name });
   toast(app.bookmarks?.has?.(address)
@@ -953,6 +999,7 @@ export function makeStarButton(app, addr, name, { cls = 'ui-icon-action ui-star-
     pressed: isSaved(),
     onClick: (event) => {
       if (stopPropagation) event.stopPropagation();
+      if (guardBookmarkRestore(app)) return;
       app.bookmarks?.toggle?.(addr, { name });
       sync();
       onToggled?.(isSaved());
@@ -3081,10 +3128,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
       // left, so "1–200 / 128,695" next to 174,698 must say what it leaves out.
       const left = Number(items?.hiddenCount) || 0;
       const countSuffix = (left ? text(` · ライブラリ ${left.toLocaleString()} 件を除く`, ` · ${left.toLocaleString()} in libraries not shown`) : '') + (label ? ` · ${label}` : '');
+      const allFunctions = counts?.functions?.discovered;
+      const fileScope = Number.isSafeInteger(allFunctions) && allFunctions !== total
+        ? text(` · ファイル内の検出関数 ${allFunctions.toLocaleString()} 件`, ` · ${allFunctions.toLocaleString()} functions indexed in file`) : '';
       if (label) status.dataset.countState = label;
       status.textContent = !items.length ? text('0 件', '0 results') + countSuffix : total != null
         ? text(`${start.toLocaleString()}–${end.toLocaleString()} / ${total.toLocaleString()} 件${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} results${countSuffix}`)
         : text(`${start.toLocaleString()}–${end.toLocaleString()} 件${continuation ? '（続きがあります）' : ''}${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} results${continuation ? ' (more available)' : ''}${countSuffix}`);
+      status.textContent += fileScope;
       output.append(status);
       if (continuation || page.offset > 0) {
         foot.root.append(indexPager({ page, size: pageSize, go: (offset) => { queryOffset = offset; pageLimit = pageSize; pendingVirtualState = null; void update(); } }));
@@ -3170,7 +3221,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       if (!page) note.dataset.resultCount = resultCountText(counted, text, { atLeast });
       (foot ? foot.words : output).append(note);
     }
-    if (!retain) virtual = new VirtualList({ items, rowHeight, dense: rowHeight < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
+    if (!retain) virtual = new VirtualList({ items, rowHeight, measureRowHeight: indexRowHeight, dense: rowHeight < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     // Column titles sort the table of functions; the others have one order.
     output.append(indexColumns(scope, scope === 'functions' ? { sort: sortMode, onSort: setSort } : {}));
     if (retain) {
@@ -3479,8 +3530,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
             : (q ? uiButton(text(`「${q}」を文字列から探す`, `Search strings for "${q}"`), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/strings?q=' + encodeURIComponent(q)) }) : null), measureHeight, q);
         if (q) explorerIndex.prioritizeIndexPaint(app, signal, content.ownerDocument);
         if (words && library?.total) {
-          if (!q) words.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));
-          else if (hiddenCount) words.append(h('p', 'ui-library-hidden-note', text(`ライブラリの ${hiddenCount.toLocaleString()} 件を非表示`, `${hiddenCount.toLocaleString()} library matches hidden`)));
+          words.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));
+          if (q && hiddenCount) words.append(h('p', 'ui-library-hidden-note', text(`ライブラリの ${hiddenCount.toLocaleString()} 件を非表示`, `${hiddenCount.toLocaleString()} library matches hidden`)));
           // The split into own and library code needs the owner of each class.
           if (library.ownerMetadataIncomplete) words.append(noteButton(
             text('所有クラス情報を復元できていないため、ライブラリの内訳は暫定です。', 'Library counts are provisional because class ownership is not yet available.'),
@@ -5589,6 +5640,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             if (targetAddr == null) return;
             const big = BigInt(targetAddr);
             const name = bookmarkLabel(app, big);
+            if (guardBookmarkRestore(app)) return;
             app.bookmarks?.toggle?.(big, { name });
             const saved = !!app.bookmarks?.has?.(big);
             toast(saved
@@ -6256,6 +6308,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           showFailure();
         }
       }
+      // REG-CALLS-ADDRESS (#10302, tests/ui/function-overview.browser.mjs):
+      // keep an address readable on touch even when the symbol is very long.
+      const callRow = (target, options) => {
+        const subtitle = callSubtitle(app, target);
+        const row = listRow({ ...options, subtitle });
+        if (subtitle === addressText(target)) row.classList.add('has-call-address');
+        row.title = options.title + '\n' + subtitle;
+        return row;
+      };
       const appendCalls = (body, list) => {
         body.append(list);
         const remaining = list.children.length - 4;
@@ -6287,9 +6348,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         for (const item of callers) {
           const target = safeBigInt(item.addr) ?? safeBigInt(item.site);
           if (target == null) continue;
-          list.append(listRow({
+          list.append(callRow(target, {
             title: item.addr != null ? functionName(app, target) : bookmarkLabel(app, target),
-            subtitle: callSubtitle(app, target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => (item.addr != null ? openAddressTarget(app, router, target) : openAddressInPseudocode(app, router, target)),
           }));
@@ -6316,9 +6376,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         for (const item of callees) {
           const target = safeBigInt(item.addr);
           if (target == null) continue;
-          list.append(listRow({
+          list.append(callRow(target, {
             title: functionName(app, target),
-            subtitle: callSubtitle(app, target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => openAddressTarget(app, router, target),
           }));
@@ -6873,22 +6932,50 @@ function downloadBlob(blob,name) {
   a.href=url;a.download=name||'analysis.hexproj';a.style.display='none';document.body.append(a);a.click();a.remove();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
+function exportReceipt(message, name, blob) {
+  toast(message + ' ' + name + ' · ' + sizeText(blob.size), { duration: 4500 });
+}
 async function exportProjectFromProduct(app) {
   if (guardFileLoading(app)) return;
   const name=(app.store.get('fileInfo')?.name||'analysis')+'.hexproj';
-  try { const blob=await app.exportProjectFile(); downloadBlob(blob,name); toast(text('プロジェクトを書き出しました。','Project exported.')); }
+  try { const blob=await app.exportProjectFile(); downloadBlob(blob,name); exportReceipt(text('プロジェクトを書き出しました。','Project exported.'), name, blob); }
   catch(error){toast(formatProjectError(error, i18nLang()));}
 }
 async function exportReportFromProduct(app, format) {
   if (guardFileLoading(app)) return;
   if (!app.stringIndex && app.stringsBusy && !(await waitForReportStrings(app))) return;
-  try { const { blob, name } = reportFile(app, format, { ja: ja() }); downloadBlob(blob, name); markMission(app, 'report'); toast(text('レポートを書き出しました。', 'Report exported.')); }
+  try { const { blob, name } = reportFile(app, format, { ja: ja() }); downloadBlob(blob, name); markMission(app, 'report'); exportReceipt(text('レポートを書き出しました。', 'Report exported.'), name, blob); }
   catch (error) { toast(text('レポートを書き出せませんでした。', 'Could not export the report.')); console.error(error); }
 }
-async function importProjectFromProduct(app) {
+export async function importProjectFromProduct(app) {
   if (guardFileLoading(app)) return;
-  const file=await pickOneFile('.hexproj,application/json'); if(!file)return;
-  try { await app.importProjectFile(file); toast(app.notes?.memoryOnly ? temporaryImportMessage() : text('プロジェクトを復元しました。','Project restored.')); }
+  const workspace=app.workspace;
+  const ready=()=>app.workspace===workspace && workspace?.canImportProject?.()!==false;
+  const waitForRestore=()=>toast(text('プロジェクトの復元が終わるまで待ってから、もう一度読み込んでください。', 'Wait for project restoration to finish, then retry importing.'));
+  // REG-ORDINARY-IMPORT-READY: an ordinary memo can already have a primary
+  // receipt while the first workspace bind is pending. Do not open the
+  // picker or implicitly replace it before that binding is ready.
+  if(!ready()){waitForRestore();return;}
+  try {
+    const assertBinding=workspace?.historyBinding?.()?.guard;
+    const assertUnedited=workspace?.captureImportEditGuard?.();
+    const file=await pickOneFile('.hexproj,application/json'); if(!file)return;
+    if (guardFileLoading(app)) return;
+    if(!ready()){waitForRestore();return;}
+    assertBinding?.();assertUnedited?.();
+    const project=await app.importProjectFile(file);
+    // REG-IMPORT-RECEIPT-BINDING (#10298): a save can settle after another
+    // file was opened. Neither its success nor its warning belongs there.
+    if (app.workspace !== workspace) return;
+    const saved=app.notes?.memoryOnly || !workspace?.confirmImportedProjectSave
+      || await workspace.confirmImportedProjectSave(project);
+    if (app.workspace !== workspace) return;
+    try { assertBinding?.(); }
+    catch (error) { if (error?.code === 'HEX_WORKSPACE_STALE') return; throw error; }
+    toast(app.notes?.memoryOnly ? temporaryImportMessage() : saved
+      ? text('プロジェクトを復元しました。','Project restored.')
+      : text('タブ内に復元しましたが、自動保存を確認できません。','Restored in this tab; autosave was not confirmed.'));
+  }
   catch(error){toast(formatProjectError(error, i18nLang()));}
 }
 async function exportDeltaFromProduct(app) {
@@ -6902,7 +6989,7 @@ async function exportDeltaFromProduct(app) {
     const body = data instanceof Blob ? data : (data && typeof data === 'object' && typeof data.json === 'string' ? data.json : (typeof data === 'string' ? data : JSON.stringify(data, null, 2)));
     const blob = body instanceof Blob ? body : new Blob([body], { type: 'application/json' });
     downloadBlob(blob, filename);
-    toast(text('変更を書き出しました。', 'Changes exported.'));
+    exportReceipt(text('変更を書き出しました。', 'Changes exported.'), filename, blob);
   } catch (error) {
     toast(formatProjectError(error, i18nLang()));
   }
@@ -7622,7 +7709,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
     if (star.hidden) star.hidden = false;
   };
   const onStarClick = () => {
-    if (curAddr == null) return;
+    if (curAddr == null || guardBookmarkRestore(app)) return;
     app.bookmarks?.toggle?.(curAddr, { name: bookmarkLabel(app, curAddr) });
     syncAddrStar();
   };
@@ -8105,7 +8192,7 @@ function getSymbolLookupEntry(sym) {
     if (!renameVal || !String(renameVal).trim()) continue;
     try { addAliases(renameVal, BigInt(addrKey), true, true); } catch { recordFallback('product-base:catch_L5194'); }
   }
-  const entry = { gen, renameSize, renameGen, renameFingerprint, map, exact };
+  const entry = { gen, renameSize, renameGen, renameFingerprint, map, exact, renamedAddrs };
   symbolLookupCache.set(sym, entry);
   return entry;
 }
@@ -8137,12 +8224,12 @@ function isExternalSymbolAddr(app, addr) {
   return false;
 }
 
-function resolveUniqueExactSymbol(app, name, { requireFunction = false, excludeExternal = false } = {}) {
+function resolveUniqueExactSymbol(app, name, { requireFunction = false, excludeExternal = false, functions = null } = {}) {
   const wanted = String(name || '').trim().toLowerCase();
   if (!wanted) return { addr: null, ambiguous: false };
   const sym = app?.symbols;
   if (!sym) return { addr: null, ambiguous: false };
-  const { exact } = getSymbolLookupEntry(sym);
+  const { exact, renamedAddrs } = getSymbolLookupEntry(sym);
   const candidates = wanted.startsWith('_') ? [wanted] : [wanted, '_' + wanted];
   for (const key of candidates) {
     const set = exact.get(key);
@@ -8155,6 +8242,23 @@ function resolveUniqueExactSymbol(app, name, { requireFunction = false, excludeE
     const fnMatches = requireFunction ? matches : matches.filter((a) => isFunctionStart(app, a));
     if (fnMatches.length === 1) return { addr: fnMatches[0], ambiguous: false };
     return { addr: null, ambiguous: true };
+  }
+  // REG-DEMANGLED-JUMP (tests/ui/issue-bainary-L3-omnibox.test.mjs).
+  // Reuse the cancellable function search. A page may hide an overload,
+  // and rebuilding aliases for every symbol here would block typing.
+  if (requireFunction && functions?.completeness === 'complete' && functions.queryPage?.total === functions.length) {
+    const hits = new Set();
+    for (const item of functions) {
+      const raw = item?.name;
+      if (typeof raw !== 'string' || item.inferred || (!isMangled(raw) && !/^_?_R/.test(raw))) continue;
+      if (prettyName(raw).toLowerCase() !== wanted && readableName(raw).toLowerCase() !== wanted) continue;
+      const addr = toBigIntStrict(item.addr);
+      if (addr == null || renamedAddrs.has(addr) || !isFunctionStart(app, addr)) continue;
+      if (excludeExternal && isExternalSymbolAddr(app, addr)) continue;
+      hits.add(addr);
+      if (hits.size > 1) return { addr: null, ambiguous: true };
+    }
+    if (hits.size) return { addr: hits.values().next().value, ambiguous: false };
   }
   return { addr: null, ambiguous: false };
 }
@@ -8586,6 +8690,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     }
     dropdownItems.forEach((item, idx) => {
       const li = h('li', 'ui-command-result');
+      if (item.kind === 'search-code' && item.mode === 'num') li.classList.add('is-number-search');
       li.id = `ui-cmd-opt-${idx}`;
       li.setAttribute('role', 'option');
       li.setAttribute('aria-selected', 'false');
@@ -9630,7 +9735,8 @@ export function installProductUI(app, { beforeStart } = {}) {
       const msg = typeof err === 'string'
         ? err
         : (typeof err?.message === 'string' && err.message ? err.message : text('自動保存に失敗しました', 'Autosave failed'));
-      saveErrorBadge.textContent = text('保存失敗', 'Save failed');
+      saveErrorBadge.textContent = app.store?.get?.('saveErrorRecoveryOnly') === true
+        ? text('メモの復旧', 'Memo recovery') : text('保存失敗', 'Save failed');
       saveErrorBadge.title = msg;
       saveErrorBadge.hidden = false;
     } else {
@@ -9642,7 +9748,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   const unsubDeltaStore = app.store?.subscribe?.((_state, patch) => {
     if (!patch || 'deltaRestored' in patch || 'fileInfo' in patch) syncDeltaStrip();
     if (!patch || 'fileInfo' in patch || 'symbolsReady' in patch || 'symbolsGen' in patch) syncLandingCard();
-    if (!patch || 'saveError' in patch) syncSaveErrorBadge();
+    if (!patch || 'saveError' in patch || 'saveErrorRecoveryOnly' in patch) syncSaveErrorBadge();
   }) || null;
   syncDeltaStrip();
   syncSaveErrorBadge();

@@ -989,7 +989,9 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       if (factor > 0) labels.add(ms.text);
       const sites = Array.isArray(u.sites) ? u.sites.slice() : null;
       c.strings.push({
-        addr: ms.addr, text: ms.text, site: u.site, kind: u.kind, users: users.length,
+        // PR #10307 (wasm-auto-rank.test.mjs): the exclusive reference
+        // also needs the match to quote "Total score" rather than "Menu".
+        addr: ms.addr, text: ms.text, term: ms.term, site: u.site, kind: u.kind, users: users.length,
         score: ms.score, complete: users.complete !== false,
         ...(sites ? { sites, siteCount:u.count, sitesComplete:users.complete === true && sites.length === u.count } : {}),
       });

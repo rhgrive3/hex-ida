@@ -4,7 +4,7 @@ import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, fun
 import { h, uiButton, screen, card, emptyState, statusCodeDetails, loadingState, errorState, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView } from './primitives.js';
 import { onResultSourceChange, resultAddress, unknownResult } from './unknown-result-display.js';
 import { resultBadge } from './evidence-model.js';
-import { addrHex, clipAround } from '../format.js';
+import { addrHex, evidenceExcerpt } from '../format.js';
 import { menu } from '../ui.js';
 import { uiRoot } from '../ui-root.js';
 import { mountInferredLabel } from './inferred-label.js';
@@ -57,7 +57,8 @@ function autoFindingFacts(item) {
   // js/auto.js keeps the first four of each, so four means "at least four".
   const places = n => n >= 4 ? [`${n} か所以上`, `${n}+`] : [`${n} か所`, `${n}`];
   const quoted = (Array.isArray(item.strings) ? item.strings : [])
-    .map(s => (typeof s === 'string' ? s : s?.text)).filter(Boolean).slice(0, 2).map(s => text(`「${clipAround(s, 32)}」`, `“${clipAround(s, 32)}”`));
+    .map(s => typeof s === 'string' ? evidenceExcerpt(s, 32) : evidenceExcerpt(s?.text, 32, s?.term))
+    .filter(Boolean).slice(0, 2).map(s => text(`「${s}」`, `“${s}”`));
   return [
     count(item.updates) && text(`値を書き換える所 ${places(count(item.updates))[0]}`, `Value updates: ${places(count(item.updates))[1]}`),
     count(item.compares) && text(`値を比べる所 ${places(count(item.compares))[0]}`, `Comparisons: ${places(count(item.compares))[1]}`),

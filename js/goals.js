@@ -114,6 +114,8 @@ export const GOALS = [
       /hit[\s_-]*or[\s_-]*miss[\s_-]*(?:log|stat)|redirects?\s+hit\s+(?:max|limit)/i,
       /(?:rollback|replay|timing|downgrade)[\s_-]*attack|damaged\s+(?:(?:lz|input|compressed)\s+)?(?:stream|file|archive|buffer)\b/i,
       /cache[\s_-]*hit/i,
+      // REG-QUERY-NOISE: an attack menu or a hit-type enum is UI metadata.
+      /attack[\s_-]*(?:menu|button|icon)|hit[\s_-]*type(?:[\s_-]+hit)?/i,
       /critical[\s_-]*(?:section|error|log|alert|failure|level)/i,
       STATISTICS_TEXT,
     ],
@@ -264,6 +266,9 @@ export const GOALS = [
       /\b(?:Marketing[\s_-]*Ad|Ad|Log|Logger|Trace|Debug|Console|Severity)[\w\s_-]{0,32}?Error[^\r\n]{0,256}?level\b/i,
       /\b(?:alloc(?:ator)?|prev->levels|even one level|level\s*>=\s*1|skiplist\w*)\b|lla_skiplist\w*/i,
       /(?:crank|frank|prank|drank|shrank)/i,
+      // Protocol labels have an unrelated abbreviation. Keep a separate
+      // level or experience term in the same text eligible.
+      /\b(?:e[\s_-]+)?exp[\s_-]+master\b/i,
       /^_+exp$|^_*(?:expf|expl|exp2|exp10|expm1|frexp|ldexp)[fl]?$/i,
       /\b(?:exp\s*10|exp\s*2|expm1|frexp|ldexp|mod[\s_-]*exp|bn[\s_-]*(?:mod[\s_-]*)?exp|exponent|expect|expand|export|explicit|expression|exception)\b/i,
     ],

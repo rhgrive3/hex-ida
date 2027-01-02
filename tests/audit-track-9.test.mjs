@@ -762,6 +762,11 @@ test('[T9-P2-6] detectLang falls back to en for non-Japanese locales', () => {
 
     Object.defineProperty(globalThis, 'navigator', { value: { languages: ['en-US'], language: 'en-US' }, configurable: true });
     assert.equal(detectLang(), 'en');
+
+    for (const [languages, expected] of [[['jam', 'en-US'], 'en'], [['enm', 'ja-JP'], 'ja'], [['JA_jp'], 'ja']]) {
+      Object.defineProperty(globalThis, 'navigator', { value: { languages, language: languages[0] }, configurable: true });
+      assert.equal(detectLang(), expected, languages.join(','));
+    }
   } finally {
     if (prevNav === undefined) delete globalThis.navigator;
     else Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });
@@ -843,5 +848,29 @@ test('REG-INDEX-PAINT-WINDOW: the first resize fills missing rows but keeps a wi
       assert.equal(vl.first, 0);
       assert.ok(vl.last >= 5 && vl.last <= 17, 'shrink removes distant rows');
     } finally { vl.dispose(); }
+  });
+});
+
+test('REG-INDEX-RESIZE: keep the same logical row across density and capped spacer changes', async () => {
+  await withMiniDom(async ({ MiniElement }) => {
+    const { VirtualList } = await import('../js/ui/primitives.js');
+    for (const length of [300, 2000000]) {
+      let height = 24;
+      const items = { length, itemAt: i => i };
+      const list = new VirtualList({ items, rowHeight: height, dense: true,
+        measureRowHeight: () => height, renderRow: () => new MiniElement('div') });
+      try {
+        list.root.clientHeight = 440;
+        list.placeRow(100, -12);
+        assert.equal(list.syncRowHeight(), false);
+        height = 44;
+        assert.equal(list.syncRowHeight(), true);
+        assert.equal(list.items, items);
+        assert.ok(Math.abs((list._renderedAnchorRow ?? list.root.scrollTop / height) - 100.5) < 0.01);
+        height = 24;
+        list.syncRowHeight();
+        assert.ok(Math.abs((list._renderedAnchorRow ?? list.root.scrollTop / height) - 100.5) < 0.01);
+      } finally { list.dispose(); }
+    }
   });
 });

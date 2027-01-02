@@ -808,6 +808,26 @@ function valueSize(value, seen = new Set(), limit = MAX_RPC_OUTPUT_BYTES + 1, bu
   return walk(value, limit, 0);
 }
 
+// REG-STRINGS-QUERY (tests/sandbox.mjs): only new, bounded search pages
+// may be shortened. Never truncate the index returned by strings() or an
+// arbitrary RPC result with similar properties.
+const stringPages = new WeakSet();
+function markStringPage(page) { stringPages.add(page); }
+
+function trimStringPage(page, remaining) {
+  // Leave room for the array and its completeness metadata. The caller
+  // independently measures the final reply against the hard limit.
+  let available = remaining - 512;
+  for (let i = 0; i < page.length; i++) {
+    available -= valueSize(page[i]);
+    if (available < 0) {
+      page.length = i;
+      Object.assign(page, { complete:false, completeness:'partial', capped:true, reason:'output-budget-exhausted' });
+      break;
+    }
+  }
+}
+
 function sandboxOutputSize(value) {
   const seen = new Set();
   const buffers = new Set();
@@ -1154,7 +1174,16 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
           });
           value = await fn(...m.args, hostContext);
           if (runController.signal.aborted) return;
-          rpcOutputBytes += valueSize(value, new Set(), MAX_RPC_OUTPUT_BYTES + 1);
+          // PR #10307 (tests/sandbox.mjs): two concurrent scans can start
+          // with the same allowance. Fit the later page to the live budget,
+          // then charge its actual cost without yielding between the two.
+          const remaining = MAX_RPC_OUTPUT_BYTES - rpcOutputBytes;
+          let cost = valueSize(value);
+          if (cost > remaining && stringPages.has(value)) {
+            trimStringPage(value, remaining);
+            cost = valueSize(value);
+          }
+          rpcOutputBytes += cost;
           if (rpcOutputBytes > MAX_RPC_OUTPUT_BYTES) return failBudget('取得するデータ（RPC 戻り値）がサイズ上限を超えたため、安全に停止しました。取得範囲を絞ってください。');
         } catch (err) {
           try {
@@ -1182,6 +1211,19 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
         finish({ ok: true, value: m.value });
       } else if (m.t === 'error') {
         if (typeof m.error !== 'string' || m.error.length > 4096) return failBudget('エラー通知の形式が正しくないため、安全に停止しました。再実行してください。');
+        const ja = globalThis.document?.documentElement?.lang?.startsWith('ja');
+        if (ja && /(?:cannot mix bigint|invalid mix of bigint|can't convert bigint|cannot convert a bigint value to a number)/i.test(m.error)) {
+          finish({ error: 'BigInt と通常の数値を直接混ぜて計算できません。整数同士の計算では 1n や BigInt(値) を使って型を揃えてください。' });
+          return;
+        }
+        if (ja && /(?:cannot convert .* to (?:a |an )?bigint|invalid bigint syntax|failed to parse .*bigint)/i.test(m.error)) {
+          finish({ error: 'この値は BigInt に変換できません。整数か、整数を表す文字列を指定してください。' });
+          return;
+        }
+        if (ja && /(?:serialize a bigint|bigint.*serializ)/i.test(m.error)) {
+          finish({ error: 'BigInt はそのまま JSON に変換できません。先に String(値) で文字列にしてください。' });
+          return;
+        }
         finish({ error: m.error || 'スクリプトを実行できませんでした。内容を確認してもう一度お試しください。' });
       } else {
         failBudget('不明な制御メッセージを受信したため、安全に停止しました。再実行してください。');
@@ -1202,4 +1244,4 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
   });
 }
 
-export { MAX_PLUGIN_DEFINITIONS, MAX_PLUGIN_METADATA_BYTES, SANDBOX_EXECUTION_CONTEXT, buildFrameSrcdoc, inheritedCspNonce };
+export { MAX_PLUGIN_DEFINITIONS, MAX_PLUGIN_METADATA_BYTES, SANDBOX_EXECUTION_CONTEXT, buildFrameSrcdoc, inheritedCspNonce, markStringPage };

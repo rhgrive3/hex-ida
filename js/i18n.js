@@ -188,6 +188,7 @@ const STRINGS = {
     'status.rowOf': '{cur} / {total}',
     'status.data': 'データ',
     'status.saveFailed': '自動保存に失敗',
+    'status.memoRecovery': 'メモの復旧',
 
     /* ── ファイル情報 ── */
     'file.title': 'ファイル情報',
@@ -715,6 +716,7 @@ const STRINGS = {
     'status.rowOf': '{cur} / {total}',
     'status.data': 'data',
     'status.saveFailed': 'Autosave failed',
+    'status.memoRecovery': 'Memo recovery',
 
     'file.title': 'File',
     'file.group.file': 'FILE',
@@ -1083,8 +1085,9 @@ export function detectLang() {
   const list = (nav?.languages && nav.languages.length)
     ? nav.languages : [nav?.language || 'en'];
   for (const l of list) {
-    if (/^ja/i.test(l)) return 'ja';
-    if (/^en/i.test(l)) return 'en';
+    // T9-P2-6: "jam" and "enm" are unrelated to the supported ja/en tags.
+    const supported = normalizeLang(l);
+    if (supported) return supported;
   }
   return 'en';
 }

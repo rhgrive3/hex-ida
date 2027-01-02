@@ -25,6 +25,7 @@ function dom() {
       replaceChildren(...nodes) { this.children = []; this._text = ''; this.append(...nodes); },
       remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this); },
       addEventListener(type, fn) { listeners.set(type, [...(listeners.get(type) || []), fn]); }, removeEventListener() {},
+      dispatchEvent(event) { for (const fn of listeners.get(event.type) || []) fn.call(this, event); return !event.defaultPrevented; },
       click() { for (const fn of listeners.get('click') || []) fn({ preventDefault() {}, stopPropagation() {} }); },
       querySelectorAll(sel) {
         const out = [];

@@ -291,14 +291,25 @@ function waitForDocumentElement() {
 function launcher(text, busy) {
   let button = document.getElementById('hex-secure-loader');
   if (!button) { button = document.createElement('button'); button.id = 'hex-secure-loader'; Object.assign(button.style, { position:'fixed',right:'12px',bottom:'12px',zIndex:'2147483647',minHeight:'44px',maxWidth:'min(92vw,520px)',padding:'8px 12px',border:'0',borderRadius:'12px',background:'#111827',color:'#fff',font:'600 13px system-ui',boxShadow:'0 4px 18px rgba(0,0,0,.28)' }); document.documentElement.append(button); }
-  button.textContent = text; button.disabled = !!busy; button.dataset.hexLoaderVersion = LOADER_VERSION; return button;
+  button.textContent = text; button.disabled = !!busy; button.dataset.hexLoaderVersion = LOADER_VERSION;
+  // REG-STATIC-STARTUP-NOTICE: the standalone HTML notice is independent of
+  // this script. Remove it only once the real launcher owns the status.
+  // Installed userscripts must never remove a similarly named host element.
+  if (RAW_HEX_ORIGIN === '__HEX_RUNTIME_ORIGIN__') document.getElementById('hex-standalone-startup')?.remove();
+  return button;
 }
 function showFailure(error) {
   const message = String(error?.message || error || 'Unknown startup error.');
   const isWrongBuild = error?.status === 409 || error?.code === 'wrong-build' || /\(409\)|wrong-build/i.test(message);
   if (isWrongBuild) {
-    const button = launcher(`Hex ${LOADER_LABEL} outdated — update required · ${message.slice(0, 100)}`, false);
-    button.title = message;
+    // REG-INSTALLED-UPDATE-GUIDANCE: reloading a host page does not update an
+    // installed userscript. Give the actual prerequisite before offering reload.
+    // A standalone page, by contrast, can fetch the current HTML on reload.
+    const standalone = RAW_HEX_ORIGIN === '__HEX_RUNTIME_ORIGIN__';
+    const guidance = standalone ? 'update required — reload this page'
+      : 'update required in your userscript manager — reload after updating';
+    const button = launcher(`Hex ${LOADER_LABEL} outdated — ${guidance} · ${message.slice(0, 100)}`, false);
+    button.title = `${guidance}. ${message}`;
     button.onclick = () => {
       try { globalThis.location?.reload?.(); } catch {}
     };
