@@ -1,5 +1,6 @@
 import { getCanonicalCounts } from './canonical-counts.js';
 import { discoveryIncompleteReason } from '../symbols.js';
+import { prettyName, readableName, isMangled } from '../rtti.js';
 import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
 import { isMappedRegion } from '../binary/region-lookup.js';
 import { isGlobalDataSection } from '../linkage.js';
@@ -439,13 +440,19 @@ function refreshNames(index, symbols) {
 }
 
 function foldedAlias(name) {
-  if (name && (name.startsWith('_Z') || name.startsWith('__Z') || name.startsWith('_$s') || name.startsWith('$s') || name.startsWith('_R'))) {
-    try {
-      const dm = demangleSymbol(name);
-      if (dm && dm !== name) return String(dm).toLowerCase();
-    } catch { recordFallback('explorer-index:demangle'); }
+  if (!name || (!isMangled(name) && !/^_?_R/.test(name))) return '';
+  // PR #10307 (tests/ui/issue-bainary-L3-omnibox.test.mjs): Widget<int>::tick
+  // and Widget::tick have the same short name. Include both UI spellings
+  // before filtering, including in the substring worker and sparse pages.
+  const aliases = new Set();
+  try {
+    const dm = demangleSymbol(name);
+    if (dm && dm !== name) aliases.add(dm.toLowerCase());
+  } catch { recordFallback('explorer-index:demangle'); }
+  for (const label of [readableName(name), prettyName(name)]) {
+    if (label && label !== name) aliases.add(label.toLowerCase());
   }
-  return '';
+  return [...aliases].join('\0');
 }
 
 // REG-SPARSE-NAME-PAGE (tests/ux-search-xref-explorer-reliability.test.mjs):
@@ -860,8 +867,8 @@ export async function queryFunctionsFast(
         if (searchAddresses) ensureAddressLabel(entry);
         let rank = entry.nameLower == null ? -1 : matchRank(entry.nameLower, entry.hexLower ?? '', q, hexQuery);
         let byInferred = false;
-        if (entry.demangledLower) {
-          const dmRank = matchRank(entry.demangledLower, entry.hexLower ?? '', q, hexQuery);
+        if (entry.demangledLower) for (const alias of entry.demangledLower.split('\0')) {
+          const dmRank = matchRank(alias, entry.hexLower ?? '', q, hexQuery);
           if (dmRank >= 0 && (rank < 0 || dmRank < rank)) rank = dmRank;
         }
         if (rank < 0 && inferred?.[entry.position]) {

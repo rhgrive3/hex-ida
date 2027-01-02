@@ -402,7 +402,7 @@ test('#10273: one quoted text cannot span a terminator or decoding error', async
   assert.equal(evidenceExcerpt('one\ufffdtwo', 36), 'one');
   assert.equal(evidenceExcerpt('通常の文章', 36), '通常の文章');
   assert.equal(evidenceExcerpt('XscoreYYY', 36, 'score'), '…score…');
-  for (const label of ['highScore', 'highScoreTotal', 'scoreboard', 'score_total']) {
+  for (const label of ['highScore', 'highScoreTotal', 'scoreboard', 'score_total', 'highscoretotal', 'HIGHSCOREBOARD']) {
     assert.equal(evidenceExcerpt(label, 36, 'score'), label);
   }
 });

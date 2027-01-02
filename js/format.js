@@ -26,7 +26,10 @@ export function evidenceExcerpt(value, max, word = '') {
   // REG-SCORE-EXCERPT (tests/evidence-strings.test.mjs): in XscoreYYY
   // there is no trustworthy record boundary. Show an explicitly partial match
   // without claiming it is a standalone string. Keep named words like highScore.
-  if (/^[a-z]{4,}$/.test(key) && /^[A-Za-z]+$/.test(part) && key.length + 2 <= max) {
+  // PR #10307: uniform-case labels such as HIGHSCOREBOARD carry no
+  // evidence of a join. Leave them readable in full.
+  if (/^[a-z]{4,}$/.test(key) && /^[A-Za-z]+$/.test(part) && /[a-z]/.test(part)
+      && /[A-Z]/.test(part) && key.length + 2 <= max) {
     const at = part.toLowerCase().indexOf(key);
     const end = at + key.length;
     if (at > 0 && end < part.length && !/[a-z][A-Z]/.test(part.slice(at - 1, at + 1))) {

@@ -431,6 +431,11 @@ test('REG-DEMANGLED-JUMP: Enter only jumps to unambiguous display names', async 
       app.symbols.gen = 1;
       assert.deepEqual(await submit('Widget::tick'), []);
       assert.deepEqual(await submit('Widget::tick(int)'), ['/function/4096/pseudocode']);
+      // PR #10307: template arguments disappear from the short name.
+      app.symbols.names[0] = '_ZN6WidgetIiE4tickEv';
+      app.symbols.gen++;
+      assert.deepEqual(await submit('Widget::tick'), []);
+      assert.deepEqual(await submit('Widget<int>::tick()'), ['/function/4096/pseudocode']);
       app.symbols.renames = new Map([[INTERNAL_ADDR, 'renamed']]);
       assert.deepEqual(await submit('Widget::tick()'), []);
     } finally { cc.destroy(); }

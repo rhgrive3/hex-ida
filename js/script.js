@@ -36,7 +36,7 @@ import { architectureAdapter, unsupportedArchitectureResult, UnsupportedArchitec
 import { Emulator, emulatorImage } from './emu.js';
 
 export { UnsupportedArchitectureError } from './architecture/index.js';
-import { runInSandbox, rpcValueSize, SANDBOX_EXECUTION_CONTEXT } from './sandbox.js';
+import { runInSandbox, markStringPage, SANDBOX_EXECUTION_CONTEXT } from './sandbox.js';
 import { investigationServiceFor } from './analysis/investigation-service.js';
 
 function executableRegionForAddress(app, address) {
@@ -638,20 +638,12 @@ export function createApi(app, out, options = {}) {
         ? Math.min(MAX_STRING_SCAN, requestedScan)
         : MAX_STRING_SCAN;
       const total = source.length;
-      // Reserve room for the array and its scan metadata. The sandbox still
-      // checks the entire reply independently, including earlier calls.
-      let remaining = hasHostContext ? trailingContext.remainingOutputBytes - 512 : Infinity;
-      let outputLimited = false;
       let scanned = 0;
       while (scanned < total && scanned < maxScanned) {
         throwIfAborted(signal);
         const s = source[scanned++];
         const text = s?.text;
         if (typeof text === 'string' && (!q || text.toLowerCase().includes(q))) {
-          if (Number.isFinite(remaining)) {
-            remaining -= rpcValueSize(s);
-            if (remaining < 0) { outputLimited = true; break; }
-          }
           results.push(s);
           if (results.length >= max) break;
         }
@@ -662,15 +654,16 @@ export function createApi(app, out, options = {}) {
         }
       }
       throwIfAborted(signal);
-      const complete = !outputLimited && scanned >= total;
+      const complete = scanned >= total;
       Object.assign(results, {
         complete,
         completeness: complete ? 'complete' : 'partial',
         scanned,
         total,
-        capped: outputLimited || (results.length >= max && total > results.length),
-        reason: outputLimited ? 'output-budget-exhausted' : complete ? null : (scanned >= maxScanned ? 'scan-budget-exhausted' : 'result-limit'),
+        capped: results.length >= max && total > results.length,
+        reason: complete ? null : (scanned >= maxScanned ? 'scan-budget-exhausted' : 'result-limit'),
       });
+      if (hasHostContext) markStringPage(results);
       return results;
     },
 
