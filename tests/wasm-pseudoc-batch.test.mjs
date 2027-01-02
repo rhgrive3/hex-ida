@@ -337,8 +337,11 @@ test('REG-UNSHOWN-LANDING-PAD: preserve full-width addresses, fallthrough, termi
     const prefix = visible < 0 ? hidden : hidden.slice(0,visible);
     const detached = blocksWithoutDirectEntry(model).includes(20);
     assert.equal(count, Number(detached && prefix.slice(0,-1).some(i=>i.isCall)));
-    assert.throws(()=>unshownEntryBlocks(model,map,{_engine:'js'}),
-      {code:'AUTO_WASM_REQUIRED',domain:'unshown_entries',operation:'hex_auto_structure'});
+    assert.equal(count,unshownEntryBlocks(model,map,{_engine:'js'}));
+    for (const mode of [{autoWasm:true}, {engineOnly:true}]) {
+      assert.throws(()=>unshownEntryBlocks(model,map,{...mode,_engine:'js'}),
+        {code:'AUTO_WASM_REQUIRED',domain:'unshown_entries',operation:'hex_auto_structure'});
+    }
     return count;
   };
   const before=getWasmCallCount('unshown_entries');

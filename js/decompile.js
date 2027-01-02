@@ -4,6 +4,7 @@
  * the already-produced decompiler snapshot; never re-decompile that snapshot
  * through the legacy architecture path. */
 import { declarationBearingSource, namedGlobalAddressPreludeText } from './decompiler/c-output-closure.js';
+import { blocksWithoutDirectEntry } from './expr.js';
 import { decompile as baseDecompile } from './decompile-base.js';
 import { markUnprovenArm64WideReturn } from './analysis/arm64-wide-return-publication.js';
 import { withholdUnmodeledArm64SimdConversion } from './analysis/arm64-simd-conversion-publication.js';
@@ -791,8 +792,30 @@ export function arm64CodeBreaks(words, baseAddr, options = {}) {
  * Regression: tests/issue-bainary-call-conservation.test.mjs.
  */
 export function unshownEntryBlocks(model, sourceMap, options = {}) {
-  // A standalone count has no partial-result channel.
-  return landingPadCount(model, sourceMap, options) ?? autoWasmRequired('unshown_entries', 'hex_auto_structure');
+  const count = landingPadCount(model, sourceMap, options);
+  if (count != null) return count;
+  // REG-UNSHOWN-LANDING-PAD (wasm-pseudoc-batch.test.mjs). Preserve
+  // the explicit JS witness for standalone callers. Never run it as
+  // recovery from a failed native scan or on a strict request.
+  if (options.autoWasm || options.engineOnly || getEngineMode(options) !== 'js') {
+    autoWasmRequired('unshown_entries', 'hex_auto_structure');
+  }
+  const starts = new Set(blocksWithoutDirectEntry(model));
+  if (!starts.size) return 0;
+  const shown = new Set();
+  for (const entry of sourceMap) for (const address of entry?.source?.addresses ?? []) shown.add(String(BigInt(address)));
+  const isShown = (insn) => insn?.address != null && shown.has(String(BigInt(insn.address)));
+  const code = (model.instructions || []).filter((insn) => insn?.address != null && !insn.data);
+  let places = 0;
+  for (let i = 0; i < code.length; i++) {
+    if (!starts.has(code[i].row)) continue;
+    // The clean-up runs on through its own blocks until shown code or the next pad.
+    let end = i;
+    while (end < code.length && !isShown(code[end]) && (end === i || !starts.has(code[end].row))) end++;
+    // A last call only hands the exception on (`_Unwind_Resume`).
+    if (code.slice(i, end - 1).some((insn) => insn.isCall)) places++;
+  }
+  return places;
 }
 
 function landingPadCount(model, sourceMap, options) {
