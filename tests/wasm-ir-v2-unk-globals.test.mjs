@@ -627,7 +627,7 @@ test('live ELF storage refuses thread-local templates, including stripped progra
 // REG-IR-LIVE-RO-OBJECT: an escaped pointer does not say that all users read
 // only the first 64 bytes. In Embench Huffbench memcmp needs the entire object.
 test('linked static ELF preserves a proven read-only object passed to an external function', () => {
-  function fixture({size=500, duplicate=false, mapped=500, type=2, aliases=false}={}) {
+  function fixture({size=500, duplicate=false, mapped=500, type=2, aliases=false, stripped=false}={}) {
     const offset = 64 + 56, va = 0x1808, symbols = 536;
     const payload = new Uint8Array(symbols + 72);
     payload.fill(0x6d, 0, 500);
@@ -650,13 +650,19 @@ test('linked static ELF preserves a proven read-only object passed to an externa
         {name:'.strtab',type:3,offset:offset+512,size:16},
         {name:'.symtab',type:2,offset:offset+symbols,size:72,entsize:24,link:3}]});
     new DataView(buf.buffer).setUint16(16,type,true);
+    if (stripped) new DataView(buf.buffer).setUint16(60, 3, true); // retain only .shstrtab and .rodata
     return buf;
   }
   const src = 'extern unsigned char unk_1808[];\nextern int compare_bytes();\nint f(void) { return compare_bytes(unk_1808, 500); }';
   const result = (opts) => materializeIrV2UnkGlobals(src, {fileBytes:fixture(opts),linkedImageStorage:true});
   assert.match(result().text, /static const uint8_t __hex_unk_ro_1808\[508\]/);
   assert.match(result().text, /0xe7\s*\n?\s*\};/); // true last object byte, not zero padding
-  for (const opts of [{size:501}, {mapped:499}, {duplicate:true}, {aliases:true}]) {
+  // #10321: an unnamed escape still needs the complete backing span.
+  const stripped = result({stripped:true});
+  assert.equal(stripped.unresolvedUnkCount, 0);
+  assert.match(stripped.text, /static const uint8_t __hex_unk_ro_1808\[508\]/);
+  assert.match(stripped.text, /0xe7\s*\n?\s*\};/);
+  for (const opts of [{size:501}, {mapped:499}, {duplicate:true}, {aliases:true}, {stripped:true, mapped:499}]) {
     const refused = result(opts);
     assert.ok(refused.unresolvedUnkCount > 0, JSON.stringify(opts));
     assert.equal(refused.text,src);

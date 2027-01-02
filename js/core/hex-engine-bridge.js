@@ -5640,11 +5640,7 @@ function linkedReadOnlyObjectSizes(fileBytes, elf, wanted) {
   if (!loads?.length || elf.secs.some(s => [4, 9, 19].includes(s.type))) return result;
   const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
   if (dv.getUint16(16, true) !== 2 || dv.getUint16(18, true) !== 183) return result;
-  // REG-ELF-RELOC-REFRESH. Only static object proofs need the name
-  // index. A dynamic scalar load must not walk 50,000 unrelated functions.
-  const {dataSyms} = parseElf64SectionsAndSyms(fileBytes);
-  wanted = new Set([...wanted].filter(va => dataSyms.has(va)));
-  if (!wanted.size || wanted.size > 32) return result;
+  if (wanted.size > 32) return result;
   const objectsBySection = new Map();
   const matchedSections = new Map();
   let budget = 65536;
@@ -6308,11 +6304,28 @@ function materializeIrV2UnkGlobalsCore(inputText, options, returnExtents, guardE
     return null;
   };
 
-  const bareObjectUses = new Set();
+  const bareCandidates = new Set();
   if (options.linkedImageStorage === true && elfInfo && !guardElf) {
     for (const use of unkMap.values()) {
-      if (!use.defined && use.allUses === 1 && use.accessUses === 0 && !use.hasDynamicAccess &&
-          !use.scaled && !use.rawOffsets.length) bareObjectUses.add(use.pageVa);
+      if (!use.defined && use.reads.escapes && use.allUses === 1 && use.accessUses === 0 && !use.hasDynamicAccess &&
+          !use.scaled && !use.rawOffsets.length) bareCandidates.add(use.pageVa);
+    }
+  }
+  // #10321 (REG-IR-LIVE-RO-OBJECT): compare_bytes(unk_1808, 500) in a
+  // stripped image must still check and copy the full backing span. Require
+  // object proofs only for named candidates, even when ET_DYN precludes one.
+  // REG-ELF-RELOC-REFRESH: scalar loads never need the large name index.
+  const bareObjectUses = new Set();
+  if (bareCandidates.size) {
+    const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
+    for (const table of elfInfo.secs) {
+      if ((table.type !== 2 && table.type !== 11) || table.entsize < 24) continue;
+      const end = Math.min(fileBytes.length, Number(table.offset + table.size));
+      for (let p = Number(table.offset); p + 24 <= end; p += table.entsize) {
+        if ((fileBytes[p + 4] & 15) !== 1 || !dv.getUint16(p + 6, true)) continue;
+        const va = dv.getBigUint64(p + 8, true);
+        if (bareCandidates.has(va)) bareObjectUses.add(va);
+      }
     }
   }
   const objectSizes = linkedReadOnlyObjectSizes(fileBytes, elfInfo, bareObjectUses);
@@ -6446,6 +6459,16 @@ function materializeIrV2UnkGlobalsCore(inputText, options, returnExtents, guardE
         unresolvedUnkCount += 1;
         continue;
       }
+    }
+
+    // #10321: section bytes alone cannot back the last byte of a stripped
+    // 500-byte .rodata when its only PT_LOAD ends after 499 bytes.
+    if (linkedImage && reads.escapes && bareCandidates.has(pageVa) &&
+        !loadSegs.some(seg => (seg.flags & 7) === 4 && startVa >= seg.vaddr &&
+          pageVa + BigInt(dynSpan) <= seg.vaddr + seg.filesz && seg.filesz <= seg.memsz &&
+          seg.offset + seg.filesz <= BigInt(fileBytes.length))) {
+      unresolvedUnkCount++;
+      continue;
     }
 
     // #35: never materialize unk_<hex> when referenced addresses fall in executable code.
