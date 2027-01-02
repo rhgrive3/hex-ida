@@ -46,6 +46,12 @@ const browser = await chromium.launch({ headless:true, args:['--no-sandbox'] });
 try {
   const context = await browser.newContext({ viewport:{ width:1024, height:768 }, locale:'ja-JP' });
   const page = await context.newPage();
+  // PR #10313: both app.js and ux.js start on a cold load. Only a
+  // cached file should request the prompt, even through the UX entry.
+  const prompts = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/js/ui/cached-file-prompt.js') prompts.push(request.url());
+  });
   await page.addInitScript(() => {
     if (localStorage.getItem('test-commit')) window.__HEX_DEPLOYMENT_COMMIT__ = localStorage.getItem('test-commit');
     window.__paths = [location.hash];
@@ -82,9 +88,16 @@ try {
   for (let i = 0; i < 100 && !await stored(); i++) await page.waitForTimeout(50);
   const report = await page.evaluate(() => window.__app.autoReport.snapshotId);
 
+  assert.equal(prompts.length, 0, 'no restore prompt module on a cold start');
   // Reload before any delayed save can run.
   await go('/explorer/strings?q=score');
   await page.reload({ waitUntil:'domcontentloaded' });
+  const offer = page.locator('.ui-cache-resume');
+  await offer.waitFor();
+  assert.equal(prompts.length, 1, 'fetch the prompt for the saved file');
+  assert.match(await offer.innerText(), /reload\.bin[\s\S]*キャッシュ/);
+  assert.ok(await page.evaluate(() => !window.__app.store.get('fileInfo')));
+  await offer.getByRole('button', {name:'今すぐ再開'}).click();
   await settled();
   assert.deepEqual(await visited(), ['#/explorer/strings?q=score'], 'the reload must not pass through another screen');
   await onScreen('explorer');
@@ -141,6 +154,12 @@ try {
     hash:location.hash,
   }));
   assert.deepEqual(updated, { fromStorage:false, stages:false, hash:'#/results' });
+  // REG-RESUME-CHOICE: declining must not look like a missing file.
+  await page.reload({waitUntil:'domcontentloaded'});
+  await offer.getByRole('button', {name:'開かない'}).click();
+  assert.equal(await page.evaluate(() => window.__app.startupRestoreReady), false);
+  assert.equal(await page.evaluate(() => !!window.__app.store.get('fileInfo')), false);
+  assert.equal(await page.locator('.ui-resume-note:not([hidden]), .ui-cache-resume').count(), 0);
   console.log('reload-resume.browser: ok');
 } finally {
   await browser.close();

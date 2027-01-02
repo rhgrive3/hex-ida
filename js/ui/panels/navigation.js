@@ -1,13 +1,13 @@
 import { capturePanelBinary } from './binary-snapshot.js';
 import { isStringCandidate } from '../../binary/region-lookup.js';
-import { prettyName, readableName, isMangled } from '../../rtti.js';
+import { prettyName } from '../../rtti.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, groupRow, tapRow, toast, alertDialog, userError } from "../../ui.js";
 import { addrHex, addrText, parseAddress, parseAddressExpr, parseHexPattern } from "../../format.js";
-import { numericResultOwner } from './search.js';
+import { numericResultOwner, numericInstructionText } from './search.js';
 import { numberQuery } from "../numeric-pattern.js";
 import { t, pick } from "../../i18n.js";
-import { queryStrings, queryFunctionsFast } from "../explorer-index.js";
+import { queryStrings, queryFunctionsFast, matchesDisplayName } from "../explorer-index.js";
 
 export function showJump(app) {
   const region = app.store.get("currentRegion");
@@ -186,8 +186,7 @@ export function showJump(app) {
           const wanted = query.toLowerCase();
           const hits = new Set();
           for (const {name, addr, inferred} of result.items) {
-            if (inferred || !isMangled(name) && !/^_?_R/.test(name)) continue;
-            if (prettyName(name).toLowerCase() === wanted || readableName(name).toLowerCase() === wanted) hits.add(addr);
+            if (!inferred && matchesDisplayName(name, wanted)) hits.add(addr);
           }
           if (hits.size === 1) v = hits.values().next().value;
         }
@@ -388,7 +387,7 @@ export function showSearch(app) {
       for (; shown < end; shown++) {
         const it = items[shown];
         frag.append(tapRow(it?.addr != null ? (kind === 'num' ? addrHex : addrText)(it.addr) : "—", {
-          sub: kind === 'num' ? [numericResultOwner(app, {...it, region}), it.instruction || it.text].filter(Boolean).join(' · ') : it?.text ?? "",
+          sub: kind === 'num' ? [numericResultOwner(app, {...it, region}), numericInstructionText(it)].filter(Boolean).join(' · ') : it?.text ?? "",
           onTap: () => {
             sheet.close();
             if (it.addr != null && typeof app.goToAddress === "function") {

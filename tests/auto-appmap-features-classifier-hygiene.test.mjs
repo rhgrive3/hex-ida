@@ -452,3 +452,21 @@ test('REG-RECOGNITION-SPARSE: preserve stored fingerprints and prefer current se
     assert.equal(fresh.semanticHash, fingerprintFunction({ address:1n, semantic:{ writes:['field'] } }).semanticHash);
   }
 });
+
+test('REG-FEATURE-LANGUAGE: a cached category uses the active language, including metadata', async () => {
+  const { setLang, lang } = await import('../js/i18n.js');
+  const { featureLabelOf } = await import('../js/features.js');
+  const before = lang();
+  try {
+    setLang('en');
+    const index = await classifyFeaturesAndEngineAsync([{text:'audio volume', addr:1n},
+      {text:'AppDelegate', addr:2n, section:'__objc_classname'}]);
+    const audio = index.features.find(f => f.id === 'audio');
+    assert.equal(audio.label, 'Sound');
+    setLang('ja');
+    assert.equal(featureLabelOf(audio.id), '音・BGM');
+    assert.equal(featureLabelOf(index.metadata[0].id), 'Objective-C クラス名');
+  } finally {
+    setLang(before);
+  }
+});

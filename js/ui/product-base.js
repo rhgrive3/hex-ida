@@ -35,7 +35,7 @@ import {
 import { findGlobals, importInventory } from '../linkage.js';
 import { patchVirtualAddress } from '../patch.js';
 import { inlinePatchAddress } from './inline-patch-entry.js';
-import { findCxxClasses, demangleSwiftObjcBridgeName, isMangled, readableName } from '../rtti.js';
+import { findCxxClasses, demangleSwiftObjcBridgeName } from '../rtti.js';
 import { GOAL_BUTTON_LABELS } from '../goals.js';
 import { compileGoal } from '../goalc.js';
 import { arm64DisplayOptions, decompile, decompiledText } from '../decompile.js';
@@ -8250,8 +8250,7 @@ function resolveUniqueExactSymbol(app, name, { requireFunction = false, excludeE
     const hits = new Set();
     for (const item of functions) {
       const raw = item?.name;
-      if (typeof raw !== 'string' || item.inferred || (!isMangled(raw) && !/^_?_R/.test(raw))) continue;
-      if (prettyName(raw).toLowerCase() !== wanted && readableName(raw).toLowerCase() !== wanted) continue;
+      if (item.inferred || !explorerIndex.matchesDisplayName(raw, wanted)) continue;
       const addr = toBigIntStrict(item.addr);
       if (addr == null || renamedAddrs.has(addr) || !isFunctionStart(app, addr)) continue;
       if (excludeExternal && isExternalSymbolAddr(app, addr)) continue;
@@ -8759,6 +8758,26 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     bookmarkLabel,
     functionName,
     matchingFunctionItems,
+    // REG-STRIPPED-CLASS: use the same verified owner names as the class index.
+    classSearch: (app, qualified, call) => {
+      const items = getClassEntities(app);
+      // PR #10317: cocos2d::Director is itself a class. Keep the full
+      // name before considering the owner of a possible method.
+      if (!call && items.some(item => item.name === qualified)) return { query: qualified, exact: true };
+      const owner = qualified.slice(0, qualified.lastIndexOf('::'));
+      if (owner && items.some(item => item.name === owner)) return { query: owner, exact: true };
+      const target = call || owner.includes('::') ? owner : qualified;
+      const split = target.lastIndexOf('::');
+      const prefix = split < 0 ? '' : target.slice(0, split + 2);
+      const leaf = target.slice(prefix.length);
+      if (!leaf) return null;
+      // The older cocos2d::CCDirector is a related class, not an alias
+      // for cocos2d::Director. Offer a search, never a method address.
+      const related = prefix && items.some(item => item.name.startsWith(prefix)
+        && item.name.endsWith(leaf));
+      if (related || classesIncomplete(app) || app.classInfoPending?.()) return { query: leaf, exact: false };
+      return null;
+    },
     externalItems,
     dataItems,
     // The string scan is cached on app.stringIndex (see App#ensureStrings).
