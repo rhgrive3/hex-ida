@@ -814,3 +814,47 @@ test('#10308 packed FMOV initializes the GP register that raw asm reads before a
       return raw_input(data, 0) != 100;
     }`);
 });
+
+test('#10308 packed FMOV aliases reach every physical asm input without rereading V1', async () => {
+  const { decompile: emit } = await import('../../js/decompile.js');
+  const load = ['ldr','q1, [x0]',0x3dc00001], reload = ['ldr','q1, [x0, #16]',0x3dc00401];
+  const wide = ['fmov','x8, d1',0x9e660028], narrow = ['fmov','w8, s1',0x1e260028];
+  const copy = ['mov','x9, x8',0xaa0803e9], copyW = ['mov','w9, w8',0x2a0803e9];
+  const next = ['add','x12, x9, #0',0x9100012c], result = ['fmov','x0, d1',0x9e660020];
+  const read8 = ['crc32x','w10, w1, x8',0x9ac84c2a], read9 = ['crc32x','w11, w1, x9',0x9ac94c2b];
+  const read12 = ['crc32x','w11, w1, x12',0x9acc4c2b];
+  const old = 0x12345678abcdef01n, low = BigInt.asUintN(32, old), fresh = 83n;
+  for (const [sequence, first, second] of [
+    [[wide, copy, read8, read9, reload, result], old, old],
+    [[wide, read8, copy, read9, reload, result], old, old],
+    [[wide, reload, copy, read8, read9, result], old, old],
+    // Reusing the load address for the return evicts the memory expression.
+    [[wide, copy, reload, result, read8, read9], old, old],
+    [[wide, copy, reload, wide, read8, read9, result], fresh, old],
+    [[wide, copy, ['mov','x8, #3',0xd2800068], next, read8, read12, result], 3n, old],
+    [[wide, copy, ['mov','x9, #5',0xd28000a9], read8, read9, reload, result], old, 5n],
+    [[narrow, copyW, read8, read9, reload, result], low, low],
+    [[wide, copyW, read8, read9, reload, result], old, low],
+    [[narrow, copy, read8, read9, next, reload, read12, result], low, low],
+  ]) {
+    const model = fmovModel([load, ...sequence, ['add','x0, x0, x10',0x8b0a0000],
+      ['add','x0, x0, x11',0x8b0b0000], ['ret','',0xd65f03c0]], 'raw_copies');
+    for (const insn of model.instructions) if (insn.mnemonic === 'crc32x') insn.unknownMnemonic = false;
+    const body = emit(model,{_engine:'js',arch:'arm64',name:'raw_copies',forceLegacyDecompiler:true}).pseudocode;
+    assert.equal(body.match(/__builtin_memcpy\(/g)?.length, sequence.includes(reload) ? 2 : 1, body);
+    if (second === old) assert.match(body, /\bx(?:9|12) = __hex_fmov_1;/, body);
+    if (second === 5n) assert.doesNotMatch(body, /\bx9 = __hex_fmov_1;/, body);
+    // Check each input at its actual use, including overwritten CRC destinations.
+    let count = 0;
+    const checked = body.replace(/__asm\("crc32x w(10|11), w1, x(8|9|12)"\);/g, (_, dst, src) => {
+      ++count;
+      return 'if (x' + src + ' != ' + (dst === '10' ? first : second) + 'ULL) return 0; x' + dst + ' = 1;';
+    });
+    assert.equal(count, sequence.filter(insn => insn[0] === 'crc32x').length, body);
+    runC(checked + `
+      int main(void) {
+        uint64_t data[4] = {${old}ULL, 0, ${fresh}ULL, 0};
+        return raw_copies(data, 0) != ${(sequence.includes(reload) ? fresh : old) + 2n}ULL;
+      }`);
+  }
+});

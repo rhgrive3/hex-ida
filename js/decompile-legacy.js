@@ -370,7 +370,7 @@ function buildContext(model, o) {
 
   const aliases = values ? argAliases(model, values) : new Map();
 
-  const material = values ? decideMaterial(model, values) : null;
+  const material = values ? decideMaterial(model, values, packedFmov) : null;
   // REG-FMOV-PACKED-BITS: LDR before CSEL is unconditional. Never sink
   // it into one arm or reload after an aliasing store.
   if (material && packedFmov.size) {
@@ -572,7 +572,7 @@ function argAliases(model, vg) {
 
 const INLINE_MAX = 14;      // 埋め込みを許す式の大きさ
 
-function decideMaterial(model, vg) {
+function decideMaterial(model, vg, packedFmov) {
   const insns = model.instructions || [];
   const blocks = model.basicBlocks || [];
   const blockOf = new Map();
@@ -648,6 +648,7 @@ function decideMaterial(model, vg) {
   const lastInBlock = new Map();
   const lastInBlockRow = new Map();
   const lastCallRow = new Map();
+  const packedGpDefs = new Set();
   const defRows = new Map();       // ノード → そのノードを置いた行の一覧
   for (const insn of insns) {
     const bi = blockOf.get(insn.row);
@@ -659,6 +660,14 @@ function decideMaterial(model, vg) {
       }
     }
     for (const reg of Object.keys(made)) {
+      // #10308: MOV X9,X8 can share FMOV X8,D1's value. A W/X
+      // conversion creates a new value that may itself have GP aliases.
+      const value = made[reg];
+      if (packedFmov.size && reg[0] === 'x' &&
+          (arm64FmovTransfer(insn)?.toGp || (value?.k === 'un' &&
+           (value.op === 'uxt32' || value.op === 'uxt64') && packedGpDefs.has(value.a)))) {
+        packedGpDefs.add(value);
+      }
       lastInBlock.set(bi + ':' + reg, made[reg]);
       lastInBlockRow.set(bi + ':' + reg, insn.row);
       const list = defRows.get(made[reg]) || [];
@@ -696,7 +705,7 @@ function decideMaterial(model, vg) {
     if (nodeValue.k === 'call') { canonical.set(nodeValue, list[0]); continue; }
     // Use the recorded original definition of a captured value, not a
     // later aliasing MOV that could re-evaluate the same load or call.
-    if (highProductPinnedDefs.has(nodeValue)) {
+    if (highProductPinnedDefs.has(nodeValue) || packedGpDefs.has(nodeValue)) {
       const origin = vg.nodeDef.get(nodeValue);
       const actual = origin && list.find(d => d.row === origin.row && d.reg === origin.reg);
       if (actual) { canonical.set(nodeValue, actual); continue; }
@@ -756,6 +765,27 @@ function decideMaterial(model, vg) {
   const rawFallbackRegs = new Set();
   const pinnedPhysicalCopies = new Set();
   const rawReadNodes = new Set();
+  // #10308: raw assembly names each physical input, even when several
+  // registers hold the same graph node. Pin only the definition reaching
+  // this read. A subsequent overwrite can give the same register a new value.
+  const preserveRawInput = (insn, reg) => {
+    const input = vg.at(insn.row, reg);
+    // A write to the address register can evict the expression for the
+    // vector load, but the captured GP value still reaches the consumer.
+    const value = input?.k === 'reg' && packedGpDefs.has(input.prevDef) ? input.prevDef : input;
+    if (!value || !vg.nodeDef.has(value)) return;
+    opaqueInputs.add(value);
+    rawReadNodes.add(value);
+    if (!highProductPinnedDefs.has(value) && !packedGpDefs.has(value)) return;
+    const candidates = defRows.get(value) || [];
+    for (let i = candidates.length - 1; i >= 0; --i) {
+      const d = candidates[i];
+      if (d.row < insn.row && d.reg === reg && blockOf.get(d.row) === blockOf.get(insn.row)) {
+        pinnedPhysicalCopies.add(d.row + ':' + d.reg);
+        break;
+      }
+    }
+  };
   // A SUBS operand may feed both a result and a condition. Preserve original
   // GP loads (including wrapped W values) instead of repeating their read.
   const snapshotLoads = new Set();
@@ -829,11 +859,7 @@ function decideMaterial(model, vg) {
     if ((base === 'bfi' || base === 'bfxil' || (base === 'movk' && !modeled)) && writes.length) {
       const d = writes[0];
       rawFallbackRegs.add(d);
-      const prev = vg.at(insn.row, d);
-      if (prev && vg.nodeDef.has(prev)) {
-        opaqueInputs.add(prev);
-        rawReadNodes.add(prev);
-      }
+      preserveRawInput(insn, d);
     }
     if (writes.length && resolvedFallback) {
       if (!modeled) {
@@ -848,23 +874,7 @@ function decideMaterial(model, vg) {
     if (modeled) continue;
     for (const reg of insn.reads || []) {
       rawFallbackRegs.add(reg);
-      const value = vg.at(insn.row, reg);
-      if (value && vg.nodeDef.has(value)) {
-        opaqueInputs.add(value);
-        rawReadNodes.add(value);
-        if (highProductPinnedDefs.has(value)) {
-          // Raw asm reads the physical name, not the canonical value name.
-          // Keep that register's reaching copy in this block.
-          const candidates = defRows.get(value) || [];
-          for (let i = candidates.length - 1; i >= 0; --i) {
-            const d = candidates[i];
-            if (d.row < insn.row && d.reg === reg && blockOf.get(d.row) === blockOf.get(insn.row)) {
-              pinnedPhysicalCopies.add(d.row + ':' + d.reg);
-              break;
-            }
-          }
-        }
-      }
+      preserveRawInput(insn, reg);
     }
   }
   for (const [nodeValue, first] of vg.nodeDef) {
@@ -1153,6 +1163,11 @@ function decideMaterial(model, vg) {
        * 「その道の最後に入れた値」だから。同じブロックの途中の代入まで
        * 素の名前にすると、1 つの式の中に `x0 + x0` が出て意味が壊れる。
        */
+      // Keep the source immutable for later copies after a GP overwrite.
+      if (rawReadNodes.has(v) && packedGpDefs.has(v)) {
+        names.set(v, '__hex_fmov_' + insn.row);
+        continue;
+      }
       if (rawReadNodes.has(v) ||
           (lost.has(reg) && lastInBlock.get(blockOf.get(insn.row) + ':' + reg) === v) ||
           isDefLiveOut({ row: insn.row, reg }, v)) {
