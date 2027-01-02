@@ -452,6 +452,44 @@ static void test_swift_abi_and_objc_c_syntax() {
   CHECK(std::strstr(res.printed.text, "\"poke:\"") != nullptr);
 }
 
+// #10314: the final two scratch allocations clone the parameter and alias
+// names. A one-byte shortfall in either must not publish a partial AST.
+static void test_integer_formal_oom() {
+  static uint8_t output[512 * 1024], work[512 * 1024];
+  hex::Arena out, scratch;
+  hex::decompiler::UserDecompileContext ctx{};
+  ctx.reset();
+  CHECK(ctx.set_func("word_as_u", 9u, "uint64_t", 8u) == HEX_OK);
+  ctx.integer_formal_count = 1u;
+  ctx.integer_formal_kind[0] = 0x80u | 32u;
+  auto render = [&](size_t capacity) {
+    out.init_fixed(output, sizeof(output));
+    scratch.init_fixed(work, capacity);
+    MiniIrBuilder b;
+    BlockTerm ret{};
+    ret.op = TERM_RET;
+    ret.val = b.param(reg_slot_gp(0u), 32u);
+    ret.succ_true = ret.succ_false = -1;
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &b.count;
+    in.inst_cap = 128u;
+    in.block_terms = &ret;
+    in.block_count = 1u;
+    in.user_ctx = &ctx;
+    return run_ir_c_backend(out, scratch, in, {});
+  };
+  const auto full = render(sizeof(work));
+  CHECK(full.ok && !full.arena_oom);
+  CHECK(std::strstr(full.printed.text, "uint32_t a1 = (uint32_t)hex_formal_1;"));
+  const size_t used = scratch.used();
+  for (size_t shortage : {size_t(1), sizeof("a1") + 1u}) {
+    const auto limited = render(used - shortage);
+    CHECK(!limited.ok && limited.arena_oom);
+    CHECK(!limited.func_ast.params && !limited.printed.text);
+  }
+}
+
 static void test_arena_oom_fails_safely() {
   FullPipelineFixture fx;
   fx.init();
@@ -6393,6 +6431,7 @@ int main() {
   test_two_run_byte_determinism();
   test_loop_structuring_with_linemap();
   test_swift_abi_and_objc_c_syntax();
+  test_integer_formal_oom();
   test_arena_oom_fails_safely();
   test_null_types_and_call_abi_match_unknown_tables();
   test_call_abi_four_arg_prototype_and_partial();

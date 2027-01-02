@@ -1620,11 +1620,17 @@ function setBoundedCacheEntry(map, key, value, maxSize) {
   map.set(key, value);
 }
 
-function parseElf64SectionsAndSyms(fileBytes, useCache = true) {
+function usableElfSymbolName(name) {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) &&
+    !/^sub_[0-9A-Fa-f]+$/.test(name) && !/^global_[0-9A-Fa-f]+$/.test(name) &&
+    !name.startsWith('__') && !name.startsWith('_GLOBAL_') && !C_RESERVED_IDENTIFIERS.has(name);
+}
+
+function parseElf64SectionsAndSyms(fileBytes) {
   if (!(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
   if (fileBytes[0] !== 0x7f || fileBytes[1] !== 0x45 || fileBytes[2] !== 0x4c || fileBytes[3] !== 0x46) return null;
   if (fileBytes[4] !== 2 || fileBytes[5] !== 1) return null; // 64-bit little-endian
-  const cached = useCache ? ELF64_INFO_CACHE.get(fileBytes) : null;
+  const cached = ELF64_INFO_CACHE.get(fileBytes);
   if (cached) return cached;
   const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
   const shoff = Number(dv.getBigUint64(40, true));
@@ -1688,14 +1694,7 @@ function parseElf64SectionsAndSyms(fileBytes, useCache = true) {
           if ((stType === 2 || stType === 1) && stShndx !== 0 && stValue > 0n && symStrSize > 0) {
             const rawSymName = readElfStr(symStrOff, symStrSize, stName);
             const cleanSymName = rawSymName.split('@')[0];
-            if (
-              /^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanSymName)
-              && !/^sub_[0-9A-Fa-f]+$/.test(cleanSymName)
-              && !/^global_[0-9A-Fa-f]+$/.test(cleanSymName)
-              && !cleanSymName.startsWith('__')
-              && !cleanSymName.startsWith('_GLOBAL_')
-              && !C_RESERVED_IDENTIFIERS.has(cleanSymName)
-            ) {
+            if (usableElfSymbolName(cleanSymName)) {
               if (stType === 2) {
                 if (stBind === 1 || stBind === 2) {
                   if (stBind === 1 || !globalFuncSyms.has(stValue)) {
@@ -1785,7 +1784,7 @@ function parseElf64SectionsAndSyms(fileBytes, useCache = true) {
     }
   }
   const info = { secs, syms, globalFuncSyms, localFuncSyms, dataSyms, relativeRelocs, symbolRelocs, dynsymExportedAddrs, dynsymAddrToName };
-  if (useCache) ELF64_INFO_CACHE.set(fileBytes, info);
+  ELF64_INFO_CACHE.set(fileBytes, info);
   return info;
 }
 
@@ -9983,25 +9982,93 @@ function elfPrintfCallImageMatches(words, baseAddr, fileBytes) {
   return true;
 }
 
+// #10314 (REG-DWARF-GP-FORMAL-BITS): the file may have changed after a
+// cached parse. Check the current symbol record, including its name and
+// extent together, without rebuilding unrelated names or relocation tables.
+// The caller has already validated the ELF64 LE header and 1 MiB image cap.
+function matchesCurrentElfFunction(view, address, expected) {
+  const sections = Number(view.getBigUint64(40, true));
+  const stride = view.getUint16(58, true);
+  const count = view.getUint16(60, true);
+  if (!sections || stride < 64 || sections + count * stride > view.byteLength || address <= 0n) return false;
+  // Overlapping section headers must not multiply the work beyond one
+  // file's worth of symbol records and target name bytes.
+  let tableBudget = view.byteLength, nameBudget = view.byteLength;
+  let globalName, localName, size;
+  for (let i = 0; i < count; i++) {
+    const section = sections + i * stride;
+    const type = view.getUint32(section + 4, true);
+    if (type !== 2 && type !== 11) continue; // SHT_SYMTAB, SHT_DYNSYM
+    const start = Number(view.getBigUint64(section + 24, true));
+    const bytes = Number(view.getBigUint64(section + 32, true));
+    const link = view.getUint32(section + 40, true);
+    const entry = Number(view.getBigUint64(section + 56, true));
+    if (entry < 24 || bytes % entry || start + bytes > view.byteLength || link >= count ||
+        bytes > tableBudget) return false;
+    tableBudget -= bytes;
+    const strings = sections + link * stride;
+    const names = Number(view.getBigUint64(strings + 24, true));
+    const limit = names + Number(view.getBigUint64(strings + 32, true));
+    if (view.getUint32(strings + 4, true) !== 3 || limit > view.byteLength) return false; // SHT_STRTAB
+    for (let p = start; p < start + bytes; p += entry) {
+      const info = view.getUint8(p + 4);
+      if ((info & 15) !== 2 || view.getBigUint64(p + 8, true) !== address) continue; // STT_FUNC
+      const extent = Number(view.getBigUint64(p + 16, true));
+      if (extent >= 4) size = extent;
+      if (!view.getUint16(p + 6, true)) continue;
+      let name = '', pos = names + view.getUint32(p, true);
+      while (pos < limit && view.getUint8(pos) && view.getUint8(pos) !== 64) {
+        if (!nameBudget--) return false;
+        name += String.fromCharCode(view.getUint8(pos++));
+      }
+      if (pos === limit || !usableElfSymbolName(name)) continue;
+      // Match parseElf64SectionsAndSyms' global/weak/local precedence.
+      const binding = info >> 4;
+      const candidate = { name, extent };
+      if (binding === 1 || (binding === 2 && !globalName)) globalName = candidate;
+      else if (!binding && !localName) localName = candidate;
+    }
+  }
+  const selected = globalName ?? localName;
+  return size === expected.size && selected?.extent === size && selected.name === expected.name;
+}
+
+// #10314 (REG-DWARF-GP-FORMAL-BITS): "int" and DW_ATE_signed/4 agree
+// on LP64. Normalize only C keywords, never typedefs or plain char, whose
+// signedness is implementation-defined. Keep the original prototype intact.
+function lp64IntegerName(type) {
+  if (typeof type !== 'string' || type.length > 64) return type;
+  const words = type.trim().split(/[ \t]+/);
+  const unsigned = words.includes('unsigned');
+  const signed = words.includes('signed');
+  if (unsigned && signed) return type;
+  const base = words.filter(w => w !== 'signed' && w !== 'unsigned');
+  if (base.length + Number(unsigned || signed) !== words.length) return type;
+  const prefix = unsigned ? 'u' : '';
+  switch (base.sort().join(' ')) {
+    case 'char': return signed || unsigned ? prefix + 'int8_t' : type;
+    case 'short': case 'int short': return prefix + 'int16_t';
+    case '': return signed || unsigned ? prefix + 'int32_t' : type;
+    case 'int': return prefix + 'int32_t';
+    case 'long': case 'int long': case 'long long': case 'int long long': return prefix + 'int64_t';
+    default: return type;
+  }
+}
+
 // Source evidence applies only to the unchanged function bytes in a linked
 // LP64 AArch64 ELF; never infer declarations from display names alone.
 function verifiedIntegerFormals(words, baseAddr, fileBytes, proto) {
   const d = proto?.dwarfIntegerFormals;
   if (!d || !Array.isArray(d.params) || d.params.length < 1 || d.params.length > 8 ||
-      d.returnType !== proto.returnType || !/^(u?int)(8|16|32|64)_t$/.test(d.returnType) ||
+      d.returnType !== lp64IntegerName(proto.returnType) || !/^(u?int)(8|16|32|64)_t$/.test(d.returnType) ||
       d.size !== words.length * 4 || d.params.length !== proto.params?.length ||
-      !d.params.every((t, i) => t === proto.params[i]?.type && /^(u?int)(8|16|32|64)_t$/.test(t))) return null;
+      !d.params.every((t, i) => t === lp64IntegerName(proto.params[i]?.type) && /^(u?int)(8|16|32|64)_t$/.test(t))) return null;
   if (!elfPrintfCallImageMatches(words, baseAddr, fileBytes)) return null;
   const h = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
   if (![2, 3].includes(h.getUint16(16, true)) || h.getUint16(18, true) !== 183) return null;
-  // REG-DWARF-GP-FORMAL-BITS (#10314): changing only the symbol name
-  // in a previously parsed Uint8Array must invalidate the source witness.
-  // Identity caching cannot prove current metadata; read fresh bounded ELF
-  // sections instead. Shared buffers cannot give a stable synchronous proof.
+  // Shared buffers cannot give a stable synchronous proof.
   if (typeof SharedArrayBuffer !== 'undefined' && fileBytes.buffer instanceof SharedArrayBuffer) return null;
-  const elf = parseElf64SectionsAndSyms(fileBytes, false);
-  if (!elf || elf.syms.get(baseAddr) !== d.size ||
-      (elf.globalFuncSyms.get(baseAddr) ?? elf.localFuncSyms.get(baseAddr)) !== d.name) return null;
+  if (!matchesCurrentElfFunction(h, baseAddr, d)) return null;
   return d.params.map(t => Number(t.match(/[0-9]+/)[0]) | (t.startsWith('u') ? 0 : 128));
 }
 
@@ -10213,7 +10280,6 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       )
     );
     const manualFormals = !autoWasm && integerFormals && !isGeneralObjcMethod &&
-      /^(?:u?int)(8|16|32|64)_t$/.test(functionPrototype?.returnType ?? '') &&
       manualIntegerFormalsAllowed(userOverlayOpts);
     const deferUserOverlayToJs = Boolean(userOverlayOpts && !autoWasm && !manualFormals &&
       (functionPrototype || hasObjcVarOrCxxOverlay));
@@ -10320,7 +10386,9 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       // #10212 (decompile-engine-field): a rename on another function
       // can defer the manual overlay. Sync verified IMP evidence separately
       // so the native call still sees its return and forwarded registers.
-      const nativeContext = manualFormals ? {functionPrototype, integerFormals}
+      // #10314 (REG-DWARF-GP-FORMAL-BITS): once the native override is
+      // active the JS overlay will not convert [a1 description] back to C.
+      const nativeContext = manualFormals ? {functionPrototype, integerFormals, objcSyntax:userOverlayOpts?.objcSyntax}
         : !deferUserOverlayToJs ? userOverlayOpts
         : displayGlobals && !functionPrototype && !userOverlayOpts.cxxEvidence && userOverlayOpts.objcMethod
           ? {objcMethod:userOverlayOpts.objcMethod} : null;

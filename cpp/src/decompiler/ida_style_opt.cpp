@@ -6573,18 +6573,22 @@ bool run_pre_tidy_optimization(
     if (!st.forward_returns.set(ctx.a, p.name, ret)) return false;
   }
 
-  // A visible macro definition cancels any declaration-based ordinary
-  // call witness for the same spelling, regardless of definition order.
-  for (uint32_t i=0u;i<prelude.len;++i) {
-    Str t=prelude[i].code.trim();
-    if (!t.starts_with_c("#")) continue;
-    t=t.slice(1u,t.n).trim();
-    if (!starts_with_word_c(t,"define")) continue;
-    t=t.slice(6u,t.n).trim();
-    uint32_t end=0u;
-    if (t.n && is_ident_start(t.p[0])) while(end<t.n && is_word(t.p[end])) ++end;
-    if(end) st.forward_returns.remove(t.slice(0u,end));
-  }
+  // #10314 (REG-IDA-FORWARD-TYPE-OBSERVABLE): even in the function
+  // body, #define sink(x) sizeof(x) would suppress a forwarded effect().
+  const auto cancel_macros = [&](const AVec<StyleRec>& lines) {
+    for (uint32_t i = 0u; i < lines.len; ++i) {
+      Str t = lines[i].code.trim();
+      if (!t.starts_with_c("#")) continue;
+      t = t.slice(1u, t.n).trim();
+      if (!starts_with_word_c(t, "define")) continue;
+      t = t.slice(6u, t.n).trim();
+      uint32_t end = 0u;
+      if (t.n && is_ident_start(t.p[0])) while (end < t.n && is_word(t.p[end])) ++end;
+      if (end) st.forward_returns.remove(t.slice(0u, end));
+    }
+  };
+  cancel_macros(prelude);
+  cancel_macros(body);
 
   // No flat integer-type proof is valid across declarations in nested
   // scopes (including a for initializer). Normal decompiler loops without

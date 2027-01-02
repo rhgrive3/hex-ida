@@ -102,6 +102,12 @@ static void test_integer_formal_raw_view() {
     if (kind == 160u) {
       CHECK(str_contains(r.text, r.text_len, "(int32_t hex_formal_1)"));
       CHECK(str_contains(r.text, r.text_len, "uint32_t a1 = (uint32_t)hex_formal_1;"));
+      ctx->objc_c_syntax = true;
+      out.init_fixed(g_out_buf2, sizeof(g_out_buf2));
+      scratch.init_fixed(g_scratch_buf2, sizeof(g_scratch_buf2));
+      IrV2Result c{};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &c) == HEX_OK);
+      CHECK(c.text_len == r.text_len && !std::memcmp(c.text, r.text, r.text_len));
     } else CHECK(str_contains(r.text, r.text_len, "(uint32_t a1)"));
     CHECK(str_contains(r.text, r.text_len, "return a1;"));
   }

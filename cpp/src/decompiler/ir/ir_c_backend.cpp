@@ -14567,7 +14567,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       decl->integer_formal_count == func_ast.param_count &&
       func_ast.param_count <= 8u && !decl->var_type_count &&
       !decl->var_rename_count && !decl->has_cxx_this_class() &&
-      !decl->objc_c_syntax && !self_call_count && !recursive_entry &&
+      // #10314 (test_integer_formal_raw_view): requesting C calls must
+      // still retain word_as_u's signed formal. Calls are excluded below.
+      !self_call_count && !recursive_entry &&
       !input.hfa_count && !use_gp2_return && !resume_frame &&
       !func_ast.arm64_frame_bytes && !func_ast.arm64_bridge_overrides &&
       !func_ast.arm64_guard_frame_bytes && !func_ast.arm64_capture_x8 &&
@@ -14672,6 +14674,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           p = builder.make_decl(name, signed_ty, nullptr, {}, old.source_addr, old.source_block, true);
           new_locals[n++] = builder.make_decl(old.name, old.type, bits, {}, old.source_addr, old.source_block, false);
         }
+        // #10314 (test_integer_formal_oom): make_decl clones the names.
+        // Losing "a1" after a successful cast would print "uint32_t = ...".
+        if (builder.oom()) { res.arena_oom = true; return res; }
         for (uint32_t i = 0; i < func_ast.local_count; ++i) new_locals[n++] = func_ast.locals[i];
         func_ast.locals = new_locals;
         func_ast.local_count = n;

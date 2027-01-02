@@ -625,6 +625,57 @@ test('REG-DWARF-GP-FORMAL-BITS ordinary product query keeps signed formal and in
     mutableImage[offsets[0] + symName.length - 2] = 'u'.charCodeAt(0);
     assert.match(direct(mutableImage),/word_as_u\(int32_t hex_formal_1\)/);
 
+    // A malformed table claiming bytes beyond the current image must
+    // not authenticate the valid record that occurs before the overrun.
+    const malformed = new Uint8Array(bytes);
+    const broken = new DataView(malformed.buffer);
+    for (let i = 0; i < count; i++) {
+      const section = shoff + i * stride;
+      if (view.getUint32(section + 4, true) === 2) {
+        broken.setBigUint64(section + 32, BigInt(malformed.length), true);
+      }
+    }
+    assert.match(direct(malformed), /word_as_u\(uint32_t a1\)/);
+
+    // #10314: ordinary LP64 C keywords must agree with the separately
+    // decoded integer kind. Keep names that could be typedefs exact.
+    const original = app.symbols.functionPrototypeAt(addr);
+    const render = (functionPrototype, autoWasm, objcSyntax, words = [0x2a0003e0,0xd65f03c0]) => {
+      const fileBytes = new Uint8Array(bytes);
+      // This fixture's sole PT_LOAD maps 0x400000 to file offset zero.
+      const image = new DataView(fileBytes.buffer);
+      image.setUint32(Number(addr - 0x400000n), words[0], true);
+      return wasmDecompileArm64Function({
+        words, baseAddr:addr, funcName:'word_as_u', fileBytes, functionPrototype,
+        autoWasm, userOverlayOpts:{functionPrototype, objcSyntax},
+        symbolFor:a => a === addr + 0x100n ? '_objc_msgSend$description' : null,
+      });
+    };
+    for (const autoWasm of [false, true]) {
+      for (const [returnType, kind] of [
+        ['unsigned long', 'uint64_t'], ['long unsigned int', 'uint64_t'],
+        ['unsigned long long int', 'uint64_t'], ['long int', 'int64_t'],
+        ['int', 'int32_t'], ['unsigned int', 'uint32_t'], ['short int', 'int16_t'],
+        ['unsigned short', 'uint16_t'], ['signed char', 'int8_t'], ['unsigned char', 'uint8_t'],
+      ]) {
+        const prototype = {...original, returnType, params:[{type:'int'}],
+          dwarfIntegerFormals:{...original.dwarfIntegerFormals, returnType:kind}};
+        const result = render(prototype, autoWasm, 'c');
+        assert.match(result?.pseudocode, /word_as_u\(int32_t hex_formal_1\)/, returnType);
+        assert.match(result.pseudocode, /uint32_t a1 = \(uint32_t\)hex_formal_1;/);
+      }
+      for (const type of ['uint32_t', 'unsigned int', 'long int', 'int_alias', 'signed signed int', 'char']) {
+        assert.doesNotMatch(render({...original,params:[{type}]}, autoWasm, 'c').pseudocode, /hex_formal_1/, type);
+      }
+      // A BL to a selector stub consumes the same native context as the
+      // verified return type. The JS overlay no longer renders this call.
+      const call = [0x94000040, 0xd65f03c0];
+      assert.match(render(original, autoWasm, 'objc', call).pseudocode, /\[a1 description\]/);
+      const c = render(original, autoWasm, 'c', call);
+      assert.equal(c.userContextApplied, true);
+      assert.match(c.pseudocode, /return objc_msgSend\(a1, "description"\);/);
+    }
+
     for (const options of [{}, {autoWasm:true}]) {
       const q=await query.decompile(await query.snapshot(),addr,options);
       assert.equal(q.value?.wasmAccelerated,true);

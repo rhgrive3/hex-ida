@@ -5323,11 +5323,13 @@ function idaStyleCore(lines, options, plan = null) {
     if (p) forwardReturns.set(p.name, forwardReturns.has(p.name) && forwardReturns.get(p.name) !== p.ret ? '' : p.ret);
   }
 
-  // A macro may replace a declared spelling with unevaluated text. A
-  // visible definition therefore cancels that name's ordinary-call witness.
-  for (const r of prelude) {
-    const m = /^#\s*define\s+([A-Za-z_]\w*)/.exec(r.code);
-    if (m) forwardReturns.delete(m[1]);
+  // #10314 (REG-IDA-FORWARD-TYPE-OBSERVABLE): even in the function
+  // body, #define sink(x) sizeof(x) would suppress a forwarded effect().
+  for (const lines of [prelude, body]) {
+    for (const r of lines) {
+      const m = /^#\s*define\s+([A-Za-z_]\w*)/.exec(r.code);
+      if (m) forwardReturns.delete(m[1]);
+    }
   }
 
   // forward substitution inside straight-line runs: `v = e; ...; use(v);`

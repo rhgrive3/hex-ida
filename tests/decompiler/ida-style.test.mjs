@@ -2036,6 +2036,17 @@ int raw_declared(void)
     x = forward_effect();
     return forward_sink(x);
 }`,
+    // #10314: a directive inside a function still replaces later calls.
+    `extern int forward_sink(int);
+extern int forward_effect(void);
+int raw_body_macro(void)
+{
+#define forward_sink(x) sizeof(x)
+    int x;
+    x = forward_effect();
+    return forward_sink(x);
+}
+#undef forward_sink`,
   ];
   const cc = ['clang','gcc'].find(bin=>spawnSync(bin,['--version'],{timeout:3000}).status===0);
   assert.ok(cc);
@@ -2043,7 +2054,7 @@ int raw_declared(void)
   try {
     for (const [mode,options] of [['js',{_engine:'js',useWasm:false}],['native',{autoWasm:true}]]) {
       const styled = raw.map(code=>liftReexecutableText(code.replace('raw_','styled_'),options).code);
-      for (const i of [4,5,6]) assert.match(styled[i],/= forward_effect\(\);/,mode+": "+styled[i]);
+      for (const i of [4,5,6,8]) assert.match(styled[i],/= forward_effect\(\);/,mode+": "+styled[i]);
       assert.match(styled[7],/return forward_sink\(forward_effect\(\)\);/,mode+": "+styled[7]);
       // Positive numeric controls use accessible memory. Only separate POSIX
       // subprocess fault probes use mapped, then protected memory to observe
@@ -2079,6 +2090,8 @@ int main(int argc,char **argv) {
         effects=0; if(styled_macro()!=0 || effects!=1) return 12;
         effects=0; if(raw_declared()!=7 || effects!=1) return 13;
         effects=0; if(styled_declared()!=7 || effects!=1) return 14;
+        effects=0; if(raw_body_macro()!=sizeof(int) || effects!=1) return 15;
+        effects=0; if(styled_body_macro()!=sizeof(int) || effects!=1) return 16;
         return 0;
     }
     const struct rlimit no_core={0,0};
