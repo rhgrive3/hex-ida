@@ -1304,7 +1304,10 @@
     {
       "path": "tests/decompiler/ir-shadow-gate.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "needs": [
+        "c-compiler"
+      ]
     },
     {
       "path": "tests/decompiler/landing-pad-registers.test.mjs",
