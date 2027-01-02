@@ -109,6 +109,32 @@ void test_packed_memory_widths() {
   CHECK(text.find("(rdi) + 8") == std::string::npos);
 }
 
+// REG-X86-OPEN-MODE: a forwarded RDX is live even without a local write.
+void test_open_mode() {
+  auto call = [](const uint8_t* bytes, uint32_t size) {
+    hex_x86_64_ctx_reset();
+    CHECK(hex_x86_64_ctx_add_symbol(0x1000 + size - 1 + 0x100, "open", 4, -1, 0) == HEX_OK);
+    CHECK(hex_engine_decompile_x86_64(bytes, size, 0x1000, "fn", 2,
+          HEX_X86_ABI_SYSV_AMD64, HEX_X86_EMIT_FLAG_CLEAN_C) == HEX_OK);
+    const auto result = get_emitted_text();
+    hex_x86_64_ctx_reset();
+    return result;
+  };
+  const uint8_t forwarded[] = {0x83,0xce,0x40,0x31,0xc0,0xe8,0,1,0,0,0xc3};
+  const auto create = call(forwarded, sizeof(forwarded));
+  CHECK(create.find(" = open(rdi, rsi, rdx);") != std::string::npos);
+  CHECK(create.find("open(uint64 a1, uint64 a2, ...);") != std::string::npos);
+  uint8_t flags[] = {0xbe,0,0,0,0,0x31,0xc0,0xe8,0,1,0,0,0xc3};
+  CHECK(call(flags, sizeof(flags)).find(" = open(rdi, rsi);") != std::string::npos);
+  flags[1] = 0x40;  // O_CREAT
+  CHECK(call(flags, sizeof(flags)).find(" = open(rdi, rsi, rdx);") != std::string::npos);
+  flags[1] = 0x02;
+  flags[3] = 0x41;  // O_TMPFILE | O_RDWR
+  CHECK(call(flags, sizeof(flags)).find(" = open(rdi, rsi, rdx);") != std::string::npos);
+  const uint8_t readonly[] = {0x31,0xf6,0x31,0xc0,0xe8,0,1,0,0,0xc3};
+  CHECK(call(readonly, sizeof(readonly)).find(" = open(rdi, rsi);") != std::string::npos);
+}
+
 void test_stdio_calls() {
   auto call = [](const char* name, const char* fmt) {
     uint8_t bytes[] = {0x48,0x8d,0x3d,0xf9,0,0,0,0xe8,0xf4,0x01,0,0,0xc3};
@@ -137,6 +163,7 @@ int main() {
   test_rax_64bit_unchanged();
   test_count_and_double_shift_guards();
   test_stdio_calls();
+  test_open_mode();
   test_packed_memory_widths();
   if (g_failures != 0) {
     std::fprintf(stderr, "test_x86_64_return_width_native: %d failures\n", g_failures);

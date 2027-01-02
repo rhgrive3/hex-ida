@@ -159,7 +159,9 @@ static bool bytes_eq_cstr(const char* s, uint32_t len, const char* lit) {
 }
 
 // Lookup known C / POSIX / Win32 library function arity.
-// Returns >= 0 for fixed arity, -1 for unknown, or -2 for variadic (with *out_fmt_arg set).
+// Returns >= 0 for fixed arity, -1 for unknown, -2 for format variadics,
+// or kOpenArity for a mode argument determined by the flags.
+constexpr int32_t kOpenArity = -3;
 static int32_t lookup_known_callee_arity(const char* raw_name, uint32_t raw_len,
                                          bool* out_variadic,
                                          int32_t* out_fmt_arg, bool* out_scan) {
@@ -206,6 +208,10 @@ static int32_t lookup_known_callee_arity(const char* raw_name, uint32_t raw_len,
       bytes_eq_cstr(s, len, "close") || bytes_eq_cstr(s, len, "unlink") ||
       bytes_eq_cstr(s, len, "ExitProcess") || bytes_eq_cstr(s, len, "CloseHandle")) {
     return 1;
+  }
+  if (bytes_eq_cstr(s, len, "open") || bytes_eq_cstr(s, len, "open64")) {
+    if (out_variadic) *out_variadic = true;
+    return kOpenArity;
   }
   if (bytes_eq_cstr(s, len, "strcmp") || bytes_eq_cstr(s, len, "strcpy") ||
       bytes_eq_cstr(s, len, "strcat") || bytes_eq_cstr(s, len, "strchr") ||
@@ -4635,8 +4641,19 @@ HexStatus try_emit_x86_64_general(
 
     if (d.kind == HEX_X86_KIND_NOP || gi.is_flagop) continue;
 
+    // REG-X86-WORD-READ (test_word_liveins): mov dx,di; imul ax,dx,3
+    // takes one SysV input. A read of DX cannot observe incoming RDX[63:16].
+    auto mark_operand_read = [&](uint8_t raw, uint8_t width) {
+      mark_reg_read(phys_gpr_index(d, raw, width), abi_id, gpr_used, gpr_written,
+                    param_used, width, is_high8_reg(d, raw, width));
+    };
+    auto mark_operand_write = [&](uint8_t raw, uint8_t width) {
+      mark_reg_write(phys_gpr_index(d, raw, width), gpr_used, gpr_written,
+                     width, is_high8_reg(d, raw, width));
+    };
+
     if (gi.is_popcnt) {
-      if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+      if (mod == 3u) mark_operand_read(d.rm, d.op_size);
       mark_reg_write(d.reg, gpr_used, gpr_written, d.op_size);
       continue;
     }
@@ -4662,9 +4679,9 @@ HexStatus try_emit_x86_64_general(
       uses_stack = true;
       gpr_used |= (1u << 4u);
       if ((d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u) {
-        if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+        if (mod == 3u) mark_operand_read(d.rm, d.op_size);
       } else if ((d.flags & HEX_X86_FLAG_HAS_IMM) == 0u && d.rm < 16u) {
-        mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+        mark_operand_read(d.rm, d.op_size);
       }
       continue;
     }
@@ -4694,6 +4711,7 @@ HexStatus try_emit_x86_64_general(
 
       int32_t resolved_arity = -1;
       bool is_var = false;
+      bool is_open = false;
       int32_t fmt_arg = -1;
       if (clean_mode && has_target) {
         if (const X86CtxSymbol* sym = find_ctx_symbol(target_va)) {
@@ -4701,6 +4719,38 @@ HexStatus try_emit_x86_64_general(
           const int32_t ka = lookup_known_callee_arity(sym->name, sym->name_len, &is_var, &fmt_arg, &scan);
           if (ka >= 0) {
             resolved_arity = ka;
+          } else if (ka == kOpenArity) {
+            // REG-X86-OPEN-MODE: mode may be forwarded unchanged in RDX.
+            // Omit it only when a local flags definition rules out creation.
+            is_open = true;
+            resolved_arity = 3;
+            const uint8_t flags_reg = abi_regs[1];
+            for (uint32_t k = idx; k > 0u && idx - k < 16u;) {
+              if (label_refs[k] != 0u) break;
+              --k;
+              const auto& prev = insns[k].d;
+              if (insns[k].is_raw || prev.kind == HEX_X86_KIND_CALL ||
+                  prev.kind == HEX_X86_KIND_JMP || prev.kind == HEX_X86_KIND_JCC ||
+                  prev.kind == HEX_X86_KIND_RET) break;
+              if ((insn_gpr_kill[k] & gpr_lanes(flags_reg)) == 0u) continue;
+              if (prev.rm != flags_reg || prev.op_size < 32u) break;
+              const bool reg_dst = (prev.modrm >> 6u) == 3u;
+              if (prev.kind == HEX_X86_KIND_MOV &&
+                  ((prev.opcode >= 0xb8u && prev.opcode <= 0xbfu) ||
+                   (prev.opcode == 0xc7u && reg_dst))) {
+                const uint32_t flags = static_cast<uint32_t>(prev.imm);
+                // SysV here covers both Linux and Darwin. Keep mode for
+                // either O_CREAT value and for Linux O_TMPFILE.
+                const bool needs_mode = abi_id == HEX_X86_ABI_MICROSOFT_X64
+                    ? (flags & 0x100u) != 0u
+                    : (flags & (0x40u | 0x200u)) != 0u || (flags & 0x410000u) == 0x410000u;
+                if (!needs_mode) resolved_arity = 2;
+              } else if (prev.kind == HEX_X86_KIND_ALU && reg_dst && prev.reg == flags_reg &&
+                         (prev.opcode == 0x31u || prev.opcode == 0x33u)) {
+                resolved_arity = 2;
+              }
+              break;
+            }
           } else if (is_var && fmt_arg >= 0 && static_cast<uint32_t>(fmt_arg) < max_abi) {
             const uint8_t freg = abi_regs[fmt_arg];
             if (last_rip_str[freg] != nullptr) {
@@ -4822,7 +4872,7 @@ HexStatus try_emit_x86_64_general(
           for (uint32_t c = 0u; c < callee_count; ++c) {
             if (callees[c] == target_va) {
               if (callee_arities[c] == 0xffu || ar > callee_arities[c]) callee_arities[c] = static_cast<uint8_t>(ar);
-              if (is_var) callee_variadic[c] = 1u;
+              if (is_var) callee_variadic[c] = is_open ? 2u : 1u;
               break;
             }
           }
@@ -4904,17 +4954,17 @@ HexStatus try_emit_x86_64_general(
 
     if (is_bit_scan_or_count(d)) {
       uses_flags = true;
-      if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+      if (mod == 3u) mark_operand_read(d.rm, d.op_size);
       mark_reg_write(d.reg, gpr_used, gpr_written, d.op_size);
       if (d.reg == 0u) last_rax_write = static_cast<int32_t>(i);
       continue;
     }
 
     if (is_shld_shrd_insn(d)) {
-      mark_reg_read(d.reg, abi_id, gpr_used, gpr_written, param_used);
+      mark_operand_read(d.reg, d.op_size);
       if (d.opcode2 == 0xa5u || d.opcode2 == 0xadu) mark_reg_read(1u, abi_id, gpr_used, gpr_written, param_used, 8u);
       if (mod == 3u) {
-        mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+        mark_operand_read(d.rm, d.op_size);
         mark_reg_write(d.rm, gpr_used, gpr_written, d.op_size);
         if (d.rm == 0u) last_rax_write = static_cast<int32_t>(i);
       }
@@ -4923,9 +4973,9 @@ HexStatus try_emit_x86_64_general(
 
     if (is_bt_insn(d)) {
       uses_flags = true;
-      if (d.opcode2 != 0xbau) mark_reg_read(d.reg, abi_id, gpr_used, gpr_written, param_used);
+      if (d.opcode2 != 0xbau) mark_operand_read(d.reg, d.op_size);
       if (mod == 3u) {
-        mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+        mark_operand_read(d.rm, d.op_size);
         if (d.opcode2 != 0xa3u && !(d.opcode2 == 0xbau && ((d.modrm >> 3u) & 7u) == 4u)) {
           mark_reg_write(d.rm, gpr_used, gpr_written, d.op_size);
         }
@@ -5027,7 +5077,7 @@ HexStatus try_emit_x86_64_general(
         mark_xmm_read(d.reg, 0u);
         mark_xmm_write(d.reg, 0u);
       } else if (d.opcode2 == 0xc4u) {
-        if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+        if (mod == 3u) mark_operand_read(d.rm, 16u);
         mark_xmm_read(d.reg, 0u);
         mark_xmm_write(d.reg, 0u);
       } else if (d.opcode2 == 0xc5u) {
@@ -5087,20 +5137,11 @@ HexStatus try_emit_x86_64_general(
       continue;
     }
 
-    auto mark_operand_read = [&](uint8_t raw, uint8_t width) {
-      mark_reg_read(phys_gpr_index(d, raw, width), abi_id, gpr_used, gpr_written,
-                    param_used, width, is_high8_reg(d, raw, width));
-    };
-    auto mark_operand_write = [&](uint8_t raw, uint8_t width) {
-      mark_reg_write(phys_gpr_index(d, raw, width), gpr_used, gpr_written,
-                     width, is_high8_reg(d, raw, width));
-    };
-
     if (is_cmovcc_insn(d)) {
       uses_flags = true;
-      if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
-      mark_reg_read(d.reg, abi_id, gpr_used, gpr_written, param_used);
-      mark_reg_write(d.reg, gpr_used, gpr_written);
+      if (mod == 3u) mark_operand_read(d.rm, d.op_size);
+      mark_operand_read(d.reg, d.op_size);
+      mark_operand_write(d.reg, d.op_size);
       continue;
     }
 
@@ -5114,7 +5155,7 @@ HexStatus try_emit_x86_64_general(
     if (d.kind == HEX_X86_KIND_CMP) {
       uses_flags = true;
       if (d.opcode == 0x3cu || d.opcode == 0x3du || d.opcode == 0xa8u || d.opcode == 0xa9u) {
-        mark_reg_read(0u, abi_id, gpr_used, gpr_written, param_used);
+        mark_operand_read(0u, d.op_size);
       } else if ((d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u) {
         if (d.opcode >= 0x38u && d.opcode <= 0x3bu) {
           mark_operand_read(d.reg, d.op_size);
@@ -5146,13 +5187,14 @@ HexStatus try_emit_x86_64_general(
 
     if (d.kind == HEX_X86_KIND_MOVZX || d.kind == HEX_X86_KIND_MOVSX) {
       if (d.opcode == 0x98u) {
-        mark_reg_read(0u, abi_id, gpr_used, gpr_written, param_used);
-        mark_reg_write(0u, gpr_used, gpr_written);
+        mark_operand_read(0u, d.op_size / 2u);
+        mark_operand_write(0u, d.op_size);
       } else if (d.opcode == 0x99u) {
-        mark_reg_read(0u, abi_id, gpr_used, gpr_written, param_used);
+        mark_operand_read(0u, d.op_size);
         mark_reg_write(2u, gpr_used, gpr_written, d.op_size);
       } else {
-        const uint8_t src_w = (d.opcode == 0x63u) ? 32u : ((d.opcode2 == 0xb6u || d.opcode2 == 0xbeu) ? 8u : 16u);
+        const uint8_t src_w = (d.opcode == 0x63u) ? (d.op_size == 64u ? 32u : d.op_size)
+                                                  : ((d.opcode2 == 0xb6u || d.opcode2 == 0xbeu) ? 8u : 16u);
         if (mod == 3u) mark_operand_read(d.rm, src_w);
         mark_reg_write(d.reg, gpr_used, gpr_written, d.op_size);
       }
@@ -5166,18 +5208,18 @@ HexStatus try_emit_x86_64_general(
 
     if (d.kind == HEX_X86_KIND_MUL) {
       if (d.opcode == 0xf6u || d.opcode == 0xf7u) {
-        mark_reg_read(0u, abi_id, gpr_used, gpr_written, param_used);
+        mark_operand_read(0u, d.op_size);
         if (mod == 3u) mark_operand_read(d.rm, d.op_size);
-        mark_reg_write(0u, gpr_used, gpr_written);
+        mark_operand_write(0u, d.op_size == 8u ? 16u : d.op_size);
         if (d.opcode == 0xf7u) {
           mark_reg_write(2u, gpr_used, gpr_written, d.op_size);
         }
       } else if (d.opcode == 0x0fu && d.opcode2 == 0xafu) {
-        mark_reg_read(d.reg, abi_id, gpr_used, gpr_written, param_used);
-        if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
-        mark_reg_write(d.reg, gpr_used, gpr_written);
+        mark_operand_read(d.reg, d.op_size);
+        if (mod == 3u) mark_operand_read(d.rm, d.op_size);
+        mark_operand_write(d.reg, d.op_size);
       } else {
-        if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+        if (mod == 3u) mark_operand_read(d.rm, d.op_size);
         mark_reg_write(d.reg, gpr_used, gpr_written, d.op_size);
       }
       continue;
@@ -5206,8 +5248,8 @@ HexStatus try_emit_x86_64_general(
             mark_operand_write(d.reg, d.op_size);
           }
         } else {
-          mark_reg_read(0u, abi_id, gpr_used, gpr_written, param_used);
-          mark_reg_write(0u, gpr_used, gpr_written);
+          mark_operand_read(0u, d.op_size);
+          mark_operand_write(0u, d.op_size);
         }
       } else if (d.opcode == 0x80u || d.opcode == 0x81u || d.opcode == 0x83u ||
                  d.opcode == 0xc0u || d.opcode == 0xc1u ||
@@ -5223,12 +5265,13 @@ HexStatus try_emit_x86_64_general(
       } else if (d.opcode == 0xf6u || d.opcode == 0xf7u) {
         const uint8_t grp = static_cast<uint8_t>((d.modrm >> 3u) & 7u);
         if (grp == 6u || grp == 7u) {
-          mark_reg_read(0u, abi_id, gpr_used, gpr_written, param_used);
+          const uint8_t acc_width = d.op_size == 8u ? 16u : d.op_size;
+          mark_operand_read(0u, acc_width);
           if (d.opcode == 0xf7u) {
-            mark_reg_read(2u, abi_id, gpr_used, gpr_written, param_used);
+            mark_operand_read(2u, d.op_size);
           }
           if (mod == 3u) mark_operand_read(d.rm, d.op_size);
-          mark_reg_write(0u, gpr_used, gpr_written);
+          mark_operand_write(0u, acc_width);
           if (d.opcode == 0xf7u) {
             mark_reg_write(2u, gpr_used, gpr_written, d.op_size);
           }
@@ -6554,7 +6597,7 @@ HexStatus try_emit_x86_64_general(
         }
         tb.put_char('(');
         if (callee_variadic[c]) {
-          tb.put_str("uint64 a1, ...");
+          tb.put_str(callee_variadic[c] == 2u ? "uint64 a1, uint64 a2, ..." : "uint64 a1, ...");
         } else {
           const uint32_t ar = (callee_arities[c] == 0xffu) ? 4u : static_cast<uint32_t>(callee_arities[c]);
           if (ar == 0u) {
@@ -10505,9 +10548,9 @@ int32_t hex_x86_64_infer_arity(
 
     if (d.kind == HEX_X86_KIND_PUSH) {
       if ((d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u) {
-        if (mod == 3u) add_read(d.rm);
+        if (mod == 3u) add_read_w(d.rm, d.op_size);
       } else if ((d.flags & HEX_X86_FLAG_HAS_IMM) == 0u && d.rm < 16u) {
-        add_read(d.rm);
+        add_read_w(d.rm, d.op_size);
       }
       continue;
     }
@@ -10523,16 +10566,17 @@ int32_t hex_x86_64_infer_arity(
       if (mod == 3u && (d.opcode2 == 0x6eu || d.opcode2 == 0x2au)) add_read(d.rm);
       if (mod == 3u && d.opcode2 == 0x7eu && (d.flags & HEX_X86_FLAG_HAS_66)) add_write(d.rm);
       if (d.opcode2 == 0x2cu || d.opcode2 == 0x50u || d.opcode2 == 0xd7u) add_write(d.reg);
-      if (d.opcode2 == 0xc4u && mod == 3u) add_read(d.rm);
+      if (d.opcode2 == 0xc4u && mod == 3u) add_read_w(d.rm, 16u);
       if (d.opcode2 == 0xc5u) add_write(d.reg);
       if (d.opcode2 == 0x3au && mod == 3u) return -1;
       continue;
     }
 
+    // REG-X86-WORD-READ: match the operand widths in the general emitter.
     if (is_cmovcc_insn(d)) {
-      if (mod == 3u) add_read(d.rm);
-      add_read(d.reg);
-      add_write(d.reg);
+      if (mod == 3u) add_read_w(d.rm, d.op_size);
+      add_read_w(d.reg, d.op_size);
+      add_write_w(d.reg, d.op_size);
       continue;
     }
 
@@ -10542,24 +10586,24 @@ int32_t hex_x86_64_infer_arity(
     }
 
     if (is_bit_scan_or_count(d)) {
-      if (mod == 3u) add_read(d.rm);
+      if (mod == 3u) add_read_w(d.rm, d.op_size);
       add_write_w(d.reg, d.op_size);
       continue;
     }
 
     if (is_shld_shrd_insn(d)) {
-      add_read(d.reg);
+      add_read_w(d.reg, d.op_size);
       if (d.opcode2 == 0xa5u || d.opcode2 == 0xadu) add_read_w(1u, 8u);
       if (mod == 3u) {
-        add_read(d.rm);
+        add_read_w(d.rm, d.op_size);
         add_write_w(d.rm, d.op_size);
       }
       continue;
     }
 
     if (is_bt_insn(d)) {
-      if (d.opcode2 != 0xbau) add_read(d.reg);
-      if (mod == 3u) add_read(d.rm);
+      if (d.opcode2 != 0xbau) add_read_w(d.reg, d.op_size);
+      if (mod == 3u) add_read_w(d.rm, d.op_size);
       continue;
     }
 
@@ -10577,13 +10621,14 @@ int32_t hex_x86_64_infer_arity(
       }
     } else if (d.kind == HEX_X86_KIND_MOVZX || d.kind == HEX_X86_KIND_MOVSX) {
       if (d.opcode == 0x98u) {
-        add_read(0u);
-        add_write(0u);
+        add_read_w(0u, d.op_size / 2u);
+        add_write_w(0u, d.op_size);
       } else if (d.opcode == 0x99u) {
-        add_read(0u);
+        add_read_w(0u, d.op_size);
         add_write_w(2u, d.op_size);
       } else {
-        const uint8_t src_w = (d.opcode == 0x63u) ? 32u : ((d.opcode2 == 0xb6u || d.opcode2 == 0xbeu) ? 8u : 16u);
+        const uint8_t src_w = (d.opcode == 0x63u) ? (d.op_size == 64u ? 32u : d.op_size)
+                                                  : ((d.opcode2 == 0xb6u || d.opcode2 == 0xbeu) ? 8u : 16u);
         if (mod == 3u) add_read_w(d.rm, src_w);
         add_write_w(d.reg, d.op_size);
       }
@@ -10591,23 +10636,23 @@ int32_t hex_x86_64_infer_arity(
       add_write_w(d.reg, d.op_size);
     } else if (d.kind == HEX_X86_KIND_CMP || d.opcode == 0x84u || d.opcode == 0x85u) {
       if (d.opcode == 0x3cu || d.opcode == 0x3du || d.opcode == 0xa8u || d.opcode == 0xa9u) {
-        add_read(0u);
+        add_read_w(0u, d.op_size);
       } else if ((d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u) {
         if (mod == 3u) add_read_w(d.rm, d.op_size);
         if ((d.flags & HEX_X86_FLAG_HAS_IMM) == 0u) add_read_w(d.reg, d.op_size);
       }
     } else if (d.kind == HEX_X86_KIND_MUL) {
       if (d.opcode == 0xf6u || d.opcode == 0xf7u) {
-        add_read(0u);
+        add_read_w(0u, d.op_size);
         if (mod == 3u) add_read_w(d.rm, d.op_size);
-        add_write(0u);
+        add_write_w(0u, d.op_size == 8u ? 16u : d.op_size);
         if (d.opcode == 0xf7u) add_write_w(2u, d.op_size);
       } else if (d.opcode == 0x0fu && d.opcode2 == 0xafu) {
-        add_read(d.reg);
-        if (mod == 3u) add_read(d.rm);
-        add_write(d.reg);
+        add_read_w(d.reg, d.op_size);
+        if (mod == 3u) add_read_w(d.rm, d.op_size);
+        add_write_w(d.reg, d.op_size);
       } else {
-        if (mod == 3u) add_read(d.rm);
+        if (mod == 3u) add_read_w(d.rm, d.op_size);
         add_write_w(d.reg, d.op_size);
       }
     } else if (d.kind == HEX_X86_KIND_ALU) {
@@ -10635,7 +10680,7 @@ int32_t hex_x86_64_infer_arity(
             add_write_w(d.reg, d.op_size);
           }
         } else {
-          add_read(0u);
+          add_read_w(0u, d.op_size);
           add_write_w(0u, d.op_size);
         }
       } else if (d.opcode == 0x80u || d.opcode == 0x81u || d.opcode == 0x83u ||
@@ -10650,10 +10695,11 @@ int32_t hex_x86_64_infer_arity(
       } else if (d.opcode == 0xf6u || d.opcode == 0xf7u) {
         const uint8_t grp = static_cast<uint8_t>((d.modrm >> 3u) & 7u);
         if (grp == 6u || grp == 7u) {
-          add_read(0u);
-          if (d.opcode == 0xf7u) add_read(2u);
+          const uint8_t acc_width = d.op_size == 8u ? 16u : d.op_size;
+          add_read_w(0u, acc_width);
+          if (d.opcode == 0xf7u) add_read_w(2u, d.op_size);
           if (mod == 3u) add_read_w(d.rm, d.op_size);
-          add_write(0u);
+          add_write_w(0u, acc_width);
           if (d.opcode == 0xf7u) add_write_w(2u, d.op_size);
         } else if (mod == 3u) {
           add_read_w(d.rm, d.op_size);
