@@ -380,7 +380,6 @@ export function createCxxEvidenceProvider(input = {}) {
         functionAddress = null,
         functionName = null,
         rawSymbol = null,
-        ir = null,
         metadata = {},
         enableTypedArguments = false,
       } = request;
@@ -435,7 +434,8 @@ export function createCxxEvidenceProvider(input = {}) {
         }
       }
 
-      let report;
+      let report, ir;
+      const projectionEpoch = epoch;
       try {
         const typed = canonicalAddressKey != null ? index.typedArguments?.get(canonicalAddressKey) : null;
         const symbol=binarySymbol;
@@ -454,7 +454,9 @@ export function createCxxEvidenceProvider(input = {}) {
           functionAddress,
           functionName:binarySymbol,
           rawSymbol:binarySymbol,
-          ir,
+          // Resolve only when the canonical receiver check requests SSA.
+          // Member projection must consume that exact same binding.
+          get ir() { ir = request.ir; return ir; },
           vtables,
           vtableClassNames,
           metadata,
@@ -465,9 +467,13 @@ export function createCxxEvidenceProvider(input = {}) {
           typedArgumentClassTypeProof:lifetimeClass??null,
         });
       } catch {
+        if (projectionEpoch !== epoch) return null;
         unproven++;
         return bind(null);
       }
+      // REG-CXX-DEMAND-IR (typed-argument-binding): a getter calling
+      // clear() must not publish the old receiver into the fresh index.
+      if (projectionEpoch !== epoch) return null;
 
       const receiver = report?.receiver ?? null;
       if (!isCanonicalCppReceiverEvidence(receiver)) {
@@ -483,6 +489,7 @@ export function createCxxEvidenceProvider(input = {}) {
         maxFields: maxMembers,
       });
 
+      if (projectionEpoch !== epoch) return null;
       provided++;
       memberFields += members.length;
       for (const member of members) if (member.typeProven) typedMemberFields++;

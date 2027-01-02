@@ -2565,14 +2565,18 @@ export function createAppAnalysisQueryAdapter(app) {
             isCxxMangledSymbol(fnSymName)
           );
           if(isCxxCandidate){
-            try {projectionIr=irFor(result.value.model,{...architectureDecompilerOptions(app,result.value.model,result.value,options),...(returnsValue?{returnsValue}:{}),symbolFor:(a)=>app?.symbols?.nameAt?.(a)??null});} catch {projectionIr=null;}
-            if(projectionIr){
-              try {
-                cxxEvidence=entry.provider.projectForFunction({functionAddress:addrBig,
-                  functionName:fnSymName,ir:projectionIr,
-                  enableTypedArguments:options.typedArgumentRecovery===true});
-              } catch {cxxEvidence=null;}
-            }
+            // REG-CXX-DEMAND-IR (arm64-engine-policy): _Z13test_cpp_rttiv has no receiver to bind.
+            try {
+              cxxEvidence=entry.provider.projectForFunction({
+                functionAddress:addrBig, functionName:fnSymName, enableTypedArguments:options.typedArgumentRecovery===true,
+                get ir() {
+                  const opts = architectureDecompilerOptions(app, result.value.model, result.value, options);
+                  projectionIr = irFor(result.value.model, { ...opts, ...(returnsValue ? {returnsValue} : {}),
+                    symbolFor:a=>app?.symbols?.nameAt?.(a)??null });
+                  return projectionIr;
+                },
+              });
+            } catch { cxxEvidence=null; }
           } else {
             try {
               entry.provider.projectForFunction({functionAddress:addrBig,

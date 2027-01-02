@@ -144,3 +144,33 @@ test('argument evidence cannot be cloned or rebound to another function, and ali
  const invalidAlias=createCxxQueryPlanner({symbols:symbolsFor([symbol,'_Z8unprovenv']),isExecutable:()=>true,planningPolicy:'value-accessor-v3'});
  assert.equal(invalidAlias.functionCount,0);
 });
+
+test('REG-CXX-DEMAND-IR: one receiver binding per request and no projection from a retired index', async () => {
+  const names = ['_Z13test_cpp_rttiv', '_ZN6Widget4readEv', '_ZNK6Widget4readEv', '_ZL5localP6Widgetb', '_ZN6WidgetD1Ev'];
+  const symbols = { names, addrs:[1n,2n,3n,4n,5n], funcs:[1n,2n,3n,4n,5n] };
+  const provider = createCxxEvidenceProvider({ symbols, read:() => null });
+  await provider.build();
+  let bindings = 0;
+  const project = (address, options = {}) => provider.projectForFunction({
+    functionId:'reader', functionAddress:address, ...options,
+    get ir() { bindings++; return ir; },
+  });
+  assert.equal(project(1n), null);
+  assert.equal(project(2n), null, 'a nested name alone cannot prove a non-static method');
+  assert.equal(project(3n, {metadata:{isStatic:true}}), null);
+  assert.equal(project(4n), null);
+  assert.equal(bindings, 0);
+  assert.equal(provider.stats().attempts, 4);
+  assert.equal(provider.lastAttempt().functionAddress, 4n);
+  assert.equal(project(4n, {enableTypedArguments:true}).receiver.classIdentity.className, 'Widget');
+  assert.equal(bindings, 1);
+  assert.equal(project(3n).members.length, 1);
+  assert.equal(bindings, 2);
+  assert.equal(provider.projectForFunction({functionAddress:3n, get ir() { throw new Error('unavailable'); }}), null);
+  assert.equal(provider.lastAttempt().projection, null);
+  assert.equal(provider.projectForFunction({functionAddress:3n, get ir() { provider.clear(); return ir; }}), null);
+  assert.equal(provider.lastAttempt(), null);
+  assert.equal(provider.memberIndex().fieldCount, 0);
+  assert.equal(project(3n), null);
+  assert.equal(bindings, 2);
+});

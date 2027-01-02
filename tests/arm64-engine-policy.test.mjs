@@ -234,3 +234,43 @@ test('one abort callback that throws does not silence the others', async () => {
   for (const listener of own) process.on('uncaughtException', listener);
   assert.deepEqual([called, errors], [1, ['first']]);
 });
+
+test('REG-CXX-DEMAND-IR: a free function uses native IR without building a second receiver IR', async () => {
+  const { createAppAnalysisQueryAdapter } = await import('../js/analysis/query/app-adapter.js');
+  const { buildSemanticModel } = await import('../js/blocks.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const base = 0x10000n, free = '_Z13test_cpp_rttiv', member = '_ZNK6Player5getHPEv';
+  const raw = [
+    {row:0, address:base, mn:'ldr', ops:'w0, [x0, #8]', word:0xb9400800},
+    {row:1, address:base + 4n, mn:'ret', ops:'', word:0xd65f03c0},
+  ];
+  const model = buildSemanticModel(raw, {startRow:0, endRow:1, addr:base, arch:'arm64',
+    rowOfAddress:a => raw.find(r => r.address === BigInt(a))?.row ?? null,
+    addrOfRow:row => raw[row]?.address ?? null, symbolFor:() => null});
+  raw.forEach((r, i) => { model.instructions[i].word = r.word; });
+  let probes = 0;
+  // The public irFor facade reads this property on entry, even for a raw model.
+  Object.defineProperty(model, 'compat', { get() { probes++; return undefined; } });
+  const index = name => new SymbolIndex({addrs:BigUint64Array.of(base), names:[name]});
+  const app = { ...app0('arm64'), symbols:index(free),
+    backend:{gen:1, file:{size:0}, readAt:async () => null},
+    analyzeFunction:async () => ({model, startAddress:base, completeness:{complete:true}}) };
+  const adapter = createAppAnalysisQueryAdapter(app);
+  const show = signal => adapter.decompile(null, base, {globalDataDisplay:true, signal});
+  const first = await show();
+  assert.equal(first.value.wasmAccelerated, true);
+  assert.match(first.value.pseudocode, /return /);
+  assert.doesNotMatch(first.value.pseudocode, /this/);
+  assert.equal(probes, 0);
+  assert.deepEqual(await show(), first);
+  assert.equal(probes, 0);
+  app.symbols = index(member);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(show(controller.signal), {name:'AbortError'});
+  assert.equal(probes, 0);
+  const proven = await show();
+  assert.match(proven.value.pseudocode, /Player\s*\*\s*this\b/);
+  assert.match(proven.value.pseudocode, /this->field_0x8/);
+  assert.ok(probes > 0, 'a proven method still requires the actual IR');
+});
