@@ -161,8 +161,9 @@ static bool bytes_eq_cstr(const char* s, uint32_t len, const char* lit) {
 // Lookup known C / POSIX / Win32 library function arity.
 // Returns >= 0 for fixed arity, -1 for unknown, or -2 for variadic (with *out_fmt_arg set).
 static int32_t lookup_known_callee_arity(const char* raw_name, uint32_t raw_len,
-                                         bool* out_variadic = nullptr,
-                                         int32_t* out_fmt_arg = nullptr) {
+                                         bool* out_variadic,
+                                         int32_t* out_fmt_arg, bool* out_scan) {
+  *out_scan = false;
   if (out_variadic) *out_variadic = false;
   if (out_fmt_arg) *out_fmt_arg = -1;
   if (!raw_name || raw_len == 0u) return -1;
@@ -192,6 +193,7 @@ static int32_t lookup_known_callee_arity(const char* raw_name, uint32_t raw_len,
       bytes_eq_cstr(s, len, "exit") || bytes_eq_cstr(s, len, "_exit") ||
       bytes_eq_cstr(s, len, "atoi") || bytes_eq_cstr(s, len, "atol") ||
       bytes_eq_cstr(s, len, "atoll") || bytes_eq_cstr(s, len, "atof") ||
+      bytes_eq_cstr(s, len, "fgetc") ||
       bytes_eq_cstr(s, len, "putchar") || bytes_eq_cstr(s, len, "fflush") ||
       bytes_eq_cstr(s, len, "fclose") || bytes_eq_cstr(s, len, "abs") ||
       bytes_eq_cstr(s, len, "labs") || bytes_eq_cstr(s, len, "llabs") ||
@@ -211,7 +213,7 @@ static int32_t lookup_known_callee_arity(const char* raw_name, uint32_t raw_len,
       bytes_eq_cstr(s, len, "strspn") || bytes_eq_cstr(s, len, "strcspn") ||
       bytes_eq_cstr(s, len, "calloc") || bytes_eq_cstr(s, len, "realloc") ||
       bytes_eq_cstr(s, len, "fopen") || bytes_eq_cstr(s, len, "fputs") ||
-      bytes_eq_cstr(s, len, "fputc") || bytes_eq_cstr(s, len, "fgetc") ||
+      bytes_eq_cstr(s, len, "fputc") ||
       bytes_eq_cstr(s, len, "strcasecmp") || bytes_eq_cstr(s, len, "rename") ||
       bytes_eq_cstr(s, len, "stat") || bytes_eq_cstr(s, len, "fstat") ||
       bytes_eq_cstr(s, len, "access")) {
@@ -225,7 +227,7 @@ static int32_t lookup_known_callee_arity(const char* raw_name, uint32_t raw_len,
       bytes_eq_cstr(s, len, "strtoll") || bytes_eq_cstr(s, len, "strtoull") ||
       bytes_eq_cstr(s, len, "fgets") || bytes_eq_cstr(s, len, "fseek") ||
       bytes_eq_cstr(s, len, "read") || bytes_eq_cstr(s, len, "write") ||
-      bytes_eq_cstr(s, len, "open") || bytes_eq_cstr(s, len, "lseek") ||
+      bytes_eq_cstr(s, len, "lseek") ||
       bytes_eq_cstr(s, len, "strncasecmp")) {
     return 3;
   }
@@ -237,14 +239,18 @@ static int32_t lookup_known_callee_arity(const char* raw_name, uint32_t raw_len,
   if (bytes_eq_cstr(s, len, "bsearch")) {
     return 5;
   }
-  if (bytes_eq_cstr(s, len, "printf") || bytes_eq_cstr(s, len, "scanf") ||
+  const bool scan = bytes_eq_cstr(s, len, "scanf") || bytes_eq_cstr(s, len, "__isoc99_scanf");
+  const bool scan_stream = bytes_eq_cstr(s, len, "sscanf") || bytes_eq_cstr(s, len, "fscanf") ||
+      bytes_eq_cstr(s, len, "__isoc99_sscanf") || bytes_eq_cstr(s, len, "__isoc99_fscanf");
+  *out_scan = scan || scan_stream;
+  if (bytes_eq_cstr(s, len, "printf") || scan ||
       bytes_eq_cstr(s, len, "__printf_chk")) {
     if (out_variadic) *out_variadic = true;
     if (out_fmt_arg) *out_fmt_arg = bytes_eq_cstr(s, len, "__printf_chk") ? 1 : 0;
     return -2;
   }
   if (bytes_eq_cstr(s, len, "fprintf") || bytes_eq_cstr(s, len, "sprintf") ||
-      bytes_eq_cstr(s, len, "sscanf") || bytes_eq_cstr(s, len, "dprintf")) {
+      scan_stream || bytes_eq_cstr(s, len, "dprintf")) {
     if (out_variadic) *out_variadic = true;
     if (out_fmt_arg) *out_fmt_arg = 1;
     return -2;
@@ -266,6 +272,41 @@ static int32_t lookup_known_callee_arity(const char* raw_name, uint32_t raw_len,
   if (bytes_eq_cstr(s, len, "VirtualAlloc") || bytes_eq_cstr(s, len, "MessageBoxA") ||
       bytes_eq_cstr(s, len, "MessageBoxW")) return 4;
   return -1;
+}
+
+// PR #10315, test_stdio_calls: scanf("%*d%d", &x) has one output.
+// A scanset can itself contain percent signs. Decline incomplete, positional
+// and unknown conversions rather than treating their contents as arguments.
+static int32_t count_scanf_args(const char* fmt, uint32_t len) {
+  int32_t count = 0;
+  for (uint32_t i = 0; i < len; ++i) {
+    if (fmt[i] != '%') continue;
+    if (++i == len) return -1;
+    if (fmt[i] == '%') continue;
+    const bool suppressed = fmt[i] == '*';
+    if (suppressed) ++i;
+    while (i < len && fmt[i] >= '0' && fmt[i] <= '9') ++i;
+    if (i < len && (fmt[i] == 'h' || fmt[i] == 'l')) {
+      const char size = fmt[i++];
+      if (i < len && fmt[i] == size) ++i;
+    } else if (i < len && (fmt[i] == 'L' || fmt[i] == 'j' || fmt[i] == 'z' || fmt[i] == 't')) {
+      ++i;
+    }
+    if (i >= len) return -1;
+    if (fmt[i] == '[') {
+      ++i;
+      if (i < len && fmt[i] == '^') ++i;
+      if (i < len && fmt[i] == ']') ++i;
+      while (i < len && fmt[i] != ']') ++i;
+      if (i == len) return -1;
+    } else {
+      const char* conv = "diouxXaAeEfFgGcspn";
+      while (*conv && *conv != fmt[i]) ++conv;
+      if (!*conv) return -1;
+    }
+    if (!suppressed) ++count;
+  }
+  return count;
 }
 
 static uint32_t count_printf_format_args(const char* fmt, uint32_t len) {
@@ -4659,15 +4700,18 @@ HexStatus try_emit_x86_64_general(
       int32_t fmt_arg = -1;
       if (clean_mode && has_target) {
         if (const X86CtxSymbol* sym = find_ctx_symbol(target_va)) {
-          const int32_t ka = lookup_known_callee_arity(sym->name, sym->name_len, &is_var, &fmt_arg);
+          bool scan = false;
+          const int32_t ka = lookup_known_callee_arity(sym->name, sym->name_len, &is_var, &fmt_arg, &scan);
           if (ka >= 0) {
             resolved_arity = ka;
           } else if (is_var && fmt_arg >= 0 && static_cast<uint32_t>(fmt_arg) < max_abi) {
             const uint8_t freg = abi_regs[fmt_arg];
             if (last_rip_str[freg] != nullptr) {
-              const uint32_t fa = count_printf_format_args(last_rip_str[freg]->data, last_rip_str[freg]->len);
-              resolved_arity = static_cast<int32_t>(static_cast<uint32_t>(fmt_arg) + 1u + fa);
-              if (resolved_arity > static_cast<int32_t>(max_abi)) resolved_arity = static_cast<int32_t>(max_abi);
+              const X86CtxString& fmt = *last_rip_str[freg];
+              const int32_t fa = scan ? count_scanf_args(fmt.data, fmt.len)
+                                      : static_cast<int32_t>(count_printf_format_args(fmt.data, fmt.len));
+              if (fa >= 0 && fmt_arg + 1 + fa <= static_cast<int32_t>(max_abi))
+                resolved_arity = fmt_arg + 1 + fa;
             }
           } else if (sym->param_count >= 0) {
             resolved_arity = sym->param_count;
@@ -5146,7 +5190,7 @@ HexStatus try_emit_x86_64_general(
         const uint8_t grp = static_cast<uint8_t>((d.opcode >> 3u) & 7u);
         const uint8_t sub = static_cast<uint8_t>(d.opcode & 7u);
         if (sub == 0u || sub == 1u) {
-          if (grp == 6u && mod == 3u && d.reg == d.rm) {
+          if (grp == 6u && mod == 3u && d.reg == d.rm && d.op_size >= 32u) {
             mark_reg_write(phys_gpr_index(d, d.rm, d.op_size), gpr_used, gpr_written);
           } else {
             mark_reg_read(phys_gpr_index(d, d.reg, d.op_size), abi_id, gpr_used, gpr_written, param_used);
@@ -5157,7 +5201,7 @@ HexStatus try_emit_x86_64_general(
             }
           }
         } else if (sub == 2u || sub == 3u) {
-          if (grp == 6u && mod == 3u && d.reg == d.rm) {
+          if (grp == 6u && mod == 3u && d.reg == d.rm && d.op_size >= 32u) {
             mark_reg_write(phys_gpr_index(d, d.reg, d.op_size), gpr_used, gpr_written);
           } else {
             const uint8_t pr = phys_gpr_index(d, d.reg, d.op_size);
@@ -8649,13 +8693,27 @@ HexStatus try_emit_x86_64_general(
         // All remaining 128-bit packed binary/unary ops (SSE2/SSSE3/SSE4.1)
         tb.put_str("{ uint64 __d0 = "); tb.put_xmm(d.reg);
         tb.put_str(", __d1 = "); tb.put_xmm_hi(d.reg);
-        tb.put_str(", __s0 = ");
-        if (mod == 3u) tb.put_xmm(d.rm);
-        else emit_xmm_mem_u64(tb, d, false, globals, global_count);
-        tb.put_str(", __s1 = ");
-        if (mod == 3u) tb.put_xmm_hi(d.rm);
-        else emit_xmm_mem_u64(tb, d, true, globals, global_count);
-        tb.put_str(", __r0 = 0, __r1 = 0; ");
+        // PR #10315, test_packed_memory_widths: PMOVZXBD reads m32,
+        // not m128. Copy the precise source once, including unaligned data.
+        const uint8_t sub = gi.sse_op3 & 15u;
+        const bool widen = d.opcode2 == 0x38u && (gi.sse_op3 & 0xe0u) == 0x20u && sub < 6u;
+        const bool insert = d.opcode2 == 0x3au && gi.sse_op3 == 0x21u;
+        if (mod != 3u && (widen || insert)) {
+          constexpr uint8_t source_bytes[] = {8u, 4u, 2u, 8u, 4u, 8u};
+          tb.put_str(", __s0 = 0, __r0 = 0, __r1 = 0; __builtin_memcpy(&__s0, (const void*)(uintptr_t)(");
+          emit_mem_addr_expr(tb, d, globals, global_count);
+          tb.put_str("), ");
+          tb.put_u64_dec(insert ? 4u : source_bytes[sub]);
+          tb.put_str("); ");
+        } else {
+          tb.put_str(", __s0 = ");
+          if (mod == 3u) tb.put_xmm(d.rm);
+          else emit_xmm_mem_u64(tb, d, false, globals, global_count);
+          tb.put_str(", __s1 = ");
+          if (mod == 3u) tb.put_xmm_hi(d.rm);
+          else emit_xmm_mem_u64(tb, d, true, globals, global_count);
+          tb.put_str(", __r0 = 0, __r1 = 0; ");
+        }
 
         if (d.opcode2 == 0xd4u) {
           // paddq
@@ -9068,9 +9126,7 @@ HexStatus try_emit_x86_64_general(
             tb.put_str(count_s >= 2u ? "(uint32)(__s1" : "(uint32)(__s0");
             tb.put_str((count_s & 1u) != 0u ? " >> 32U); " : "); ");
           } else {
-            tb.put_str("*(uint32*)(uintptr_t)(");
-            emit_mem_addr_expr(tb, d, globals, global_count);
-            tb.put_str("); ");
+            tb.put_str("(uint32)__s0; ");
           }
           tb.put_str("__r0 = __d0; __r1 = __d1; ");
           if (count_d < 2u) {
@@ -10347,7 +10403,9 @@ int32_t hex_x86_64_infer_arity(
     HexX86Decoded d;
     hex::mem_set(&d, 0, sizeof(d));
     if (hex_x86_64_decode_one(bytes + off, limit - off, off, &d) != HEX_OK || !d.valid || d.length == 0u) {
-      break;
+      // PR #10315, test_complete_register_evidence: a NOP before
+      // unsupported BSWAP cannot establish that a function takes zero args.
+      return -1;
     }
     pcs[insn_count] = off;
     insns[insn_count] = d;
@@ -10376,7 +10434,7 @@ int32_t hex_x86_64_infer_arity(
     }
   }
 
-  if (insn_count == 0u) return -1;
+  if (insn_count == 0u || insns[insn_count - 1u].kind != HEX_X86_KIND_RET) return -1;
 
   auto find_pc_idx = [&](uint64_t pc) -> int32_t {
     uint32_t lo = 0u;
@@ -10427,10 +10485,13 @@ int32_t hex_x86_64_infer_arity(
     if (d.kind == HEX_X86_KIND_JMP || d.kind == HEX_X86_KIND_JCC) {
       if ((d.flags & HEX_X86_FLAG_HAS_TARGET) != 0u && d.opcode != 0xffu) {
         const int32_t tidx = find_pc_idx(d.target);
+        if (tidx < 0) return -1;
         target_idx[i] = tidx;
-        if (tidx >= 0) is_block_start[static_cast<uint32_t>(tidx)] = 1u;
+        is_block_start[static_cast<uint32_t>(tidx)] = 1u;
       } else if (is_indirect_jmp[i]) {
         add_read(d.rm);
+      } else {
+        return -1;
       }
       if (d.kind == HEX_X86_KIND_JMP && i + 1u < insn_count) {
         is_block_start[i + 1u] = 1u;
@@ -10466,6 +10527,18 @@ int32_t hex_x86_64_infer_arity(
 
     if (d.kind == HEX_X86_KIND_POP) {
       if (d.rm < 16u) add_write_w(d.rm, d.op_size);
+      continue;
+    }
+
+    // PR #10315: MOVD xmm0,edi and CVTSI2SD xmm0,esi consume GP
+    // inputs. Never treat XMM register numbers as GPR reads or writes.
+    if (is_sse2_insn(d)) {
+      if (mod == 3u && (d.opcode2 == 0x6eu || d.opcode2 == 0x2au)) add_read(d.rm);
+      if (mod == 3u && d.opcode2 == 0x7eu && (d.flags & HEX_X86_FLAG_HAS_66)) add_write(d.rm);
+      if (d.opcode2 == 0x2cu || d.opcode2 == 0x50u || d.opcode2 == 0xd7u) add_write(d.reg);
+      if (d.opcode2 == 0xc4u && mod == 3u) add_read(d.rm);
+      if (d.opcode2 == 0xc5u) add_write(d.reg);
+      if (d.opcode2 == 0x3au && mod == 3u) return -1;
       continue;
     }
 
@@ -10556,7 +10629,8 @@ int32_t hex_x86_64_infer_arity(
         const uint8_t sub = static_cast<uint8_t>(d.opcode & 7u);
         if (sub == 0u || sub == 1u) {
           if (grp == 6u && mod == 3u && d.reg == d.rm) {
-            add_write(phys_gpr_index(d, d.rm, d.op_size));
+            // PR #10315: XOR DI,DI preserves RDI[63:16].
+            if (d.op_size >= 32u) add_write(d.rm);
           } else {
             add_read(phys_gpr_index(d, d.reg, d.op_size));
             if (mod == 3u) {
@@ -10567,7 +10641,8 @@ int32_t hex_x86_64_infer_arity(
           }
         } else if (sub == 2u || sub == 3u) {
           if (grp == 6u && mod == 3u && d.reg == d.rm) {
-            add_write(phys_gpr_index(d, d.reg, d.op_size));
+            // PR #10315: XOR DI,DI preserves RDI[63:16].
+            if (d.op_size >= 32u) add_write(d.reg);
           } else {
             const uint8_t pr = phys_gpr_index(d, d.reg, d.op_size);
             add_read(pr);

@@ -112,10 +112,33 @@ void test_stack_and_partial_liveins() {
   CHECK(hex_x86_64_infer_arity(dead, sizeof(dead), HEX_X86_ABI_SYSV_AMD64) == 1);
 }
 
+void test_complete_register_evidence() {
+  auto arity = [](const auto& code) {
+    return hex_x86_64_infer_arity(code, sizeof(code), HEX_X86_ABI_SYSV_AMD64);
+  };
+  const uint8_t unsupported[] = {0x90,0x0f,0xcf,0x89,0xf8,0xc3};
+  const uint8_t incomplete[] = {0x90,0x89,0xf8};
+  const uint8_t missing_target[] = {0x74,0x09,0xc3};
+  CHECK(arity(unsupported) == -1);
+  CHECK(arity(incomplete) == -1);
+  CHECK(arity(missing_target) == -1);
+  const uint8_t movd[] = {0x66,0x0f,0x6e,0xc7,0x66,0x0f,0x7e,0xc0,0xc3};
+  const uint8_t convert[] = {0xf2,0x0f,0x2a,0xc6,0xc3};
+  CHECK(arity(movd) == 1);
+  CHECK(arity(convert) == 2);
+  const uint8_t partial[] = {0x66,0x31,0xff,0x48,0x89,0xf8,0xc3};
+  const uint8_t reverse[] = {0x40,0x32,0xff,0x48,0x89,0xf8,0xc3};
+  const uint8_t full[] = {0x31,0xff,0x48,0x89,0xf8,0xc3};
+  CHECK(arity(partial) == 1);
+  CHECK(arity(reverse) == 1);
+  CHECK(arity(full) == 0);
+}
+
 }  // namespace
 
 int main() {
   test_invalid_inputs();
+  test_complete_register_evidence();
   test_stack_and_partial_liveins();
   test_sysv_0_to_6_args();
   test_indirect_switch_case_livein();

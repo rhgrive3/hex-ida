@@ -90,6 +90,45 @@ void test_count_and_double_shift_guards() {
   CHECK(decomp(shift, sizeof(shift), flags).empty());
 }
 
+void test_packed_memory_widths() {
+  const uint8_t sizes[] = {8, 4, 2, 8, 4, 8};
+  uint8_t code[] = {0x66,0x0f,0x38,0x31,0x07,0x66,0x0f,0x7e,0xc0,0xc3};
+  for (uint8_t family : {0x20, 0x30}) {
+    for (uint8_t i = 0; i < 6; ++i) {
+      code[3] = family + i;
+      const auto text = decomp(code, sizeof(code), HEX_X86_EMIT_FLAG_CLEAN_C);
+      CHECK(text.find("__builtin_memcpy(&__s0, (const void*)(uintptr_t)(rdi), " +
+                      std::to_string(sizes[i]) + ");") != std::string::npos);
+      CHECK(text.find("(rdi) + 8") == std::string::npos);
+    }
+  }
+  const uint8_t insert[] = {0x66,0x0f,0xef,0xc0,0x66,0x0f,0x3a,0x21,0x07,0,0x66,0x0f,0x7e,0xc0,0xc3};
+  const auto text = decomp(insert, sizeof(insert), HEX_X86_EMIT_FLAG_CLEAN_C);
+  CHECK(text.find("__builtin_memcpy(&__s0, (const void*)(uintptr_t)(rdi), 4);") != std::string::npos);
+  CHECK(text.find("__ins = (uint32)__s0") != std::string::npos);
+  CHECK(text.find("(rdi) + 8") == std::string::npos);
+}
+
+void test_stdio_calls() {
+  auto call = [](const char* name, const char* fmt) {
+    uint8_t bytes[] = {0x48,0x8d,0x3d,0xf9,0,0,0,0xe8,0xf4,0x01,0,0,0xc3};
+    if (std::strcmp(name, "sscanf") == 0) bytes[2] = 0x35;
+    hex_x86_64_ctx_reset();
+    CHECK(hex_x86_64_ctx_add_symbol(0x1200, name, std::strlen(name), -1, 0) == HEX_OK);
+    CHECK(hex_x86_64_ctx_add_string(0x1100, fmt, std::strlen(fmt)) == HEX_OK);
+    CHECK(hex_engine_decompile_x86_64(bytes, sizeof(bytes), 0x1000, "fn", 2,
+          HEX_X86_ABI_SYSV_AMD64, HEX_X86_EMIT_FLAG_CLEAN_C) == HEX_OK);
+    const auto text = get_emitted_text();
+    hex_x86_64_ctx_reset();
+    return text;
+  };
+  CHECK(call("fgetc", "test").find(" = fgetc(rdi);") != std::string::npos);
+  CHECK(call("fputc", "test").find(" = fputc(rdi, rsi);") != std::string::npos);
+  CHECK(call("scanf", "%*d%d").find(" = scanf(rdi, rsi);") != std::string::npos);
+  CHECK(call("sscanf", "%*3[^%]%ld%%").find(" = sscanf(rdi, rsi, rdx);") != std::string::npos);
+  CHECK(call("printf", "%*d%d").find(" = printf(rdi, rsi, rdx, rcx);") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -97,6 +136,8 @@ int main() {
   test_eax_const_high_bit_zero_extends();
   test_rax_64bit_unchanged();
   test_count_and_double_shift_guards();
+  test_stdio_calls();
+  test_packed_memory_widths();
   if (g_failures != 0) {
     std::fprintf(stderr, "test_x86_64_return_width_native: %d failures\n", g_failures);
     return 1;
