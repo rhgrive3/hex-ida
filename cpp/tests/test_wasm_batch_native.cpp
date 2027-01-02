@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include "decompiler/ir/elf_guard_slot.hpp"
 #include "targets/arm64_decode.hpp"
 #include "hex_ida_passes.hpp"
 
@@ -53,8 +54,146 @@ static void check_branch_runs() {
   }
 }
 
+// REG-ELF-AUTH-TLSDESC (#10308). A versioned guard at 0x380 is
+// overwritten by the second word of an authenticated descriptor at 0x378.
+static void check_auth_tlsdesc_guard() {
+  uint8_t file[0x400]{};
+  auto put = [&](unsigned p, uint64_t value, unsigned width = 8) {
+    for (unsigned i = 0; i < width; ++i) file[p+i] = uint8_t(value >> (8*i));
+  };
+  put(0, 0x0102464c457fULL);
+  put(16, 3, 2);
+  put(18, 183, 2);
+  put(32, 64);
+  put(54, 56, 2);
+  put(56, 2, 2);
+  put(64, 1, 4); // Identity-mapped PT_LOAD
+  put(96, sizeof(file));
+  put(104, sizeof(file));
+  put(120, 2, 4); // PT_DYNAMIC
+  put(128, 0x100);
+  put(136, 0x100);
+  constexpr uint64_t tags[] = {
+    1,32, 5,0x280, 6,0x240, 7,0x200, 8,48, 9,24, 10,96, 11,24,
+    0x6ffffff0,0x340, 0x6ffffffe,0x300, 0x6fffffff,1, 0,0
+  };
+  put(152, sizeof(tags));
+  put(160, sizeof(tags));
+  unsigned offset = 0x100;
+  for (auto value : tags) { put(offset, value); offset += 8; }
+  put(0x200, 0x380);
+  put(0x208, (1ULL << 32) | 1025); // GLOB_DAT, symbol 1
+  put(0x220, 1043);
+  put(0x258, 1, 4);
+  file[0x25c] = 0x11;
+  std::strcpy(reinterpret_cast<char*>(file+0x281), "__stack_chk_guard");
+  std::strcpy(reinterpret_cast<char*>(file+0x2a0), "ld-linux-aarch64.so.1");
+  std::strcpy(reinterpret_cast<char*>(file+0x2c0), "GLIBC_2.17");
+  put(0x300, 1, 2); // Verneed and one Vernaux for version index 2
+  put(0x302, 1, 2);
+  put(0x304, 32, 4);
+  put(0x308, 16, 4);
+  put(0x310, 0x06969197, 4);
+  put(0x316, 2, 2);
+  put(0x318, 64, 4);
+  put(0x342, 2, 2);
+  auto accepts = [&](uint64_t descriptor) {
+    put(0x218, descriptor);
+    hex::decompiler::ir::ElfGuardSlot guard(file, sizeof(file));
+    return guard.verify(0x380, 0x200, 0x258, 0x281, true);
+  };
+  assert(accepts(0x370));
+  assert(!accepts(0x378));
+}
+
 int main() {
+  check_auth_tlsdesc_guard();
   check_branch_runs();
+  // REG-EXTENT-ADDRESS / REG-EXTENT-DEFINITION: the wire range describes
+  // actual loads, never an escaped element or text in a comment.
+  {
+    alignas(8) uint32_t packet[512]{};
+    auto check = [&](const char* text, uint32_t flags, uint32_t lo, uint32_t hi) {
+      const uint32_t n = std::strlen(text);
+      std::memcpy(packet+3, text, n);
+      assert(hex_ida_cleanup(packet, sizeof(packet), 6, n, 26) == 1);
+      const auto range = packet[1]/4 + packet[2];
+      if ((packet[packet[0]/4+2] & 9) != flags || packet[range] != lo || packet[range+1] != hi)
+        std::fprintf(stderr, "Unexpected extent for %s\n", text);
+      assert((packet[packet[0]/4+2] & 9) == flags);
+      assert(packet[range] == lo && packet[range+1] == hi);
+    };
+    check("return (const void *)&((uint64_t*)unk_1)[3];", 8, 0, 0);
+    check("return &\\\r\n*(uint64_t*)((uint8_t*)unk_1 + 4096);", 8, 0, 0);
+    check("/* unk_1[0] */ return ((uint64_t*)unk_1)[1];", 0, 8, 16);
+    check("static unsigned char unk_1[16] = {0};", 1, 0, 0);
+    check("return n & ((uint64_t*)unk_1)[1];", 0, 8, 16);
+    // NEW-1: a pointer member says nothing about the enclosing layout.
+    check("return ((struct { int *p; uint64_t v[64]; } *)unk_3000)[0].v[32];", 8, 0, 0);
+    check("return ((union { void *p; uint64_t v[64]; } *)unk_3000)[0].v[33];", 8, 0, 0);
+    check("return (*(struct { int *p; uint64_t v[64]; } *)((uint64_t)unk_3000 + 248)).v[1];", 8, 0, 0);
+    check("return (*(struct { int *p; uint64_t v[64]; } *)((uint8_t*)unk_3000 + 248)).v[1];", 8, 0, 0);
+    check("return ((struct { int *p; uint64_t v[512]; } *)unk_2000)[0].v[500];", 8, 0, 0);
+    check("return ((struct S * const *)unk_1)[2];", 0, 16, 24);
+    check("return ((struct S * const *)unk_1)[2]->v;", 8, 0, 0);
+    // NEW-2: unary address operators and a binary AND control.
+    check("return *(uint64_t*)(__extension__ &((uint64_t*)unk_3000)[512] - 479);", 8, 0, 0);
+    check("return (const void *)(__extension__ &((uint64_t*)unk_2000)[3]);", 8, 0, 0);
+    check("return *(({ uint64_t *p[] = { [0] &((uint64_t*)unk_3000)[512] }; p[0]; }) - 479);", 8, 0, 0);
+    check("return *(uint64_t*)(({ [[]] &((uint64_t*)unk_3000)[512]; }) - 479);", 8, 0, 0);
+    check("return tab[i] & ((uint64_t*)unk_3000)[512];", 0, 4096, 4104);
+    // R2-1: the selected lvalue can still move back from 4096 to byte 264.
+    check("return *(&_Generic(0, int: ((uint64_t*)unk_3000)[512]) - 479);", 8, 0, 0);
+    check("return *(&__builtin_choose_expr(1, ((uint64_t*)unk_3000)[512], *(uint64_t*)0) - 479);", 8, 0, 0);
+    check("return &_Generic(0, int: *(uint64_t*)((uint8_t*)unk_3000 + 4096));", 8, 0, 0);
+    check("return &__builtin_choose_expr(0, *(uint64_t*)0, *(uint64_t*)((uint8_t*)unk_3000 + 4096));", 8, 0, 0);
+    check("return c ? ((uint64_t*)unk_3000)[512] : 0;", 0, 4096, 4104);
+    check("return f(0, ((uint64_t*)unk_3000)[512]);", 0, 4096, 4104);
+    check("void g(void) {\n  extern unsigned char unk_1000[];\n}", 1, 0, 0);
+    // R3-1: GNU lvalue wrappers hide an address, including in a byte-offset load.
+    check("return *(uint64_t*)(&__extension__ ((uint64_t*)unk_3000)[512] - 479);", 8, 0, 0);
+    check("return *(uint64_t*)(&(__extension__ ((uint64_t*)unk_3000)[512]) - 479);", 8, 0, 0);
+    check("return *(uint64_t*)(&__extension__ *(uint64_t*)((uint8_t*)unk_3000 + 4096) - 479);", 8, 0, 0);
+    check("return *(uint64_t*)(&_Generic(0, int: __extension__ ((uint64_t*)unk_3000)[512]) - 479);", 8, 0, 0);
+    check("return *(uint64_t*)(&__builtin_choose_expr(1, __extension__ ((uint64_t*)unk_3000)[512], *(uint64_t*)0) - 479);", 8, 0, 0);
+    check("return *(uint64_t*)(&__real__ ((uint64_t*)unk_3000)[512] - 479);", 8, 0, 0);
+    // R4-1: non-suffixed GNU __real / __imag and spliced prefixes also preserve lvalues.
+    check("return *(uint64_t*)(&__real ((uint64_t*)unk_3000)[512] - 479);", 8, 0, 0);
+    check("return *(uint64_t*)(&(__real ((uint64_t*)unk_3000)[512]) - 479);", 8, 0, 0);
+    check("return *(uint64_t*)(&__real *(uint64_t*)((uint8_t*)unk_3000 + 4096) - 479);", 8, 0, 0);
+    check("return *(uint64_t*)(&_Generic(0, int: __real ((uint64_t*)unk_3000)[512]) - 479);", 8, 0, 0);
+    check("return *(uint64_t*)(&__imag ((uint64_t*)unk_3000)[512] - 479);", 8, 0, 0);
+    check("return *(uint64_t*)(&__re\\\nal ((uint64_t*)unk_3000)[512] - 479);", 8, 0, 0);
+    check("return f_real(((uint64_t*)unk_3000)[512]);", 0, 4096, 4104);
+    check("return *(uint64_t*)(&({ ((uint64_t*)unk_3000)[512]; }) - 479);", 8, 0, 0);
+    check("return &( /* c */ { 0; (__imag__ (__extension__ ((uint64_t*)unk_3000)[512])); });", 8, 0, 0);
+    check("return __builtin_bswap64(((uint64_t*)unk_3000)[512]);", 0, 4096, 4104);
+    check("return f(((uint64_t*)unk_3000)[512]);", 0, 4096, 4104);
+    check("return ((uint64_t*)unk_3000)[512];", 0, 4096, 4104);
+    check("return ((uint64_t){((uint64_t*)unk_3000)[512]});", 0, 4096, 4104);
+    check("return &f__extension__(((uint64_t*)unk_3000)[512]);", 0, 4096, 4104);
+    // R3-2 / R3-4: both cross-line comments and local externs require retention.
+    check("/* open\n/* inner */ extern unsigned char unk_1000[];", 1, 0, 0);
+    check("void g(void) { extern unsigned char unk_1000[]; return; }", 1, 0, 0);
+    check("void g(void) { int x; extern uint8_t unk_1000[]; }", 1, 0, 0);
+    check("void g(void) {\n  extern uint8_t unk_1000[];\n}", 1, 0, 0);
+    // R2-3 / R2-4: only whole physical lines can be dropped as placeholders.
+    check("/* c */ extern unsigned char unk_1000[];\nreturn *(uint64_t*)unk_1000;", 0, 0, 8);
+    check("extern unsigned char unk_1000[]; /*\ncomment */", 1, 0, 0);
+    check("/* comment\n*/ extern unsigned char unk_1000[];", 1, 0, 0);
+    check("#define LBRACE \\\n  {\nstatic char unk_1000[1];", 1, 0, 0);
+    check("#define LBRACE \\\r\n  { \\\r\n  {\r\nstatic char unk_1000[1];", 1, 0, 0);
+    // NEW-3 / NEW-5: only a file-scope declaration supplies global storage.
+    check("extern unsigned char unk_1000[];\r\nreturn *(uint64_t*)unk_1000;", 0, 0, 8);
+    check("extern unsigned char unk_1000[]; \nreturn *(uint64_t*)unk_1000;", 0, 0, 8);
+    check("extern unsigned char unk_1000[]; /* c */\nreturn *(uint64_t*)unk_1000;", 0, 0, 8);
+    check("  extern unsigned char unk_1000[];\nreturn *(uint64_t*)unk_1000;", 0, 0, 8);
+    check("// comment \\\nstatic char unk_1000[1];\nreturn *(uint64_t*)unk_1000;", 0, 0, 8);
+    check("// comment \\\r\nstatic char unk_1000[1];\nreturn *(uint64_t*)unk_1000;", 0, 0, 8);
+    check("struct S {\n  uint64_t unk_1000;\n};", 8, 0, 0);
+    check("void g(void) {\n  uint64_t unk_1000 = 0;\n}", 8, 0, 0);
+    check("void g(void) {\n#define unk_1000 x\n}", 1, 0, 0);
+  }
   // #10212: the final selector colon belongs to the direct stub name.
   // Preserve its argument list but still simplify a ternary operand.
   {

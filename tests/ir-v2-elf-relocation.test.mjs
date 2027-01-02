@@ -292,6 +292,21 @@ test('REG-TYPED-GUARD-GOT preserves the live pointer, scalar comparison and fail
     typedBody.replace(typedSlot, '&__stack_chk_guard').replace('*' + typedSlot, '__stack_chk_guard'));
 });
 
+test('R2-2 / R2-4: stack-guard cleanup finds top-level externs after helpers and macros', () => {
+  const decl = 'extern unsigned char unk_2000[];';
+  for (const prefix of ['#ifndef HEX_A64_Q_COPY\n#define HEX_A64_Q_COPY\n' +
+    'static inline unsigned __int128 __hex_a64_load_q(const void* p) {\n' +
+    '    unsigned __int128 v; __builtin_memcpy(&v, p, 16); return v;\n}\n#endif',
+    '#define LBRACE \\\n  {', '/*\nextern unsigned char unk_DEAD[]; // \\\n*/']) {
+    const text = prefix + '\n/* page */ ' + decl + '\n' + typedBody;
+    const out = materializeIrV2UnkGlobals(text, {fileBytes:typedGuardImage()});
+    assert.ok(out.text.includes(prefix), prefix);
+    assert.doesNotMatch(out.text, /\/\* page \*\//);
+    assert.match(out.text, /g = &__stack_chk_guard;/);
+    assert.equal(out.addedLines, 0);
+  }
+});
+
 test('REG-TYPED-GUARD-GOT requires one proven imported object and an actual read', () => {
   const duplicate = typedGuardImage();
   const dv = new DataView(duplicate.buffer);
@@ -305,7 +320,7 @@ test('REG-TYPED-GUARD-GOT requires one proven imported object and an actual read
   assert.equal(materializeIrV2UnkGlobals(typedBody, { fileBytes: edited }).addedLines, 1);
   edited[0x481] = 65;
   for (const fileBytes of [duplicate, local, foreign, edited, typedGuardImage({ symbolName: 'guard' }),
-    typedGuardImage({ addend: 8 }), typedGuardImage({ relocType: 1026 })]) {
+    typedGuardImage({ addend: 8 }), typedGuardImage({ relocType: 1026 }), typedGuardImage({ relocType: 999 })]) {
     const out = materializeIrV2UnkGlobals(typedBody, { fileBytes });
     assert.equal(out.text, typedBody);
     assert.ok(out.unresolvedRelocations || out.unresolvedUnkCount);
@@ -1193,4 +1208,229 @@ test('REG-ELF-GUARD-ROLLBACK keeps the original text for an unresolved direct TL
     assert.equal(pending.text, input);
     assert.equal(pending.addedLines, 0);
   }
+});
+
+for (const [machine, copy, tlsdesc] of [[183, 1024, 1031], [62, 5, 36]]) {
+  test('REG-ELF-WRITE-SPAN covers COPY and TLSDESC tails for machine ' + machine, () => {
+    function image(kind, size) {
+      const bytes = typedGuardImage({relocType:kind, symbolName:'object'});
+      const d = new DataView(bytes.buffer);
+      d.setUint16(18, machine, true);
+      d.setBigUint64(0xa0, 128n, true);
+      d.setBigUint64(0xa8, 128n, true);
+      d.setBigUint64(0x1a0, 128n, true);
+      d.setUint16(0x45e, 2, true);
+      d.setBigUint64(0x460, 0x2008n, true);
+      if (size === null) d.setUint32(0x40c, 2, true); // beyond .dynsym
+      else d.setBigUint64(0x468, BigInt(size), true);
+      return bytes;
+    }
+    for (const type of ['uint32_t', 'uint64_t']) {
+      const read = (fileBytes, addr) => materializeIrV2UnkGlobals(
+        type + ' f(void) { return *(' + type + ' *)unk_' + addr.toString(16) + '; }', {fileBytes});
+      for (const [kind, size, addr] of [[copy, 64, 0x2018], [copy, 0, 0x2018],
+        [copy, null, 0x2018], [tlsdesc, 0, 0x2010]]) {
+        const out = read(image(kind, size), addr);
+        assert.equal(out.unresolvedRelocations, true, [type, kind, size, addr].join('/'));
+        assert.equal(out.addedLines, 0);
+      }
+      assert.ok(read(image(copy, 64), 0x2048).addedLines > 0);
+      assert.ok(read(image(tlsdesc, 0), 0x2018).addedLines > 0);
+    }
+  });
+}
+
+for (const initial of [0, 999]) {
+  test('REG-ELF-RELOC-REFRESH rechecks non-guard edits from type ' + initial, () => {
+    const fileBytes = makeElf();
+    const d = new DataView(fileBytes.buffer);
+    for (const kind of [initial, 999 - initial, initial]) {
+      d.setUint32(0x408, kind, true);
+      const out = materializeIrV2UnkGlobals(pointerOnly, {fileBytes});
+      assert.equal(out.unresolvedRelocations, kind !== 0);
+      assert.equal(out.addedLines > 0, kind === 0);
+    }
+  });
+}
+
+test('REG-ELF-FOREIGN-RELOC never builds AArch64 relative pointers or misses COPY tails on EM_RISCV', () => {
+  const fileBytes = makeElf(true);
+  const d = new DataView(fileBytes.buffer);
+  d.setUint16(16, 3, true);
+  d.setUint16(18, 243, true);
+  d.setBigUint64(0x1c8, 2n, true);
+  const out = materializeIrV2UnkGlobals(pointerOnly, {fileBytes});
+  assert.equal(out.unresolvedRelocations, true);
+  assert.equal(out.addedLines, 0);
+  assert.equal(out.text, pointerOnly);
+
+  // R_RISCV_COPY (4) on a 64-byte object at 0x2008 overwrites 0x2018 (+16).
+  // Unsupported e_machine write widths are unknown, so fail closed on any read.
+  const copyImg = typedGuardImage({relocType:4, symbolName:'object'});
+  const cd = new DataView(copyImg.buffer);
+  cd.setUint16(18, 243, true);
+  cd.setBigUint64(0xa0, 128n, true);
+  cd.setBigUint64(0xa8, 128n, true);
+  cd.setBigUint64(0x1a0, 128n, true);
+  cd.setUint16(0x45e, 2, true);
+  cd.setBigUint64(0x460, 0x2008n, true);
+  cd.setBigUint64(0x468, 64n, true);
+  const tail = materializeIrV2UnkGlobals('uint32_t f(void) { return *(uint32_t *)unk_2018; }', {fileBytes:copyImg});
+  assert.equal(tail.unresolvedRelocations, true);
+  assert.equal(tail.addedLines, 0);
+
+  // Extended ELF header counts (SHN_XINDEX: e_shnum == 0 with shdr[0].sh_size > 0,
+  // and PN_XNUM: e_phnum == 0xffff) cannot be bounded without extended parsing.
+  for (const mutate of [
+    v => { v.setUint16(60, 0, true); v.setBigUint64(0x100 + 32, 0xff00n, true); }, // SHN_XINDEX
+    v => v.setUint16(56, 0xffff, true), // PN_XNUM
+  ]) {
+    const ext = typedGuardImage({relocType:0});
+    mutate(new DataView(ext.buffer));
+    const extOut = materializeIrV2UnkGlobals('uint32_t f(void) { return *(uint32_t *)unk_2008; }', {fileBytes:ext});
+    assert.equal(extOut.unresolvedRelocations, true);
+    assert.equal(extOut.addedLines, 0);
+  }
+});
+
+test('REG-ELF-RELOC-REFRESH linked scalar edits never index 50,000 unrelated functions', t => {
+  const fileBytes = new Uint8Array(0x500 + 50000 * 24);
+  fileBytes.set(typedGuardImage({relocType:0}));
+  const d = new DataView(fileBytes.buffer);
+  d.setUint16(60, 7, true);
+  const sym = 0x100 + 6 * 64;
+  d.setUint32(sym + 4, 2, true);
+  d.setBigUint64(sym + 24, 0x500n, true);
+  d.setBigUint64(sym + 32, 50000n * 24n, true);
+  d.setUint32(sym + 40, 5, true);
+  d.setBigUint64(sym + 56, 24n, true);
+  for (let p = 0x500; p < fileBytes.length; p += 24) {
+    fileBytes[p + 4] = 0x12;
+    d.setBigUint64(p + 8, BigInt(p), true);
+    d.setBigUint64(p + 16, 4n, true);
+  }
+  let reads = 0;
+  const get = DataView.prototype.getBigUint64;
+  t.mock.method(DataView.prototype, 'getBigUint64', function(offset, le) {
+    if (this.buffer === fileBytes.buffer && this.byteOffset + offset >= 0x500) reads++;
+    return get.call(this, offset, le);
+  });
+  for (const kind of [0, 999, 0]) {
+    d.setUint32(0x408, kind, true);
+    const out = materializeIrV2UnkGlobals('uint32_t f(void) { return *(uint32_t *)unk_2008; }',
+      {fileBytes, linkedImageStorage:true});
+    assert.equal(out.unresolvedRelocations, kind !== 0);
+  }
+  assert.equal(reads, 0);
+});
+
+test('REG-ELF-RELOC-STRING a constructor cannot copy a string overwritten by the loader', () => {
+  const fileBytes = makeElf(true);
+  const d = new DataView(fileBytes.buffer);
+  d.setBigUint64(0x1e0, 48n, true);
+  d.setBigUint64(0x418, 0x2002n, true); // overwrites the terminating NUL
+  d.setBigUint64(0x420, 999n, true);
+  const out = materializeIrV2UnkGlobals(pointerOnly, {fileBytes});
+  assert.equal(out.unresolvedRelocations, true);
+  assert.equal(out.addedLines, 0);
+  assert.equal(out.text, pointerOnly);
+});
+
+for (const [name, type] of [['scalar', 'uint32_t'], ['group', 'uint64_t']]) {
+  test('REG-ELF-AUTH-TLSDESC covers the second descriptor word for a ' + name + ' read', () => {
+    const fileBytes = typedGuardImage({relocType:1043, symbolName:'object'});
+    const read = addr => materializeIrV2UnkGlobals(
+      type + ' f(void) { return *(' + type + ' *)unk_' + addr + '; }', {fileBytes});
+    assert.ok(read('2018').addedLines > 0);
+    const overlap = read('2010'); // AUTH_TLSDESC at 0x2008
+    assert.equal(overlap.unresolvedRelocations,true);
+    assert.equal(overlap.addedLines,0);
+  });
+}
+
+test('REG-ELF-AUTH-TLSDESC rejects a guard slot in the second word', () => {
+  const fileBytes = typedGuardImage();
+  const d = new DataView(fileBytes.buffer);
+  // Extend the writable mapping to include both descriptor positions.
+  d.setBigUint64(0x88,0x378n,true);
+  d.setBigUint64(0x90,0x1ff8n,true);
+  d.setBigUint64(0x1e0,48n,true);
+  d.setBigUint64(0x420,1043n,true);
+  const emit = distance => {
+    d.setBigUint64(0x418,0x2008n - distance,true);
+    return materializeIrV2UnkGlobals(typedBody,{fileBytes});
+  };
+  assert.match(emit(16n).text,/extern unsigned long __stack_chk_guard;/);
+  assert.equal(emit(8n).text,typedBody);
+});
+
+test('REG-ELF-AUTH-TLSDESC rejects a RELRO string table in the second word', () => {
+  // One relative pointer to "AB" at the beginning of a GNU_RELRO page.
+  const fileBytes = new Uint8Array(0x2000);
+  fileBytes.set(makeElf(true));
+  const d = new DataView(fileBytes.buffer);
+  const set = (p,n) => d.setBigUint64(p,BigInt(n),true);
+  fileBytes[6] = 1;
+  d.setUint16(16,3,true);
+  d.setUint16(18,183,true);
+  d.setUint32(20,1,true);
+  set(32,0x600);
+  d.setUint16(52,64,true);
+  d.setUint16(54,56,true);
+  d.setUint16(56,4,true);
+  d.setUint16(60,5,true);
+  d.setUint16(62,4,true);
+  const segment = (i,type,flags,offset,addr,size,mem = size) => {
+    const p = 0x600 + 56*i;
+    d.setUint32(p,type,true);
+    d.setUint32(p+4,flags,true);
+    set(p+8,offset);
+    set(p+16,addr);
+    set(p+32,size);
+    set(p+40,mem);
+  };
+  segment(0,1,4,0,0x1000,0x800);
+  segment(1,1,6,0xff0,0x2ff0,0x1010,0x11010);
+  segment(2,0x6474e552,4,0x1000,0x3000,0x1000);
+  segment(3,2,4,0x500,0x1500,64);
+  fileBytes.set(new TextEncoder().encode('\0.data.rel.ro\0.rodata\0'),0x480);
+  d.setUint32(0x204,3,true); // .shstrtab
+  set(0x218,0x480);
+  set(0x220,32);
+  d.setUint32(0x140,1,true);
+  set(0x150,0x3000);
+  set(0x158,0x1000);
+  set(0x160,8);
+  d.setUint32(0x180,14,true);
+  set(0x190,0x1380);
+  set(0x1c8,2);
+  set(0x1d0,0x1400);
+  set(0x1e0,48);
+  [7,0x1400,8,48,9,24,0,0].forEach((v,i) => set(0x500 + i*8,v));
+  set(0x400,0x3000);
+  set(0x410,0x1380);
+  set(0x420,1043);
+  const code = 'extern unsigned char unk_3000[];\nvoid* pick(void)\n{\n    return *(void**)unk_3000;\n}';
+  const emit = distance => {
+    set(0x418,0x3000-distance);
+    return materializeIrV2UnkGlobals(code,{fileBytes,linkedImageStorage:true,autoWasm:true});
+  };
+  assert.match(emit(16).text,/__hex_reloc_table_3000/);
+  assert.equal(emit(8).text,code);
+});
+
+for (const [name,offset,stride] of [
+  ['truncated shdr[0]',0x4f0,64], ['past-EOF shoff',0x501,64], ['short shentsize',0x100,32],
+]) test('REG-ELF-SHDR-ZERO refuses ' + name + ' with zero section count', () => {
+  const fileBytes = typedGuardImage({relocType:0});
+  const d = new DataView(fileBytes.buffer);
+  d.setUint16(60,0,true);
+  const read = () => materializeIrV2UnkGlobals('uint32_t f(void) { return *(uint32_t *)unk_2008; }',{fileBytes});
+  d.setBigUint64(40,BigInt(fileBytes.length),true);
+  assert.ok(read().addedLines > 0);
+  d.setBigUint64(40,BigInt(offset),true);
+  d.setUint16(58,stride,true);
+  const out = read();
+  assert.equal(out.unresolvedRelocations,true);
+  assert.equal(out.addedLines,0);
 });

@@ -1576,7 +1576,7 @@ function sanitizeCallSymbolName(raw, hex, usedNames) {
   return name;
 }
 
-const ELF64_INFO_CACHE = new WeakMap();
+const ELF64_SYMBOL_CACHE = new WeakMap();
 const MAX_INLINE_HELPER_WORDS = 64;
 const MAX_INLINE_HELPER_LINES_PER_CALLER = 120;
 const MAX_CACHED_HELPERS_PER_BINARY = 512;
@@ -1626,11 +1626,280 @@ function usableElfSymbolName(name) {
     !name.startsWith('__') && !name.startsWith('_GLOBAL_') && !C_RESERVED_IDENTIFIERS.has(name);
 }
 
+// REG-ELF-LOADER-TABLES (wasm-ir-v2-unk-globals.test.mjs). The loader can
+// still overwrite a word after the section headers are stripped. Resolve
+// every dynamic pointer through one file-backed LOAD, including PT_DYNAMIC
+// itself. A null result means the set of writes cannot be bounded.
+function elf64DynamicRelocations(fileBytes, dv) {
+  const count = dv.getUint16(56, true);
+  if (count === 0xffff) return null; // PN_XNUM extended program-header count
+  if (!count) return [];
+  const u64 = p => dv.getBigUint64(p, true);
+  const ph = Number(u64(32)), stride = dv.getUint16(54, true);
+  if (ph < 64 || stride !== 56 || ph + count * stride > fileBytes.length) return null;
+  let dynamic = 0;
+  for (let i = 0; i < count; i++) {
+    const p = ph + i * stride;
+    if (dv.getUint32(p, true) !== 2) continue;
+    if (dynamic) return null;
+    dynamic = p;
+  }
+  if (!dynamic) return [];
+
+  const loads = parseElf64LoadSegments(fileBytes);
+  const limit = 1n << 64n;
+  const fileSize = BigInt(fileBytes.length);
+  for (const s of loads) {
+    if (s.filesz > s.memsz || s.offset + s.filesz > fileSize || s.vaddr + s.memsz > limit ||
+        (s.align > 1n && ((s.align & (s.align - 1n)) || s.vaddr % s.align !== s.offset % s.align))) return null;
+  }
+  function mapped(addr, size) {
+    if (addr === undefined || !size || addr + size > limit) return null;
+    let offset = null;
+    for (const s of loads) {
+      if (s.vaddr >= addr + size || s.vaddr + s.memsz <= addr) continue;
+      if (offset !== null || addr < s.vaddr || addr + size > s.vaddr + s.filesz) return null;
+      offset = s.offset + addr - s.vaddr;
+    }
+    return offset;
+  }
+  const offset = u64(dynamic + 8), addr = u64(dynamic + 16), size = u64(dynamic + 32), mem = u64(dynamic + 40);
+  if (size % 16n || size > mem || addr + mem > limit || mapped(addr, size) !== offset) return null;
+  const tags = new Map();
+  let ended = false;
+  for (let p = Number(offset); p < Number(offset + size); p += 16) {
+    const tag = Number(u64(p));
+    if (!tag) { ended = true; break; }
+    // Android packed REL/RELA and old RELR, AUTH_RELR, GNU conflict
+    // records and move tables have no ordinary ELF64 relocation stride.
+    if ((tag >= 0x6000000f && tag <= 0x60000012) || (tag >= 0x6fffe000 && tag <= 0x6fffe003) ||
+        (tag >= 0x70000011 && tag <= 0x70000013) ||
+        [0x6ffffdf6, 0x6ffffef8, 0x6ffffdfa, 0x6ffffdfb, 0x6ffffefe].includes(tag)) return null;
+    if (![2,4,5,6,7,8,9,10,11,17,18,19,20,23,35,36,37,39,0x6ffffff9,0x6ffffffa].includes(tag)) continue;
+    if (tags.has(tag)) return null;
+    tags.set(tag, u64(p + 8));
+  }
+  if (!ended) return null;
+  const tables = [];
+  const tableSpans = [[addr, size]];
+  // Only look up the symbols actually used by relocation entries.
+  const sym = tags.get(6), str = tags.get(5), strSize = tags.get(10);
+  const strOff = mapped(str, strSize);
+  if ((tags.has(11) && tags.get(11) !== 24n) ||
+      (tags.has(6) && mapped(sym, 24n) === null) ||
+      ((tags.has(5) || tags.has(10)) && strOff === null)) return null;
+  if (str !== undefined && strSize) tableSpans.push([str, strSize]);
+  // Bound sectionless DT_SYMTAB symbol lookups via DT_SYMTABSZ and/or DT_HASH.
+  let symSizeCount = null, hashCount = null;
+  const symtabsz = tags.get(39);
+  if (symtabsz !== undefined) {
+    if (sym === undefined || !symtabsz || symtabsz % 24n || mapped(sym, symtabsz) === null) return null;
+    symSizeCount = symtabsz / 24n;
+  }
+  const hash = tags.get(4);
+  if (hash !== undefined) {
+    const hashHdr = mapped(hash, 8n);
+    if (hashHdr === null) return null;
+    const nbucket = BigInt(dv.getUint32(Number(hashHdr), true));
+    const nchain = BigInt(dv.getUint32(Number(hashHdr) + 4, true));
+    const hashSize = 8n + (nbucket + nchain) * 4n;
+    if (mapped(hash, hashSize) === null) return null;
+    if (sym !== undefined && (!nchain || mapped(sym, nchain * 24n) === null)) return null;
+    tableSpans.push([hash, hashSize]);
+    hashCount = nchain;
+  }
+  if (symSizeCount !== null && hashCount !== null && symSizeCount !== hashCount) return null;
+  const symCount = sym === undefined ? null : (symSizeCount ?? hashCount);
+  const hasSymOverlap = count => {
+    const symEnd = sym + count * 24n;
+    return symEnd > limit || tableSpans.some(([s, n]) => n && sym < s + n && s < symEnd);
+  };
+  const makeSymbolAt = bound => index => {
+    if (sym === undefined || bound === null || !index || tags.get(11) !== 24n ||
+        BigInt(index) >= bound) return null;
+    const end = BigInt(index + 1) * 24n;
+    const base = mapped(sym, end);
+    return base === null ? null : Number(base) + index * 24;
+  };
+  const symbolAt = makeSymbolAt(symCount);
+  const sectionSymAt = (sym === undefined || symCount !== null || tags.get(11) !== 24n) ? null : symSec => {
+    const bound = symSec.size / 24n;
+    if (!bound || mapped(sym, symSec.size) !== symSec.offset || hasSymOverlap(bound)) return null;
+    return makeSymbolAt(bound);
+  };
+  function addTable(type, addressTag, sizeTag, width, relativeCount = 0n) {
+    const addr = tags.get(addressTag), bytes = tags.get(sizeTag);
+    if (addr === undefined || bytes === undefined || bytes % width || relativeCount > bytes / width) return false;
+    if (!bytes) return true;
+    const base = mapped(addr, bytes);
+    if (base === null || base < 64n) return false;
+    tableSpans.push([addr, bytes]);
+    tables.push({type, offset:base, size:bytes, entsize:Number(width), symbolAt, sectionSymAt,
+      relativeCount:Number(relativeCount), strOff:Number(strOff), strSize:Number(strSize ?? 0n)});
+    return true;
+  }
+  // DT_RELA, DT_REL and DT_RELR. A PLT-only image can also advertise
+  // REL(A)ENT without a non-PLT table.
+  for (const [type, addr, bytes, ent, width, countTag] of [
+    [4,7,8,9,24n,0x6ffffff9], [9,17,18,19,16n,0x6ffffffa], [19,36,35,37,8n,0],
+  ]) {
+    if (tags.has(ent) && tags.get(ent) !== width) return null;
+    if (!tags.has(addr) && !tags.has(bytes) && !tags.has(countTag)) {
+      if (tags.has(ent) && tags.get(20) !== BigInt(addr)) return null;
+      continue;
+    }
+    if (!tags.has(ent) || !addTable(type, addr, bytes, width, tags.get(countTag))) return null;
+  }
+  if (tags.has(23) || tags.has(2) || tags.has(20)) {
+    const kind = tags.get(20);
+    if (kind !== 7n && kind !== 17n) return null;
+    if (!addTable(kind === 7n ? 4 : 9, 23, 2, kind === 7n ? 24n : 16n)) return null;
+  }
+  if (sym !== undefined && symCount !== null && hasSymOverlap(symCount)) return null;
+  return tables;
+}
+
+// REG-ELF-WRITE-SPAN / REG-ELF-FOREIGN-RELOC (ir-v2-elf-relocation.test.mjs).
+// Even a relocation without a usable name has a loader write footprint.
+// Only the original section-only fixture format lacks an ELF machine ID.
+function readElf64Relocations(fileBytes, dv, secs, readElfStr, x86Filter = null) {
+  const relativeRelocs = [], symbolRelocs = new Map(), relocationConflicts = [];
+  const type = dv.getUint16(16, true), machine = dv.getUint16(18, true);
+  const linked = type === 2 || type === 3;
+  const arm = machine === 183 || (!type && !machine && !dv.getUint16(56, true));
+  const x86 = machine === 62;
+  const dynamic = elf64DynamicRelocations(fileBytes, dv);
+  const fileSize = BigInt(fileBytes.length);
+  const shoff = dv.getBigUint64(40, true), shentsize = dv.getUint16(58, true), shnum = dv.getUint16(60, true);
+  // ELF64 gABI SHN_XINDEX: when e_shnum == 0 and e_shoff > 0, fail closed on
+  // invalid e_shentsize, truncated/past-EOF shdr[0] (except shoff == fileSize
+  // with valid shentsize), or non-zero shdr[0].sh_size (extended section count).
+  const extendedSections = !shnum && shoff > 0n && (
+    shentsize < 64 ||
+    (shoff !== fileSize && shoff + BigInt(shentsize) > fileSize) ||
+    (shoff + BigInt(shentsize) <= fileSize && dv.getBigUint64(Number(shoff) + 32, true) > 0n)
+  );
+  if (!dynamic || secs.length !== shnum || extendedSections) return null;
+  const tables = [...dynamic];
+  for (const sec of secs) {
+    if ([0x60000001,0x60000002,0x6fffff00,0x70000004].includes(sec.type)) return null;
+    if (![4,9,19].includes(sec.type)) continue;
+    // REG-ELF-EMIT-RELOCS (wasm-ir-v2-unk-globals.test.mjs). PREL32 in
+    // --emit-relocs .rela.rodata was resolved by the linker. PT_DYNAMIC
+    // independently selects runtime bytes even if section flags disagree.
+    if (linked && !(sec.flags & 2n)) continue;
+    const width = sec.type === 4 ? 24 : sec.type === 9 ? 16 : 8;
+    if (sec.entsize !== width || sec.size % BigInt(width) || sec.offset + sec.size > fileSize ||
+        (sec.size && sec.offset < 64n)) return null;
+    // Usually both views describe the same bytes. The loader's symbol
+    // table takes precedence and each RELATIVE gets just one constructor.
+    // If a section-backed ELF has no DT_HASH/DT_SYMTABSZ bound, accept the
+    // matching SHT_DYNSYM only when it maps identically to DT_SYMTAB.
+    let matchedDynamic = false;
+    for (const t of dynamic) {
+      if (t.offset !== sec.offset || t.size !== sec.size || t.type !== sec.type) continue;
+      matchedDynamic = true;
+      if (t.sectionSymAt) {
+        const sym = secs[sec.link];
+        if (sym?.type === 11 && sym.entsize === 24 && sym.size && sym.size % 24n === 0n &&
+            sym.offset + sym.size <= fileSize) {
+          const bounded = t.sectionSymAt(sym);
+          if (bounded) t.symbolAt = bounded;
+        }
+      }
+    }
+    if (matchedDynamic) continue;
+    const sym = secs[sec.link], str = secs[sym?.link];
+    const symbolAt = index => {
+      if (!index || !sym || ![2,11].includes(sym.type) || sym.entsize !== 24 || sym.size % 24n ||
+          sym.offset + sym.size > fileSize || BigInt(index + 1) * 24n > sym.size) return null;
+      return Number(sym.offset) + index * 24;
+    };
+    const strings = str?.type === 3 && str.offset + str.size <= fileSize;
+    tables.push({...sec, symbolAt, strOff:strings ? Number(str.offset) : 0, strSize:strings ? Number(str.size) : 0});
+  }
+
+  const limit = 1n << 64n;
+  const conflict = (start, end) => {
+    const last = relocationConflicts.at(-1);
+    if (last && last.end === start) last.end = end;
+    else relocationConflicts.push({start, end});
+  };
+  for (const table of tables) {
+    const {type, offset, size, entsize, symbolAt, strOff, strSize} = table;
+    let cursor = null;
+    const relativeEnd = Number(offset) + (table.relativeCount ?? 0) * entsize;
+    for (let p = Number(offset), end = Number(offset + size); p < end; p += entsize) {
+      const start = dv.getBigUint64(p, true);
+      if (type === 19) {
+        // REG-ELF-LOADER-TABLES. A direct RELR advances one word. Each
+        // bitmap describes the next 63 words, including any trailing gaps.
+        if (!(start & 1n)) {
+          if (start + 8n > limit) return null;
+          conflict(start, start + 8n);
+          cursor = start + 8n;
+        } else {
+          if (cursor === null || cursor + 504n > limit) return null;
+          for (let bits = start >> 1n, addr = cursor; bits; bits >>= 1n, addr += 8n) {
+            if (bits & 1n) conflict(addr, addr + 8n);
+          }
+          cursor += 504n;
+        }
+        continue;
+      }
+      const kind = dv.getUint32(p + 8, true), index = dv.getUint32(p + 12, true);
+      const relative = !index && ((arm && kind === 1027) || (x86 && kind === 8));
+      // REG-ELF-LOADER-TABLES. An optimized REL(A)COUNT prefix may be
+      // relocated without inspecting r_type, even for a spurious NONE.
+      if (p < relativeEnd && !relative) return null;
+      if (x86Filter && !x86Filter.ripTargets.has(start)) continue;
+      if (!kind) continue;
+      // REG-ELF-FOREIGN-RELOC: unsupported e_machine relocation widths
+      // (e.g. R_RISCV_COPY overwriting +16 bytes) are unknown; fail closed.
+      if (!arm && !x86) return null;
+      if (start + 8n > limit) return null;
+      const rela = type === 4;
+      if (rela && relative) {
+        relativeRelocs.push({offset:start, addend:dv.getBigInt64(p + 16, true)});
+        continue;
+      }
+      const copy = (arm && kind === 1024) || (x86 && kind === 5);
+      const tlsdesc = (arm && (kind === 1031 || kind === 1043)) || (x86 && kind === 36);
+      const named = (arm && [1025,1026,257].includes(kind)) || (x86 && [6,7,1].includes(kind));
+      const entry = copy || named ? symbolAt(index) : null;
+      if (copy) {
+        // COPY may overwrite +16 in a 64-byte object. With no proven
+        // st_size there is no safe upper bound for the copied range.
+        const bytes = entry === null ? 0n : dv.getBigUint64(entry + 16, true);
+        if (start + bytes > limit) return null;
+        conflict(start, bytes ? start + bytes : limit);
+      } else {
+        if (tlsdesc && start + 16n > limit) return null;
+        conflict(start, start + (tlsdesc ? 16n : 8n));
+      }
+      // SHT_REL has no explicit addend. Its slot is a conflict, never a
+      // zero-addend guard candidate or a resolved relative constructor.
+      if (rela && named && entry !== null && strSize) {
+        const name = readElfStr(strOff, strSize, dv.getUint32(entry, true)).split('@')[0];
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+          symbolRelocs.set(start, {name, type:kind, addend:dv.getBigInt64(p + 16, true)});
+        }
+      }
+    }
+  }
+  return {relativeRelocs, symbolRelocs, relocationConflicts};
+}
+
+// REG-ELF-RELOC-REFRESH (ir-v2-elf-relocation.test.mjs). In-place edits
+// can change a NONE to a loader write or vice versa. Cache only the large
+// name indexes. Relocation decisions use current headers and symbol bytes.
 function parseElf64SectionsAndSyms(fileBytes, refresh = false) {
-  const cached = ELF64_INFO_CACHE.get(fileBytes);
-  if (cached && !refresh) return cached;
-  const info = parseElf64SectionsAndRelocs(fileBytes, { allSymbols:true });
-  if (info) ELF64_INFO_CACHE.set(fileBytes, info);
+  const cached = !refresh && ELF64_SYMBOL_CACHE.get(fileBytes);
+  const info = parseElf64SectionsAndRelocs(fileBytes, { allSymbols: !cached });
+  if (!info) return null;
+  if (cached) return Object.assign(info, cached);
+  const {syms, globalFuncSyms, localFuncSyms, dataSyms, dynsymExportedAddrs, dynsymAddrToName} = info;
+  ELF64_SYMBOL_CACHE.set(fileBytes, {syms, globalFuncSyms, localFuncSyms, dataSyms, dynsymExportedAddrs, dynsymAddrToName});
   return info;
 }
 
@@ -1725,13 +1994,10 @@ function parseElf64SectionsAndRelocs(fileBytes, { allSymbols = false, x86 = null
       }
     }
   }
-  const relativeRelocs = [];
-  const symbolRelocs = new Map();
   const dynsymExportedAddrs = new Set();
   const dynsymAddrToName = new Map();
-  const eMachine = dv.getUint16(18, true);
-  for (const sec of secs) {
-    if (!guardOnly && sec.type === 11 && sec.entsize >= 24) { // SHT_DYNSYM
+  if (!guardOnly) for (const sec of secs) {
+    if (sec.type === 11 && sec.entsize >= 24) { // SHT_DYNSYM
       const strSec = sec.link < secs.length ? secs[sec.link] : null;
       const count = Math.floor(Number(sec.size) / sec.entsize);
       const base = Number(sec.offset);
@@ -1753,58 +2019,11 @@ function parseElf64SectionsAndRelocs(fileBytes, { allSymbols = false, x86 = null
         }
       }
     }
-    if (sec.type === 4 || (guardOnly && sec.type === 9)) {
-      // SHT_REL has no explicit addend. Never treat it as a zero-addend
-      // RELA candidate, even when it names the guard.
-      const rela = sec.type === 4;
-      const width = rela ? 24 : 16;
-      const entsize = sec.entsize >= width ? sec.entsize : width;
-      const count = Math.floor(Number(sec.size) / entsize);
-      const base = Number(sec.offset);
-      const symSec = sec.link < secs.length ? secs[sec.link] : null;
-      const strSec = (symSec && symSec.link < secs.length) ? secs[symSec.link] : null;
-      const symEntSize = (symSec && symSec.entsize >= 24) ? symSec.entsize : 24;
-      const symCount = symSec ? Math.floor(Number(symSec.size) / symEntSize) : 0;
-      const symBase = symSec ? Number(symSec.offset) : 0;
-      const strOff = strSec ? Number(strSec.offset) : 0;
-      const strSize = strSec ? Number(strSec.size) : 0;
-      for (let i = 0; i < count; i += 1) {
-        const ep = base + i * entsize;
-        if (ep + width > fileBytes.length) break;
-        const rOffset = dv.getBigUint64(ep, true);
-        if (x86 && !x86.ripTargets.has(rOffset)) continue;
-        const rInfo = dv.getBigUint64(ep + 8, true);
-        const rType = rInfo & 0xFFFFFFFFn;
-        const isRel = (eMachine === 62) ? (rType === 8n) : (rType === 1027n);
-        // #10308 REG-TYPED-GUARD-GOT: if an ARM64 guard image was retagged
-        // EM_X86_64, its old slot is still loader-owned. Keep it unresolved
-        // in the guard scan, but never publish that name to the x86 backend.
-        const armSymbol = rType === 1025n || rType === 1026n || rType === 257n;
-        const isSymRel = (eMachine === 62)
-          ? (rType === 6n || rType === 7n || rType === 1n || (guardOnly && armSymbol))
-          : armSymbol;
-        if (rela && isRel) {
-          const rAddend = dv.getBigInt64(ep + 16, true);
-          relativeRelocs.push({ offset: rOffset, addend: rAddend });
-        } else if (isSymRel && symSec && strSec) {
-          const rSym = Number(rInfo >> 32n);
-          if (rSym > 0 && rSym < symCount) {
-            const symEp = symBase + rSym * symEntSize;
-            if (symEp + 24 <= fileBytes.length) {
-              const stName = dv.getUint32(symEp, true);
-              const rawSymName = readElfStr(strOff, strSize, stName);
-              const cleanName = rawSymName.split('@')[0];
-              if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanName)) {
-                const rAddend = rela ? dv.getBigInt64(ep + 16, true) : null;
-                symbolRelocs.set(rOffset, { name: cleanName, type: Number(rType), addend: rAddend });
-              }
-            }
-          }
-        }
-      }
-    }
   }
-  return { secs, syms, globalFuncSyms, localFuncSyms, dataSyms, relativeRelocs, symbolRelocs, dynsymExportedAddrs, dynsymAddrToName };
+  const relocs = readElf64Relocations(fileBytes, dv, secs, readElfStr, x86);
+  return {secs, syms, globalFuncSyms, localFuncSyms, dataSyms, dynsymExportedAddrs, dynsymAddrToName,
+    invalidRelocations: !relocs, relativeRelocs: relocs?.relativeRelocs ?? [],
+    symbolRelocs: relocs?.symbolRelocs ?? new Map(), relocationConflicts: relocs?.relocationConflicts ?? []};
 }
 
 // Self-contained AArch64 ELF64 PLT import verifier kept inside js/core/ so
@@ -4504,7 +4723,8 @@ function parseElf64LoadSegments(fileBytes, staticOnly = false) {
     const pFilesz = dv.getBigUint64(off + 32, true);
     const pMemsz = dv.getBigUint64(off + 40, true);
     if (pMemsz > 0n) {
-      segs.push({ vaddr: pVaddr, offset: pOffset, filesz: pFilesz, memsz: pMemsz, flags: pFlags });
+      segs.push({ vaddr: pVaddr, offset: pOffset, filesz: pFilesz, memsz: pMemsz, flags: pFlags,
+        align: dv.getBigUint64(off + 48, true) });
     }
   }
   return segs;
@@ -4547,7 +4767,77 @@ function escapeCStringLiteral(bytes) {
 
 // The IR v2 C printer declares each referenced fallback global as
 // `extern unsigned char unk_<hex>[];` on its own line above the signature.
-const IR_V2_UNK_EXTERN_LINE_RE = /^extern unsigned char (unk_[0-9a-fA-F]+)\[\];$/;
+// NEW-3 (tests/wasm-ir-v2-unk-globals.test.mjs): CRLF and trailing
+// /* c */ still denote a placeholder. Match only complete comments so
+// removing the line cannot discard code after a closing delimiter.
+// R2-3 (tests/wasm-ir-v2-unk-globals.test.mjs): /* c */ extern ...;
+// is removable too. A comment crossing either line boundary must stay.
+const IR_V2_UNK_EXTERN_LINE_RE = /^\s*(?:\/\*(?:(?!\*\/)[^\n])*\*\/\s*)*extern unsigned char (unk_[0-9a-fA-F]+)\[\];\s*(?:\/\*(?:(?!\*\/)[^\n])*\*\/\s*)*(\/\/[^\n]*)?$/;
+const IR_V2_LINE_SPLICE_RE = /\\\r?$/;
+
+function irV2UnkExterns(lines, code, blockLines) {
+  const externs = new Map();
+  let depth = 0, inDirective = false;
+  for (let i = 0; i < lines.length; ++i) {
+    // R2-4 (tests/wasm-ir-v2-unk-globals.test.mjs): a continued #define
+    // LBRACE containing '{' must not hide subsequent file-scope externs.
+    if (inDirective || /^\s*#/.test(code[i])) {
+      inDirective = IR_V2_LINE_SPLICE_RE.test(lines[i]);
+      continue;
+    }
+    // R2-2 (tests/wasm-ir-v2-unk-globals.test.mjs): removing a masked
+    // extern after "// note \" comments out the next function. Only
+    // accept live top-level declarations, even after HEX_A64_Q_COPY.
+    // R3-2 (tests/wasm-ir-v2-unk-globals.test.mjs): after "/* open",
+    // "/* inner */ extern ..." closes the earlier comment. Removing
+    // that physical line would swallow the rest of the translation unit.
+    const decl = !blockLines.has(i) && depth === 0 && /^\s*extern unsigned char (unk_[0-9a-fA-F]+)\[\];\s*$/.exec(code[i]);
+    const match = decl && IR_V2_UNK_EXTERN_LINE_RE.exec(lines[i]);
+    if (match && match[1] === decl[1]) {
+      externs.set(i, match[1]);
+      // NEW-3 / NEW-5: "extern ...; // comment \" owns its spliced
+      // continuation, otherwise static char unk_1000[1]; becomes live.
+      if (match[2]) {
+        while (i + 1 < lines.length && IR_V2_LINE_SPLICE_RE.test(lines[i])) externs.set(++i, match[1]);
+      }
+      continue;
+    }
+    for (const ch of code[i]) {
+      if (ch === '{') ++depth;
+      else if (ch === '}' && depth) --depth;
+    }
+  }
+  return externs;
+}
+
+function irV2DeclarationStart(lines, code, blockLines, keepLine) {
+  let safe = 0, kept = 0, depth = 0, inTypedef = false, inDirective = false;
+  for (let i = 0; i < lines.length; ++i) {
+    // R3-3 (tests/wasm-ir-v2-unk-globals.test.mjs): if a placeholder
+    // precedes #include <stdint.h>, count only retained lines so that
+    // uint8_t is in scope when the new storage is inserted.
+    if (!keepLine(lines[i], i)) continue;
+    ++kept;
+    const line = code[i].trimStart();
+    // R2-4 / R3-3 (tests/wasm-ir-v2-unk-globals.test.mjs): neither a
+    // continued #define nor "#define A 1 /*\ncomment */" permits storage
+    // at the physical newline. Keep the last complete preamble boundary.
+    if (inDirective || /^#\s*(?:include|define)\b/.test(line)) {
+      inDirective = IR_V2_LINE_SPLICE_RE.test(lines[i]);
+    } else if (inTypedef || /^typedef\b/.test(line)) {
+      // R3-3: in typedef struct { int x; } S; only the file-scope
+      // semicolon finishes the declaration, even if S is on another line.
+      inTypedef = true;
+      for (const ch of line) {
+        if (ch === '{') ++depth;
+        else if (ch === '}' && depth) --depth;
+        else if (ch === ';' && !depth) inTypedef = false;
+      }
+    } else if (line) break;
+    if (!inDirective && !inTypedef && !depth && !blockLines.has(i + 1) && !IR_V2_LINE_SPLICE_RE.test(lines[i])) safe = kept;
+  }
+  return safe;
+}
 
 // The stack-protector prologue/epilogue loads the canary through a GOT slot:
 // `*(void**)((uint8_t*)unk_<page> + <off>)`. A GLOB_DAT slot is filled by the
@@ -4902,7 +5192,7 @@ function irV2GuardElf(inputText, fileBytes) {
   if (!fileBytes || typeof inputText !== 'string' || !mayLoadIrV2StackGuard(inputText) || !inputText.includes('unk_')) return null;
   // REG-ELF-GUARD-REFRESH. The caller may have patched the image in place.
   // A cached symbol or section table would then describe the old bytes.
-  ELF64_INFO_CACHE.delete(fileBytes);
+  ELF64_SYMBOL_CACHE.delete(fileBytes);
   const elf = parseElf64SectionsAndRelocs(fileBytes);
   // REG-ELF-GUARD-READER: reuse even a rejected slot's current metadata.
   // Above the loader's 1 MiB cap we must still avoid indexing 50k symbols.
@@ -4951,7 +5241,7 @@ function rewriteIrV2StackGuardGotLoads(inputText, fileBytes, options = {}, elf =
         const addr = dv.getBigUint64(p, true);
         const kind = dv.getUint32(p + 8, true);
         if (kind === 1024 && addr < slot + 8n) return null; // unbounded COPY
-        if (addr + (kind === 1031 ? 16n : 8n) <= slot || slot + 8n <= addr) continue;
+        if (addr + (kind === 1031 || kind === 1043 ? 16n : 8n) <= slot || slot + 8n <= addr) continue;
         if (found || addr !== slot || (!unlinked && !(sec.flags & 2n)) || kind !== R_AARCH64_GLOB_DAT ||
             dv.getBigInt64(p + 16, true) !== 0n) return null;
         const sym = elf.secs[sec.link];
@@ -4962,8 +5252,8 @@ function rewriteIrV2StackGuardGotLoads(inputText, fileBytes, options = {}, elf =
         // Only an undefined, global STT_OBJECT with default visibility.
         if ((fileBytes[entry + 4] !== 0x11 && !(unlinked && !fileBytes[entry + 4])) ||
             fileBytes[entry + 5] || dv.getUint16(entry + 6, true) || dv.getBigUint64(entry + 8, true)) return null;
-        // The shared symbol map strips version suffixes and is cached by
-        // image identity. Verify the exact current dynamic string as well.
+        // The shared relocation map strips version suffixes. Verify the
+        // exact current dynamic string as well.
         const str = elf.secs[sym.link];
         const name = dv.getUint32(entry, true);
         if (str?.type !== 3 || str.offset + str.size > BigInt(fileBytes.length) ||
@@ -5001,16 +5291,13 @@ function rewriteIrV2StackGuardGotLoads(inputText, fileBytes, options = {}, elf =
   if (!replaced.size) return null;
   // REG-TYPED-GUARD-GOT: a dead page extern prevents faithful TU
   // packaging. Only remove printer declarations for fully replaced pages.
-  const code = maskCCodeForUnkScan(rewritten).split('\n');
+  const blockLines = new Set();
+  const code = maskCCodeForUnkScan(rewritten, blockLines).split('\n');
   const raw = rewritten.split('\n');
-  const decls = new Map();
+  const decls = irV2UnkExterns(raw, code, blockLines);
   const uses = [];
-  let prefix = true;
   for (let i = 0; i < raw.length; ++i) {
-    if (code[i].includes('{')) prefix = false;
-    const decl = prefix && code[i] === raw[i] && IR_V2_UNK_EXTERN_LINE_RE.exec(code[i]);
-    if (decl) decls.set(i, decl[1]);
-    else if (GUARD_UNK.test(code[i])) {
+    if (!decls.has(i) && GUARD_UNK.test(code[i])) {
       if (uses.length >= 64) return null;
       uses.push(i);
       for (const use of code[i].matchAll(/\bunk_[0-9a-fA-F]+\b/g)) replaced.delete(use[0]);
@@ -5030,17 +5317,10 @@ function rewriteIrV2StackGuardGotLoads(inputText, fileBytes, options = {}, elf =
       if (end) returnExtents.set(base, Math.max(returnExtents.get(base) ?? 0, Number(end - base)));
     }
   }
-  const lines = raw.filter((_, i) => !replaced.has(decls.get(i)));
+  const keepLine = (_, i) => !replaced.has(decls.get(i));
+  const lines = raw.filter(keepLine);
   const removed = raw.length - lines.length;
-  let insertAt = 0;
-  while (insertAt < lines.length) {
-    const trimmed = lines[insertAt].trim();
-    if (trimmed === '' || trimmed.startsWith('#include ') || trimmed.startsWith('#define ') || trimmed.startsWith('typedef ')) {
-      insertAt += 1;
-      continue;
-    }
-    break;
-  }
+  const insertAt = irV2DeclarationStart(raw, code, blockLines, keepLine);
   lines.splice(insertAt, 0, `extern unsigned long ${IR_V2_STACK_GUARD_SYMBOL};`);
   return { text: lines.join('\n'), addedLines: 1 - removed, returnExtents };
 }
@@ -5355,11 +5635,16 @@ function irV2UnkExtents(text, options, ranges = false) {
 // from the callee's name. Existing relocation validation still runs afterwards.
 function linkedReadOnlyObjectSizes(fileBytes, elf, wanted) {
   const result = new Map();
-  if (!wanted.size || wanted.size > 32) return result;
+  if (!wanted.size) return result;
   const loads = parseElf64LoadSegments(fileBytes, true);
   if (!loads?.length || elf.secs.some(s => [4, 9, 19].includes(s.type))) return result;
   const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
   if (dv.getUint16(16, true) !== 2 || dv.getUint16(18, true) !== 183) return result;
+  // REG-ELF-RELOC-REFRESH. Only static object proofs need the name
+  // index. A dynamic scalar load must not walk 50,000 unrelated functions.
+  const {dataSyms} = parseElf64SectionsAndSyms(fileBytes);
+  wanted = new Set([...wanted].filter(va => dataSyms.has(va)));
+  if (!wanted.size || wanted.size > 32) return result;
   const objectsBySection = new Map();
   const matchedSections = new Map();
   let budget = 65536;
@@ -5520,7 +5805,7 @@ function irV2RelroStrings(file, elf, loads, table, options) {
     for (let p = Number(sec.offset); p < Number(sec.offset + sec.size); p += 24) {
       const va = u64(p), info = u64(p + 8), kind = Number(info & 0xffffffffn);
       if (kind === 1024) return null; // COPY has symbol-dependent width
-      if (va >= end || va + (kind === 1031 ? 16n : 8n) <= table.addr) continue;
+      if (va >= end || va + (kind === 1031 || kind === 1043 ? 16n : 8n) <= table.addr) continue;
       if (!main || info !== 1027n || va % 8n || slots.has(va)) return null;
       slots.set(va, u64(p + 16));
     }
@@ -5550,10 +5835,11 @@ function irV2RelroStrings(file, elf, loads, table, options) {
 // Keep the printer's pointer/integer type at each use, without loading through
 // an incompatible pointer alias. Repeated targets share one array.
 /**
+ * @param {Map<number, string>} externs
  * @param {{pageVa: bigint, allUses: number}} use
  * @param {{addr: bigint, size: bigint, name: string}} table
  */
-function materializeIrV2Relro(input, text, ident, use, table, file, elf, loads, options) {
+function materializeIrV2Relro(input, externs, text, ident, use, table, file, elf, loads, options) {
   // Re-check metadata on this byte view, including in-place loader edits.
   const fresh = parseElf64SectionsAndSyms(file, true);
   const current = fresh.secs[elf.secs.indexOf(table)];
@@ -5597,14 +5883,18 @@ function materializeIrV2Relro(input, text, ident, use, table, file, elf, loads, 
   }
   define(name, table.addr, 'const char *const ' + name + '[' + plan.entries.length + ']', '{ ' + plan.entries.map(str).join(', ') + ' }');
   const lines = input.split('\n');
-  const at = lines.findIndex(line => IR_V2_UNK_EXTERN_LINE_RE.exec(line)?.[1] === ident);
   const body = rewritten.split('\n');
+  let removed = 0;
   for (let i = 0; i < lines.length; i++) {
-    if (!IR_V2_UNK_EXTERN_LINE_RE.test(lines[i])) lines[i] = body[i];
+    if (!externs.has(i)) lines[i] = body[i];
+    else if (externs.get(i) === ident) {
+      lines[i] = removed ? null : declarations.join('\n');
+      ++removed;
+    }
   }
-  if (at < 0) return null;
-  lines.splice(at, 1, ...declarations);
-  return {text:lines.join('\n'), addedLines:declarations.length - 1, unresolvedRelocations:false, unresolvedUnkCount:0};
+  if (!removed) return null;
+  return {text:lines.filter(line => line !== null).join('\n'), addedLines:declarations.length - removed,
+    unresolvedRelocations:false, unresolvedUnkCount:0};
 }
 
 // REG-ELF-RODATA-ANCHOR (wasm-ir-v2-unk-globals.test.mjs). A page
@@ -5644,7 +5934,7 @@ function irV2ReadOnlyAnchor(text, ident, use, file, options) {
 // REG-ELF-UNMAPPED-NULL (wasm-ir-v2-unk-globals.test.mjs). A bare
 // pointer return can denote zero. In a PIE like he-032 the same spelling
 // is also an ADRP base for mapped data. Never replace those mixed uses.
-function irV2NullReturn(input, file, elf, loads) {
+function irV2NullReturn(lines, file, elf, loads, maskedLines, externs) {
   if (!loads?.length || !elf?.secs.length || loads.some(s => !s.vaddr)) return null;
   const fresh = parseElf64SectionsAndSyms(file, true);
   if (!fresh.secs.length || fresh.secs.some(s => (s.flags & 2n) && !s.addr && s.size)) return null;
@@ -5653,14 +5943,19 @@ function irV2NullReturn(input, file, elf, loads) {
       dv.getUint16(54, true) !== 56 || dv.getUint16(58, true) !== 64 ||
       loads.some(s => s.filesz > s.memsz || s.offset + s.filesz > BigInt(file.length) ||
         s.vaddr + s.memsz > (1n << 64n))) return null;
-  const code = maskCCodeForUnkScan(input);
-  const decl = code.indexOf('extern unsigned char unk_0');
-  if (decl < 0 || (decl && code[decl - 1] !== '\n') ||
-      !/^extern unsigned char unk_0\[\];\n(?:void|char|u?int(?:8|16|32|64)_t)\* \w+\([^(){};]*\)\s*\{\s*return unk_0;\s*\}\s*$/.test(code.slice(decl)) ||
-      code.match(/\bunk_0\b/g)?.length !== 2) return null;
+  // R2-2 / R2-3 (tests/wasm-ir-v2-unk-globals.test.mjs): use the same
+  // complete unk_0 declaration, including any spliced // continuation.
+  const decl = maskedLines.findIndex((_, i) => externs.get(i) === 'unk_0');
+  if (decl < 0) return null;
+  let after = decl + 1;
+  while (externs.get(after) === 'unk_0') ++after;
+  const code = maskedLines.slice(after).join('\n');
+  if (!/^(?:void|char|u?int(?:8|16|32|64)_t)\* \w+\([^(){};]*\)\s*\{\s*return unk_0;\s*\}\s*$/.test(code) ||
+      maskedLines.join('\n').match(/\bunk_0\b/g)?.length !== 2) return null;
   const pos = code.lastIndexOf('unk_0');
-  return input.slice(0, decl) + input.slice(decl + 'extern unsigned char unk_0[];\n'.length, pos) +
-    '((void*)0)' + input.slice(pos + 5);
+  const body = lines.slice(after).join('\n');
+  const text = [...lines.slice(0, decl), body.slice(0, pos) + '((void*)0)' + body.slice(pos + 5)].join('\n');
+  return {text, addedLines:decl - after, unresolvedUnkCount:0, unresolvedRelocations:false};
 }
 
 // REG-ELF-OFFSET-BSS (wasm-ir-v2-unk-globals.test.mjs). In he-118
@@ -5720,9 +6015,14 @@ function materializeIrV2UnkGlobalsCore(inputText, options, returnExtents, guardE
   // that does not materialize anything returns `inputText` unchanged, so the
   // extern declarations stay in place.
   const inputLines = inputText.split('\n');
-  const text = inputLines.map((line) => (IR_V2_UNK_EXTERN_LINE_RE.test(line) ? '' : line)).join('\n');
+  // NEW-3: reuse the same declaration identities for removal and RELRO
+  // replacement. A formatted extern must never survive its definition.
+  const blockLines = new Set();
+  const maskedLines = maskCCodeForUnkScan(inputText, blockLines).split('\n');
+  const externs = irV2UnkExterns(inputLines, maskedLines, blockLines);
+  const text = inputLines.map((line, i) => externs.has(i) ? '' : line).join('\n');
 
-  const elfInfo = guardElf ?? (fileBytes ? parseElf64SectionsAndSyms(fileBytes) : null);
+  const elfInfo = guardElf ?? parseElf64SectionsAndRelocs(fileBytes);
   const relroSections = options.linkedImageStorage && elfInfo?.secs.filter(s => /^\.data\.rel\.ro(?:\.|$)/.test(s.name));
   const unkMap = irV2UnkExtents(text, options, !!relroSections?.length);
   if (!unkMap) return null;
@@ -5730,11 +6030,14 @@ function materializeIrV2UnkGlobalsCore(inputText, options, returnExtents, guardE
     return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
   }
 
+  if (elfInfo?.invalidRelocations) {
+    return {text:inputText, addedLines:0, unresolvedRelocations:true, unresolvedUnkCount:unkMap.size};
+  }
   const loadSegs = fileBytes ? parseElf64LoadSegments(fileBytes) : null;
 
   if (options.linkedImageStorage && unkMap.size === 1 && unkMap.has('unk_0')) {
-    const result = irV2NullReturn(inputText, fileBytes, elfInfo, loadSegs);
-    if (result) return {text:result, addedLines:-1, unresolvedUnkCount:0, unresolvedRelocations:false};
+    const result = irV2NullReturn(inputLines, fileBytes, elfInfo, loadSegs, maskedLines, externs);
+    if (result) return result;
   }
 
   const readByteAtVa = (va) => {
@@ -6006,10 +6309,10 @@ function materializeIrV2UnkGlobalsCore(inputText, options, returnExtents, guardE
   };
 
   const bareObjectUses = new Set();
-  if (options.linkedImageStorage === true && elfInfo?.dataSyms.size) {
+  if (options.linkedImageStorage === true && elfInfo && !guardElf) {
     for (const use of unkMap.values()) {
       if (!use.defined && use.allUses === 1 && use.accessUses === 0 && !use.hasDynamicAccess &&
-          !use.scaled && !use.rawOffsets.length && elfInfo.dataSyms.has(use.pageVa)) bareObjectUses.add(use.pageVa);
+          !use.scaled && !use.rawOffsets.length) bareObjectUses.add(use.pageVa);
     }
   }
   const objectSizes = linkedReadOnlyObjectSizes(fileBytes, elfInfo, bareObjectUses);
@@ -6351,6 +6654,15 @@ function materializeIrV2UnkGlobalsCore(inputText, options, returnExtents, guardE
             if (strBytes !== null) {
               const strKey = targetVa.toString(16);
               if (!dedupStrs.has(strKey)) {
+                // REG-ELF-RELOC-STRING (ir-v2-elf-relocation.test.mjs).
+                // A detached literal is also a snapshot. A loader write to
+                // its NUL at 0x2002 changes the string seen via the pointer.
+                const stringEnd = targetVa + BigInt(strBytes.length + 1);
+                if (elfInfo.relocationConflicts.some(r => r.start < stringEnd && r.end > targetVa) ||
+                    elfInfo.relativeRelocs.some(r => r.offset < stringEnd && r.offset + 8n > targetVa)) {
+                  unpatchable = true;
+                  break;
+                }
                 dedupStrs.set(strKey, {
                   ident: `__hex_reloc_str_${strKey}`,
                   lit: escapeCStringLiteral(strBytes),
@@ -6379,18 +6691,13 @@ function materializeIrV2UnkGlobalsCore(inputText, options, returnExtents, guardE
     }
   }
 
-  // A symbol relocation (GLOB_DAT, JUMP_SLOT, ABS64) fills its slot at load time;
-  // the file bytes are not the value a copy would need, so fail closed.
-  if (elfInfo && elfInfo.symbolRelocs instanceof Map && elfInfo.symbolRelocs.size > 0) {
-    for (const g of groups) {
-      if (!g.alive || unresolvedRelocations) continue;
-      for (const off of elfInfo.symbolRelocs.keys()) {
-        if (off >= g.endVa || off + 8n <= g.startVa) continue;
-        if (scalarAccess && (off >= scalarAccess.start + BigInt(scalarAccess.bytes) || off + 8n <= scalarAccess.start)) continue;
-        unresolvedRelocations = true;
-        break;
-      }
-    }
+  // REG-ELF-WRITE-SPAN. Check the complete loader write against both
+  // the backing group and the proven scalar read, excluding its padding.
+  for (const rel of elfInfo?.relocationConflicts ?? []) {
+    if (unresolvedRelocations) break;
+    if (scalarAccess && !(rel.start < scalarAccess.start + BigInt(scalarAccess.bytes) &&
+        rel.end > scalarAccess.start)) continue;
+    unresolvedRelocations = groups.some(g => g.alive && rel.start < g.endVa && rel.end > g.startVa);
   }
 
   if (unresolvedRelocations || unresolvedUnkCount > 0) {
@@ -6401,7 +6708,7 @@ function materializeIrV2UnkGlobalsCore(inputText, options, returnExtents, guardE
       const [[ident,use]] = unkMap;
       const table = relroTable(use);
       if (table && !use.defined) {
-        const result = materializeIrV2Relro(inputText, text, ident, use, table, fileBytes, elfInfo, loadSegs, options);
+        const result = materializeIrV2Relro(inputText, externs, text, ident, use, table, fileBytes, elfInfo, loadSegs, options);
         if (result) return result;
       }
     }
@@ -6517,24 +6824,10 @@ function materializeIrV2UnkGlobalsCore(inputText, options, returnExtents, guardE
     if (!groups[gi].alive) continue;
     for (const member of groups[gi].members) materializedIdents.add(member.original ?? member.ident);
   }
-  let removedLines = 0;
-  const textLines = inputLines.filter((line) => {
-    const em = IR_V2_UNK_EXTERN_LINE_RE.exec(line);
-    if (em && materializedIdents.has(em[1])) {
-      removedLines += 1;
-      return false;
-    }
-    return true;
-  });
-  let insertAt = 0;
-  while (insertAt < textLines.length) {
-    const trimmed = textLines[insertAt].trim();
-    if (trimmed === '' || trimmed.startsWith('#include ') || trimmed.startsWith('#define ') || trimmed.startsWith('typedef ')) {
-      insertAt += 1;
-      continue;
-    }
-    break;
-  }
+  const keepLine = (_, i) => !materializedIdents.has(externs.get(i));
+  const textLines = inputLines.filter(keepLine);
+  const removedLines = inputLines.length - textLines.length;
+  const insertAt = irV2DeclarationStart(inputLines, maskedLines, blockLines, keepLine);
   const outLines = [
     ...textLines.slice(0, insertAt),
     ...allLines,
@@ -6587,7 +6880,8 @@ const IR_V2_UNK_NAME_KEYWORDS = RESERVED_C_POSIX_GLOBAL_NAMES;
 
 // Strips C string/char literals and comments, replacing non-code spans with spaces
 // so indices and line boundaries remain 1-to-1 with the original source.
-function maskCCodeForUnkScan(text) {
+function maskCCodeForUnkScan(text, blockLines) {
+  let line = 0;
   const out = new Array(text.length);
   let inBlockComment = false;
   let inLineComment = false;
@@ -6595,9 +6889,17 @@ function maskCCodeForUnkScan(text) {
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     const next = i + 1 < text.length ? text[i + 1] : '';
+    if (ch === '\n' && blockLines) {
+      ++line;
+      if (inBlockComment) blockLines.add(line);
+    }
     if (inLineComment) {
-      if (ch === '\n') { inLineComment = false; out[i] = '\n'; }
-      else out[i] = ' ';
+      if (ch === '\n') {
+        // NEW-5 (tests/wasm-ir-v2-unk-globals.test.mjs): keep the JS
+        // rewrite mask aligned with WASM for // comments ending in a splice.
+        inLineComment = text[i - 1] === '\\' || (text[i - 1] === '\r' && text[i - 2] === '\\');
+        out[i] = '\n';
+      } else out[i] = ' ';
       continue;
     }
     if (inBlockComment) {
@@ -6614,8 +6916,7 @@ function maskCCodeForUnkScan(text) {
     if (inQuote) {
       if (ch === '\\' && i + 1 < text.length) {
         out[i] = ' ';
-        out[i + 1] = text[i + 1] === '\n' ? '\n' : ' ';
-        i++;
+        if (next !== '\n') out[++i] = ' ';
         continue;
       }
       if (ch === inQuote) inQuote = '';
@@ -10378,7 +10679,7 @@ export function wasmDecompileArm64Function({ signal = null, autoWasm = false, en
       // images, never the manual materializer's section-only convention.
       const mat = displayGlobals ? rewriteIrV2StackGuardGotLoads(post.text, fileBytes,
         { autoWasm:requireNative, linkedImageStorage:true })
-        : materializeIrV2UnkGlobals(post.text, { autoWasm: requireNative, fileBytes, sections, readBytes, allowLinkedStorageDisplay, dwarfGlobals, linkedImageStorage: true });
+        : materializeIrV2UnkGlobals(post.text, { autoWasm: requireNative, fileBytes, sections, readBytes, signal, allowLinkedStorageDisplay, dwarfGlobals, linkedImageStorage: true });
       if (mat?.unresolvedRelocations || mat?.unresolvedUnkCount > 0) return noteFallback('decompile', mat.unresolvedRelocations ? 'ir_v2_unresolved_global_relocation' : 'ir_v2_unresolved_unk_global');
       sharedOutput = mat?.sharedOutput;
       linkedStorageTypeUnproven = mat?.linkedStorageTypeUnproven === true;

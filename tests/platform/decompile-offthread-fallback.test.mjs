@@ -840,3 +840,24 @@ test('#10308 strict TU keeps C++ symbol evidence but does not send a JS IR to th
     assert.match(result.value.functions[0].originalPseudocode,/return\b/,name);
   }
 });
+
+test('REG-ARM64-GLOBAL-ABORT: cancelling a Q load stops at the first section read', () => {
+  const model = arm64Model([
+    { mn:'adrp', ops:'x8, #0x3000', word:0xf0ffff88 },
+    { mn:'ldr', ops:'q1, [x8, #384]', word:0x3dc06101 },
+    { mn:'fmov', ops:'x0, d1', word:0x9e660020 },
+    { mn:'ret', word:0xd65f03c0 },
+  ]);
+  const controller = new AbortController();
+  const reads = [];
+  assert.throws(() => decompile(model, {
+    autoWasm:true, engineOnly:true, signal:controller.signal,
+    sections:[{address:0x3000n, size:16}, {address:0x3010n, size:496}],
+    readBytes(address, length) {
+      reads.push(address);
+      controller.abort();
+      return new Uint8Array(length);
+    },
+  }), {name:'AbortError'});
+  assert.deepEqual(reads, [0x3000n]);
+});

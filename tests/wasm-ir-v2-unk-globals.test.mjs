@@ -2014,6 +2014,12 @@ test('REG-ELF-UNMAPPED-NULL requires a pointer return and excludes both kinds of
     return materializeIrV2UnkGlobals(text,{fileBytes:buf,linkedImageStorage:true,autoWasm:true});
   }
   assert.equal(emit().text, 'void* f(void)\n{\n    return ((void*)0);\n}');
+  assert.equal(emit('\t' + code.replace('[];', '[]; /* c */\r')).text, emit().text);
+  assert.equal(emit('/* c */ ' + code).text, emit().text);
+  assert.equal(emit(code.replace('[];', '[]; /*\ncomment */')).text, code.replace('[];', '[]; /*\ncomment */'));
+  const spliced = emit(code.replace('[];', '[]; // c\\\nstatic int hidden;'));
+  assert.equal(spliced.text, emit().text);
+  assert.equal(spliced.addedLines, -2);
   for (const opts of [{base:0}, {section:0}, {type:1}]) {
     assert.doesNotMatch(emit(code,opts).text, /\(void\*\)0/);
   }
@@ -2076,6 +2082,12 @@ test('REG-ELF-RELRO-STRINGS materializes an immutable exact table and preserves 
   const code = '#include <stdint.h>\nextern unsigned char unk_3000[];\nvoid* pick(void)\n{\n    return *(void**)((uint8_t*)unk_3000 + 0x8);\n}';
   const emit = (fileBytes,text = code) => materializeIrV2UnkGlobals(text,{fileBytes,linkedImageStorage:true,autoWasm:true});
   const out = emit(relroStringsFixture().buf);
+  const formatted = code.replace('extern unsigned char unk_3000[];', '\textern unsigned char unk_3000[]; /* c */\r');
+  assert.equal(emit(relroStringsFixture().buf, formatted).text, out.text);
+  const duplicate = formatted.replace('\nvoid* pick', '\nextern unsigned char unk_3000[]; // duplicate\nvoid* pick');
+  const repeated = emit(relroStringsFixture().buf, duplicate);
+  assert.equal(repeated.text, out.text);
+  assert.equal(repeated.addedLines, out.addedLines - 1);
   assert.match(out.text,/const char\s*\*\s*const \w+\[3\] __asm__\("unk_3000"\)/);
   assert.match(out.text,/#pragma weak __hex_reloc_table_3000\b/);
   assert.doesNotMatch(out.text,/constructor|__hex_live_|extern unsigned char/);
@@ -2321,6 +2333,103 @@ test('REG-RELRO-PAGE-OFFSET skips earlier unrelated tables for live BSS', () => 
 const fullQCopy = qCopy.replace('static inline','#ifndef HEX_A64_Q_COPY\n#define HEX_A64_Q_COPY\nstatic inline') +
   '\nstatic inline void __hex_a64_store_q(void* p, unsigned __int128 v) {\n    __builtin_memcpy(p, &v, 16);\n}\n#endif';
 
+const placeholder = 'extern unsigned char unk_1000[];';
+const placeholderRead = 'uint64_t f(void) { return ((uint64_t*)unk_1000)[1]; }';
+function emitPlaceholder(prefix) {
+  return materializeIrV2UnkGlobals('#include <stdint.h>\n' + prefix + '\n' + placeholderRead, {
+    autoWasm:true, sections:[{name:'.rodata', address:0x1000n, size:256}],
+    readBytes:(_, n) => new Uint8Array(n).fill(0xab)});
+}
+
+test('R2-2: preserve extern lookalikes in comments, macro bodies and local scopes', () => {
+  for (const prefix of ['/*\n' + placeholder + ' // \\\n*/', '/*\n' + placeholder + '\n*/',
+    '// note \\\n' + placeholder, '// note \\\r\n' + placeholder + ' // \\\r\nstill hidden',
+    '#define DECL \\\n  ' + placeholder, placeholder + '\nvoid g(void) {\n  ' + placeholder + '\n}']) {
+    const out = emitPlaceholder(prefix);
+    assert.ok(out.text.includes(prefix + '\n'), prefix);
+    assert.ok(out.text.endsWith(placeholderRead), prefix);
+    if (prefix.includes('void g')) assert.doesNotMatch(out.text, /static const uint8_t unk_1000/);
+    else assert.match(out.text, /static const uint8_t unk_1000\[/);
+  }
+  const spliced = emitPlaceholder(placeholder + ' /* // */ // c\\\nstatic char hidden;\\\nmore hidden');
+  assert.doesNotMatch(spliced.text, /extern unsigned|hidden/);
+  assert.ok(spliced.text.endsWith(placeholderRead));
+});
+
+test('R2-2 / R2-4: helpers and continued macro braces do not hide top-level externs', () => {
+  for (const prefix of [fullQCopy.slice(fullQCopy.indexOf('#ifndef')), '#define LBRACE \\\n  {', '#define LBRACE \\\r\n  { \\\r\n  {']) {
+    const out = emitPlaceholder(prefix + '\n' + placeholder);
+    assert.ok(out.text.includes(prefix), prefix);
+    assert.doesNotMatch(out.text, /extern unsigned/);
+    assert.match(out.text, /static const uint8_t unk_1000\[/);
+    assert.ok(out.text.endsWith(placeholderRead));
+  }
+});
+
+test('R2-3: remove only complete placeholder lines and compile the resulting C', async () => {
+  const {execFileSync} = await import('node:child_process');
+  const compilers = requireCCompilers();
+  for (const prefix of ['/* c */ ' + placeholder, '/* a */ /* b */ ' + placeholder + ' /* c */ // /*',
+      placeholder + ' /*\ncomment */', '/* comment\n*/ ' + placeholder]) {
+    const out = emitPlaceholder(prefix);
+    for (const cc of compilers) {
+      execFileSync(cc, ['-std=c11','-Werror','-fsyntax-only','-x','c','-'], {input:out.text});
+    }
+    if (prefix.includes('\n')) {
+      assert.ok(out.text.includes(prefix));
+      assert.doesNotMatch(out.text, /static const uint8_t unk_1000/);
+    } else {
+      assert.doesNotMatch(out.text, /extern unsigned/);
+      assert.match(out.text, /static const uint8_t unk_1000\[/);
+    }
+  }
+});
+
+test('R3-2: an earlier comment owns the closing delimiter before an extern', async () => {
+  const {execFileSync} = await import('node:child_process');
+  const prefix = '/* open\n/* inner */ ' + placeholder;
+  const out = emitPlaceholder(prefix);
+  assert.equal(out.text, '#include <stdint.h>\n' + prefix + '\n' + placeholderRead);
+  for (const cc of requireCCompilers()) {
+    execFileSync(cc, ['-std=c11','-fsyntax-only','-x','c','-'], {input:out.text});
+  }
+  for (const fake of ['const char *s = "/*";', "int c = '/*';", '// note \\\n/*']) {
+    const live = emitPlaceholder(fake + '\n/* c */ ' + placeholder);
+    assert.doesNotMatch(live.text, /extern unsigned/);
+    assert.match(live.text, /static const uint8_t unk_1000\[/);
+  }
+});
+
+test('R3-3: insert storage after complete directives and typedefs', async () => {
+  const {execFileSync} = await import('node:child_process');
+  const compilers = requireCCompilers();
+  const early = materializeIrV2UnkGlobals(placeholder + '\n#include <stdint.h>\n' + placeholderRead, {
+    autoWasm:true, sections:[{name:'.rodata', address:0x1000n, size:256}],
+    readBytes:(_, n) => new Uint8Array(n).fill(0xab)});
+  assert.ok(early.text.startsWith('#include <stdint.h>\n'));
+  assert.match(early.text, /static const uint8_t unk_1000\[/);
+  for (const prefix of ['#define A 1 /*\ncomment */', 'typedef struct {\n  int x;\n} S;',
+      'typedef struct\n{\n  struct { int x; } y; /* } */\n}\nS;', '#define A \\\n  1 /*\ncomment */']) {
+    const out = emitPlaceholder(prefix + '\n' + placeholder);
+    assert.ok(out.text.startsWith('#include <stdint.h>\n' + prefix + '\n'), prefix);
+    assert.doesNotMatch(out.text, /extern unsigned/);
+    assert.match(out.text, /static const uint8_t unk_1000\[/);
+    for (const cc of compilers) execFileSync(cc, ['-std=c11','-Werror','-fsyntax-only','-x','c','-'], {input:out.text});
+  }
+});
+
+test('R3-4: typed and same-line block externs preclude conflicting static storage', async () => {
+  const {execFileSync} = await import('node:child_process');
+  const compilers = requireCCompilers();
+  for (const local of ['void g(void) { ' + placeholder + ' (void)unk_1000[0]; }',
+      'void g(void) { int x; extern uint8_t unk_1000[]; }', 'void g(void) {\n  extern uint8_t unk_1000[];\n}']) {
+    const prefix = placeholder + '\n' + local;
+    const out = emitPlaceholder(prefix);
+    assert.equal(out.text, '#include <stdint.h>\n' + prefix + '\n' + placeholderRead);
+    for (const cc of compilers) execFileSync(cc, ['-std=c11','-Werror','-fsyntax-only','-x','c','-'], {input:out.text});
+  }
+});
+
 function emitAdjacentRead(expr, engine, assign = false) {
   const {buf,set} = relroStringsFixture({bss:true});
   const sh = Number(new DataView(buf.buffer).getBigUint64(40,true)) + 3 * 64;
@@ -2338,6 +2447,137 @@ function emitAdjacentRead(expr, engine, assign = false) {
 
 for (const engine of [{autoWasm:true},{_engine:'wasm'}]) {
   const mode = engine.autoWasm ? 'automatic WASM' : 'interactive WASM';
+  test('REG-EXTENT-DEFINITION materializes reads despite comments and literals in ' + mode, () => {
+    for (const body of ['uint64_t f(void) { /* unk_1000[0] */ return ((uint64_t*)unk_1000)[1]; }',
+      'uint64_t f(void) { puts("unk_1000 = 1"); return ((uint64_t*)unk_1000)[1]; }',
+      'uint8_t f(void) { return unk_1000[1]; }']) {
+      const source = 'extern unsigned char unk_1000[];\n' + body;
+      const out = materializeIrV2UnkGlobals(source, {...engine,
+        sections:[{name:'.rodata', address:0x1000n, size:256}],
+        readBytes:(_, n) => new Uint8Array(n).fill(0xab)});
+      assert.equal(out.unresolvedUnkCount, 0, body);
+      assert.doesNotMatch(out.text, /extern unsigned char unk_1000/, body);
+      assert.match(out.text, /static const uint8_t unk_1000\[\d+\] = \{\s*0xab, 0xab/, body);
+      assert.ok(out.text.includes(body), body);
+    }
+  });
+  test('NEW-3 / NEW-5: formatting, comments and local declarations leave global storage visible in ' + mode, () => {
+    const decl = 'extern unsigned char unk_1000[];';
+    const read = 'uint64_t f(void) { return ((uint64_t*)unk_1000)[1]; }';
+    for (const prefix of [decl + '\r\n', decl + ' \t\n', '  ' + decl + '\n', decl + ' /* c */\n',
+      '\t' + decl + ' // c\r\n', '// comment \\\nstatic char unk_1000[1];\n',
+      decl + ' // c\\\r\nstatic char unk_1000[1];\r\n',
+      'struct S {\n  uint64_t unk_1000;\n};\n', 'void g(void) {\n  uint64_t unk_1000 = 0;\n}\n']) {
+      const source = prefix + read;
+      const out = materializeIrV2UnkGlobals(source, {...engine,
+        sections:[{name:'.rodata', address:0x1000n, size:256}],
+        readBytes:(_, n) => new Uint8Array(n).fill(0xab)});
+      assert.equal(out.unresolvedUnkCount, 0, source);
+      assert.doesNotMatch(out.text, /extern unsigned char unk_1000/, source);
+      if (prefix.includes(decl)) assert.doesNotMatch(out.text, /static char unk_1000/);
+      assert.match(out.text, /static const uint8_t unk_1000\[\d+\] = \{\s*0xab, 0xab/, source);
+      assert.ok(out.text.includes(read), source);
+      assert.equal(out.text.split('\n').length - source.split('\n').length, out.addedLines);
+    }
+  });
+  test('R2-1: selected lvalues can reach RELRO and require full rodata in ' + mode, () => {
+    const slot = '((uint64_t*)unk_3000)[512]';
+    for (const operand of [slot, '*(uint64_t*)((uint8_t*)unk_3000 + 4096)']) {
+      for (const selector of ['_Generic(0, int: ' + operand + ')',
+        '__builtin_choose_expr(1, ' + operand + ', *(uint64_t*)0)',
+        '_Generic(0, int: _Generic(0, int: ' + operand + '))']) {
+        const expr = '*(uint64_t*)(&' + selector + ' - 479)';
+        const {code,result} = emitAdjacentRead(expr, engine);
+        assert.equal(result.text, code, expr);
+        assert.ok(result.unresolvedUnkCount || result.unresolvedRelocations, expr);
+        const ro = materializeIrV2UnkGlobals(code, {...engine,
+          sections:[{name:'.rodata', address:0x3000n, size:5120}],
+          readBytes:(_, n) => new Uint8Array(n).fill(0xab)});
+        assert.match(ro.text, /static const uint8_t unk_3000\[5120\]/, expr);
+        assert.equal(ro.text.match(/0xab/g)?.length, 5120);
+      }
+    }
+    for (const expr of ['i ? ' + slot + ' : 0', 'g(0, ' + slot + ')']) {
+      assert.match(emitAdjacentRead(expr,engine).result.text, /__hex_live_3000/, expr);
+    }
+  });
+  test('R3-1: GNU lvalues can reach RELRO and require full rodata in ' + mode, () => {
+    const slot = '((uint64_t*)unk_3000)[512]';
+    const extended = '__extension__ ' + slot;
+    for (const operand of [extended, '(' + extended + ')', '__extension__ *(uint64_t*)((uint8_t*)unk_3000 + 4096)',
+        '_Generic(0, int: ' + extended + ')', '__builtin_choose_expr(1, ' + extended + ', *(uint64_t*)0)',
+        '__real__ ' + slot, '__real ' + slot, '(__real ' + slot + ')',
+        '__real *(uint64_t*)((uint8_t*)unk_3000 + 4096)', '_Generic(0, int: __real ' + slot + ')',
+        '__imag ' + slot, '({ ' + slot + '; })', '( /* c */ { 0; ' + extended + '; })']) {
+      const expr = '*(uint64_t*)(&' + operand + ' - 479)';
+      const {code,result} = emitAdjacentRead(expr,engine);
+      assert.equal(result.text, code, expr);
+      assert.ok(result.unresolvedUnkCount || result.unresolvedRelocations, expr);
+      const ro = materializeIrV2UnkGlobals(code, {...engine,
+        sections:[{name:'.rodata', address:0x3000n, size:5120}],
+        readBytes:(_, n) => new Uint8Array(n).fill(0xab)});
+      assert.match(ro.text, /static const uint8_t unk_3000\[5120\]/, expr);
+      assert.equal(ro.text.match(/0xab/g)?.length, 5120);
+    }
+    for (const expr of [slot, '__builtin_bswap64(' + slot + ')', 'g(' + slot + ')', 'f_real(' + slot + ')', '((uint64_t){' + slot + '})'])
+      assert.match(emitAdjacentRead(expr,engine).result.text, /__hex_live_3000/, expr);
+  });
+  test('NEW-1 / NEW-2: aggregate members and GNU address expressions need full rodata in ' + mode, () => {
+    for (const body of [
+      'uint64_t f(void) { return ((struct { int *p; uint64_t v[512]; } *)unk_2000)[0].v[500]; }',
+      'const void *f(void) { return (const void *)(__extension__ &((uint64_t*)unk_2000)[3]); }',
+    ]) {
+      const out = materializeIrV2UnkGlobals('extern unsigned char unk_2000[];\n' + body, {...engine,
+        sections:[{name:'.rodata', address:0x2000n, size:5120}],
+        readBytes:(_, n) => new Uint8Array(n).fill(0xab)});
+      assert.equal(out.unresolvedUnkCount, 0);
+      assert.match(out.text, /static const uint8_t unk_2000\[5120\]/);
+      assert.equal(out.text.match(/0xab/g)?.length, 5120);
+    }
+  });
+  test('NEW-1 / NEW-2: member access and unary address operators can reach the relocated table in ' + mode, () => {
+    const slot = '((uint64_t*)unk_3000)[512]';
+    for (const expr of [
+      '((struct { int *p; uint64_t v[64]; } *)unk_3000)[0].v[32]',
+      '((union { void *p; uint64_t v[64]; } *)unk_3000)[0].v[33]',
+      '(*(struct { int *p; uint64_t v[64]; } *)((uint64_t)unk_3000 + 248)).v[1]',
+      '(*(struct { int *p; uint64_t v[64]; } *)((uint8_t*)unk_3000 + 248)).v[1]',
+      '*(uint64_t*)(__extension__ &' + slot + ' - 479)',
+      '*(({ uint64_t *p[] = { [0] &' + slot + ' }; p[0]; }) - 479)',
+      '*(uint64_t*)(({ [[]] &' + slot + '; }) - 479)',
+    ]) {
+      const {code,result} = emitAdjacentRead(expr, engine);
+      assert.equal(result.text, code, expr);
+      assert.ok(result.unresolvedUnkCount || result.unresolvedRelocations, expr);
+    }
+    assert.match(emitAdjacentRead('tab[i] & ' + slot, engine).result.text, /__hex_live_3000/);
+  });
+  test('REG-EXTENT-ADDRESS copies all escaped rodata in ' + mode, () => {
+    for (const type of ['const void *', 'unsigned char *']) {
+      const source = 'extern unsigned char unk_2000[];\n' + type + 'f(void) { return (' +
+        type + ')&((uint64_t *)unk_2000)[3]; }';
+      const out = materializeIrV2UnkGlobals(source, {...engine,
+        sections:[{name:'.rodata', address:0x2000n, size:5120}],
+        readBytes:(_, n) => new Uint8Array(n).fill(0xab)});
+      assert.equal(out.unresolvedUnkCount, 0);
+      assert.match(out.text, /static const uint8_t unk_2000\[5120\]/);
+      assert.equal(out.text.match(/0xab/g)?.length, 5120);
+    }
+  });
+  test('REG-EXTENT-ADDRESS rejects escaped slots above the relocated table in ' + mode, () => {
+    const slot = '((uint64_t*)unk_3000)[512]';
+    for (const expr of [
+      ...['unsigned char *', 'const uint8_t *', 'unsigned long', 'uint8_t * const'].map(
+        type => '*(uint64_t*)((' + type + ')&' + slot + ' - 3832)'),
+      '*(uint64_t*)(&\\\n' + slot + ' - 479)',
+      '*(uint64_t*)(&\\\n*(uint64_t*)((uint8_t*)unk_3000 + 4096) - 479)',
+      'sizeof &' + slot,
+    ]) {
+      const {code,result} = emitAdjacentRead(expr,engine);
+      assert.equal(result.text,code,expr);
+      assert.ok(result.unresolvedUnkCount || result.unresolvedRelocations,expr);
+    }
+  });
   test('REG-RELRO-READ-RANGE checks the complete address expression in ' + mode, () => {
     for (const expr of ['*(uint64_t*)((uint8_t*)unk_3000 + 4096 - 3832)',
       '*(uint64_t*)((uint8_t*)unk_3000 + 4096 - ((i & 479) << 3))',
@@ -2361,6 +2601,8 @@ for (const engine of [{autoWasm:true},{_engine:'wasm'}]) {
     for (const expr of ['((uint64_t*)unk_3000)[512] + (uintptr_t)((void**)unk_3000)[33]',
       '((uint64_t*)unk_3000)[512] + ((uint64_t*)unk_3000)[33U]',
       '*(uint64_t*)((uint8_t*)unk_3000 + 240 + 24)',
+      '*(uint64_t*)((uintptr_t)unk_3000 + 264)',
+      '(unsigned __int128)__hex_a64_load_q((void*)((uint64_t)unk_3000 + 248))',
       '__hex_a64_load_q((void*)((uint64_t)unk_3000 + 8 + 256))',
       '*(uint64_t*)((uint8_t*)unk_3000 + 8 + ((i & 63) << 3))']) {
       const {code,result} = emitAdjacentRead(expr,engine);
@@ -2369,6 +2611,8 @@ for (const engine of [{autoWasm:true},{_engine:'wasm'}]) {
   });
   test('REG-RELRO-READ-RANGE retains byte-offset loads into BSS in ' + mode, () => {
     for (const expr of ['*(uint64_t*)((uint8_t*)unk_3000 + 0x1000)',
+      '*(uint64_t*)((uintptr_t)unk_3000 + 4096)',
+      '(unsigned __int128)__hex_a64_load_q((void*)((uint64_t)unk_3000 + 4096))',
       '*(void**)((uint8_t*)unk_3000 + 4096)', '__hex_a64_load_q((void*)((uint64_t)unk_3000 + 4096))']) {
       assert.match(emitAdjacentRead(expr,engine).result.text,/__hex_live_3000/,expr);
     }
@@ -2545,4 +2789,198 @@ test('PR10308-RELRO-OWNER separately compiled readers observe the same source po
   const live = file('live.c','#include <string.h>\nextern const char fruit[];\nextern void *pick(void), *again(void);\n' +
     'int main(void) { return pick() != fruit || again() != fruit || strcmp(pick(), "source"); }');
   compileAndRun([...units,owner,live]);
+});
+
+test('REG-RELRO-Q-WORKER: automatic mode 6 distinguishes BSS from a partial RELRO overlap', async t => {
+  const { createEngineClient } = await import('../js/platform/engine-worker-client.js');
+  const { decompileOffThread } = await import('../js/platform/decompile-rpc.js');
+  const client = createEngineClient({maxWorkers:1});
+  t.after(() => client.dispose());
+
+  // The writable mapping exceeds 64 KiB. Only a proven read interval can
+  // exclude the preceding .data.rel.ro table and retain the live binding.
+  const run = ldr => {
+    const {buf} = buildMinimalElf64({
+      payload:new Uint8Array(0x1180),
+      phdrs:[{flags:5,vaddr:0x1000,filesz:0x210,memsz:0x210},
+        {flags:6,vaddr:0x3000,offset:0x1000,filesz:0x180,memsz:0x10180}],
+      shstrtab:'\0.shstrtab\0.data.rel.ro\0.bss\0',
+      shdrs:[{}, {type:3,isShstr:true},
+        {name:'.data.rel.ro',type:1,flags:3,addr:0x3108,offset:0x1108,size:24},
+        {name:'.bss',type:8,flags:3,addr:0x3180,offset:0x1180,size:0x10000}],
+    });
+    // ADRP x8, 0x3000; LDR q1, [x8, #offset]; FMOV x0, d1; RET.
+    const words = [0xd0000008, ldr, 0x9e660020, 0xd65f03c0];
+    const view = new DataView(buf.buffer);
+    const instructions = words.map((word, row) => {
+      view.setUint32(0x200 + row * 4, word, true);
+      return {word, row, address:0x1200n + BigInt(row * 4)};
+    });
+    return decompileOffThread({arch:'arm64', instructions}, {
+      autoWasm:true, engineOnly:true, fileBytes:buf, addr:0x1200n, name:'read_low',
+    }, {client});
+  };
+
+  const bss = await run(0x3dc06101); // [0x3180, 0x3190)
+  assert.ok(bss.budget?.used > 0, 'the worker accounted for the decompile RPC');
+  assert.equal(bss.engine, 'wasm');
+  assert.match(bss.pseudocode, /__hex_live_3000\[\] __asm__\("unk_3000"\)/);
+  assert.match(bss.pseudocode, /__hex_a64_load_q\(.*unk_3000 \+ 384\)/);
+  // Although FMOV consumes only D1, LDR Q1 reads both halves, including
+  // the unverified slot at 0x3108. Automatic mode must refuse this body.
+  await assert.rejects(run(0x3dc04101), { // [0x3100, 0x3110)
+    code:'AUTO_WASM_REQUIRED', domain:'decompile', operation:'wasm_rejected',
+  });
+});
+
+// REG-ELF-LOADER-TABLES. AArch64 ADRP x8,0x420000 / LDR w0,[x8] / RET.
+// Deliberately use different load biases for the metadata and data pages.
+function loaderTableImage({tags = [], stripped = false, section = 0, allocated = true,
+  entries = [0x420000, 999, 0]} = {}) {
+  const words = Uint32Array.of(0x90000108, 0xb9400100, 0xd65f03c0);
+  const phdrs = [{flags:5,vaddr:0x400000,filesz:0x800,memsz:0x800},
+    {flags:4,vaddr:0x420000,offset:0x1000,filesz:0x500,memsz:0x500}];
+  if (tags.length) phdrs.push({type:2,vaddr:0x400400,offset:0x400,filesz:0x100,memsz:0x100});
+  const {buf} = buildMinimalElf64({
+    phdrs, payload:new Uint8Array(0x1500 - 64 - phdrs.length * 56),
+    shstrtab:'\0.shstrtab\0.rodata\0.rela.rodata\0.relr.dyn\0.text\0',
+    shdrs:[{}, {type:3,isShstr:true}, {type:1,name:'.rodata',flags:2,addr:0x420000,offset:0x1000,size:0x500},
+      {type:1,name:'.text',flags:6,addr:0x400300,offset:0x300,size:12},
+      ...(section ? [{type:section,name:section === 19 ? '.relr.dyn' : '.rela.rodata',
+        flags:allocated ? 2 : 0, addr:allocated ? 0x400600 : 0, offset:0x600, size:entries.length * 8,
+        entsize:section === 19 ? 8 : 24, info:2}] : [])],
+  });
+  const d = new DataView(buf.buffer);
+  const put = (p,n) => d.setBigUint64(p,BigInt(n),true);
+  if (stripped) {
+    put(40,0);
+    d.setUint16(60,0,true);
+    d.setUint16(62,0,true);
+  }
+  buf.set(new Uint8Array(words.buffer),0x300);
+  tags.forEach((n,i) => put(0x400 + 8*i,n));
+  entries.forEach((n,i) => put(0x600 + 8*i,n));
+  put(0x1000,42);
+  const read = (offset = 0) => materializeIrV2UnkGlobals(
+    'uint32_t f(void) { return *(uint32_t *)unk_' + (0x420000 + offset).toString(16) + '; }', {fileBytes:buf});
+  const decompile = () => wasmDecompileArm64Function({
+    words,baseAddr:0x400300n,funcName:'read_word',fileBytes:buf,autoWasm:true,engineOnly:true,
+  });
+  return {read,decompile,put,buf};
+}
+
+const relaTags = [7,0x400600,8,24,9,24];
+const relrTags = [36,0x400600,35,24,37,8];
+for (const [name, options] of [
+  ['SHT_RELR', {section:19}], ['DT_RELR stripped', {stripped:true,tags:relrTags}],
+  ['SHT_RELR + DT_RELR', {section:19,tags:relrTags}],
+]) test('REG-ELF-LOADER-TABLES ' + name + ' decodes direct and consecutive bitmap entries', () => {
+  const image = loaderTableImage({...options,entries:[0x420000,(1n << 63n) | 3n,5]});
+  for (const offset of [0,8,504,520]) {
+    assert.equal(image.read(offset).unresolvedRelocations,true,String(offset));
+    assert.equal(image.read(offset).addedLines,0);
+  }
+  for (const gap of [16,496,512,528]) assert.ok(image.read(gap).addedLines > 0,String(gap));
+  assert.equal(image.decompile(),null);
+});
+
+for (const [name,tags] of [['RELA',relaTags],['REL',[17,0x400600,18,16,19,16]],
+  ['JMPREL',[23,0x400600,2,24,20,7]],['JMPREL/REL',[23,0x400600,2,16,20,17]]]) {
+  test('REG-ELF-LOADER-TABLES sectionless DT_' + name + ' rejects a loader write', () => {
+    const image = loaderTableImage({tags,stripped:true,entries:[0x420000,1027,0x400300]});
+    assert.equal(image.read().unresolvedRelocations,true);
+    assert.equal(image.read().addedLines,0);
+    assert.ok(image.read(8).addedLines > 0);
+    assert.equal(image.decompile(),null);
+  });
+}
+
+// Symbol 1 describes a 64-byte object. Bytes just past the two-entry
+// table look like a third symbol with st_size = 8 (e.g. version data).
+function sectionlessCopy(bounds, str = 0x780) {
+  const image = loaderTableImage({stripped:true,tags:[...relaTags,6,0x400700,11,24,5,0x400000+str,10,16,...bounds],
+    entries:[0x420000,(1n << 32n) | 1024n,0]});
+  image.put(0x718,0x1100000001n);
+  image.put(0x720,0x420000);
+  image.put(0x728,64);
+  image.put(0x740,8);
+  image.buf.set(new TextEncoder().encode('\0object\0'),str);
+  image.put(0x680,(2n << 32n) | 1n); // SysV hash: one bucket, two chains
+  image.put(0x688,1);
+  return image;
+}
+
+const copyHash = [4,0x400680], copySize = [39,48];
+for (const [name, bounds] of [['DT_HASH',copyHash], ['DT_SYMTABSZ',copySize], ['both',[...copyHash,...copySize]]]) {
+  test('REG-ELF-LOADER-TABLES PT_DYNAMIC resolves COPY size without section headers via ' + name, () => {
+    const image = sectionlessCopy(bounds);
+    assert.equal(image.read(16).unresolvedRelocations,true);
+    assert.ok(image.read(64).addedLines > 0);
+    image.put(0x728,0);
+    assert.equal(image.read(64).unresolvedRelocations,true);
+    image.put(0x608,(2n << 32n) | 1024n); // r_sym == symbol count
+    assert.deepEqual([16,64].map(offset => image.read(offset).unresolvedRelocations),[true,true]);
+  });
+}
+
+for (const [name,bounds,str] of [
+  ['earlier DT_STRTAB',[],0x6c0], ['gap before DT_STRTAB',[]],
+  ['smaller DT_HASH',[...copyHash,39,72]], ['smaller DT_SYMTABSZ',[...copySize,4,0x400690]],
+  ['overlapping DT_STRTAB',[39,72],0x6f8],
+  ['partial DT_SYMTABSZ',[39,73]], ['unmapped DT_SYMTABSZ',[39,264]],
+  ['truncated DT_HASH',[4,0x4007f8]], ['unmapped hash symbol span',[4,0x4006a0]],
+]) test('REG-ELF-LOADER-TABLES sectionless COPY rejects ' + name, () => {
+  const image = sectionlessCopy(bounds,str);
+  image.put(0x690,(3n << 32n) | 1n);
+  image.put(0x6a0,(11n << 32n) | 1n);
+  image.put(0x7f8,(3n << 32n) | 1n);
+  image.put(0x608,(2n << 32n) | 1024n);
+  const reads = [16,64].map(offset => image.read(offset));
+  assert.deepEqual(reads.map(out => out.unresolvedRelocations),[true,true]);
+  assert.deepEqual(reads.map(out => out.addedLines),[0,0]);
+});
+
+test('REG-ELF-LOADER-TABLES incomplete and unmodeled relocation metadata cannot authorize snapshots', () => {
+  for (const tags of [[7,0x400600,8,25,9,24], [7,0x4007f8,8,24,9,24], [7,0x400600,9,24],
+    [...relaTags,7,0x400600], [23,0x400600,2,24,20,42], [36,0x400600,35,24,37,16],
+    ...[0x6000000f,0x60000012,0x70000011,0x70000013,0x6fffe000,0x6ffffef8].map(tag => [tag,8])]) {
+    const out = loaderTableImage({tags,stripped:true,entries:[0x420100,999,0]}).read();
+    assert.equal(out.unresolvedRelocations,true,tags.join(','));
+    assert.equal(out.addedLines,0);
+  }
+  for (const options of [{section:19}, {tags:relrTags,stripped:true}]) {
+    assert.equal(loaderTableImage({...options,entries:[3,0x420100,1]}).read().unresolvedRelocations,true);
+  }
+});
+
+test('REG-ELF-EMIT-RELOCS linked PREL32 is already applied unless selected for runtime relocation', () => {
+  // --emit-relocs preserves the link-time displacement S + A - P = 42.
+  const options = {section:4,allocated:false,entries:[0x420000,261,0x42002a]};
+  const image = loaderTableImage(options);
+  assert.ok(image.read().addedLines > 0);
+  assert.match(image.read().text,/0x2a, 0x00, 0x00, 0x00/);
+  assert.match(image.decompile()?.pseudocode,/0x2a, 0x00, 0x00, 0x00/);
+  for (const runtime of [{allocated:true},{tags:relaTags}]) {
+    const dynamic = loaderTableImage({...options,...runtime});
+    assert.equal(dynamic.read().unresolvedRelocations,true);
+    assert.equal(dynamic.decompile(),null);
+  }
+});
+
+test('REG-ELF-LOADER-TABLES reject invalid PT_DYNAMIC mapping, truncated sections and false RELACOUNT', () => {
+  for (const [offset,value] of [[64 + 2*56 + 8,0x500], [64 + 2*56 + 32,0x110],
+    [64 + 32,0x610], [64 + 48,3]]) {
+    const image = loaderTableImage({tags:relaTags,stripped:true,entries:[0x420100,999,0]});
+    image.put(offset,value);
+    assert.equal(image.read().unresolvedRelocations,true,offset.toString(16));
+  }
+  for (const section of [4,19]) {
+    const image = loaderTableImage({section,entries:[0x420100,0,0]});
+    const d = new DataView(image.buf.buffer);
+    image.put(Number(d.getBigUint64(40,true)) + 4*64 + 24,image.buf.length - 4);
+    assert.equal(image.read().unresolvedRelocations,true);
+  }
+  // Loaders can apply the counted relative prefix without checking r_type.
+  const counted = loaderTableImage({tags:[...relaTags,0x6ffffff9,1],stripped:true,entries:[0x420000,0,0]});
+  assert.equal(counted.read().unresolvedRelocations,true);
 });

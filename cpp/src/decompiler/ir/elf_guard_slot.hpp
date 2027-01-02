@@ -133,7 +133,7 @@ class ElfGuardSlot {
       for (V p = start; p < start+n; p += 24) {
         const V addr = get(p), kind = get(p+8,4);
         if (kind == 1024 && addr < slot+8) return false; // COPY
-        if (addr >= slot+8 || (addr < slot && slot-addr >= (kind == 1031 ? 16u : 8u))) continue;
+        if (addr >= slot+8 || (addr < slot && slot-addr >= (kind == 1031 || kind == 1043 ? 16u : 8u))) continue;
         if (table || found || p != relocation || p < start+24*relative ||
             addr != slot || kind != 1025 || get(p+16)) return false;
         found = true;

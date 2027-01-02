@@ -905,9 +905,11 @@ test('REG-IR-V2-UNK-EXTENTS: one lease preserves discovery, typed and byte offse
   const expected = run({ autoWasm: true });
   // REG-UNK-TABLE-EXTENT: unk_2000 and unk_5000 are also used without a read,
   // so their whole section is copied instead of the typed constant prefix.
-  assert.deepEqual(expected.calls.slice(0, 7), [
+  // REG-EXTENT-DEFINITION: indexing unk_7000 and assigning unk_8000
+  // are also uses. Neither provides a declaration or a typed read bound.
+  assert.deepEqual(expected.calls, [
     [0x1000n, 96], [0x2000n, 256], [0x3000n, 256], [0x4000n, 256],
-    [0x5000n, 256], [0xa000n, 64], [0xa000n, 256],
+    [0x5000n, 256], [0x7000n, 256], [0x8000n, 256], [0xa000n, 64], [0xa000n, 256],
   ]);
   assert.equal(expected.result.unresolvedUnkCount, 2);
   assert.equal(expected.result.unresolvedRelocations, false);
@@ -1135,6 +1137,14 @@ for (const [diamonds, globalDataDisplay] of [[450, false], [450, true], [500, tr
   });
 }
 
+test('NEW-5: symbol naming preserves a spliced comment and renames only the live use', () => {
+  for (const newline of ['\n', '\r\n']) {
+    const comment = '// comment \\' + newline + 'static char unk_1000[1];' + newline;
+    assert.equal(nameIrV2UnkGlobals(comment + 'return unk_1000[i];', () => 'tableData', {autoWasm:true}),
+      comment + 'return tableData[i];');
+  }
+});
+
 test('REG-EXTENT-MODES: read bounds, BSS widths and ELF guard requests stay distinct', async () => {
   const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
   const ex = getHexEngineExports();
@@ -1170,6 +1180,137 @@ test('REG-EXTENT-MODES: read bounds, BSS widths and ELF guard requests stay dist
       return [...words.slice(at, at + 2)];
     };
     assert.deepEqual(range(read), [32,36]);
+    // NEW-1: reject anonymous layouts even without a visible member suffix.
+    for (const source of [
+      'return ((struct { int *p; uint64_t v[64]; } *)unk_3000)[0].v[32];',
+      'return ((union { void *p; uint64_t v[64]; } *)unk_3000)[0].v[33];',
+      'return (*(struct { int *p; uint64_t v[64]; } *)((uint64_t)unk_3000 + 248)).v[1];',
+      'return (*(struct { int *p; uint64_t v[64]; } *)((uint8_t*)unk_3000 + 248)).v[1];',
+      'return ((struct { int *p; uint64_t v[512]; } *)unk_2000)[0].v[500];',
+      'return ((struct { int *p; uint64_t v[64]; } *)unk_3000)[1];',
+      'return ((struct S **)unk_3000)[1]->v;',
+      'return ((uint64_t*)unk_3000)[1].v;',
+    ]) {
+      assert.deepEqual(range(source), [0,0], source);
+      assert.equal(flags(source, 5) & 8, 8, source);
+    }
+    assert.deepEqual(range('((const struct S * volatile restrict *)unk_3000)[2];'), [16,24]);
+    // REG-EXTENT-ADDRESS: an address at 4096 can be moved back to 264.
+    const slot = '((uint64_t*)unk_3000)[512]';
+    for (const source of [
+      ...['unsigned char *', 'const uint8_t *', 'unsigned long', 'uint8_t * const'].map(
+        type => '*(uint64_t*)((' + type + ')&' + slot + ' - 3832);'),
+      '*(uint64_t*)(&\\\n' + slot + ' - 479);',
+      '*(uint64_t*)(&\\\n*(uint64_t*)((uint8_t*)unk_3000 + 4096) - 479);',
+      '&\\\r\n (' + slot + ');', 'return\\\n &' + slot + ';',
+      'return (struct S *)&' + slot + ';', 'n & &' + slot + ';',
+      // NEW-2: GNU prefix keywords, array designators and C23 attributes.
+      '*(uint64_t*)(__extension__ &' + slot + ' - 479);',
+      '(const void *)(__extension__ &((uint64_t*)unk_2000)[3]);',
+      'return *(({ uint64_t *p[] = { [0] &' + slot + ' }; p[0]; }) - 479);',
+      'return *(uint64_t*)(({ [[]] &' + slot + '; }) - 479);',
+      'tab[' + 'i'.repeat(64) + '] &' + slot + ';',
+      'tab[a[i]] &' + slot + ';',
+      ...['sizeof','_Alignof','alignof','case','else','do','__alignof','__alignof__'].map(k => k + ' &' + slot + ';'),
+    ]) {
+      assert.deepEqual(range(source), [0,0], source);
+      assert.equal(flags(source, 6) & 8, 8, source);
+    }
+    for (const type of ['const void *', 'unsigned char *']) {
+      const source = 'return (' + type + ')&((uint64_t *)unk_2000)[3];';
+      for (const mode of [3,5,6]) assert.equal(flags(source, mode) & 8, 8, source);
+    }
+    for (const lhs of ['mask & ', 'tab[i] & ', 'ok && '])
+      assert.deepEqual(range(lhs + slot + ';'), [4096,4104], lhs);
+    // R2-1: selectors preserve lvalues across arbitrary nesting and spacing.
+    for (const operand of [slot, '*(uint64_t*)((uint8_t*)unk_3000 + 4096)']) {
+      for (const selector of ['_Generic(0, int: ' + operand + ')',
+        '__builtin_choose_expr(1, ' + operand + ', *(uint64_t*)0)',
+        '_Generic(0, int: _Generic(0, int: ' + ' '.repeat(256) + '((' + operand + '))))']) {
+        const source = 'return *(uint64_t*)(&' + selector + ' - 479);';
+        assert.deepEqual(range(source), [0,0], source);
+        for (const mode of [3,5,6]) assert.equal(flags(source, mode) & 8, 8, source);
+      }
+    }
+    for (const expr of ['c ? ' + slot + ' : 0', 'c ? 0 : ' + slot, 'f(0, ' + slot + ')',
+        '/* _Generic */ f("__builtin_choose_expr", ' + slot + ')', 'my_Generic(0, ' + slot + ')']) {
+      assert.deepEqual(range(expr), [4096,4104], expr);
+      assert.equal(flags(expr, 6) & 8, 0, expr);
+    }
+    // R3-1: the byte-pointer fallback must lose its range too.
+    for (const operand of ['__extension__ ' + slot, '(__extension__ ' + slot + ')',
+        '__extension__ *(uint64_t*)((uint8_t*)unk_3000 + 4096)',
+        '_Generic(0, int: __extension__ ' + slot + ')',
+        '__builtin_choose_expr(1, __extension__ ' + slot + ', *(uint64_t*)0)',
+        '__real__ ' + slot, '__imag__ ' + slot,
+        // R4-1: non-suffixed __real / __imag preserve lvalues under GCC and Clang.
+        '__real ' + slot, '(__real ' + slot + ')',
+        '__real *(uint64_t*)((uint8_t*)unk_3000 + 4096)',
+        '_Generic(0, int: __real ' + slot + ')', '__imag ' + slot,
+        '__re\\\nal ' + slot, '({ ' + slot + '; })', '( /* c */ { 0; ' + slot + '; })']) {
+      const source = 'return *(uint64_t*)(&' + operand + ' - 479);';
+      assert.deepEqual(range(source), [0,0], source);
+      for (const mode of [3,5,6]) assert.equal(flags(source, mode) & 8, 8, source);
+    }
+    for (const expr of [slot, '__builtin_bswap64(' + slot + ')', 'f(' + slot + ')', 'f_real(' + slot + ')', 'f_imag(' + slot + ')',
+        '((uint64_t){' + slot + '})', '/* ({ */ ((uint64_t){' + slot + '})',
+        '_Generic(0, int: f__extension__(' + slot + '))']) {
+      assert.deepEqual(range('return ' + expr + ';'), [4096,4104], expr);
+      assert.equal(flags(expr, 6) & 8, 0, expr);
+    }
+    // REG-EXTENT-DEFINITION: a printer extern is a placeholder. Neither
+    // masked text nor a use in an initializer can claim the target name.
+    const decl = 'extern unsigned char unk_1000[];\n';
+    // NEW-3 / NEW-5: placeholder formatting and scope must not hide reads.
+    for (const prefix of [decl.trimEnd() + '\r\n', decl.trimEnd() + ' \n', '\t ' + decl,
+        decl.trimEnd() + ' /* c */\n', decl.trimEnd() + ' // c\n',
+        '// comment \\\nstatic char unk_1000[1];\n', '// comment \\\r\nstatic char unk_1000[1];\n']) {
+      const source = prefix + 'return ((uint64_t*)unk_1000)[1];';
+      for (const mode of [1,3,5,6]) assert.equal(flags(source, mode) & 1, 0, source);
+      assert.deepEqual(range(source), [8,16], source);
+    }
+    for (const source of ['struct S {\n  uint64_t unk_1000;\n};', 'void g(void) {\n  uint64_t unk_1000 = 0;\n}'])
+      for (const mode of [1,3,5,6]) assert.equal(flags(source, mode) & 1, 0, source);
+    assert.equal(flags('void g(void) {\n#define unk_1000 x\n}', 6) & 1, 1);
+    // R2-3 / R2-4: retain declarations spanning comments and ignore macro braces.
+    for (const source of [decl.trimEnd() + ' /*\ncomment */', '/* comment\n*/ ' + decl,
+        '#define LBRACE \\\n  {\nstatic char unk_1000[1];',
+        '#define LBRACE \\\r\n  {\r\nstatic char unk_1000[1];']) {
+      for (const mode of [1,3,5,6]) assert.equal(flags(source, mode) & 1, 1, source);
+    }
+    // R3-2 / R3-4: these externs must remain definitions in every text mode.
+    for (const source of ['/* open\n/* inner */ ' + decl, 'void g(void) { ' + decl.trimEnd() + ' }',
+        'void g(void) { int x; extern uint8_t unk_1000[]; }', 'void g(void) {\n  extern uint8_t unk_1000[];\n}']) {
+      for (const mode of [1,3,5,6]) assert.equal(flags(source, mode) & 1, 1, source);
+    }
+    // A mode 1 packet that fits ordinary code must also fit a division.
+    const division = 'return unk_1 / 2;'.padEnd(128);
+    flags(division.replace('/', '+'), 1);
+    const tight = new Uint32Array(ex.memory.buffer, ptr, 3)[1];
+    new Uint8Array(ex.memory.buffer, ptr + 12, division.length).set(new TextEncoder().encode(division));
+    assert.equal(ex.hex_ida_cleanup(ptr, tight, 1, division.length, 26), 1);
+    for (const prefix of ['/* unk_1000[0] */', 'puts("unk_1000 = 1");',
+        '/*\nstatic char unk_1000[1];\n*/', 'puts("a\\\n#define unk_1000 x");']) {
+      const source = decl + 'uint64_t f(void) { ' + prefix + ' return ((uint64_t*)unk_1000)[1]; }';
+      for (const mode of [1,3,5,6]) assert.equal(flags(source, mode) & 1, 0, source);
+      assert.deepEqual(range(source), [8,16], source);
+    }
+    for (const use of ['uint8_t f(void) { return unk_1000[1]; }', 'return unk_1000[1];',
+        'unk_1000 = x;', 'static int v = unk_1000[0];', 'static int f(void) { return unk_1000[1]; }']) {
+      const source = decl + use;
+      assert.equal(flags(source, 6) & 9, 8, use);
+      assert.deepEqual(range(source), [0,0], use);
+    }
+    for (const source of ['static unsigned char unk_1000[16] = {0};',
+        '_Alignas(16) static const uint8_t unk_1000[16] = {0};',
+        '#define unk_1000 (__hex_unk_seg_1000 + 8)', 'static int unk_1000 = 1;',
+        'extern uint64_t unk_1000[16];', 'unsigned char unk_1000[16] = {0};']) {
+      for (const mode of [1,3,5,6]) assert.equal(flags(source, mode) & 1, 1, source);
+    }
+    // REG-EXTENT-CAST: match the whole conversion, including its opening '('.
+    assert.deepEqual(range('*(uint64_t*)(( uintptr_t )unk_1000 + 264);'), [264,272]);
+    assert.deepEqual(range('*(uint64_t*)((xuint64_t)unk_1000 + 264);'), [0,0]);
+    assert.deepEqual(range('*(uint64_t*)((uint64_t + 0)unk_1000 + 264);'), [0,0]);
     // A C octal literal cannot be used as a decimal lower bound.
     assert.deepEqual(range('((uint64_t*)unk_1000)[0100];'), [0,0]);
     assert.deepEqual(range('((uint64_t*)unk_1000)[512] + ((void**)unk_1000)[33U];'), [264,4104]);
@@ -1182,7 +1323,53 @@ test('REG-EXTENT-MODES: read bounds, BSS widths and ELF guard requests stay dist
     assert.deepEqual(range('*(uint64_t*)((uint8_t*)unk_1000 + 4096)[-3832];'), [0,0]);
     assert.deepEqual(range('*(uint64_t*)(&\n ((uint64_t*)unk_1000)[512] - 479);'), [0,0]);
     assert.deepEqual(range('*((uint64_t**)unk_1000 + 512);'), [4096,4104]);
+    // NEW-4: a finite byte-pointer read sets Escapes but later uses can still widen or invalidate the range.
+    const byteRead = '*(uint64_t*)((uint8_t*)unk_1000 + 4096);';
+    assert.deepEqual(range(byteRead + read), [32,4104]);
+    assert.deepEqual(range(byteRead + ' leak(unk_1000);'), [0,0]);
     assert.deepEqual(range(read + ' leak(unk_1000);'), [0,0]);
     assert.deepEqual(range('leak(unk_1000); ' + read), [0,0]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('NEW-4: mode 6 scans long lines once even with repeated Q prefixes', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const ex = getHexEngineExports();
+  const size = 4 * 1024 * 1024;
+  const ptr = ex.hex_engine_scratch_alloc(size);
+  assert.ok(ptr);
+  const qCopy = '#ifndef HEX_A64_Q_COPY\n#define HEX_A64_Q_COPY\n' +
+    'static inline unsigned __int128 __hex_a64_load_q(const void* p) {\n' +
+    '    unsigned __int128 v; __builtin_memcpy(&v, p, 16); return v;\n}\n' +
+    'static inline void __hex_a64_store_q(void* p, unsigned __int128 v) {\n' +
+    '    __builtin_memcpy(p, &v, 16);\n}\n#endif\n';
+  const prefix = '__hex_a64_load_q((void*)((uint64_t)';
+  try {
+    const scan = (source, expectedCount, expectedRange) => {
+      const bytes = new TextEncoder().encode(source);
+      new Uint8Array(ex.memory.buffer, ptr + 12, bytes.length).set(bytes);
+      const start = performance.now();
+      const count = ex.hex_ida_cleanup(ptr, size, 6, bytes.length, 26);
+      const elapsed = performance.now() - start;
+      assert.equal(count, expectedCount);
+      const [rows, refs, n] = new Uint32Array(ex.memory.buffer, ptr, 3);
+      assert.equal(new Uint32Array(ex.memory.buffer, ptr + rows, 3)[2] & 8, expectedRange[1] ? 0 : 8);
+      assert.deepEqual([...new Uint32Array(ex.memory.buffer, ptr + refs + n * 4, 2)], expectedRange);
+      return elapsed;
+    };
+    scan(qCopy + 'return (unsigned __int128) ' + prefix + 'unk_1 + 248));', 1, [248,264]);
+    // R3-1: a prefix chain beyond the lookback must not hide an address.
+    scan('return &' + '__extension__ ('.repeat(2000) + '((uint64_t*)unk_1)[512]' + ')'.repeat(2000) + ';', 1, [0,0]);
+    const long = qCopy + ' '.repeat(30000);
+    const distinct = Array.from({length:8000}, (_, i) => prefix + 'unk_' + i.toString(16) + ';').join('');
+    for (const [source, count] of [[long + 'unk_1;'.repeat(8000), 1], [')unk_1'.repeat(16000), 1],
+        [long + distinct, 8000]]) {
+      // Allow ample scheduling headroom over a single linear sweep of the same bytes.
+      const plain = source.startsWith(')') ? 'unk_1;'.repeat(16000) : source.replace('HEX_A64_Q_COPY', 'HEX_A64_X_COPY');
+      const fastest = input => Math.min(...Array.from({length:3}, () => scan(input, count, [0,0])));
+      const control = fastest(plain);
+      const elapsed = fastest(source);
+      assert.ok(elapsed < 100 + 10 * control, 'mode 6 took ' + elapsed + ' ms vs ' + control + ' ms');
+    }
   } finally { ex.hex_engine_scratch_reset(); }
 });

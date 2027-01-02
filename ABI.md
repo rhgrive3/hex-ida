@@ -616,12 +616,14 @@ for the relocation, symbol, spelling and linked-image flag (0 or 1).
 It returns 1 for a verified slot, 0 for insufficient evidence, and -1
 for an invalid packet. It never parses the image as source text.
 
-Flag bits 0, 1 and 2 indicate an apparent definition, a scaled index
-requiring the existing masked-table proof, and dynamic access. Raw string
-tails still require the byte source. The bridge owns the result before
-releasing scratch and invoking readers. Invalid modes, lengths, exhausted
-tables and insufficient space return -1. Automatic mode requires this
-operation. Manual callers retain compatibility with earlier engines.
+Bit 0 marks a declaration or definition found after masking comments
+and literals. Bit 1 marks a scaled index requiring the existing
+masked-table proof. Bit 2 marks dynamic access. Raw string tails still
+require the byte source. The bridge owns the result before releasing
+scratch and invoking readers. Invalid modes, lengths, exhausted tables
+and insufficient space return -1. If the required packet is unavailable
+or invalid, interactive callers leave storage unresolved. Automatic
+and engine-only callers fail with `AUTO_WASM_REQUIRED`.
 
 #### Automatic type and structure bindings (UCT1)
 
