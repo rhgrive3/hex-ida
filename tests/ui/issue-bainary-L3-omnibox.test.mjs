@@ -440,7 +440,16 @@ test('REG-DEMANGLED-JUMP: Enter only jumps to unambiguous display names', async 
       app.v6Workbench = { getCxxRtti: () => rtti };
       assert.deepEqual(await submit('cocos2d::Director::getInstance'), []);
       assert.deepEqual(routes, ['/explorer/classes?q=cocos2d%3A%3ADirector']);
-      app.v6Workbench = { getCxxRtti: () => ({ classes: [{ name: 'cocos2d::CCDirector' }] }) };
+      // PR #10317: don't search the namespace alone for a class-only query.
+      await submit('cocos2d::Director');
+      assert.deepEqual(routes, ['/explorer/classes?q=cocos2d%3A%3ADirector']);
+      app.v6Workbench = { getCxxRtti: () => ({ classes: [{ name: 'cocos2d::CCDirector' }, {name:'Sprite'}, { name:'ns::ui::Panel' }] }) };
+      await submit('ns::ui::Panel');
+      assert.deepEqual(routes, ['/explorer/classes?q=ns%3A%3Aui%3A%3APanel']);
+      await submit('Sprite::draw');
+      assert.deepEqual(routes, ['/explorer/classes?q=Sprite']);
+      await submit('cocos2d::Director');
+      assert.deepEqual(routes, ['/explorer/classes?q=Director']);
       await submit('cocos2d::Director::getInstance');
       assert.deepEqual(routes, ['/explorer/classes?q=Director']);
       await submit('other::Director::getInstance');
