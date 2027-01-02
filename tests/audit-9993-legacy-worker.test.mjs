@@ -697,6 +697,13 @@ test('instruction search accepts display spacing, preserves token boundaries and
   const reopened = calls();
   await search('add w8, w8, #1',5996,2);
   assert.ok(calls() > reopened, 'a file replacement invalidates identical text');
+  await load(3);
+  vm.runInContext(`disasm = () => ({mn:['add','add','add','add','add'],
+    ops:['w8,w8,#0xa','w8,w8,#10','w8,w8,#0x10','w8,w8,#1','w8,w8,#0x1']})`, ctx);
+  for (const imm of ['#1','#0x1','#0x1 (1)']) {
+    const result = await search('add w8,w8,' + imm, 0, 3);
+    assert.deepEqual([...result.results].map(row => row.addr), [12n,16n], imm);
+  }
 });
 
 test('REG-MOV-ALIAS: the numeric MOVZ row and displayed MOV find the same instruction', async () => {

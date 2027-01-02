@@ -116,8 +116,21 @@ for (const [at, width, height] of [['ipad', 1180, 820], ['phone', 393, 852]]) {
       const fixture = document.createTextNode(' long_operand'.repeat(30));
       cell.append(fixture);
       const scroller = row.closest('.ui-finding-excerpt');
+      const copy = row.cloneNode(true);
+      const [address, mnemonic, ops] = copy.children;
+      address.textContent = '0xfffffffffffffff0';
+      mnemonic.textContent = 'ldaddal';
+      row.after(copy);
+      const bounds = node => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return range.getBoundingClientRect();
+      };
       const ok = row.offsetHeight === before && scroller.scrollWidth > scroller.clientWidth &&
-        getComputedStyle(scroller).overflowX === 'auto';
+        getComputedStyle(scroller).overflowX === 'auto' && bounds(address).right < bounds(mnemonic).left &&
+        bounds(mnemonic).right < ops.getBoundingClientRect().left &&
+        ops.getBoundingClientRect().left === cell.getBoundingClientRect().left;
+      copy.remove();
       fixture.remove();
       return ok;
     });

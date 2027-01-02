@@ -4315,6 +4315,17 @@ async function runSearch({ regionId, kind, query, hex, number, from, requestId, 
     const moveWide = /^mov[zkn](?: |$)/.test(needle)
       ? (globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.())?.moveWideText : null;
     if (!needle) throw new Error('Enter text to search for.');
+    // PR #10313: the canonical spelling of #0xa is #10, not a match
+    // for #1. Only a trailing numeric token needs the right boundary.
+    const wholeImmediate = /#-?(?:0x[\da-f]+|\d+(?:\.\d+)?)$/.test(needle);
+    const matches = (line, key) => {
+      if (!wholeImmediate) return line.includes(key);
+      for (let i = line.indexOf(key); i >= 0; i = line.indexOf(key, i + 1)) {
+        const next = line[i + key.length];
+        if (!next || !/[\w.]/.test(next)) return true;
+      }
+      return false;
+    };
     const stopped = () => cancelled(requestId, epoch) || regions.get(regionId) !== region;
     if (stopped()) return { cancelled:true, results, scanned };
     const ranges = typeof __dicRanges === 'function' ? __dicRanges(region) : null;
@@ -4346,7 +4357,7 @@ async function runSearch({ regionId, kind, query, hex, number, from, requestId, 
         if (hasSpacing || immediate) {
           if (!operands) continue;
           const printed = instructionSearchText(alias || mn[i] + ' ' + operands);
-          if (!printed.includes(needle) && !(immediate && printed.includes('#') && decimalImmediates(printed).includes(immediate))) continue;
+          if (!matches(printed, needle) && !(immediate && printed.includes('#') && matches(decimalImmediates(printed), immediate))) continue;
         } else if (!mn[i].toLowerCase().includes(needle) && !alias.toLowerCase().includes(needle) && !operands?.toLowerCase().includes(needle)) continue;
         const byteOff = pos + i * INSN_SIZE;
         const at = region.vmAddr + BigInt(byteOff);

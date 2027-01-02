@@ -442,12 +442,15 @@ function refreshNames(index, symbols) {
 // REG-DEMANGLED-JUMP (issue-bainary-L3-omnibox): use all indexed aliases,
 // including the full demangler spelling. Ignore spacing around punctuation,
 // preserving distinct words like "unsigned int" and "unsignedint".
+function displayKey(value) {
+  return value.trim().toLowerCase().replace(/\s+/g, ' ').replace(/ ?(::|[(),<>*&]) ?/g, '$1');
+}
+
 export function matchesDisplayName(name, query) {
-  const key = value => value.trim().toLowerCase().replace(/\s*(::|[(),<>*&])\s*/g, '$1').replace(/\s+/g, ' ');
-  const wanted = key(query);
+  const wanted = displayKey(query);
   if (!wanted || typeof name !== 'string') return false;
   return foldedAlias(name).split('\0').some(label => {
-    const normalized = key(label);
+    const normalized = displayKey(label);
     if (normalized === wanted) return true;
     // REG-QUALIFIED-JUMP (issue-bainary-L3-omnibox): permit omitting
     // just the parameter list, never a partial method or template name.
@@ -477,6 +480,9 @@ function foldedAlias(name) {
   for (const label of [readableName(name), prettyName(name)]) {
     if (label && label !== name) aliases.add(label.toLowerCase());
   }
+  // PR #10313: index compact spellings before sparse/worker filtering.
+  // Otherwise tick(int,int) never reaches the exact-name comparison.
+  for (const label of aliases) if (label.includes(' ')) aliases.add(displayKey(label));
   return [...aliases].join('\0');
 }
 
