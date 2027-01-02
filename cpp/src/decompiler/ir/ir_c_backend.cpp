@@ -4694,6 +4694,19 @@ struct LoweringCtx {
               } else {
                 param_types[ca] = word;
                 auto*& arg = call_e->args[ca];
+                // #10312 test_signed_load_contract: LDRSB W0 of 0xff
+                // yields X0=0xffffffff. The implicit uint64_t conversion
+                // of a signed byte would instead set the high 32 bits.
+                const auto id = site->arg_value_ids[a];
+                if (arg && !arg->type.ptr_depth && arg->type.kind == CTYPE_INT &&
+                    id < inst_count && insts[id].reg_class == REG_CLASS_GP &&
+                    insts[id].width == 32u && insts[id].op != OP_PARAM &&
+                    insts[id].op != OP_PHI && insts[id].op != OP_CALL &&
+                    insts[id].op != OP_ICALL && insts[id].op != OP_CALL_CLOBBER &&
+                    insts[id].op != OP_CALLEE_SAVED) {
+                  arg = required_cast(CType::u(32u), arg, ins.pc, ins.block);
+                  if (!arg) return nullptr;
+                }
                 if (arg && (arg->type.ptr_depth || arg->type.kind == CTYPE_PTR)) {
                   arg = required_cast(word, arg, ins.pc, ins.block);
                   if (!arg) return nullptr;

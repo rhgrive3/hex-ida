@@ -9139,7 +9139,7 @@ static void run_entry_probe(const char* text, const char* assembly, bool local_w
   const std::string cmd = "cd " + dir.string() +
       " && (if command -v aarch64-linux-gnu-ld >/dev/null; then ld=aarch64-linux-gnu-ld; else ld=ld.lld; fi; "
       "if command -v clang-18 >/dev/null; then cc=clang-18; else cc=clang; fi; "
-      "$cc -target aarch64-linux-gnu -std=gnu11 -O2 -fno-strict-aliasing -ffreestanding -include stdint.h -c entry.c && "
+      "$cc -target aarch64-linux-gnu -std=gnu11 -O2 -ffreestanding -include stdint.h -c entry.c && "
       "$cc -target aarch64-linux-gnu -DBEFORE=" + (local_write ? "17" : "0") + " -c probe.S && "
       "$ld -static -o probe entry.o probe.o && qemu-aarch64 ./probe)";
   const int status = std::system(cmd.c_str());
@@ -19972,7 +19972,99 @@ static void test_verified_darwin_printf_slots() {
   }
 }
 
+// #10312: STR X2,[X8] needs the result pointer even with holes in X0/X1.
+// Live V0, directly or through a join, precludes the void sret contract.
+static void test_sparse_sret_contract() {
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    std::vector<uint32_t> words{enc_movz(8u, 0x100u), enc_bl(0x40)};
+    if (mode == 1) words.push_back(0x0d000020u); // st1 {v0.b}[0], [x1]
+    if (mode == 2) { // cbz x1,+8; fmov d0,x1; fadd d1,d0,d1
+      words.insert(words.end(), {0xb4000041u, enc_fmov_d_x(0, 1), 0x1e612801u});
+    }
+    words.push_back(enc_ret());
+    Built b{};
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    b.site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = false;
+    CHECK(build_arm64_ssa(b.ssa_arena, words.data(), words.size(), kBase, &opts, &b.fn) == HEX_OK);
+    Arm64CalleeReads r{};
+    r.target = bl_target(1, 0x40);
+    r.reads = (1u << 8) | 4u;
+    r.stack = false;
+    r.proven_sret_x8 = true;
+    r.proven_sparse_gp_contract = true;
+    r.proven_gp_mask = 4;
+    r.proven_gp_argc = 3;
+    CHECK(materialize_ssa_call_sites(b.fn, Arm64AbiVariant::DARWIN_ARM64, nullptr,
+                                      b.site_arena, &b.table, nullptr, true, nullptr, &r, 1, true) == HEX_OK);
+    CHECK(b.table.count == 1);
+    const auto& site = b.table.sites[0];
+    CHECK(!site.proven_gp_contract);
+    CHECK(site.proven_sret_x8 == (mode == 0));
+    if (mode == 0) {
+      CHECK(site.abi.uses_x8_sret && site.sret_value_id == def_at(b.fn, 0));
+      CHECK(site.proven_sparse_gp_mask == 4);
+    }
+  }
+}
+
+// #10312: X1 of a two-register leaf may be consumed by the next
+// call even when a placeholder reports no fixed parameters.
+static void test_inferred_arity_keeps_x1() {
+  for (bool inferred : {false, true}) {
+    const uint32_t prog[] = {enc_bl(64), enc_bl(128), enc_ret()};
+    Built b{};
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    b.site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = false;
+    CHECK(build_arm64_ssa(b.ssa_arena, prog, 3, kBase, &opts, &b.fn) == HEX_OK);
+    ProtoEntry entries[] = {{pc_of(64), make_proto(nullptr, 0)}, {pc_of(129), make_proto(nullptr, 0)}};
+    entries[0].proto.callee_inferred = entries[0].proto.proven_leaf = true;
+    entries[0].proto.leaf_gp_defined = 2;
+    entries[1].proto.caller_inferred = inferred;
+    ProtoTable table{entries, 2, 0};
+    SsaCallProtoLookup lookup{resolve_proto, &table};
+    CHECK(materialize_ssa_call_sites(b.fn, Arm64AbiVariant::DARWIN_ARM64, &lookup, b.site_arena,
+                                      &b.table, nullptr, true, nullptr, nullptr, 0, true) == HEX_OK);
+    CHECK(b.table.count == 2 && b.table.sites[0].proven_leaf);
+    CHECK((b.table.sites[0].abi.ret.kind == CallReturnKind::GPR2) == inferred);
+  }
+}
+
+// #10312: a tail callee may dereference an entry-SP pointer supplied
+// through X0 even when its direct stack read mask is empty.
+static void test_tail_pointer_escape() {
+  for (bool escape : {false, true}) {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16), enc_add_x_sp(29u, 16u),
+        0xb40000a0u, enc_str_x_sp(0u, 0u), 0xd1000400u, enc_bl(-6), 0x91000400u,
+        enc_ldp_x_off(29u, 30u, 31u, 16), enc_add_sp(32u),
+        escape ? enc_add_x_sp(0u, 0u) : enc_movz(0, 42), 0x14000040u,
+    };
+    Built b{};
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    b.site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaBuildOptions opts{};
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, 12, kBase, &opts, &b.fn) == HEX_OK);
+    Arm64CalleeReads r{};
+    r.target = pc_of(75);
+    r.reads = 1;
+    r.stack = false;
+    r.proven_gp_contract = true;
+    r.proven_gp_mask = r.proven_gp_argc = 1;
+    CHECK(materialize_ssa_call_sites(b.fn, Arm64AbiVariant::DARWIN_ARM64, nullptr, b.site_arena,
+                                      &b.table, nullptr, true, nullptr, &r, 1, true) == HEX_OK);
+    CHECK(b.table.count == 2);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown == escape);
+  }
+}
+
 int main() {
+  test_inferred_arity_keeps_x1();
+  test_tail_pointer_escape();
+  test_sparse_sret_contract();
   test_verified_darwin_printf_slots();
   test_stack_frame_dependency_limit();
   test_reuse_call_table_for_leaf();

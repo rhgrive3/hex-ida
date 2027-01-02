@@ -2773,7 +2773,10 @@ static bool proven_direct_call_gp_argc(const SsaFunction& fn, const IrInst& u,
     hex::abi::CallPrototype pr{};
     const uint32_t uid = static_cast<uint32_t>(&u - fn.insts);
     if (lookup->resolve(lookup->user, u.imm, uid, &pr) &&
-        pr.has_args && !pr.variadic && !pr.callee_inferred && pr.arg_count <= 8u) {
+        // #10312: an inferred zero-argument placeholder cannot rule
+        // out forwarding the preceding call's X1 result.
+        pr.has_args && !pr.variadic && !pr.callee_inferred && !pr.caller_inferred &&
+        !pr.name_only && pr.arg_count <= 8u && (!pr.arg_count || pr.args)) {
       uint32_t gp_n = 0u;
       bool ok = true;
       for (uint32_t a = 0u; a < pr.arg_count; ++a) {
@@ -2835,6 +2838,8 @@ static bool is_call_result_truly_used(const SsaFunction& fn, hex::Arena& scratch
         if (u.op == OP_MEM_LOAD || u.op == OP_LOAD || u.op == OP_MEM_STORE ||
             ir_op_is_atomic(u.op) || u.op == OP_NEON_INTRINSIC) {
           if (u.src0 == cur) return true;
+          // #10312 test_sparse_sret_contract: ST1 consumes V0 in src1.
+          if (u.op == OP_NEON_INTRINSIC && u.src1 == cur) return true;
           if ((u.op == OP_MEM_STORE || u.op == OP_ATOMIC_STORE ||
                u.op == OP_ATOMIC_RMW || u.op == OP_ATOMIC_CAS) && u.src1 == cur) return true;
           if (u.op == OP_ATOMIC_CAS && u.src2 == cur) return true;
@@ -2844,7 +2849,9 @@ static bool is_call_result_truly_used(const SsaFunction& fn, hex::Arena& scratch
       if (u.op == OP_PHI) {
         if (fn.phi_args && u.phi_off <= fn.num_phi_args &&
             u.phi_cnt <= fn.num_phi_args - u.phi_off) {
-          if (extra_val == kNoVal && u.reg_class != REG_CLASS_GP) continue;
+          // #10312 test_sparse_sret_contract: a V0 seed can pass through
+          // vector PHIs even when no second result value was supplied.
+          if (u.reg_class != fn.insts[cur].reg_class) continue;
           for (uint32_t j = 0u; j < u.phi_cnt; ++j) {
             if (fn.phi_args[u.phi_off + j].val == cur) {
               push_val(ui);
@@ -3178,7 +3185,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           self_reads_no_caller_stack_args = false;
           break;
         }
-      } else if (ins.op == OP_CALL || ins.op == OP_ICALL) {
+      } else if (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) {
+        // #10312: a tail callee with no incoming SP reads may still
+        // dereference a pointer to the caller's stack passed in X0.
         if (unsafe_sp_ptr(ins.src0) || unsafe_sp_ptr(ins.src1) || unsafe_sp_ptr(ins.src2)) {
           self_reads_no_caller_stack_args = false;
           break;
@@ -3530,7 +3539,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           proto.fixed_param_count = -1;
           proto.ret = word;
           s.word_accessor = true;
-        } else if ((r->proven_gp_contract || r->proven_sparse_gp_contract) &&
+        // #10312 test_sparse_sret_contract: STR X2,[X8] is sparse and
+        // still requires X8, which the ordinary GP path cannot express.
+        } else if (!r->proven_sret_x8 && (r->proven_gp_contract || r->proven_sparse_gp_contract) &&
                    r->proven_gp_argc <= 8u && r->proven_vec_argc <= 8u &&
                    static_cast<uint32_t>(r->proven_gp_argc) + static_cast<uint32_t>(r->proven_vec_argc) <= 16u &&
                    !(r->proven_gp_returns_x0 && r->proven_vec_ret != 0u)) {
@@ -3739,7 +3750,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               fn.insts[snap->gp[8]].op != OP_CALL_CLOBBER;
           const bool valid_x8 =
               ins.op == OP_TAILCALL ? forwarded_param_x8
-                                    : (inframe_x8 || defined_gp_x8 || reads_indirect_result(fn, scratch, *snap, i));
+                                    : (inframe_x8 || defined_gp_x8 || (snap && reads_indirect_result(fn, scratch, *snap, i)));
           bool sret_clobbered_arg = false;
           if (snap) {
             for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) {

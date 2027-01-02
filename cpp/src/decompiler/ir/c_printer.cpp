@@ -168,6 +168,7 @@ struct CallExternSet {
   CType inline_ret_types[kCap]{};
   const CFuncSig* inline_sigs[kCap]{};
   CallExternState inline_state[kCap]{};
+  const CFuncSig* inline_direct_shapes[kCap]{};
   bool inline_has_unproto_void[kCap]{};
   bool inline_indirect_x8_cast[kCap]{};
   hex::StringView* names = inline_names;
@@ -177,6 +178,7 @@ struct CallExternSet {
   // a direct site supplies the declaration.
   const CFuncSig** sigs = inline_sigs;
   CallExternState* state = inline_state;
+  const CFuncSig** direct_shapes = inline_direct_shapes;
   // At least one unprototyped void direct site was observed (conflicts with
   // any prototyped call_sig on the same symbol, regardless of visit order).
   bool* has_unproto_void = inline_has_unproto_void;
@@ -198,9 +200,10 @@ struct CallExternSet {
     auto* r = work_arena->alloc<CType>(kArenaCap);
     auto* sg = work_arena->alloc<const CFuncSig*>(kArenaCap);
     auto* st = work_arena->alloc<CallExternState>(kArenaCap);
+    auto* shapes = work_arena->alloc<const CFuncSig*>(kArenaCap);
     auto* uv = work_arena->alloc<bool>(kArenaCap);
     auto* ix = work_arena->alloc<bool>(kArenaCap);
-    if (!n || !r || !sg || !st || !uv || !ix) {
+    if (!n || !r || !sg || !st || !shapes || !uv || !ix) {
       work_arena->restore(mark);
       return false;
     }
@@ -209,6 +212,7 @@ struct CallExternSet {
       r[j] = ret_types[j];
       sg[j] = sigs[j];
       st[j] = state[j];
+      shapes[j] = direct_shapes[j];
       uv[j] = has_unproto_void[j];
       ix[j] = indirect_x8_cast[j];
     }
@@ -216,6 +220,7 @@ struct CallExternSet {
     ret_types = r;
     sigs = sg;
     state = st;
+    direct_shapes = shapes;
     has_unproto_void = uv;
     indirect_x8_cast = ix;
     cap = kArenaCap;
@@ -484,6 +489,7 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     set.sigs[i] = nullptr;
     set.state[i] = CallExternState::Empty;
     set.has_unproto_void[i] = false;
+    set.direct_shapes[i] = nullptr;
     set.indirect_x8_cast[i] = false;
     ++set.count;
   }
@@ -539,6 +545,18 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
               set.state[i] == CallExternState::DirectX0Widened)) {
     set.indirect_x8_cast[i] = true;
     return;
+  }
+  // #10312 test_display_arity_permutations: widening void(T) and T(T)
+  // must not hide a later incompatible T(T,T) declaration, in any order.
+  if (func.display_abi_gaps && call_sig && !cur_x8_direct) {
+    const auto* prior = set.direct_shapes[i];
+    if (prior && (prior->param_count != call_sig->param_count ||
+                  prior->is_variadic != call_sig->is_variadic)) {
+      set.state[i] = CallExternState::Conflict;
+      set.sigs[i] = nullptr;
+      return;
+    }
+    set.direct_shapes[i] = call_sig;
   }
   if (is_void_site && !call_sig) {
     // Unprototyped void direct site: conflicts if an existing signature requires
