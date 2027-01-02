@@ -651,13 +651,14 @@ inline int32_t run(U* buffer,U bytes,U mode,U length) {
       if (!directive) for (U j=0;j<line.n;++j) {
         if (line.p[j]=='{') ++depth;
         else if (line.p[j]=='}' && depth) --depth;
-        // R3-4 (test_wasm_batch_native.cpp): g(){ int x; extern T unk_1[]; }
-        // also supplies linkage. definitionName stops at the first delimiter,
-        // so each statement is scanned only a constant number of times.
-        if (line.p[j]=='{' || line.p[j]==';') {
+        // PR #10321 (test_wasm_batch_native.cpp): int x; static char unk_1[4];
+        // or void f() {} static char unk_1[4]; already supplies storage.
+        // At block scope only extern declarations supply linkage (R3-4).
+        // definitionName stops at the first delimiter, keeping this linear.
+        if (line.p[j]=='{' || line.p[j]=='}' || line.p[j]==';') {
           Cursor next{line,j+1};
           next.space();
-          if (startsExtern(next)) markDefined(sub(line,next.i,line.n));
+          if (!depth || startsExtern(next)) markDefined(sub(line,next.i,line.n));
         }
       }
       pos=end+1;

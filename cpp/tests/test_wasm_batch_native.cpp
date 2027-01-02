@@ -172,6 +172,15 @@ int main() {
     check("return ((uint64_t*)unk_3000)[512];", 0, 4096, 4104);
     check("return ((uint64_t){((uint64_t*)unk_3000)[512]});", 0, 4096, 4104);
     check("return &f__extension__(((uint64_t*)unk_3000)[512]);", 0, 4096, 4104);
+    // PR #10321: subsequent file-scope definitions must suppress a second
+    // generated array. Block locals, fields and macro bodies must not.
+    check("static int x; static unsigned char unk_1000[256];\nint f(void) { return unk_1000[1]; }", 1, 0, 0);
+    check("int x; int y; /* gap */ uint8_t unk_1000[4];", 1, 0, 0);
+    check("void g(void) {} static uint8_t unk_1000[4];", 1, 0, 0);
+    check("void g(void) { { int x; } extern uint8_t unk_1000[]; }", 1, 0, 0);
+    check("void g(void) { int x; static int unk_1000 = 0; }", 8, 0, 0);
+    check("struct S { int x; uint64_t unk_1000; };", 8, 0, 0);
+    check("#define BODY int x; static int unk_1000;", 8, 0, 0);
     // R3-2 / R3-4: both cross-line comments and local externs require retention.
     check("/* open\n/* inner */ extern unsigned char unk_1000[];", 1, 0, 0);
     check("void g(void) { extern unsigned char unk_1000[]; return; }", 1, 0, 0);
