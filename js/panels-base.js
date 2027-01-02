@@ -643,6 +643,12 @@ export function showFeatures(app) {
     const ul = list();
     status.textContent += ' ' + pick(index.count + ' 件の文字列を走査しました。同じ文字列が複数の分類に入るため、分類の合計は走査件数と異なることがあります。各分類は最大 200 件表示します。',
       index.count + ' strings scanned. Groups can overlap, so their counts may not add up to the scan total. Up to 200 shown per group.');
+    if (Number.isSafeInteger(index.classified)) {
+      const {count, classified, overlaps, metadataCount} = index;
+      body.append(para(pick(
+        `全 ${count + metadataCount} 件 ＝ 分類あり ${classified} 件 ＋ 分類なし ${count - classified} 件 ＋ メタデータ ${metadataCount} 件。分類別の合計には重複分 ${overlaps} 件を含みます。`,
+        `${count + metadataCount} total = ${classified} classified + ${count - classified} unclassified + ${metadataCount} metadata. Group counts include ${overlaps} extra matches.`), 'feature-totals'));
+    }
     if (index.partial) status.textContent += pick(' 走査途中の集計です。', ' Partial scan.');
     if (!index.features.length && !index.metadata.length) {
       ul.append(tapRow(pick(
@@ -652,11 +658,14 @@ export function showFeatures(app) {
         { disabled: true }));
     }
     for (const f of [...index.features, ...index.metadata]) {
-      ul.append(tapRow(f.label, {
-        right: featureCount(f),
-        sub: f.items.slice(0, 2).map((i) => '「' + trimText(i.text, 28) + '」').join('  '),
+      if (f === index.metadata[0]) ul.append(groupRow(pick('メタデータ（別集計）', 'Metadata (separate)')));
+      const row = tapRow(f.label, {
+        sub: featureCount(f),
         onTap: () => { sheet.close(); showFeatureWords(app, f); },
-      }));
+      });
+      const samples = f.items.slice(0, 2).map(i => '「' + trimText(i.text, 28) + '」').join('  ');
+      row.firstElementChild.append(el('span', 'sub', samples));
+      ul.append(row);
     }
     body.append(ul);
     body.append(para(pick(

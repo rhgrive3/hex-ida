@@ -2,7 +2,7 @@ import { capturePanelBinary } from './binary-snapshot.js';
 import { cxxVirtualCount } from '../../class-methods.js';
 import { prettyName } from '../../rtti.js';
 import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, serverDecisionNote, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
-import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
+import { Sheet, el, list, groupRow, tapRow, para, toast } from '../../ui.js';
 import { addrHex, clipAround, evidenceExcerpt } from '../../format.js';
 import { goalLabel } from '../../goals.js';
 import { recordPinpointEvidence } from '../../analysis/pinpoint-evidence-store.js';
@@ -70,7 +70,7 @@ function safeAddrHex(value) {
 }
 function reasonLabel(code) {
   const entry = Object.hasOwn(REASON_LABELS, code) ? REASON_LABELS[code] : null;
-  return entry ? pick(entry[0], entry[1]) : structuralReason(code, pick) || String(code ?? '');
+  return entry ? pick(entry[0], entry[1]) : structuralReason(code, pick) || (code ? pick('分類未確認の手がかり', String(code)) : '');
 }
 
 // REG-TYPE-TEXT (tests/ui/type-name-reason.test.mjs): the name of a C++ type is
@@ -1202,6 +1202,24 @@ export function showCandidates(app, goal, previousCount = null) {
         }
       }
       host.append(answer);
+    }
+    // Show the actual literal independently of the best function. The
+    // saved key in a reason is not itself proof of a string address.
+    const literals = new Map();
+    for (const match of result.ranked?.matchedStrings || []) {
+      if (typeof match?.text !== 'string' || !match.term || match.text.toLowerCase() !== String(match.term).toLowerCase()) continue;
+      const at = navigableAddress(match.addr);
+      if (at != null && !literals.has(match.text)) literals.set(match.text, at);
+      if (literals.size >= 3) break;
+    }
+    if (literals.size) {
+      const rows = list();
+      rows.append(groupRow(pick('一致した文字列', 'Matching strings')));
+      for (const [literal, addr] of literals) {
+        rows.append(tapRow(literal, {mono:true, sub:addrHex(addr),
+          onTap:() => openAddress(app, sheet, addr, isCurrentBinary)}));
+      }
+      host.append(rows);
     }
     // What is missing qualifies the answer and the list, so it stands between them.
     appendCompleteness(host, result, { app, previousCount, onContinue:actions.resume(result.context?.strings) });

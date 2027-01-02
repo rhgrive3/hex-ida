@@ -77,6 +77,14 @@ async function editRow(page, { x, y, row }) {
 async function listing(page) {
   const viewport = page.locator('#viewport.mode-asm');
   await viewport.waitFor();
+  // REG-MAP-TARGET: the tablet width fell between the phone and desktop
+  // display rules. Test the hit area as well as the painted stripe.
+  const map = await page.locator('.ui-file-map').evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return {height:r.height, painted:el.querySelector('canvas').clientHeight,
+      hit:el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + 1)), width:innerWidth};
+  });
+  assert.ok(map.hit && map.painted >= 12 && map.height >= (map.width < 1000 ? 44 : 24), JSON.stringify(map));
   // Exactly one CSS pixel short is still a partial row at normal scale.
   const beforeEnd = await viewport.evaluate(el => el.scrollHeight - el.clientHeight - 1);
   for (const offset of [0, 13, beforeEnd, Number.MAX_SAFE_INTEGER]) {
@@ -278,7 +286,9 @@ async function roundedViewportFit(page) {
     [766, 1.25, 20, 0], [986, 1.75, 20, 0],
   ]) {
     await viewport.evaluate((el, scale) => { el.style.zoom = scale; }, zoom);
-    await resizeListing(page, height);
+    // Keep the same half-pixel fixture after enlarging the map hit area.
+    const mapHeight = await page.locator('.ui-file-map').evaluate(el => el.getBoundingClientRect().height);
+    await resizeListing(page, height + (mapHeight ? mapHeight - 8 : 0));
     if (count === 3) await selectListing(page, '__stubs');
     else await selectListing(page, '__text', count);
     const before = await lastRow(viewport);
@@ -556,6 +566,11 @@ async function toastClearance(page, main) {
 // the file that was saved and the distinction between scanned and shown.
 async function searchReceipts(page) {
   const input = page.locator('.ui-command-center > .ui-global-command');
+  // REG-PHONE-SEARCH-HIT: fill() alone missed the adjacent menu stealing a click.
+  const bounds = await input.boundingBox();
+  assert.ok(bounds, 'the compact search field must be visible');
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  assert.ok(await input.evaluate(node => node === document.activeElement));
   const digits = '4294968384';
   await input.fill(digits);
   const row = page.locator('.ui-command-result').filter({hasText:'#' + digits});
@@ -576,6 +591,26 @@ async function searchReceipts(page) {
     assert.ok((await toast.innerText()).includes(sizeText));
     assert.ok(await toast.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   }
+  // REG-DEMANGLED-JUMP: the dedicated jump sheet has its own submit path.
+  const target = await page.evaluate(async () => {
+    const app = window.__app, symbols = app.symbols;
+    const addr = symbols.funcs[0];
+    const i = Array.from(symbols.addrs).findIndex(value => value === addr);
+    if (i < 0) throw new Error('missing fixture symbol');
+    symbols.names[i] = '_ZN6Widget4tickEv';
+    symbols.gen++;
+    const {showJump} = await import('/js/ui/panels/navigation.js');
+    showJump(app);
+    return String(addr);
+  });
+  const jump = page.locator('.sheet:not(.parked) .field input').last();
+  await jump.fill('Widget::tick()');
+  await jump.press('Enter');
+  await jump.waitFor({state:'hidden',timeout:5000});
+  assert.equal(await page.evaluate(() => {
+    const a = window.__app;
+    return String(a.viewer.rowAddress(a.store.get('selectedRow')));
+  }), target);
   await page.evaluate(async () => {
     const {classifyFeaturesAndEngineAsync} = await import('/js/features.js');
     const strings = Array.from({length:260}, (_, i) => ({text:'user_login_token_reward_' + i}));
@@ -587,6 +622,7 @@ async function searchReceipts(page) {
   const sheet = page.locator('.sheet:not(.parked)').last();
   await sheet.getByText(/260 strings scanned.*Groups can overlap/).waitFor({timeout:5000});
   assert.ok(await sheet.getByText('200 shown / 260 matched', {exact:true}).count() >= 2);
+  assert.match(await sheet.locator('.feature-totals').innerText(), /260 total = 260 classified \+ 0 unclassified \+ 0 metadata/);
 }
 
 async function narrowToolSheets(page, main) {

@@ -296,7 +296,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   // REG-JAN01-R43 (general-settings-reliability.browser): a saved desired
   // width can exceed the viewport's current adjustable maximum. Clamp the
   // rendered width, not the preference, and announce the actual width.
-  const widthLimit = () => Math.max(WIDTH_MIN, Math.min(WIDTH_MAX, Math.round(innerWidth * .45)));
+  const widthLimit = () => Math.max(WIDTH_MIN, Math.min(WIDTH_MAX, wide.matches ? Math.round(innerWidth * .45) : innerWidth - 40));
   const clampWidth = width => Math.max(WIDTH_MIN, Math.min(widthLimit(), Math.round(width)));
   const apply = () => {
     const shown = list.open || !wide.matches;
@@ -369,7 +369,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   };
   signal.addEventListener('abort', abortResize, { once: true });
   edge.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0 || !wide.matches || stopResize || !side.offsetWidth) return;
+    if (event.button !== 0 || stopResize || !side.offsetWidth) return;
     // REG-SOURCE-LIST-POINTER-LIFETIME (#10280): synthetic/lost pointers cannot own a resize.
     try { edge.setPointerCapture(event.pointerId); }
     catch {
@@ -420,7 +420,6 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     if (current > 0 && clampWidth(current + by) !== current) setWidth(current + by);
   }, { signal });
   window.addEventListener('resize', () => {
-    if (!wide.matches) return;
     stopResize?.();
     apply();
   }, { signal, passive: true });
@@ -485,7 +484,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   };
   for (const node of [side, scrim]) {
     node.addEventListener('pointerdown', (event) => {
-      if (drawerOpen && event.isPrimary && event.pointerType !== 'mouse') push = { id: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp, by: 0, held: false };
+      if (event.target !== edge && drawerOpen && event.isPrimary && event.pointerType !== 'mouse') push = { id: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp, by: 0, held: false };
     }, { signal });
     node.addEventListener('pointermove', (event) => {
       if (!push || event.pointerId !== push.id || !drawerOpen) return;
