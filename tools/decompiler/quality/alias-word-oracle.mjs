@@ -3,7 +3,7 @@
 // selected C operand is compiled here. The message selector/backreference
 // and call's completeness are asserted by the calling test.
 import assert from 'node:assert/strict';
-import { assertFixtureC } from '../../tools/decompiler/quality/fixture-c-oracle.mjs';
+import { assertFixtureC } from './fixture-c-oracle.mjs';
 
 export function checkAliasWordExpression(text, expression, receiver, index, snapshot = false) {
   const decl = 'typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;';

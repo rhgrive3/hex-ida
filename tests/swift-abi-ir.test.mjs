@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkAliasWordExpression, executeAliasWordFixture } from './helpers/alias-word-oracle.mjs';
+import { checkAliasWordExpression, executeAliasWordFixture } from '../tools/decompiler/quality/alias-word-oracle.mjs';
 
 import {
   resolveABIPlugin,

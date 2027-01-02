@@ -7,7 +7,7 @@ import { decompile } from '../../js/decompile.js';
 import { decompileSemantic } from '../../js/decompiler/semantic-core.js';
 import { analyzeSemanticFunction } from '../../js/analysis/semantic-function.js';
 import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
-import { checkAliasReceiver } from '../helpers/alias-word-oracle.mjs';
+import { checkAliasReceiver } from '../../tools/decompiler/quality/alias-word-oracle.mjs';
 import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.js';
 import { resetHexEngineForTest, wasmDecompileArm64Function } from '../../js/core/hex-engine-bridge.js';
 
