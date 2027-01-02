@@ -621,7 +621,7 @@ export function createApi(app, out, options = {}) {
     async findStrings(...rawArgs) {
       // REG-STRING-RPC-PARITY (tests/sandbox.mjs): a script's findStrings
       // missed matches beyond row 10,000. Keep the direct host budget (#5900)
-      // and respect smaller explicit scan limits on either RPC.
+      // and cap explicit maxScanned budgets on either RPC (Track10-1).
       const collected = rawArgs[0] === searchCollectedIndex;
       if (collected) rawArgs.shift();
       const { args, context: trailingContext, hasHostContext } = resolveExecution(rawArgs, 2);
@@ -648,7 +648,7 @@ export function createApi(app, out, options = {}) {
       const results = [];
       const requestedScan = userOptions?.maxScanned ?? trailingContext?.maxScanned;
       const maxScanned = Number.isSafeInteger(requestedScan) && requestedScan > 0
-        ? Math.min(full ? source.length : MAX_STRING_SCAN, requestedScan)
+        ? Math.min(MAX_STRING_SCAN, requestedScan)
         : full ? source.length : MAX_STRING_SCAN;
       const total = source.length;
       let scanned = 0;
