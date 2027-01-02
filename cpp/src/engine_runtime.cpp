@@ -1719,50 +1719,12 @@ uint32_t hex_engine_callee_code_missing(
                                  ? ctx.extra_known_callee_count
                                  : 0u;
   if (ctx.call_proto_count > 0u || extra_cnt > 0u || ctx.name_count > 0u) {
-    constexpr uint8_t kCallProtoInferred = 2u;
     known = g_scratch_arena.alloc<hex::decompiler::ir::Arm64KnownCallee>(
         ctx.call_proto_count + extra_cnt + ctx.name_count);
     if (known) {
       for (uint32_t pi = 0u; pi < ctx.call_proto_count; ++pi) {
-        const auto& pe = ctx.call_protos[pi];
-        if (!pe.addr || (pe.proto_flags & 1u) != 0u || (pe.proto_flags & kCallProtoInferred) != 0u ||
-            pe.verified_printf || pe.ret_kind == hex_known_sigs::RET_NONE ||
-            pe.arg_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) {
-          continue;
-        }
-        uint64_t rmask = 0u;
-        uint16_t widths = 0u;
-        uint32_t gp_i = 0u, fp_i = 0u;
-        bool ok = true;
-        for (uint32_t a = 0u; a < pe.arg_count; ++a) {
-          const uint8_t ak = pe.arg_kinds[a];
-          if (ak == hex_known_sigs::PK_NONE) { ok = false; break; }
-          if (ak == hex_known_sigs::PK_DOUBLE || ak == hex_known_sigs::PK_FLOAT) {
-            if (fp_i >= 8u) { ok = false; break; }
-            widths |= static_cast<uint16_t>((ak == hex_known_sigs::PK_FLOAT ? 1u : 2u) << (fp_i * 2u));
-            rmask |= 1ULL << (32u + fp_i++);
-          } else {
-            if (gp_i >= 8u) { ok = false; break; }
-            rmask |= 1ULL << gp_i++;
-          }
-        }
-        if (!ok) continue;
-        const char* sym_name = (pe.proto_flags & 4u) ? ctx.lookup_name(pe.addr) : nullptr;
-        const bool is_nr = sym_name && hex::decompiler::ir::is_known_noreturn_symbol(sym_name, 0u);
-        uint64_t wmask = 0u;
-        uint8_t v0_bits = 0u;
-        if (!is_nr) {
-          if (pe.ret_kind == hex_known_sigs::RET_FLOAT) {
-            wmask = 1ULL << 32u;
-            v0_bits = 1u;
-          } else if (pe.ret_kind == hex_known_sigs::RET_DOUBLE) {
-            wmask = 1ULL << 32u;
-            v0_bits = 2u;
-          } else if (pe.ret_kind != hex_known_sigs::RET_VOID) {
-            wmask = 1ULL;
-          }
-        }
-        known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask, is_nr, v0_bits, false, false, widths};
+        if (hex::decompiler::passes::summarize_explicit_arm64_callee(ctx, ctx.call_protos[pi], known[known_count]))
+          ++known_count;
       }
       if (extra_cnt > 0u) {
         const auto* extras = static_cast<const hex::decompiler::ir::Arm64KnownCallee*>(ctx.extra_known_callees);

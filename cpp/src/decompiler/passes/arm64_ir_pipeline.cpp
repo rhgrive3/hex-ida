@@ -397,6 +397,33 @@ static bool fill_proto_from_entry(
   return true;
 }
 
+// #10312 (test_session_wrapper_contract): CallProtoEntry only describes
+// explicit parameters. A verified import can independently establish the
+// hidden AAPCS64 result buffer even when the entry claims a scalar return.
+static bool verified_indirect_result(const UserDecompileContext& ctx, uint64_t target,
+                                     const char* verified_name, hex::abi::TypeDesc* ret = nullptr) {
+  // Transitive stubs may have a verified ABI without a registered name.
+  // Preserve this evidence before the address-based deduplication below.
+  const auto* extras = static_cast<const ir::Arm64KnownCallee*>(ctx.extra_known_callees);
+  for (uint32_t i = 0u; extras && i < ctx.extra_known_callee_count; ++i) {
+    if (extras[i].target == target && (extras[i].reads & (1ULL << 8u))) {
+      if (ret) {
+        *ret = hex::abi::TypeDesc{};
+        ret->indirect_result = true;
+        ret->abi_class_hint = "indirect";
+      }
+      return true;
+    }
+  }
+  if (!verified_name) return false;
+  hex::abi::CallPrototype proto{};
+  hex::abi::TypeDesc args[8]{};
+  if (!resolve_known_library_call_proto(verified_name, &proto, args, 8u, true) ||
+      !proto.has_return || !proto.ret.indirect_result) return false;
+  if (ret) *ret = proto.ret;
+  return true;
+}
+
 static bool resolve_user_ctx_call_proto(
     void* user, uint64_t target, uint32_t /*call_inst_id*/, hex::abi::CallPrototype* out) {
   UserCtxProtoLookupState* st = static_cast<UserCtxProtoLookupState*>(user);
@@ -405,7 +432,10 @@ static bool resolve_user_ctx_call_proto(
   const hex::decompiler::CallProtoEntry* pe = st->uctx->lookup_call_proto(target);
   // Explicit user call prototypes (proto_flags bit 1 clear) take highest priority.
   if (pe && (pe->proto_flags & kCallProtoInferred) == 0u) {
-    return fill_proto_from_entry(st, pe, out);
+    if (!fill_proto_from_entry(st, pe, out)) return false;
+    const auto* sym = (pe->proto_flags & kCallProtoVerifiedImport) ? st->uctx->lookup_name(target) : nullptr;
+    verified_indirect_result(*st->uctx, target, sym, &out->ret);
+    return true;
   }
 
   const bool has_entry = pe != nullptr;
@@ -638,46 +668,8 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
             ctx.call_proto_count + extra_cnt + ctx.name_count);
         if (known) {
           for (uint32_t pi = 0u; pi < ctx.call_proto_count; ++pi) {
-            const auto& pe = ctx.call_protos[pi];
-            // Only non-variadic, non-inferred, non-printf entries with known return kind.
-            if (!pe.addr || (pe.proto_flags & 1u) != 0u || (pe.proto_flags & kCallProtoInferred) != 0u ||
-                pe.verified_printf || pe.ret_kind == hex_known_sigs::RET_NONE ||
-                pe.arg_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) {
-              continue;
-            }
-            uint64_t rmask = 0u;
-            uint16_t widths = 0u;
-            uint32_t gp_i = 0u, fp_i = 0u;
-            bool ok = true;
-            for (uint32_t a = 0u; a < pe.arg_count; ++a) {
-              const uint8_t ak = pe.arg_kinds[a];
-              if (ak == hex_known_sigs::PK_NONE) { ok = false; break; }
-              if (ak == hex_known_sigs::PK_DOUBLE || ak == hex_known_sigs::PK_FLOAT) {
-                if (fp_i >= 8u) { ok = false; break; }
-                widths |= static_cast<uint16_t>((ak == hex_known_sigs::PK_FLOAT ? 1u : 2u) << (fp_i * 2u));
-                rmask |= 1ULL << (32u + fp_i++);
-              } else {
-                if (gp_i >= 8u) { ok = false; break; }
-                rmask |= 1ULL << gp_i++;
-              }
-            }
-            if (!ok) continue;
-            const char* sym_name = (pe.proto_flags & kCallProtoVerifiedImport) ? ctx.lookup_name(pe.addr) : nullptr;
-            const bool is_nr = sym_name && hex::decompiler::ir::is_known_noreturn_symbol(sym_name, 0u);
-            uint64_t wmask = 0u;
-            uint8_t v0_bits = 0u;
-            if (!is_nr && pe.ret_kind != hex_known_sigs::RET_VOID) {
-              if (pe.ret_kind == hex_known_sigs::RET_FLOAT) {
-                wmask = 1ULL << 32u;
-                v0_bits = 1u;
-              } else if (pe.ret_kind == hex_known_sigs::RET_DOUBLE) {
-                wmask = 1ULL << 32u;
-                v0_bits = 2u;
-              } else {
-                wmask = 1ULL;
-              }
-            }
-            known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask, is_nr, v0_bits, false, false, widths};
+            if (summarize_explicit_arm64_callee(ctx, ctx.call_protos[pi], known[known_count]))
+              ++known_count;
           }
           if (extra_cnt > 0u) {
             const auto* extras = static_cast<const hex::decompiler::ir::Arm64KnownCallee*>(ctx.extra_known_callees);
@@ -1206,6 +1198,42 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
 }
 
 }  // namespace
+
+bool summarize_explicit_arm64_callee(const UserDecompileContext& ctx, const CallProtoEntry& pe,
+                                     ir::Arm64KnownCallee& out) {
+  using namespace hex_known_sigs;
+  if (!pe.addr || (pe.proto_flags & (1u | kCallProtoInferred)) || pe.verified_printf ||
+      pe.ret_kind == RET_NONE || pe.arg_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) return false;
+  ir::Arm64KnownCallee summary{};
+  summary.target = pe.addr;
+  uint32_t gp = 0u, fp = 0u;
+  for (uint32_t i = 0u; i < pe.arg_count; ++i) {
+    const auto kind = pe.arg_kinds[i];
+    if (kind == PK_NONE) return false;
+    if (kind == PK_DOUBLE || kind == PK_FLOAT) {
+      if (fp >= 8u) return false;
+      summary.vec_arg_widths |= static_cast<uint16_t>((kind == PK_FLOAT ? 1u : 2u) << (fp * 2u));
+      summary.reads |= 1ULL << (32u + fp++);
+    } else {
+      if (gp >= 8u) return false;
+      summary.reads |= 1ULL << gp++;
+    }
+  }
+  const char* sym = (pe.proto_flags & kCallProtoVerifiedImport) ? ctx.lookup_name(pe.addr) : nullptr;
+  summary.noreturn = sym && ir::is_known_noreturn_symbol(sym, 0u);
+  if (verified_indirect_result(ctx, pe.addr, sym)) {
+    summary.reads |= 1ULL << 8u;
+  } else if (!summary.noreturn && pe.ret_kind != RET_VOID) {
+    if (pe.ret_kind == RET_FLOAT || pe.ret_kind == RET_DOUBLE) {
+      summary.written = 1ULL << 32u;
+      summary.v0_ret_bits = pe.ret_kind == RET_FLOAT ? 1u : 2u;
+    } else {
+      summary.written = 1ULL;
+    }
+  }
+  out = summary;
+  return true;
+}
 
 bool resolve_known_library_call_proto(
     const char* sym_name,
