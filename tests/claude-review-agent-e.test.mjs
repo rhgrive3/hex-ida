@@ -261,11 +261,65 @@ test('Bug #7: IR v2 ObjC display binds receiver, selector and the exact ivar add
     globalDataDisplay: true,
   });
   assert.equal(resGetter?.emitterId, 1);
-  assert.match(resGetter.pseudocode, /uint32_t -\[Player score\]\(uint64_t self, uint64_t _cmd\)/);
-  assert.match(resGetter.pseudocode, /extern unsigned char _OBJC_IVAR___Player__score\[\];/);
-  assert.match(resGetter.pseudocode, /sv_8 = self;\s*sv_16 = _cmd;\s*return \*\(uint32_t\*\)\(sv_8 \+ \(uint64_t\)\*\(int32_t\*\)_OBJC_IVAR___Player__score\);/);
+  // #10308: unlike the constant method, the getter uses the receiver
+  // as an address. There is no source prototype in this fixture. Both
+  // 64-bit views preserve X0; a pointer must be converted, not truncated.
+  const signature = resGetter.pseudocode.match(/uint32_t -\[Player score\]\((uint64_t|void\*) self, uint64_t _cmd\)/);
+  assert.ok(signature);
+  const receiverIsPointer = signature[1] === 'void*';
+  const originalSlot = 'extern unsigned char _OBJC_IVAR___Player__score[];';
+  assert.ok(resGetter.pseudocode.includes(originalSlot));
+  const getterBody = resGetter.pseudocode.slice(resGetter.pseudocode.indexOf(signature[0]) + signature[0].length);
+  assert.match(getterBody, receiverIsPointer ? /sv_8 = \(uint64_t\)self;\s*sv_16 = _cmd;/ : /sv_8 = self;\s*sv_16 = _cmd;/);
+  assert.match(getterBody, /sv_16 = _cmd;\s*return \*\(uint32_t\*\)\(sv_8 \+ \(uint64_t\)\*\(int32_t\*\)_OBJC_IVAR___Player__score\);/);
   assert.doesNotMatch(resGetter.pseudocode, /\b(?:a[12]|unk_\w+|var_\w+)\b/);
   assert.doesNotMatch(resGetter.pseudocode, /uint64_t (?:self|_cmd);/);
+
+  // The display method name is not a C identifier, and the linked ivar
+  // symbol denotes an int32_t offset, not storage declared as char[].
+  // Adapt only those two display declarations. Execute both emitted
+  // bodies verbatim; observe receiver vs selector, both signs of the
+  // offset, unchanged caller storage, and all 32 bits of the return.
+  const name = 'fixture_score';
+  const getter = resGetter.pseudocode.replace(originalSlot,
+    '#define _OBJC_IVAR___Player__score ((unsigned char *)(void *)&fixture_offset)')
+    .replace('-[Player score]', name);
+  assert.ok(getter.endsWith(getterBody));
+  const constant = resConst.pseudocode.replace('-[MyView isEnabled]', 'fixture_enabled');
+  const program = `#include <stdint.h>
+#include <string.h>
+static int32_t fixture_offset;
+${constant}
+${getter}
+int main(int argc, char **argv) {
+  (void)argv;
+  uint32_t values[] = {0xdcbafedc, 7, 0x80000000, 0, 0xffffffff};
+  uint32_t selectors[] = {31, 32, 33, 34, 35}, before[5], saved[5];
+  memcpy(before, values, sizeof before); memcpy(saved, selectors, sizeof saved);
+  const int32_t offsets[] = {-8, -4, 0, 4, 8};
+  const uint64_t cmd = (uint64_t)(uintptr_t)&selectors[2];
+  for (unsigned i = 0; i < 5; ++i) {
+    fixture_offset = offsets[i];
+    if (fixture_enabled((uint64_t)(uintptr_t)&values[2], cmd) != 1u) return 1;
+    uint32_t got = ${name}(${receiverIsPointer ? '&values[2]' : '(uint64_t)(uintptr_t)&values[2]'}, cmd);
+    if (got != (before[i] ^ (argc > 1 ? 1u : 0u))) return 2;
+    if (fixture_offset != offsets[i] || memcmp(before, values, sizeof values) ||
+        memcmp(saved, selectors, sizeof selectors)) return 3;
+  }
+  return 0;
+}`;
+  const dir = mkdtempSync(join(process.env.HEX_NATIVE_TEST_WORK_DIR || tmpdir(), 'hex-objc-score-'));
+  try {
+    const exe = join(dir, 'check');
+    const cc = spawnSync('cc', ['-std=c11', '-O2', '-Wall', '-Werror', '-Wno-unused-but-set-variable',
+      '-x', 'c', '-', '-o', exe], { input: program, encoding: 'utf8' });
+    assert.equal(cc.status, 0, cc.stderr);
+    const run = args => spawnSync(exe, args, { timeout: 5000 }).status;
+    assert.equal(run([]), 0);
+    assert.equal(run(['flip-expected-bit']), 2, 'wrong return bit must be detected');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 
   // Default (without allowGeneralObjcWasm) on non-fast-pattern ObjC method still falls back (differential parity)
   const defaultGeneral = wasmDecompileArm64Function({
