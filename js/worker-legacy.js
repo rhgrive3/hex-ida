@@ -4168,6 +4168,17 @@ function instructionSearchText(text) {
   return text.trim().toLowerCase().replace(/\s+/g, ' ').replace(/ ?([,\[\]]) ?/g, '$1');
 }
 
+// REG-ASM-COPY (audit-9993-legacy-worker): copied rows can include
+// address and byte columns and the inspector's decimal annotation.
+function copiedInstruction(text) {
+  return text.trim().replace(/^(?:0x[\da-f]{1,16}|[\da-f]{8,16}):?\s+(?:(?:[\da-f]{2}\s+){4})?(?=[a-z])/i, '')
+    .replace(/\s*;.*$/s, '').replace(/(#-?0x[\da-f]+)\s*\(-?\d+\)/gi, '$1');
+}
+
+function decimalImmediates(text) {
+  return text.replace(/#(-?)(0x[\da-f]{1,16})\b/gi, (_, sign, value) => '#' + sign + BigInt(value).toString());
+}
+
 // A search of millions of rows should not have to format them all over
 // again to display the same page. Keep just one bounded page per worker.
 // The key is the actual region object, replaced on registration/open.
@@ -4297,8 +4308,24 @@ async function runSearch({ regionId, kind, query, hex, number, from, requestId, 
       await yieldToQueue();
     }
   } else {
-    const needle = instructionSearchText(String(query || ''));
+    const needle = instructionSearchText(copiedInstruction(String(query || '')));
+    const immediate = needle.includes('#') ? decimalImmediates(needle) : null;
+    // REG-MOV-ALIAS: use the actual word to distinguish MOVZ from MOVN
+    // and from ordinary MOV register copies. Never change the decoded row.
+    const moveWide = /^mov[zkn](?: |$)/.test(needle)
+      ? (globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.())?.moveWideText : null;
     if (!needle) throw new Error('Enter text to search for.');
+    // PR #10313: the canonical spelling of #0xa is #10, not a match
+    // for #1. Only a trailing numeric token needs the right boundary.
+    const wholeImmediate = /#-?(?:0x[\da-f]+|\d+(?:\.\d+)?)$/.test(needle);
+    const matches = (line, key) => {
+      if (!wholeImmediate) return line.includes(key);
+      for (let i = line.indexOf(key); i >= 0; i = line.indexOf(key, i + 1)) {
+        const next = line[i + key.length];
+        if (!next || !/[\w.]/.test(next)) return true;
+      }
+      return false;
+    };
     const stopped = () => cancelled(requestId, epoch) || regions.get(regionId) !== region;
     if (stopped()) return { cancelled:true, results, scanned };
     const ranges = typeof __dicRanges === 'function' ? __dicRanges(region) : null;
@@ -4322,11 +4349,16 @@ async function runSearch({ regionId, kind, query, hex, number, from, requestId, 
       if (!blk.length) break;
       const addr = region.vmAddr + BigInt(pos);
       const { mn, ops } = disasm(blk, addr);
+      const words = moveWide && new DataView(blk.buffer, blk.byteOffset, blk.byteLength);
       for (let i = 0; i < mn.length; i++) {
         const operands = ops[i];
-        if (hasSpacing) {
-          if (!operands || !instructionSearchText(mn[i] + ' ' + operands).includes(needle)) continue;
-        } else if (!mn[i].toLowerCase().includes(needle) && !operands?.toLowerCase().includes(needle)) continue;
+        const alias = words && mn[i] === 'mov' && 4 * i + 4 <= blk.length
+          ? moveWide(words.getUint32(4 * i, true)) : '';
+        if (hasSpacing || immediate) {
+          if (!operands) continue;
+          const printed = instructionSearchText(alias || mn[i] + ' ' + operands);
+          if (!matches(printed, needle) && !(immediate && printed.includes('#') && matches(decimalImmediates(printed), immediate))) continue;
+        } else if (!mn[i].toLowerCase().includes(needle) && !alias.toLowerCase().includes(needle) && !operands?.toLowerCase().includes(needle)) continue;
         const byteOff = pos + i * INSN_SIZE;
         const at = region.vmAddr + BigInt(byteOff);
         // #10273: filtering only in runSearchDataInCode lost the first

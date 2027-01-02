@@ -97,6 +97,19 @@ test('candidate sheet separates field evidence from navigable function candidate
   await sheet.getByText('一致した文字列').waitFor({timeout:5000});
   assert.match(await sheet.innerText(), /coin\s*0x0*110/);
   assert.doesNotMatch(await sheet.innerText(), /coinLabel/);
+  sheet = await show({kind:'none',verdict:'none'}, [], 'ja', 'coin', {matchedStrings:[
+    ...['gold','gem','money'].map((text,i) => ({addr:BigInt(i+1),term:text,text})),
+    {addr:0x120n, text:'Coin'},
+  ]});
+  assert.match(await sheet.innerText(), /Coin\s*0x0*120/);
+  sheet = await show({kind:'none',verdict:'none'}, [], 'ja', 'コイン', {matchedStrings:[
+    ...['gold','gem','money','coin'].map((text,i) => ({addr:BigInt(i+1),term:text,text})),
+  ]});
+  assert.match(await sheet.innerText(), /coin\s*0x0*4/);
+  sheet = await show({kind:'none',verdict:'none'}, [], 'ja', 'コイン', {matchedStrings:[
+    {addr:0x130n, term:'coin', text:'PlayerCoinCount'},
+  ]});
+  assert.match(await sheet.innerText(), /関連語を含む文字列[\s\S]*PlayerCoinCount\s*0x0*130/);
 
   // REG-DROP-CLASS-LABELS: class names are browsing suggestions, never
   // ranked functions. The request's RTTI may precede the workbench index.

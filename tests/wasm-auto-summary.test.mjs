@@ -17,6 +17,15 @@ function expected(strings, program) {
     Number(b.actionable) - Number(a.actionable) || levels[a.level] - levels[b.level]);
 }
 
+test('REG-ENGINE-MONO: Mono APIs and audio labels do not identify a Unity binary', () => {
+  const rows = ['mono_audio', 'mono_thread_attach', 'libmono_runtime', 'UnityAds'].map((text,i) => ({text,addr:BigInt(i+1)}));
+  assert.equal(detectEngine(rows), null);
+  assert.equal(autoStringSummary(rows).engine, null);
+  rows.push({text:'UnityEngine.CoreModule',addr:55n});
+  assert.equal(autoStringSummary(rows).engine.addr, 55n);
+  assert.deepEqual(autoStringSummary(rows).engine, detectEngine(rows));
+});
+
 test('REG-SUMMARY-LITERAL: engine priority, retained ties, UTF-16, boundaries and local exclusions', () => {
   const terms = [
     'React-Native', 'UE4Game', 'UE4', 'Flutter', 'Authorship', 'OAuth', 'drawing', 'drawer DRAW',

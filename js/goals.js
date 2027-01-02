@@ -269,6 +269,10 @@ export const GOALS = [
       // Protocol labels have an unrelated abbreviation. Keep a separate
       // level or experience term in the same text eligible.
       /\b(?:e[\s_-]+)?exp[\s_-]+master\b/i,
+      // REG-QUERY-NOISE (wasm-query-rank): exp in a technical symbol
+      // remains unrelated even when followed by an underscore suffix.
+      /(?:^|[^a-z0-9])(?:bn[\s_:-]+(?:mod[\s_:-]+)?|mod[\s_:-]+|(?:crypto|rsa|tls|ssl)[\s_:-]+)exp(?:$|[^a-z0-9])/i,
+      /(?:^|[^a-z0-9])(?:encryption|crypto|rsa|tls|ssl)[\s_:-]*level(?:$|[^a-z0-9])/i,
       /^_+exp$|^_*(?:expf|expl|exp2|exp10|expm1|frexp|ldexp)[fl]?$/i,
       /\b(?:exp\s*10|exp\s*2|expm1|frexp|ldexp|mod[\s_-]*exp|bn[\s_-]*(?:mod[\s_-]*)?exp|exponent|expect|expand|export|explicit|expression|exception)\b/i,
     ],

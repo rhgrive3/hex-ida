@@ -53,6 +53,14 @@ function toBigIntStrict(value) {
   return null;
 }
 
+// REG-ASM-COPY (audit-9993-search-continuation): keep shift counts and
+// floating-point operands as printed. A MOVK operand is not the whole value.
+export function numericInstructionText(item) {
+  if (!item?.instruction) return item?.text || '';
+  return item.instruction.replace(/#(0x[0-9a-f]{1,16})\b/gi,
+    (literal, hex) => literal + ' (' + BigInt(hex).toString() + ')');
+}
+
 // #10273: show the indexed owner only for an exact start or a proven
 // half-open extent. The previous label can belong to another function.
 export function numericResultOwner(app, item) {
@@ -1001,7 +1009,7 @@ export function showSearch(app, opts = {}) {
       for (; shown < end; shown++) {
         const item = items[shown];
         const owner = kind === 'num' ? numericResultOwner(app, item) : '';
-        const sub = [owner, item?.regionName, item?.instruction || item?.text].filter(Boolean).join(' · ');
+        const sub = [owner, item?.regionName, kind === 'num' ? numericInstructionText(item) : item?.instruction || item?.text].filter(Boolean).join(' · ');
         const formatAddress = kind === 'num' ? addrHex : addrText;
         frag.append(tapRow(item?.addr != null ? formatAddress(item.addr) : '—', { sub, onTap:() => navigateToAddress(item) }));
       }

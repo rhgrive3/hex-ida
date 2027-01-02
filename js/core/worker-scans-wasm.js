@@ -358,6 +358,18 @@ function instructionInput(bytes, addr, overlaps, ranges, next) {
   return copy;
 }
 
+// REG-MOV-ALIAS (audit-9993-legacy-worker): a move-wide word can be
+// printed as MOV by Capstone. Use the numeric row spelling in both views.
+export function moveWideText(word) {
+  const kind = word & 0x7f800000;
+  const op = kind === 0x52800000 ? 'MOVZ' : kind === 0x12800000 ? 'MOVN' : kind === 0x72800000 ? 'MOVK' : '';
+  const shift = ((word >>> 21) & 3) * 16;
+  if (!op || (!(word >>> 31) && shift >= 32)) return '';
+  const rd = word & 31;
+  const reg = (word >>> 31 ? 'X' : 'W') + (rd === 31 ? 'ZR' : rd);
+  return op + ' ' + reg + ', #0x' + ((word >>> 5) & 65535).toString(16) + (shift ? ', LSL #' + shift : '');
+}
+
 // Render only the words matched by the numeric scanner, including MOVK
 // continuations. The mnemonic-only text remains the stable search key.
 function numericInstruction(bytes, offset, tag, size) {
@@ -371,10 +383,7 @@ function numericInstruction(bytes, offset, tag, size) {
       const value = (imm & 128 ? -1 : 1) * (1 + (imm & 15) / 16) * 2 ** (((imm >> 4) & 7) ^ 4) / 8;
       return 'FMOV ' + (word & 0x400000 ? 'D' : 'S') + rd + ', #' + value;
     }
-    const op = pos ? 'MOVK' : word & 0x40000000 ? 'MOVZ' : 'MOVN';
-    const reg = (word >>> 31 ? 'X' : 'W') + (rd === 31 ? 'ZR' : rd);
-    const shift = ((word >>> 21) & 3) * 16;
-    parts.push(op + ' ' + reg + ', #0x' + ((word >>> 5) & 65535).toString(16) + (shift ? ', LSL #' + shift : ''));
+    parts.push(moveWideText(word));
   }
   return parts.join(' · ');
 }
