@@ -1332,7 +1332,14 @@ int32_t hex_parse_format_specifiers(
       status |= HEX_FMT_STATUS_MALFORMED | HEX_FMT_STATUS_OVERFLOW_CAP;
       return;
     }
-    pos_slots[one_based_idx - 1u] = kind;
+    // REG-CALL-REWRITE (wasm-phase1-bridge-parity): %1$d %1$f
+    // cannot name a single register in two different argument banks.
+    auto& slot = pos_slots[one_based_idx - 1u];
+    if (slot != HEX_FMT_ARG_NONE && slot != kind) {
+      status |= HEX_FMT_STATUS_MALFORMED;
+      return;
+    }
+    slot = kind;
     if (one_based_idx > max_pos_idx) max_pos_idx = one_based_idx;
   };
 
@@ -1374,15 +1381,19 @@ int32_t hex_parse_format_specifiers(
     }
 
     if (is_scanf) {
+      // REG-CALL-REWRITE: GNU scanf accepts grouping, locale digits
+      // and the q length modifier. Only '*' suppresses the destination.
       bool suppressed = false;
-      if (i < fmt_len && fmt_utf8[i] == '*') {
-        suppressed = true;
+      while (i < fmt_len && (fmt_utf8[i] == '*' || fmt_utf8[i] == '\'' || fmt_utf8[i] == 'I')) {
+        if (fmt_utf8[i] == '*') suppressed = true;
         ++i;
       }
       while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') ++i;
+      const bool allocate = i < fmt_len && fmt_utf8[i] == 'm';
+      if (allocate) ++i;
       while (i < fmt_len) {
         uint8_t c = fmt_utf8[i];
-        if (c == 'h' || c == 'l' || c == 'j' || c == 'z' || c == 't' || c == 'L') ++i;
+        if (c == 'h' || c == 'l' || c == 'j' || c == 'z' || c == 't' || c == 'L' || c == 'q') ++i;
         else break;
       }
       if (i >= fmt_len || fmt_utf8[i] == 0u) {
@@ -1390,6 +1401,18 @@ int32_t hex_parse_format_specifiers(
         break;
       }
       uint8_t conv = fmt_utf8[i++];
+      // REG-CALL-REWRITE: unknown conversions such as %Q cannot
+      // establish a destination. POSIX %m applies only to string inputs.
+      const bool string_input = conv == '[' || conv == 's' || conv == 'c' ||
+                                conv == 'S' || conv == 'C';
+      if (!string_input && (allocate ||
+          !(conv == 'd' || conv == 'i' || conv == 'o' || conv == 'u' ||
+            conv == 'x' || conv == 'X' || conv == 'p' || conv == 'n' ||
+            conv == 'a' || conv == 'A' || conv == 'e' || conv == 'E' ||
+            conv == 'f' || conv == 'F' || conv == 'g' || conv == 'G'))) {
+        status |= HEX_FMT_STATUS_MALFORMED;
+        continue;
+      }
       if (conv == '[') {
         if (i < fmt_len && fmt_utf8[i] == '^') ++i;
         if (i < fmt_len && fmt_utf8[i] == ']') ++i;
@@ -1416,9 +1439,13 @@ int32_t hex_parse_format_specifiers(
       else break;
     }
 
+    // Commit stars only for a complete conversion. In "%d %*.*"
+    // neither trailing star is evidence of an argument.
+    bool width_star = false, precision_star = false;
+    uint32_t w_pos = 0, p_pos = 0;
     if (i < fmt_len && fmt_utf8[i] == '*') {
       ++i;
-      uint32_t w_pos = 0u;
+      width_star = true;
       if (i < fmt_len && fmt_utf8[i] >= '1' && fmt_utf8[i] <= '9') {
         uint32_t save_i = i;
         uint32_t val = 0u;
@@ -1433,8 +1460,6 @@ int32_t hex_parse_format_specifiers(
           i = save_i;
         }
       }
-      if (w_pos > 0u) emit_pos(w_pos, HEX_FMT_ARG_INT32);
-      else emit_seq(HEX_FMT_ARG_INT32);
     } else {
       while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') ++i;
     }
@@ -1443,7 +1468,7 @@ int32_t hex_parse_format_specifiers(
       ++i;
       if (i < fmt_len && fmt_utf8[i] == '*') {
         ++i;
-        uint32_t p_pos = 0u;
+        precision_star = true;
         if (i < fmt_len && fmt_utf8[i] >= '1' && fmt_utf8[i] <= '9') {
           uint32_t save_i = i;
           uint32_t val = 0u;
@@ -1458,8 +1483,6 @@ int32_t hex_parse_format_specifiers(
             i = save_i;
           }
         }
-        if (p_pos > 0u) emit_pos(p_pos, HEX_FMT_ARG_INT32);
-        else emit_seq(HEX_FMT_ARG_INT32);
       } else {
         while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') ++i;
       }
@@ -1492,19 +1515,30 @@ int32_t hex_parse_format_specifiers(
       arg_kind = HEX_FMT_ARG_PTR_VOID;
     } else if (conv == 'd' || conv == 'i' || conv == 'o' ||
                conv == 'u' || conv == 'x' || conv == 'X' || conv == 'c') {
-      arg_kind = is_wide ? HEX_FMT_ARG_INT64 : HEX_FMT_ARG_INT32;
+      // The promoted wide character in %lc occupies the same 32-bit
+      // slot as %u on AArch64. A repeated %1$lc %1$u is compatible.
+      arg_kind = (is_wide && conv != 'c') ? HEX_FMT_ARG_INT64 : HEX_FMT_ARG_INT32;
     } else if (conv == 'n') {
       arg_kind = HEX_FMT_ARG_PTR_INT;
     } else if (conv == '@' && allow_objc_at) {
       arg_kind = HEX_FMT_ARG_OBJC_ID;
-    } else if (conv == '%') {
+    } else if (conv == '%' || conv == 'm') {
+      // GNU printf %m consumes width and precision but no value.
       if (has_pos_arg) status |= HEX_FMT_STATUS_MALFORMED;
-      continue;
     } else {
       status |= HEX_FMT_STATUS_MALFORMED;
       continue;
     }
 
+    if (width_star) {
+      if (w_pos) emit_pos(w_pos, HEX_FMT_ARG_INT32);
+      else emit_seq(HEX_FMT_ARG_INT32);
+    }
+    if (precision_star) {
+      if (p_pos) emit_pos(p_pos, HEX_FMT_ARG_INT32);
+      else emit_seq(HEX_FMT_ARG_INT32);
+    }
+    if (arg_kind == HEX_FMT_ARG_NONE) continue;
     if (has_pos_arg) emit_pos(pos_arg_idx, arg_kind);
     else emit_seq(arg_kind);
   }

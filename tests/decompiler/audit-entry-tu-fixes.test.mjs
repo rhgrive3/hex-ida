@@ -387,3 +387,86 @@ test('Fix 4c: app-adapter translationUnit forwards decompilerOptionsFromQuery(op
   assert.equal(res.value.functions.length, 1);
   assert.match(res.value.source, /ret_seven/);
 });
+
+// REG-TU-TPIDR-EL0. The producer's target register macro and host
+// declaration belong to one contract. Neither is a recovered function.
+test('TPIDR_EL0 packaging keeps the original functions and a single target TLS contract', () => {
+  const prefix = `#include <stdint.h>
+#ifndef HEX_A64_TPIDR_EL0
+#define HEX_A64_TPIDR_EL0
+#if defined(__aarch64__)
+#define __hex_read_tpidr_el0() __extension__ ({ uint64_t __hex_tp; __asm__ volatile("mrs %0, tpidr_el0" : "=r"(__hex_tp) :: "memory"); __hex_tp; })
+#else
+/* Supply this thread's AArch64 TLS image base, with the original layout. */
+extern uint64_t __hex_read_tpidr_el0(void);
+#endif
+#endif
+`;
+  const signature = 'uint64_t select_base(uint64_t a1, uint64_t a2)';
+  const body = '{\n    if (a1 == 0) {\n        return a2;\n    }\n    return __hex_read_tpidr_el0();\n}';
+  const read = `${prefix}${signature}\n${body}`;
+  for (const supplied of [false, true]) {
+    const unit = buildCTranslationUnit([
+      { address: 4n, pseudocode: read, ...(supplied ? { signature } : {}) },
+      { address: 8n, pseudocode: prefix + 'uint64_t again(void)\n{\n    return __hex_read_tpidr_el0();\n}' },
+    ]);
+    assert.deepEqual(unit.functions.map(fn => [fn.name, fn.syntaxOnly]), [['select_base', false], ['again', false]]);
+    assert.equal(unit.functions[0].originalPseudocode, read);
+    assert.ok(unit.source.includes(body));
+    assert.equal(unit.source.split('#ifndef HEX_A64_TPIDR_EL0').length, 2);
+    assert.equal(unit.source.split('extern uint64_t __hex_read_tpidr_el0(void);').length, 2);
+    assert.doesNotMatch(unit.source, /__builtin_trap|__builtin_thread_pointer/);
+    assert.deepEqual(unit.fallbackDeclarations, []);
+    assert.equal(unit.completeness, 'partial');
+    assert.deepEqual(unit.unresolved.map(r => r.reason), ['requires-aarch64-tls-layout-or-provider']);
+    assert.ok(cSyntaxOk(unit.source).ok);
+  }
+  for (const pseudocode of [
+    read.replace('mrs %0, tpidr_el0', 'mrs %0, tpidrro_el0'),
+    read.replace('volatile', ''),
+    read.replace('extern uint64_t', 'extern uint32_t'),
+    read.replace('return __hex_read_tpidr_el0()', 'return __hex_read_tpidr_el0(1)'),
+    read.replace('return __hex_read_tpidr_el0()', 'return (uint64_t)&__hex_read_tpidr_el0'),
+    read.replace('return a2;', 'uint64_t __hex_read_tpidr_el0(); return a2;'),
+    read.replace('return __hex_read_tpidr_el0()', 'return 0 /* __hex_read_tpidr_el0() */'),
+    read.replace('return a2;', 'return missing_input;'),
+    prefix + read,
+    '#define OTHER 1\n' + read,
+  ]) {
+    const invalid = buildCTranslationUnit([{ pseudocode, signature }]);
+    assert.equal(invalid.functions[0].syntaxOnly, true);
+    assert.doesNotMatch(invalid.source, /#define __hex_read_tpidr_el0/);
+  }
+  for (const bodyText of ['return 0; /* __hex_read_tpidr_el0 */', 'return sizeof("HEX_A64_TPIDR_EL0");']) {
+    const companion = 'uint64_t other(void)\n{\n    ' + bodyText + '\n}';
+    const unit = buildCTranslationUnit([{ pseudocode: read }, { pseudocode: companion }]);
+    assert.equal(unit.functions[0].syntaxOnly, false, unit.source);
+    assert.ok(unit.source.includes(body));
+  }
+  const word = 'typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;';
+  const mixed = prefix + word + '\nuint64_t both(uint64_t* p)\n{\n    return *(__hex_alias_u64*)p + __hex_read_tpidr_el0();\n}';
+  const combined = buildCTranslationUnit([{ pseudocode: mixed }]);
+  assert.equal(combined.functions[0].syntaxOnly, false, combined.source);
+  assert.equal(combined.functions[0].originalPseudocode, mixed);
+  assert.ok(cSyntaxOk(combined.source).ok);
+  for (const name of ['__hex_read_tpidr_el0', 'HEX_A64_TPIDR_EL0']) {
+    const conflict = buildCTranslationUnit([{ pseudocode: read }, { pseudocode: `uint64_t ${name}(void)\n{ return 0; }` }]);
+    assert.equal(conflict.functions.find(fn => fn.name === 'select_base').syntaxOnly, true);
+    assert.doesNotMatch(conflict.source, /#define __hex_read_tpidr_el0/);
+  }
+});
+
+// REG-WORD-ALIAS. A representation copy is a compiler intrinsic. Replacing
+// the load with a trapping stub would discard a real memory read.
+test('pointer slot copies survive faithful TU packaging', () => {
+  const signature = 'uint32_t* load_slot(uint32_t* dst, void* src)';
+  const body = '__builtin_memmove(&dst, src, sizeof(dst));';
+  const pseudocode = [signature, '{', '    ' + body, '    return dst;', '}'].join('\n');
+  const unit = buildCTranslationUnit([{signature, pseudocode}]);
+  assert.ok(unit.source.includes(body), unit.source);
+  assert.doesNotMatch(unit.source, /__builtin_trap\s*\(|extern .*__builtin_memmove/);
+  const result = cSyntaxOk(unit.source);
+  assert.ok(result.ok, result.stderr);
+  const unknown = buildCTranslationUnit([{signature, pseudocode:pseudocode.replace('__builtin_memmove', '__builtin_unknown_slot')}]);
+  assert.ok(!unknown.source.includes('__builtin_unknown_slot(&dst'));
+});

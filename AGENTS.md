@@ -27,11 +27,16 @@ agent. Do not delete or weaken this file to make a task easier.
 - Batch work across the JS/WASM boundary. Keep UI, browser I/O and scheduling
   in JavaScript. If JS is preferable for a computation, document the reason
   and include a representative measurement for performance decisions.
-- Test parity, resource limits, cancellation and unavailable-engine behavior.
-  Keep explicit JS mode functional for manual tools. Automatic analysis
-  requires WASM. JavaScript handles UI, I/O and calls only. Fail with
-  AUTO_WASM_REQUIRED if an automatic engine operation is unavailable.
-  Never retry automatic computations or decisions in JavaScript.
+- Use the shared C++20/WASM implementation for both interactive and
+  automatic analysis. Do not maintain a second JavaScript implementation
+  of the same computation. Keep UI, I/O, scheduling and engine calls in JS.
+  Fail with AUTO_WASM_REQUIRED if an automatic operation is unavailable.
+  Interactive tools must report unavailable or unresolved results explicitly.
+  Never retry an engine decision in JavaScript.
+- Verify production WASM results against independent expected values,
+  native execution or the original program. Preserve counterexamples,
+  resource limits, cancellation, unavailable-engine and worker coverage
+  when retiring JS comparisons. Do not compare a WASM call with itself.
 
 ## Semantic correctness and regression prevention
 

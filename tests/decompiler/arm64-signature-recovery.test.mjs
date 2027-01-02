@@ -45,6 +45,8 @@ async function verifyBlReturns(dir, cPath) {
     for (const [name, ret, call] of [
       ['func_tail_passthru', 'int32_t', 'memcmp'],
       ['func_tail_strlen', 'uint64_t', 'strlen'],
+      ['func_duplicate', 'char*', 'strdup'],
+      ['func_find', 'char*', 'strchr'],
     ]) {
       const fn = page.value.find((f) => f.name === name);
       assert.ok(fn, `compiled function ${name} not found in ELF`);
@@ -61,6 +63,7 @@ async function verifyBlReturns(dir, cPath) {
   const exe = path.join(dir, 'roundtrip');
   execFileSync('aarch64-linux-gnu-gcc', ['-std=gnu11', '-O2', '-fno-builtin', '-static', '-x', 'c', '-', '-o', exe], {
     input: `
+#include <stdlib.h>
 #include <string.h>
 #define strlen test_length
 ${emitted.join('\n')}
@@ -68,6 +71,10 @@ ${emitted.join('\n')}
 __SIZE_TYPE__ test_length(const char *s) { return *s == 'a' ? UINT64_MAX : 0; }
 int main(void) {
   uintptr_t a = (uintptr_t)"a", b = (uintptr_t)"b";
+  char *copy = func_duplicate((const char *)a);
+  if (!copy || copy == (char *)a || *copy != 'a' || copy[1]) return 1;
+  free(copy);
+  if (func_find((const char *)a, 'a') != (char *)a || func_find((const char *)a, 'b') != NULL) return 2;
   return func_tail_passthru(a, b, 1) >= 0 || func_tail_passthru(b, a, 1) <= 0 ||
          func_tail_passthru(a, a, 1) != 0 || func_tail_strlen(a) != UINT64_MAX || func_tail_strlen(b) != 0;
 }
@@ -85,6 +92,9 @@ test('1. real ARM64 -O2 ELF: recovers parameter counts and non-void return types
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+
+char *func_duplicate(const char *s) { return strdup(s); }
+char *func_find(const char *s, int c) { return strchr(s, c); }
 
 char *func_strdup_upper(const char *s) {
   size_t n = strlen(s);
@@ -128,6 +138,10 @@ int func_tail_unknown(const char *s) {
     const page = await product.query.functions(snap, {}, { offset: 0, limit: 1000 });
     const expectations = [
       { name: 'func_strdup_upper', minParams: 1, maxParams: 1 },
+      { name: 'func_duplicate', minParams: 1, maxParams: 1, ret: 'char*', call: 'strdup',
+        declaration: 'extern char* strdup(const char*);' },
+      { name: 'func_find', minParams: 2, maxParams: 2, ret: 'char*', call: 'strchr',
+        declaration: 'extern char* strchr(const char*, int32_t);' },
       { name: 'func_skip_arg', minParams: 2, maxParams: 2 },
       { name: 'func_passthru', minParams: 3, maxParams: 3 },
       { name: 'func_tail_passthru', minParams: 3, maxParams: 3, ret: 'int32_t', call: 'memcmp' },
@@ -148,6 +162,10 @@ int func_tail_unknown(const char *s) {
       if (exp.call) {
         // #10090: verify the actual WASM return expression as well as its ABI.
         assert.equal(resp.value.wasmAccelerated, true);
+        if (exp.declaration) {
+          assert.ok(resp.value.pseudocode.includes(exp.declaration), resp.value.pseudocode);
+          assert.match(parsed.params[0], /^const char\s*\*\s*a1$/);
+        }
         assert.equal(parsed.retType, exp.ret);
         assert.match(resp.value.pseudocode, new RegExp(`\\breturn ${exp.call}\\(`));
         assert.equal(resp.value.lossReasons.includes('dropped-tail-call'), false);
@@ -172,6 +190,151 @@ int func_tail_unknown(const char *s) {
     await product.close();
   }
   await verifyBlReturns(dir, cPath);
+
+  // REG-ELF-LIBC-SIGNATURES: identical instructions, PLT, symbol names
+  // and version indices cannot establish the ABI of a different provider.
+  const foreign = fs.readFileSync(soPath);
+  const needed = foreign.indexOf('libc.so.6\0');
+  assert.ok(needed >= 0);
+  foreign.write('libx.so.6', needed);
+  const other = path.join(dir, 'other.so');
+  fs.writeFileSync(other, foreign);
+  const alternate = await openProduct(other);
+  try {
+    const snap = await alternate.query.snapshot();
+    const page = await alternate.query.functions(snap, {}, { offset: 0, limit: 1000 });
+    const fn = page.value.find((f) => f.name === 'func_duplicate');
+    const { value } = await alternate.query.decompile(await alternate.query.snapshot(), fn.address);
+    assert.equal(value.wasmAccelerated, true);
+    assert.match(value.pseudocode, /\bstrdup\(/);
+    assert.doesNotMatch(value.pseudocode, /extern char\* strdup\(/);
+    assert.ok(value.lossReasons.includes('dropped-tail-call'));
+  } finally {
+    await alternate.close();
+  }
+});
+
+// REG-ELF-LIBC-SIGNATURES. A stack-protected image may depend on both
+// the loader and libc, each exporting GLIBC_2.17 under a different index.
+test('ARM64 versioned libc imports alongside the runtime loader', { skip: !hasAArch64Gcc() }, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arm64-libc-loader-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const so = path.join(dir, 'loader.so');
+  execFileSync('aarch64-linux-gnu-gcc', ['-O2', '-shared', '-fPIC', '-x', 'c', '-', '-o', so], {
+    input: `#include <stdint.h>
+#include <string.h>
+extern uintptr_t __stack_chk_guard;
+uintptr_t reference_loader_stack_guard(void) { return __stack_chk_guard; }
+char *duplicate(const char *s) { return strdup(s); }
+`,
+  });
+  // Locate records in the compiler-generated fixture only. The bridge
+  // validates program headers and dynamic tags even without sections.
+  const elf = fs.readFileSync(so);
+  const sections = Number(elf.readBigUInt64LE(40));
+  const section = (type) => {
+    for (let i = 0; i < elf.readUInt16LE(60); ++i) {
+      const off = sections + i * elf.readUInt16LE(58);
+      if (elf.readUInt32LE(off + 4) === type) return Number(elf.readBigUInt64LE(off + 24));
+    }
+    assert.fail(`missing section type ${type}`);
+  };
+  const symtab = section(11), strings = section(3), versions = section(0x6fffffff);
+  const need = section(0x6ffffffe);
+  const symbol = (name) => {
+    const offset = elf.indexOf(name + '\0', strings) - strings;
+    for (let pos = symtab; pos < strings; pos += 24) {
+      if (elf.readUInt32LE(pos) === offset) return pos;
+    }
+    assert.fail(`missing dynamic symbol ${name}`);
+  };
+  const dup = symbol('strdup');
+  const slot = versions + (dup - symtab) / 12;
+  const guardSlot = versions + (symbol('__stack_chk_guard') - symtab) / 12;
+  const baseAddr = elf.readBigUInt64LE(symbol('duplicate') + 8);
+  const branch = elf.readUInt32LE(Number(baseAddr));
+  assert.equal(branch >>> 26, 5);
+  const target = baseAddr + BigInt((branch << 6) >> 4);
+  const check = (label, mutate, verified = !mutate) => {
+    const fileBytes = Buffer.from(elf);
+    if (mutate) mutate(fileBytes);
+    const result = wasmDecompileArm64Function({
+      words: [branch], baseAddr, fileBytes, funcName: 'duplicate',
+      symbolFor: (addr) => addr === target ? 'strdup' : null,
+      allowHelperInlining: false,
+    });
+    if (verified) {
+      assert.match(result.pseudocode, /extern char\* strdup\(const char\*\);/);
+      assert.match(result.pseudocode, /char\* duplicate\(const char\*/);
+    } else {
+      assert.doesNotMatch(result.pseudocode, /extern char\* strdup\(/, label);
+      assert.ok(result.lossReasons.includes('dropped-tail-call'), label);
+    }
+  };
+  check('libc');
+  // REG-ELF-PARTIAL-LOAD. Replace the stack metadata header with a
+  // load that covers only part of the evidence, leaving the full load
+  // in place. The fixture's read-only segment maps VA == file offset.
+  const phdr = Number(elf.readBigUInt64LE(32));
+  const phSize = elf.readUInt16LE(54);
+  const extra = Array.from({ length: elf.readUInt16LE(56) }, (_, i) => phdr + phSize * i)
+    .find(off => elf.readUInt32LE(off) === 0x6474e551);
+  assert.notEqual(extra, undefined);
+  const overlay = (va, delta, fileSize, memSize = fileSize, first = false) => b => {
+    if (first) elf.copy(b, extra, phdr, phdr + phSize);
+    const pos = first ? phdr : extra;
+    b.writeUInt32LE(1, pos);
+    b.writeUInt32LE(4, pos + 4);
+    b.writeBigUInt64LE(BigInt(va + delta), pos + 8);
+    b.writeBigUInt64LE(BigInt(va), pos + 16);
+    b.writeBigUInt64LE(BigInt(fileSize), pos + 32);
+    b.writeBigUInt64LE(BigInt(memSize), pos + 40);
+    b.writeBigUInt64LE(1n, pos + 48);
+  };
+  const aux = need + (elf.readUInt16LE(need + 22) === elf.readUInt16LE(slot) ? 16 : 48);
+  check('identical Vernaux mapping', overlay(aux, 0, 16), true);
+  check('partial Vernaux alias', overlay(aux, 16, 16));
+  check('partial alias first', overlay(aux + 6, 16, 2, 2, true));
+  check('Vernaux BSS only', overlay(aux, 0, 0, 16));
+  check('Vernaux BSS suffix', overlay(aux, 0, 15, 16));
+  check('VERSYM byte alias', overlay(slot + 1, 2, 1));
+  check('symbol visibility alias', overlay(dup + 5, 8, 1));
+  // ELF names are byte strings. A UTF-8 BOM is part of the name, even
+  // though a default TextDecoder silently discards it. Use the spare
+  // exported helper name as string storage without moving any tables.
+  const spare = elf.readUInt32LE(symbol('reference_loader_stack_guard'));
+  const writePrefixed = (b, name) => b.write('\uFEFF' + name + '\0', strings + spare);
+  check('BOM on libc SONAME', b => {
+    writePrefixed(b, 'libc.so.6');
+    const libc = elf.indexOf('libc.so.6\0', strings) - strings;
+    for (let off = section(6); elf.readBigUInt64LE(off) !== 0n; off += 16) {
+      if (elf.readBigUInt64LE(off) === 1n && elf.readBigUInt64LE(off + 8) === BigInt(libc))
+        b.writeBigUInt64LE(BigInt(spare), off + 8);
+    }
+    for (const off of [need + 4, need + 36]) {
+      if (elf.readUInt32LE(off) === libc) b.writeUInt32LE(spare, off);
+    }
+  });
+  check('BOM on version', b => {
+    writePrefixed(b, 'GLIBC_2.17');
+    for (const off of [need + 24, need + 56]) b.writeUInt32LE(spare, off);
+  });
+  check('BOM on symbol', b => {
+    writePrefixed(b, 'strdup');
+    b.writeUInt32LE(spare, dup);
+  });
+  check('wrong provider index', b => b.writeUInt16LE(elf.readUInt16LE(guardSlot), slot));
+  check('unversioned', b => b.writeUInt16LE(1, slot));
+  check('weak import', b => b.writeUInt8(0x22, dup + 4));
+  check('nonzero symbol value', b => b.writeBigUInt64LE(baseAddr, dup + 8));
+  check('local definition', b => b.writeUInt16LE(1, dup + 6));
+  check('nondefault visibility', b => b.writeUInt8(2, dup + 5));
+  check('foreign provider', b => b.write('xx', elf.indexOf('ld-linux-aarch64.so.1\0')));
+  check('duplicate providers', b => b.writeUInt32LE(elf.readUInt32LE(need + 4), need + 36));
+  check('duplicate indices', b => b.writeUInt16LE(elf.readUInt16LE(need + 22), need + 54));
+  check('broken chain', b => b.writeUInt32LE(0, need + 12));
+  check('weak version', b => b.writeUInt16LE(2, need + 20));
+  check('wrong version hash', b => b.writeUInt32LE(0, need + 16));
 });
 
 test('#10090: a strlen name alone cannot prove a tail return', () => {
@@ -188,7 +351,7 @@ test('#10090: a strlen name alone cannot prove a tail return', () => {
 });
 
 test('#10186: user labels without call prototypes cannot establish tail returns', () => {
-  for (const name of ['strlen', 'j_strlen', 'memcmp', 'malloc', 'free', 'cabs']) {
+  for (const name of ['strlen', 'j_strlen', 'memcmp', 'malloc', 'free', 'cabs', 'strdup', 'strchr']) {
     const result = wasmDecompileArm64Function({
       words: [0x14000040], // b 0x1100
       baseAddr: 0x1000n,
@@ -329,3 +492,409 @@ test('3. type-recovery: FP positional gaps, incoming x0 return, tail-call return
   }, {});
   assert.notEqual(recInRet.ret.type, 'void', 'incoming x0 read and returned unmodified must not be void');
 });
+
+// REG-ELF-NORETURN-DECL: a terminal canary failure is not a missing
+// return. A user-supplied label alone cannot authorize the attribute.
+test('verified glibc stack failure gets a nonreturning C declaration', { skip: !hasAArch64Gcc() }, async t => {
+  const { closeFunctionOutput } = await import('../../js/decompiler/c-output-closure.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-decl-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  const so = path.join(dir, 'guard.so');
+  execFileSync('aarch64-linux-gnu-gcc', ['-O2','-shared','-fPIC','-x','c','-','-o',so], {
+    input:'extern void __stack_chk_fail(void); void guard(void) { __stack_chk_fail(); }',
+  });
+  const fileBytes = fs.readFileSync(so);
+  const text = execFileSync('aarch64-linux-gnu-objdump', ['-d',so], {encoding:'utf8'});
+  const target = BigInt('0x' + /([0-9a-f]+) <__stack_chk_fail@plt>:/.exec(text)[1]);
+  const emit = (to, bytes = fileBytes) => closeFunctionOutput({
+    lines:['int check(int a)', '{', 'if (a) return 1;', 'stack_chk_fail();', '}'].map((text,row) =>
+      ({text,row,kind:row === 0 ? 'sig' : row === 1 || row === 4 ? 'ctrl' : 'stmt',indent:0})),
+    ir:{instructions:[{op:'call', row:3, extra:{target:to,indirect:false}}]},
+  }, {fileBytes:bytes}).pseudocode;
+  const code = emit(target);
+  assert.match(code, /_Noreturn void __stack_chk_fail\(void\);/);
+  assert.doesNotMatch(emit(target + 4n), /_Noreturn/);
+  const changed = Buffer.from(fileBytes);
+  changed[changed.indexOf('__stack_chk_fail\0')] = 65;
+  assert.doesNotMatch(emit(target,changed), /_Noreturn/);
+  execFileSync(process.env.CC || 'cc', ['-std=gnu11','-Werror=return-type','-x','c','-','-c','-o',path.join(dir,'guard.o')], {input:code});
+});
+
+// REG-ELF-FP-PARSE. Verify the actual ELF registration and WASM boundary.
+test('verified glibc floating converters take pointers and return in S0 or D0', { skip: !hasAArch64Gcc() }, async t => {
+  const { extractElfFunctions } = await import('../../tools/decompiler/corpus/build-corpus.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp-import-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  const file = path.join(dir, 'parse.so');
+  execFileSync('aarch64-linux-gnu-gcc', ['-O1','-shared','-fPIC','-fno-builtin','-fno-optimize-sibling-calls','-x','c','-','-o',file], {
+    input: `extern double atof(const char *), strtod(const char *, char **); extern float strtof(const char *, char **);
+      double use_atof(const char *s) { return atof(s); }
+      double use_strtod(const char *s, char **e) { return strtod(s,e); }
+      float use_strtof(const char *s, char **e) { return strtof(s,e); }`,
+  });
+  const bytes = fs.readFileSync(file);
+  const wrong = Buffer.from(bytes);
+  const offset = wrong.indexOf('libc.so.6\0');
+  assert.ok(offset >= 0);
+  wrong.write('libx.so.6', offset);
+  const functions = extractElfFunctions(bytes, 'parse');
+  const text = execFileSync('aarch64-linux-gnu-objdump', ['-d',file], {encoding:'utf8'});
+  const names = new Map(Array.from(text.matchAll(/([0-9a-f]+) <(atof|strtof|strtod)@plt>:/g),
+    ([,addr,name]) => [BigInt('0x' + addr), name]));
+  assert.equal(names.size, 3);
+  for (const name of names.values()) {
+    const fn = functions.find(f => f.name === 'use_' + name);
+    const emit = fileBytes => wasmDecompileArm64Function({
+      words:Uint32Array.from(fn.words_hex, Number), baseAddr:BigInt(fn.base), funcName:fn.name, fileBytes,
+      symbolFor:addr => names.get(addr) ?? null, allowHelperInlining:false,
+    }).pseudocode;
+    const signature = 'extern ' + (name === 'strtof' ? 'float' : 'double') + ' ' + name +
+      (name === 'atof' ? '(const char*);' : '(const char*, char**);');
+    const verified = emit(bytes);
+    assert.ok(verified.includes(signature), verified);
+    assert.ok(!emit(wrong).includes(signature));
+  }
+});
+
+// REG-SPLIT-SAVE. The bridge carries verified libc imports through the
+// same context as user labels. Only the versioned PLT entry qualifies.
+test('ARM64 private saves around verified frame writes by strtol and memset', { skip: !hasAArch64Gcc() }, async t => {
+  const { extractElfFunctions } = await import('../../tools/decompiler/corpus/build-corpus.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arm64-frame-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  const file = path.join(dir, 'frame.so');
+  execFileSync('aarch64-linux-gnu-gcc', ['-O1','-shared','-fPIC','-fno-builtin','-fno-stack-protector','-x','c','-','-o',file], {
+    input: `extern long strtol(const char *, char **, int);
+      extern void *memset(void *, int, __SIZE_TYPE__);
+      long parse(const char *s) {
+        char *end;
+        long n = strtol(s, &end, 10);
+        return n + (*end == 0);
+      }
+      int fill(int n) {
+        unsigned char t[64];
+        memset(t, n, sizeof(t));
+        return t[0];
+      }`,
+  });
+  const bytes = fs.readFileSync(file);
+  const functions = extractElfFunctions(bytes, 'frame');
+  const dis = execFileSync('aarch64-linux-gnu-objdump', ['-d',file], {encoding:'utf8'});
+  const wrong = Buffer.from(bytes);
+  const offset = wrong.indexOf('libc.so.6\0');
+  assert.ok(offset >= 0);
+  wrong.write('libx.so.6', offset);
+  for (const [caller, name, signature, call] of [
+    ['parse', 'strtol', /extern int64_t strtol\(const char\*, char\*\*, int32_t\);/, / = strtol\(/],
+    ['fill', 'memset', /extern void\* memset\(void\*, int32_t, __SIZE_TYPE__\);/, /^ +memset\(.*64\);/m],
+  ]) {
+    const fn = functions.find(f => f.name === caller);
+    const target = BigInt('0x' + new RegExp('([0-9a-f]+) <' + name + '@plt>:').exec(dis)[1]);
+    const emit = (fileBytes, userOverlayOpts) => wasmDecompileArm64Function({
+      words:Uint32Array.from(fn.words_hex, Number), baseAddr:BigInt(fn.base), funcName:fn.name,
+      fileBytes, symbolFor:addr => addr === target ? name : null, allowHelperInlining:false, userOverlayOpts,
+    }).pseudocode;
+    const text = emit(bytes);
+    assert.match(text, signature);
+    assert.match(text, call);
+    assert.doesNotMatch(text, /__hex_(?:entry_register|save_entry_registers)|\bin_x\d+/);
+    for (const other of [emit(wrong), emit(bytes, {notes:{names:new Map([[target,name]])}})]) {
+      assert.doesNotMatch(other, signature);
+      assert.match(other, /__hex_(?:entry_register|save_entry_registers)/);
+    }
+  }
+});
+
+// REG-ELF-MATH-PROVIDER. Both libm and libc can require GLIBC_2.17.
+// The provider-specific version slot, not the version string, identifies atof.
+test('ARM64 libc conversion remains certified beside libm, never by libm', { skip: !hasAArch64Gcc() }, async t => {
+  const { extractElfFunctions } = await import('../../tools/decompiler/corpus/build-corpus.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arm64-math-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  const file = path.join(dir, 'math.so');
+  execFileSync('aarch64-linux-gnu-gcc', ['-O1','-shared','-fPIC','-fno-builtin','-fno-optimize-sibling-calls','-x','c','-','-lm','-o',file], {
+    input: `extern double atof(const char *), ceil(double);
+      double parse(const char *s) { return atof(s); }
+      double round_up(double d) { return ceil(d); }`,
+  });
+  const bytes = fs.readFileSync(file);
+  const fn = extractElfFunctions(bytes, 'math').find(f => f.name === 'parse');
+  const dis = execFileSync('aarch64-linux-gnu-objdump', ['-d',file], {encoding:'utf8'});
+  const target = BigInt('0x' + /([0-9a-f]+) <atof@plt>:/.exec(dis)[1]);
+  const emit = fileBytes => wasmDecompileArm64Function({
+    words:Uint32Array.from(fn.words_hex, Number), baseAddr:BigInt(fn.base), funcName:fn.name,
+    fileBytes, symbolFor:addr => addr === target ? 'atof' : null, allowHelperInlining:false,
+  }).pseudocode;
+  const section = type => {
+    for (let i = 0; i < bytes.readUInt16LE(60); ++i) {
+      const off = Number(bytes.readBigUInt64LE(40)) + i * bytes.readUInt16LE(58);
+      if (bytes.readUInt32LE(off + 4) === type) return Number(bytes.readBigUInt64LE(off + 24));
+    }
+    assert.fail('missing section ' + type);
+  };
+  const symtab = section(11), strings = section(3), versions = section(0x6fffffff);
+  const slot = name => {
+    const offset = bytes.indexOf(name + '\0', strings) - strings;
+    for (let pos = symtab; pos < strings; pos += 24) {
+      if (bytes.readUInt32LE(pos) === offset) return versions + (pos - symtab) / 12;
+    }
+    assert.fail('missing symbol ' + name);
+  };
+  const other = Buffer.from(bytes);
+  const libm = bytes.indexOf('libm.so.6\0');
+  assert.ok(libm >= 0);
+  other.write('libx.so.6', libm);
+  const swapped = Buffer.from(bytes);
+  assert.notEqual(bytes.readUInt16LE(slot('ceil')), bytes.readUInt16LE(slot('atof')));
+  swapped.writeUInt16LE(bytes.readUInt16LE(slot('ceil')), slot('atof'));
+  const proto = /extern double atof\(const char\*\);/;
+  assert.doesNotMatch(emit(other), proto);
+  assert.doesNotMatch(emit(swapped), proto);
+  assert.match(emit(bytes), proto);
+});
+
+test('REG-WASM-FRAME-INPUTS: a standalone shared writer preserves verified pointer inputs', {skip:!hasAArch64Gcc()}, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'frame-inputs-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  const file = path.join(dir, 'cursor');
+  // The two functions use the second argument differently. A scalar
+  // used in a condition is not an output pointer.
+  execFileSync('aarch64-linux-gnu-gcc', ['-O0','-fstack-protector-all','-x','c','-','-o',file], {input:`
+    #include <stdlib.h>
+    static int results[64];
+    int *parse(char *text, int *count) {
+      int n=0;
+      char *p=text;
+      while (*p) {
+        char *end;
+        int val = strtol(p, &end, 10);
+        if (p != end) results[n++] = val;
+        else end++;
+        p=end;
+      }
+      *count=n;
+      return results;
+    }
+    int *collect(char *text, int *count) {
+      int n=0;
+      char *p=text;
+      while (*p) {
+        char *end;
+        int val = strtol(p, &end, 10);
+        if (p != end) {
+          if (*end == 44 || !*end) results[n++] = val;
+        } else end++;
+        p=end;
+      }
+      *count=n;
+      return results;
+    }
+    int *scaled(char *text, unsigned long bias) {
+      int n=0;
+      char *p=text;
+      while (*p) {
+        char *end;
+        int val = strtol(p, &end, 10);
+        if (p != end && bias) results[n++] = val;
+        else end++;
+        p=end;
+      }
+      return results;
+    }
+    int main(void) { int n; return parse("33", &n)[0]!=33 || n!=1; }
+  `});
+  const product = await openProduct(file);
+  try {
+    const page = await product.query.functions(await product.query.snapshot(), {}, {offset:0,limit:1000});
+    for (const name of ['parse','scaled']) {
+      const fn = page.value.find(f => f.name === name);
+      const {value} = await product.query.decompile(await product.query.snapshot(), fn.address);
+      assert.equal(value.wasmAccelerated, true);
+      const c = value.pseudocode;
+      assert.match(c, /shared zero-fill output/);
+      const linked = await product.query.decompile(await product.query.snapshot(), fn.address, {globalDataDisplay:true});
+      assert.equal(linked.value.wasmAccelerated, true);
+      assert.doesNotMatch(linked.value.pseudocode, /shared zero-fill output/);
+      if (name === 'parse') {
+        assert.match(c, /void\* parse\(void \*a1, void \*a2\)/);
+        assert.match(linked.value.pseudocode, /void\* parse\(void \*a1, void \*a2\)/);
+        assert.equal(value.lines.filter(l => l.text.includes('(uintptr_t)a')).length, 2);
+        // Full engine RPC clones the raw producer before the query chooses
+        // its standalone display. The C used by TU callers must stay numeric.
+        const {createAppAnalysisQueryAdapter} = await import('../../js/analysis/query/app-adapter.js');
+        const {decompile, standalonePointerView} = await import('../../js/decompile.js');
+        const {value:{model}} = await createAppAnalysisQueryAdapter(product.app)
+          .functionById(await product.query.snapshot(), fn.address);
+        const producer = decompile(model, {fileBytes:fs.readFileSync(file), name,
+          symbolFor:a => product.app.symbols.nameAt(a)});
+        assert.match(producer.pseudocode, /parse\(uint64_t a1, uint64_t a2\)/);
+        // REG-FRAME-NATIVE-SPILLS. Both the scalar store and byte-frame
+        // copy keep register words in the TU. Only the view casts pointers.
+        assert.match(producer.pseudocode, /frame\.local_[0-9a-f]+ = a1;/);
+        assert.match(producer.pseudocode, /__builtin_memcpy\([^,]+, &\(uint64_t\)\{a2\}, sizeof\(uint64_t\)\);/);
+        assert.doesNotMatch(producer.pseudocode, /\(uintptr_t\)a[12]\b/);
+        assert.deepEqual(producer.lines.map(l => l.text), producer.pseudocode.split('\n').map(s => s.trim()));
+        // The public TU request defaults to C syntax. That preference
+        // alone must not change a plain C producer's calling convention.
+        const unit = await product.query.translationUnit(await product.query.snapshot(), [fn.address]);
+        assert.match(unit.value.functions[0].originalPseudocode, /parse\(uint64_t a1, uint64_t a2\)/);
+        assert.match(unit.value.source, /parse\(uint64_t a1, uint64_t a2\)/);
+        const transfer = structuredClone(producer);
+        assert.equal(standalonePointerView(transfer).pseudocode, c);
+        const spill = transfer.lines.findIndex(l => l.text.endsWith(' = a1;'));
+        const stale = structuredClone(transfer);
+        assert.ok(stale.lines[spill].source.addresses.length);
+        stale.lines[spill].source.addresses.length = 0;
+        assert.equal(standalonePointerView(stale), stale);
+        const firstView = standalonePointerView(transfer);
+        firstView.lines[spill].text = 'edited';
+        firstView.lines[spill].source.addresses.length = 0;
+        const secondView = standalonePointerView(transfer);
+        assert.match(secondView.lines[spill].text, /\(uintptr_t\)a1/);
+        assert.deepEqual(secondView.lines[spill].source.addresses, producer.lines[spill].source.addresses);
+        assert.equal(transfer.pseudocode, producer.pseudocode);
+        const altered = {...transfer, pseudocode:transfer.pseudocode + '\n'};
+        assert.equal(standalonePointerView(altered), altered);
+        const edited = structuredClone(transfer);
+        edited.lines.find(l => l.text.includes('parse(uint64_t')).text = 'void *changed(void)';
+        assert.equal(standalonePointerView(edited) === edited, true, 'in-place edits invalidate the view');
+        for (const key of ['addr','row']) {
+          const shifted = structuredClone(transfer);
+          shifted.lines.find(l => l.text.endsWith(' = a1;'))[key] = null;
+          assert.equal(standalonePointerView(shifted) === shifted, true, 'stale ' + key);
+        }
+        // REG-FRAME-INPUT-RPC. Cloning the output alone misses lost call
+        // names on the way into the worker. Run the real worker and query.
+        const {getSharedEngineClient, disposeSharedEngineClient, setMainThreadWasmGuard, isMainThreadWasmGuardEnabled} =
+          await import('../../js/platform/engine-worker-client.js');
+        const client = getSharedEngineClient();
+        const module = await WebAssembly.compile(fs.readFileSync(new URL('../../wasm/hex_engine.wasm', import.meta.url)));
+        const prev = isMainThreadWasmGuardEnabled();
+        setMainThreadWasmGuard(true);
+        try {
+          assert.equal((await client.initWasm({module})).ok, true);
+          for (const globalDataDisplay of [false,true]) {
+            const r = await product.query.decompile(await product.query.snapshot(), fn.address,
+              {globalDataDisplay, fileBytes:fs.readFileSync(file)});
+            assert.equal(r.value?.wasmAccelerated, true, 'worker must preserve direct call names');
+            assert.match(r.value.pseudocode, /void\* parse\(void \*a1, void \*a2\)/);
+            assert.equal('ctx' in r.value, false);
+          }
+        } finally {
+          setMainThreadWasmGuard(prev);
+          await disposeSharedEngineClient();
+        }
+        execFileSync('aarch64-linux-gnu-gcc', ['-O2','-Werror=int-conversion','-Werror=return-type','-x','c','-','-o',file+'.out'],
+          {input:c+'\nint main(void){ int n; int *p=parse("31,9",&n); return n!=2 || p[0]!=31 || p[1]!=9; }'});
+        execFileSync('qemu-aarch64',['-L','/usr/aarch64-linux-gnu',file+'.out']);
+      } else {
+        assert.match(linked.value.pseudocode, /void\* scaled\([^,]+, uint64_t a2\)/);
+        assert.match(c, /void\* scaled\([^,]+, uint64_t a2\)/);
+      }
+    }
+    // With a conditional append there is no grouped struct store.
+    // The display printer separates the base type and pointer star.
+    const collect = page.value.find(f => f.name === 'collect');
+    const result = await product.query.decompile(await product.query.snapshot(), collect.address, {globalDataDisplay:true});
+    assert.equal(result.value.wasmAccelerated, true);
+    assert.match(result.value.pseudocode, /void\* collect\(void \*a1, void \*a2\)/);
+    assert.equal(result.value.lines.filter(l => l.text.includes('(uintptr_t)a')).length, 2);
+  } finally { await product.close(); }
+});
+
+// REG-ELF-STACK-FAIL-PROTO. Observe the flags passed to the real engine,
+// since inferred and verified declarations can print the same call.
+test('REG-ELF-STACK-FAIL-PROTO only a versioned glibc PLT slot gets flags 6', { skip: !hasAArch64Gcc() }, t =>
+  checkGlibcProto(t, '__stack_chk_fail', 'extern void __stack_chk_fail(void); void guard(void) { __stack_chk_fail(); }'));
+
+for (const [name, source] of [
+  ['tolower', 'extern int tolower(int); int guard(int x) { return tolower(x); }'],
+  ['stpncpy', 'extern char* stpncpy(char*, const char*, unsigned long); char* guard(char* p, const char* s) { return stpncpy(p, s, 8); }'],
+]) {
+  test('REG-ELF-GLIBC-PROTO verifies only the versioned libc import of ' + name,
+    { skip: !hasAArch64Gcc() }, t => checkGlibcProto(t, name, source));
+}
+
+async function checkGlibcProto(t, name, source) {
+  const { getHexEngineExports, resetHexEngineForTest } = await import('../../js/core/hex-engine-wasm.js');
+  const { extractElfFunctions } = await import('../../tools/decompiler/corpus/build-corpus.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-proto-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  const so = path.join(dir, 'guard.so');
+  execFileSync('aarch64-linux-gnu-gcc', ['-O2','-shared','-fPIC','-fno-optimize-sibling-calls','-x','c','-','-o',so], {
+    input:source,
+  });
+  const elf = fs.readFileSync(so);
+  const text = execFileSync('aarch64-linux-gnu-objdump', ['-d',so], {encoding:'utf8'});
+  const target = BigInt('0x' + new RegExp('([0-9a-f]+) <' + name + '@plt>:').exec(text)[1]);
+  const fn = extractElfFunctions(elf, 'guard').find(f => f.name === 'guard');
+  const flags = [];
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const Native = WebAssembly.Instance;
+  try {
+    WebAssembly.Instance = function(module, imports) {
+      const ex = new Native(module, imports).exports;
+      return { exports:{ ...ex, hex_engine_user_ctx_add_call_proto(...args) {
+        if (args[0] === target) flags.push(args[3]);
+        return ex.hex_engine_user_ctx_add_call_proto(...args);
+      } } };
+    };
+    assert.ok(getHexEngineExports());
+  } finally { WebAssembly.Instance = Native; }
+  const run = (options = {}) => {
+    flags.length = 0;
+    const result = wasmDecompileArm64Function({
+      words:Uint32Array.from(fn.words_hex, Number), baseAddr:BigInt(fn.base), funcName:'guard',
+      fileBytes:elf, symbolFor:addr => addr === target ? name + '@plt' : null,
+      allowHelperInlining:false, ...options,
+    });
+    assert.ok(result?.pseudocode);
+    return [...flags];
+  };
+  const replace = (name, other) => {
+    const fileBytes = Buffer.from(elf);
+    const pos = fileBytes.indexOf(name + '\0');
+    assert.ok(pos >= 0);
+    fileBytes.write(other, pos);
+    return {fileBytes};
+  };
+  const unversioned = Buffer.from(elf);
+  // Remove DT_VERSYM without disturbing DT_JMPREL or the PLT.
+  const dynamic = Array.from({length:elf.readUInt16LE(56)}, (_, i) =>
+    Number(elf.readBigUInt64LE(32)) + i * elf.readUInt16LE(54)).find(p => elf.readUInt32LE(p) === 2);
+  let tag = Number(elf.readBigUInt64LE(dynamic + 8));
+  while (elf.readBigUInt64LE(tag) !== 0x6ffffff0n) {
+    assert.notEqual(elf.readBigUInt64LE(tag), 0n);
+    tag += 16;
+  }
+  unversioned.writeBigUInt64LE(21n, tag);
+  // REG-ELF-STACK-FAIL-RELA. Locate the exact record in this linked fixture
+  // independently of the bridge's dynamic-tag and PLT decoder.
+  const relocs = execFileSync('aarch64-linux-gnu-readelf', ['-rW',so], {encoding:'utf8'});
+  const [,offset,info] = new RegExp(
+    '^([0-9a-f]+)\\s+([0-9a-f]+)\\s+R_AARCH64_JUMP_SLOT\\s+\\w+\\s+' + name + '@GLIBC_2\\.17\\s', 'm').exec(relocs);
+  const record = Buffer.alloc(24);
+  record.writeBigUInt64LE(BigInt('0x' + offset));
+  record.writeBigUInt64LE(BigInt('0x' + info),8);
+  const pos = elf.indexOf(record);
+  assert.ok(pos >= 0);
+  const addend = Buffer.from(elf), relocatable = Buffer.from(elf);
+  addend.writeBigInt64LE(8n,pos + 16);
+  relocatable.writeUInt16LE(1,16);
+  for (const [label,fileBytes] of [['JUMP_SLOT addend',addend], ['ET_REL',relocatable]]) {
+    const reject = () => assert.ok(!run({fileBytes}).some(flag => flag & 4), label);
+    if (name === '__stack_chk_fail') await t.test('REG-ELF-STACK-FAIL-RELA rejects ' + label, reject);
+    else reject();
+  }
+  for (const [label, options] of Object.entries({
+    unversioned:{fileBytes:unversioned}, soname:replace('libc.so.6','libx.so.6'),
+    version:replace('GLIBC_2.17','GLIBC_2.18'), swift:{funcName:'$s5guard'},
+    ilp32:{ilp32:true}, pointer32:{pointerSizeBytes:4},
+    user:{userOverlayOpts:{notes:{names:new Map([[target, name]])}}},
+    deferred:{functionPrototype:{name:'guard',returnType:'void',params:[]},
+      userOverlayOpts:{notes:{names:new Map([[target,'my_failure']])}}},
+    renamed:{symbolFor:() => 'my_failure'},
+  })) assert.ok(!run(options).some(flag => flag & 4), label);
+  assert.deepEqual(run(), [6]);
+}

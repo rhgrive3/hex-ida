@@ -149,6 +149,12 @@ HEX_WASM_EXPORT("hex_engine_elf_display_filter")
 HexStatus hex_engine_elf_display_filter(const uint8_t* bytes, uint32_t size, uint32_t kind,
                                         uint64_t* spans, uint32_t count);
 
+// REG-ELF-LOCAL-BSS (wasm-ir-v2-unk-globals). Replace up to 32 VAs
+// with proven local zero-fill sizes, or zero for unavailable evidence.
+HEX_WASM_EXPORT("hex_engine_elf_local_bss_sizes")
+HexStatus hex_engine_elf_local_bss_sizes(const uint8_t* image, uint32_t size,
+                                         uint64_t* addresses, uint32_t count);
+
 // Batch for legacy global_ references and line notes. On return each
 // input VA is replaced with a packed offset and byte length. Sparse
 // results are provisional until every planned filter has completed.

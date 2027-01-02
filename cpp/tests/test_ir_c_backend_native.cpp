@@ -1,6 +1,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <string>
 #include <sys/wait.h>
@@ -11,6 +13,7 @@
 #include "decompiler/ir/ir_expr_simplify.hpp"
 #include "decompiler/ir/ir_c_validate.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/passes/arm64_ir_pipeline.hpp"
 
 using namespace hex::decompiler::ir;
 
@@ -1622,6 +1625,79 @@ static void test_unnamed_vec128_wide_decl_uses_u128() {
   CHECK(std::strstr(res.printed.text, "hex_vec128_t") == nullptr);
 }
 
+// REG-EXPANDED-OPERANDS: count occurrences, not distinct CExpr addresses.
+// A ternary may share its divisor between a guard and the actual division.
+static uint32_t expanded_nodes(const CExpr* e, uint32_t depth = 1u) {
+  if (!e) return 0u;
+  CHECK(depth <= 12u);
+  CHECK(!e->arg_count);
+  return 1u + expanded_nodes(e->lhs, depth + 1u) + expanded_nodes(e->rhs, depth + 1u) +
+         expanded_nodes(e->third, depth + 1u);
+}
+
+static void test_expanded_operand_budget() {
+  for (bool display : {false, true}) {
+    for (uint8_t width : {32u, 64u}) {
+      const auto run = [&](IrOp op, uint32_t steps, uint32_t shift, bool narrow) {
+        MiniIrBuilder b;
+        const uint64_t addr = 0xC000u;
+        const uint32_t x = b.param(reg_slot_gp(0u), width, addr);
+        const uint32_t rhs = op == OP_ROR ? b.konst(shift, width, addr)
+                                           : b.param(reg_slot_gp(1u), width, addr);
+        uint32_t cur = x;
+        IrType types[128]{};
+        TypeSource sources[128]{};
+        for (uint32_t i = 0u; i < steps; ++i) {
+          const bool rotate = op == OP_ROR;
+          cur = b.add(op, width, rotate ? cur : rhs, rotate ? rhs : cur, kNoVal, 0u, addr + i * 4u);
+          if (narrow) types[cur] = IrType::uint_n(8u);
+        }
+        IrTypeMap map{b.count, types, sources};
+        BlockTerm term{};
+        term.op = TERM_RET;
+        term.val = cur;
+        term.pc = addr + steps * 4u;
+        term.succ_true = term.succ_false = -1;
+        static uint8_t buf[1024u * 1024u];
+        hex::Arena arena;
+        arena.init_fixed(buf, sizeof(buf));
+        IrCBackendInput in{};
+        in.insts = b.insts; in.io_inst_count = &b.count; in.inst_cap = 128u;
+        in.block_terms = &term; in.block_count = 1u; in.block_addrs = &addr;
+        if (narrow) in.types = &map;
+        IrCBackendConfig cfg{};
+        cfg.display_abi_gaps = display;
+        cfg.ret_type = CType::u(width);
+        const auto res = run_ir_c_backend(arena, in, cfg);
+        CHECK(res.ok && !res.validate_failed() && !res.printed.truncated);
+        if (steps == 1u || narrow || shift == 0u) {
+          CHECK(res.func_ast.local_count == 0u);
+          return;
+        }
+        CHECK(res.func_ast.local_count > 0u && res.func_ast.local_count < steps);
+        CHECK(res.printed.text_len < 4096u);
+        const CStmt* body = res.func_ast.body;
+        CHECK(body && body->stmt_count > 1u);
+        for (uint32_t i = 0u; i < body->stmt_count; ++i) {
+          const CStmt* stmt = body->stmts[i];
+          CHECK(stmt->kind == CSTMT_ASSIGN || stmt->kind == CSTMT_RETURN);
+          CHECK(expanded_nodes(stmt->rhs ? stmt->rhs : stmt->expr) <= 48u);
+          if (stmt->kind == CSTMT_ASSIGN) {
+            CHECK(stmt->expr->type.width_bits == width && !stmt->expr->type.ptr_depth);
+            CHECK(stmt->expr->type.kind == CTYPE_UINT || stmt->expr->type.kind == CTYPE_INT);
+          }
+        }
+      };
+      for (IrOp op : {OP_ROR, OP_SDIV, OP_UDIV}) {
+        run(op, 1u, 5u, false);
+        run(op, 11u, 5u, false);
+      }
+      run(OP_ROR, 11u, 0u, false);
+      run(OP_ROR, 3u, 5u, true);  // A uint8_t temporary would lose word bits.
+    }
+  }
+}
+
 static void test_deep_ptr_access_chain_materializes() {
   MiniIrBuilder b;
   BlockTerm term{};
@@ -1973,6 +2049,134 @@ static void test_call_clobber_x0_x3_multi_gp_and_scratch_fail_closed() {
     CHECK(res.unhandled_op_count > 0u);
     CHECK(res.validate_failed());
   }
+}
+
+// REG-NEON-FRINT-SIZE: inline NaN handling truncated both the 235 stores
+// and the 247-round chain at 262144 bytes. Repeating the raw bit-cast after
+// LDR D0,[X1] also truncated 233 FRINTN stores (REG-NEON-FRINT-SCALAR).
+static void emit_repeated_frint(std::ofstream& source, const char* name, unsigned count,
+                                uint32_t op, bool stores, uint32_t load = 0) {
+  std::vector<uint32_t> words;
+  if (load) words.push_back(load);
+  for (unsigned i = 0; i < count; ++i) {
+    words.push_back(op);
+    if (stores) words.push_back(0x3d800003u | (i << 10));  // STR Q3,[X0,#16*i]
+  }
+  words.push_back(0xd65f03c0u);
+  std::vector<uint8_t> out_mem(8u << 20), scratch_mem(16u << 20);
+  hex::Arena out, scratch;
+  out.init_fixed(out_mem.data(), out_mem.size());
+  scratch.init_fixed(scratch_mem.data(), scratch_mem.size());
+  IrV2Inputs in{};
+  in.words = words.data();
+  in.word_count = words.size();
+  in.base_addr = 0x2000u;
+  in.name = name;
+  in.name_len = std::strlen(in.name);
+  in.output_intent = IrV2OutputIntent::Recompile;
+  IrV2Result r{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK);
+  CHECK(r.validate.ok && !r.loss_flags && r.text && r.text_len < 262144u);
+  source << r.text << '\n';
+}
+
+// REG-NEON-FRINT-SNAN: GCC -O2 returned 0x7f800001 unchanged for
+// 0ea18800 d65f03c0. Compare every result bit with the original A64 leaf,
+// including quiet payloads, signed zeros, infinities and the cleared .2S top.
+static void test_neon_frint_nan_bits() {
+  namespace fs = std::filesystem;
+  char dir[] = "/tmp/hex-frint-nan-XXXXXX";
+  CHECK(mkdtemp(dir));
+  std::ofstream source(fs::path(dir) / "round.c");
+  source << R"(
+#include <stdint.h>
+#include <stdio.h>
+#ifdef ORACLE
+typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));
+#endif
+)";
+  std::string calls;
+  for (uint32_t op : {0x0e218800u, 0x0ea18800u, 0x0e219800u, 0x0ea19800u, 0x2e218800u}) {
+    for (uint32_t shape : {0u, 0x40000000u, 0x40400000u}) {
+      const uint32_t words[] = {op | shape, 0xd65f03c0u};
+      char name[24];
+      std::snprintf(name, sizeof(name), "round_%08x", words[0]);
+      static uint8_t out_mem[256 * 1024], scratch_mem[256 * 1024];
+      hex::Arena out, scratch;
+      out.init_fixed(out_mem, sizeof(out_mem));
+      scratch.init_fixed(scratch_mem, sizeof(scratch_mem));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = 2;
+      in.base_addr = 0x2000u;
+      in.name = name;
+      in.name_len = std::strlen(name);
+      in.output_intent = IrV2OutputIntent::Recompile;
+      IrV2Result r{};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok && r.text);
+      source << "#ifdef ORACLE\nextern hex_vec128_t " << name << "(hex_vec128_t);\n"
+             << "__asm__(\".text\\n.global " << name << "\\n" << name
+             << ": .inst " << words[0] << "\\nret\");\n"
+             << "#else\n" << r.text << "\n#endif\n";
+      calls += "  check(" + std::string(name) + ", \"" + name + "\");\n";
+    }
+  }
+  source << "#ifndef ORACLE\n";
+  emit_repeated_frint(source, "round_stores", 235, 0x6e218803u, true);
+  emit_repeated_frint(source, "round_chain", 247, 0x6e218800u, false);
+  emit_repeated_frint(source, "round_scalar", 233, 0x4e218803u, true, 0xfd400020u);
+  source << R"(
+#endif
+typedef union { uint64_t bits[2]; hex_vec128_t v; } Vec;
+static void check(hex_vec128_t (*fn)(hex_vec128_t), const char *name) {
+  static const volatile Vec inputs[] = {
+    {{0xff9234567f800001, 0x7fbfffffff800001}},
+    {{0x7fc00000ffea4321, 0xff8000007f800000}},
+    {{0x8000000000000000, 0x40200000bf000000}},
+    {{0x7f7fffffff7fffff, 0x8000000100000001}},
+    {{0x7ff0000000000001, 0xfff7abcdef012345}},
+    {{0xfff8000000000000, 0x7ff8123456789abc}},
+    {{0x7ff0000000000000, 0xfff0000000000000}},
+    {{0x0000000000000000, 0x8000000000000000}},
+    {{0xbfe0000000000000, 0x4004000000000000}},
+    {{0x7fefffffffffffff, 0x8000000000000001}}
+  };
+  for (unsigned i = 0; i < sizeof(inputs)/sizeof(*inputs); ++i) {
+    Vec result = {.v = fn(inputs[i].v)};
+    printf("%s %u %016llx %016llx\n", name, i,
+           (unsigned long long)result.bits[0], (unsigned long long)result.bits[1]);
+  }
+}
+int main(void) {
+#ifndef ORACLE
+  Vec input = {{0xff9234567f800001, 0x40200000bf000000}}, stored[235] = {0};
+  Vec expected = {{0xffd234567fc00001, 0x40400000bf800000}};
+  round_stores(stored, input.v);
+  for (unsigned i = 0; i < 235; ++i)
+    if (__builtin_memcmp(&stored[i], &expected, 16)) return 1;
+  Vec chained = {.v = round_chain(input.v)};
+  if (__builtin_memcmp(&chained, &expected, 16)) return 2;
+  // The low lanes are sNaN and +2.5. LDR D0 zeros the upper two lanes.
+  uint64_t bits = 0x402000007f800001;
+  double scalar;
+  __builtin_memcpy(&scalar, &bits, 8);
+  round_scalar(stored, &scalar);
+  for (unsigned i = 0; i < 233; ++i)
+    if (stored[i].bits[0] != 0x400000007fc00001 || stored[i].bits[1]) return 3;
+#endif
+)" << calls << "}\n";
+  source.close();
+  CHECK(source.good());
+  const std::string cmd = std::string("cd ") + dir +
+      " && (if command -v clang-18 >/dev/null; then cc=clang-18; else cc=clang; fi; "
+      "aarch64-linux-gnu-gcc -static -O2 -DORACLE round.c -o oracle && "
+      "qemu-aarch64 ./oracle > expected && test -s expected && "
+      "gcc -O2 round.c -o g -lm && ./g > gcc.out && "
+      "$cc -O2 round.c -o c -lm && ./c > clang.out && "
+      "diff -U0 expected gcc.out && diff -U0 expected clang.out)";
+  const int status = std::system(cmd.c_str());
+  fs::remove_all(dir);
+  CHECK(status == 0);
 }
 
 static void test_neon_cluster2_int_bitwise_lane_permute_and_fail_closed() {
@@ -6374,7 +6578,611 @@ static void test_r15_role_s_frame_epilogue_stack_copy_gp2_ret() {
   }
 }
 
+// REG-ELF-FP-PARSE: strtod reads two pointers in X0/X1 and returns
+// a double in D0. Neither a spelling nor an integer result certifies it.
+static void check_elf_float_converters() {
+  for (const auto name : {hex::StringView("strtod"), hex::StringView("atof"), hex::StringView("strtof")}) {
+    SsaCallSite site{};
+    site.has_proto = site.library_proto = site.ret_declared = true;
+    site.target = site.abi.call_target = 0x9000u;
+    site.abi.variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    site.abi.ret.kind = hex::decomp::ir::CallReturnKind::FP_SCALAR;
+    site.abi.ret.bits = name == "strtof" ? 32u : 64u;
+    site.abi.fp_ret_mask = 1u;
+    site.arg_count = name == "atof" ? 1u : 2u;
+    for (uint32_t i = 0; i < site.arg_count; ++i) {
+      auto& arg = site.abi.args[i];
+      arg.kind = hex::decomp::ir::CallArgBindingKind::REG;
+      arg.reg_count = 1u;
+      arg.regs[0].bank = hex::abi::RegBank::GP;
+      arg.regs[0].index = i;
+      arg.param_index = i;
+      arg.abi_class = hex::abi::AbiClass::POINTER;
+      arg.bits = 64u;
+    }
+    const auto result = CType::f(site.abi.ret.bits);
+    auto match = [&]() { return library_signature(site, name, site.arg_count, result); };
+    const auto* sig = match();
+    CHECK(sig && sig->param_types[0].is_const && sig->param_types[0].ptr_depth == 1u);
+    if (site.arg_count == 2) CHECK(sig->param_types[1].ptr_depth == 2u && !sig->param_types[1].is_const);
+    CHECK(!library_signature(site, name, site.arg_count, CType::u(64u)));
+    site.abi.fp_ret_mask = 2u;
+    CHECK(!match());
+    site.abi.fp_ret_mask = 1u;
+    site.abi.gp_ret_mask = 1u;
+    CHECK(!match());
+    site.abi.gp_ret_mask = 0;
+    site.library_proto = false;
+    CHECK(!match());
+    site.library_proto = true;
+    site.abi.args[0].regs[0].index = 1u;
+    CHECK(!match());
+  }
+}
+
+// REG-SPLIT-SAVE: a shrink-wrapped save joins an untouched register
+// before a second save on the cold path. Exercise real A64 lifting, the
+// library ABI table and the emitted function, including the bypass edge.
+static void test_split_save() {
+  struct Symbols {
+    hex::abi::TypeDesc args[3]{};
+    bool library;
+    static const char* name(uint64_t address) {
+      return address == 0x1100 ? "strtol" : "__stack_chk_fail";
+    }
+  };
+  auto run = [](uint32_t endptr, uint32_t observe, bool library, uint32_t save = 0xa9015bf5,
+                const hex::decompiler::UserDecompileContext* ctx = nullptr) {
+    const uint32_t words[] = {
+        0xd10103ff, 0xa9037bfd,  // sub sp,sp,#64; stp x29,x30,[sp,#48]
+        0xb40000c0, save,  // cbz x0,join; stp x21,x22,[sp,#16]
+        endptr, 0x52800142,      // add x1,sp,#off; mov w2,#10
+        0x9400003a, 0xa9415bf5,  // bl strtol; ldp x21,x22,[sp,#16]
+        observe, 0xb5000080,     // join: nop; cbnz x0,fail
+        0xa9437bfd, 0x910103ff, 0xd65f03c0,
+        0xa9015bf5, 0x94000072,  // fail: stp x21,x22,[sp,#16]; bl __stack_chk_fail
+    };
+    Symbols symbols{{}, library};
+    SsaCallProtoLookup lookup{};
+    lookup.user = &symbols;
+    lookup.resolve = [](void* user, uint64_t target, uint32_t, hex::abi::CallPrototype* proto) {
+      auto& s = *static_cast<Symbols*>(user);
+      if (!hex::decompiler::passes::resolve_known_library_call_proto(
+              Symbols::name(target), proto, s.args, 3u, true)) return false;
+      if (target == 0x1100 && !s.library) proto->library_proto = false;
+      return true;
+    };
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = 0x1000;
+    in.name = "split_save";
+    in.name_len = 10;
+    in.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.callee_name = [](void*, uint64_t address, uint32_t* len) {
+      const auto* name = Symbols::name(address);
+      *len = std::strlen(name);
+      return name;
+    };
+    if (ctx) {
+      in.user_ctx = ctx;
+      in.callee_name = nullptr;
+    }
+    static uint8_t out[1 << 20], scratch[2 << 20];
+    hex::Arena oa, sa;
+    oa.init_fixed(out, sizeof(out));
+    sa.init_fixed(scratch, sizeof(scratch));
+    IrV2Result result{};
+    CHECK(decompile_arm64_ir_v2(oa, sa, in, &result) == HEX_OK);
+    CHECK(result.text);
+    return std::string(result.text, result.text_len);
+  };
+  constexpr uint32_t sp = 0x910003e1, nop = 0xd503201f;
+  const auto clean = run(sp, nop, true);
+  CHECK(clean.find("in_x") == std::string::npos);
+  CHECK(clean.find("__hex_entry_register") == std::string::npos);
+  CHECK(clean.find("__hex_save_entry_registers") == std::string::npos);
+  CHECK(clean.find(" = strtol(") != std::string::npos);
+  CHECK(clean.find("__stack_chk_fail();") != std::string::npos);
+  CHECK(clean == run(sp, nop, true));
+  // End pointer overlaps X21, symbol without library evidence, or a
+  // genuine read of the joined register (str x21,[x0]).
+  CHECK(run(0x910043e1, nop, true).find("in_x21") != std::string::npos);
+  CHECK(run(sp, nop, false).find("in_x21") != std::string::npos);
+  CHECK(run(sp, 0xf9000015, true).find("in_x21") != std::string::npos);
+  CHECK(run(sp, nop, true, nop).find("in_x21") != std::string::npos);  // no reaching save
+
+  // REG-SPLIT-SAVE. The bridge stores its verified import in the same
+  // context as explicit names. Even with a trusted ABI resolver, an
+  // ordinary rename or a conflicting prototype must not remove the save.
+  hex::decompiler::UserDecompileContext ctx{};
+  ctx.reset();
+  auto emit_import = [&]() { return run(sp, nop, true, 0xa9015bf5, &ctx); };
+  CHECK(ctx.add_name(0x1100, "strtol", 6) == HEX_OK);
+  CHECK(emit_import().find("in_x21") != std::string::npos);
+  CHECK(ctx.add_call_proto(0x1100, 0, 9, 2, nullptr, 0) == HEX_OK);
+  CHECK(emit_import().find("in_x21") != std::string::npos);
+  CHECK(ctx.add_call_proto(0x1100, 1, 9, 6, nullptr, 0) == HEX_OK);
+  CHECK(emit_import().find("in_x21") != std::string::npos);
+  CHECK(ctx.add_call_proto(0x1100, 0, 9, 6, nullptr, 0) == HEX_OK);
+  const auto verified = emit_import();
+  CHECK(verified.find("in_x") == std::string::npos);
+  CHECK(verified.find("__hex_entry_register") == std::string::npos);
+  CHECK(verified.find("__hex_save_entry_registers") == std::string::npos);
+  CHECK(verified.find(" = strtol(") != std::string::npos);
+  CHECK(run(sp, nop, false, 0xa9015bf5, &ctx).find("in_x21") != std::string::npos);
+  CHECK(ctx.add_name(0x1100, "_strtol", 7) == HEX_OK);
+  CHECK(emit_import().find("in_x21") != std::string::npos);
+}
+
+// REG-INDEXED-SPLIT-SAVE: a 16-byte local table precedes a conditional
+// save. Both the indexed store and the signed-index load must survive.
+static void test_indexed_split_save() {
+  auto run = [](uint32_t xmask, uint32_t store, uint32_t wmask) {
+    const uint32_t words[] = {
+        0xd100c3ff, 0xb40000e0,  // sub sp,sp,#48; cbz x0,join
+        0xa90153f3, xmask, store, // stp x19,x20,[sp,#16]; and x2,x1,#mask; str ...
+        wmask, 0xb863dbe0,       // and w3,w0,#mask; ldr w0,[sp,w3,sxtw #2]
+        0xa94153f3, 0xb4000040,  // ldp x19,x20,[sp,#16]; join: cbz x0,done
+        0xa90153f3, 0x9100c3ff, 0xd65f03c0,
+    };
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = 0x1000;
+    in.name = "indexed";
+    in.name_len = 7;
+    in.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    static uint8_t out[1 << 20], scratch[2 << 20];
+    hex::Arena oa, sa;
+    oa.init_fixed(out, sizeof(out));
+    sa.init_fixed(scratch, sizeof(scratch));
+    IrV2Result result{};
+    CHECK(decompile_arm64_ir_v2(oa, sa, in, &result) == HEX_OK);
+    CHECK(result.text);
+    return std::string(result.text, result.text_len);
+  };
+  constexpr uint32_t x3 = 0x92400422, w3 = 0x12000403, store = 0xb8227be0;
+  const auto text = run(x3, store, w3);
+  CHECK(text.find("in_x") == std::string::npos);
+  CHECK(text.find("__hex_entry_register") == std::string::npos);
+  CHECK(text.find("__hex_save_entry_registers") == std::string::npos);
+  CHECK(text.find("*(uint32_t*)") != std::string::npos);
+  CHECK(text.find(" = *(uint32_t*)") != std::string::npos);
+  CHECK(text.find("<< 2)) = a1;") != std::string::npos);
+  // Wider masks, widening the access and dropping the mask all reach
+  // the save. A signed W index with bit 31 set has no unsigned bound.
+  CHECK(run(0x92400822, store, w3).find("in_x19") != std::string::npos);
+  CHECK(run(x3, store, 0x12000803).find("in_x19") != std::string::npos);
+  CHECK(run(x3, 0xf8227be0, w3).find("in_x19") != std::string::npos);
+  CHECK(run(x3, 0xb8217be0, w3).find("in_x19") != std::string::npos);
+  CHECK(run(x3, store, 0x12010403).find("in_x19") != std::string::npos);
+}
+
+// REG-CTYPE-DECL: he-093-O0 stored W0 of tolower through STRB and declared
+// it as uint8_t tolower(). Only the verified import has the C11 prototype.
+static void check_elf_ctype_imports() {
+  static constexpr hex::StringView names[] = {
+      "tolower", "toupper", "isalpha", "isdigit", "isalnum", "isspace", "islower",
+      "isupper", "isxdigit", "ispunct", "isprint", "stpncpy", "strncat"};
+  for (const auto name : names) {
+    const bool copy = name == "stpncpy" || name == "strncat";
+    SsaCallSite site{};
+    site.has_proto = site.library_proto = site.ret_declared = true;
+    site.target = site.abi.call_target = 0x9000u;
+    site.abi.variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    site.abi.ret.kind = hex::decomp::ir::CallReturnKind::GPR1;
+    site.abi.ret.bits = copy ? 64u : 32u;
+    site.abi.gp_ret_mask = 1u;
+    site.arg_count = copy ? 3u : 1u;
+    for (uint32_t i = 0; i < site.arg_count; ++i) {
+      auto& arg = site.abi.args[i];
+      arg.kind = hex::decomp::ir::CallArgBindingKind::REG;
+      arg.reg_count = 1u;
+      arg.regs[0].bank = hex::abi::RegBank::GP;
+      arg.regs[0].index = i;
+      arg.param_index = i;
+      arg.abi_class = copy && i < 2u ? hex::abi::AbiClass::POINTER : hex::abi::AbiClass::INTEGER;
+      arg.bits = copy ? 64u : 32u;
+    }
+    auto match = [&] { return library_signature(site, name, site.arg_count, CType::u(site.abi.ret.bits)); };
+    const auto* sig = match();
+    CHECK(sig && sig->param_count == site.arg_count && !sig->is_variadic);
+    if (copy) {
+      CHECK(sig->ret_type.ptr_depth == 1u && !sig->ret_type.is_const);
+      CHECK(sig->param_types[0].ptr_depth == 1u && !sig->param_types[0].is_const);
+      CHECK(sig->param_types[1].ptr_depth == 1u && sig->param_types[1].is_const);
+      CHECK(!sig->param_types[2].ptr_depth);
+    } else {
+      CHECK(sig->ret_type.equals(CType::i(32u)) && sig->param_types[0].equals(CType::i(32u)));
+    }
+    site.library_proto = false;
+    CHECK(!match());
+    site.library_proto = true;
+    site.abi.variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+    CHECK(!match());
+    site.abi.variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    site.abi.args[0].bits ^= 96u;  // 32 <-> 64
+    CHECK(!match());
+    site.abi.args[0].bits ^= 96u;
+    site.abi.gp_ret_mask = 3u;
+    CHECK(!match());
+  }
+}
+
+// Lift real A64 words with imports at 0x1100 and 0x1200. The prototypes come
+// from the same library table and verified-import bit that the bridge uses.
+struct ImportCase {
+  const char* first = "strlen";
+  const char* second = "__stack_chk_fail";
+  bool verify_first = true;
+  bool verify_second = true;
+  bool name_only = false;
+  hex::abi::Arm64AbiVariant variant = hex::abi::Arm64AbiVariant::AAPCS64;
+  const hex::decompiler::UserDecompileContext* ctx = nullptr;
+  hex::abi::TypeDesc args[3]{};
+};
+
+static std::string emit_import_case(const std::vector<uint32_t>& words, ImportCase c) {
+  SsaCallProtoLookup lookup{};
+  lookup.user = &c;
+  lookup.resolve = [](void* user, uint64_t target, uint32_t, hex::abi::CallPrototype* proto) {
+    auto& s = *static_cast<ImportCase*>(user);
+    const bool first = target == 0x1100;
+    if (!hex::decompiler::passes::resolve_known_library_call_proto(
+            first ? s.first : s.second, proto, s.args, 3u, first ? s.verify_first : s.verify_second))
+      return false;
+    proto->name_only = !first && s.name_only;
+    return true;
+  };
+  IrV2Inputs in{};
+  in.words = words.data();
+  in.word_count = static_cast<uint32_t>(words.size());
+  in.base_addr = 0x1000;
+  in.name = "import_case";
+  in.name_len = 11;
+  in.abi_variant = c.variant;
+  in.protos = &lookup;
+  if (c.ctx) {
+    in.user_ctx = c.ctx;
+  } else {
+    in.callee_name_user = &c;
+    in.callee_name = [](void* user, uint64_t address, uint32_t* len) {
+      const auto& s = *static_cast<const ImportCase*>(user);
+      const char* name = address == 0x1100 ? s.first : s.second;
+      *len = std::strlen(name);
+      return name;
+    };
+  }
+  static uint8_t out[1 << 20], scratch[2 << 20];
+  hex::Arena oa, sa;
+  oa.init_fixed(out, sizeof(out));
+  sa.init_fixed(scratch, sizeof(scratch));
+  IrV2Result result{};
+  CHECK(decompile_arm64_ir_v2(oa, sa, in, &result) == HEX_OK);
+  CHECK(result.text);
+  return std::string(result.text, result.text_len);
+}
+
+static std::string parameter_list(const std::string& text) {
+  const auto begin = text.find("import_case(");
+  CHECK(begin != std::string::npos);
+  return text.substr(begin, text.find(')', begin) - begin);
+}
+
+// REG-TRAP-SAVE: he-017-O1 saves X21 on one path, exposes its frame to
+// strcmp, and saves X21 again before __stack_chk_fail. The second value is
+// PHI(entry, reload), which was declared as a uint64_t in_x21 parameter.
+static void test_trap_block_saves() {
+  constexpr uint32_t nop = 0xd503201f, save = 0xa9015bf5;
+  auto run = [](uint32_t extra, uint32_t store, ImportCase c = {}, uint32_t extra2 = 0xd503201f,
+                uint32_t observe = 0xd503201f) {
+    return emit_import_case({
+        0xd10103ff, 0xa9037bfd,              // sub sp,sp,#64; stp x29,x30,[sp,#48]
+        0xb40000c0, 0xa9015bf5,              // cbz x0,join; stp x21,x22,[sp,#16]
+        0xaa0003f5, 0x910003e0,              // mov x21,x0; mov x0,sp
+        0x9400003a, 0xa9415bf5,              // bl strlen; ldp x21,x22,[sp,#16]
+        observe, 0xb5000080,                 // join: nop; cbnz x0,fail
+        0xa9437bfd, 0x910103ff, 0xd65f03c0,  // ldp x29,x30; add sp; ret
+        extra, extra2, store,                // fail: stp x21,x22,[sp,#16]
+        0x94000070,                          // bl __stack_chk_fail
+    }, c);
+  };
+  auto leaks = [](const std::string& text) { return parameter_list(text).find("in_x2") != std::string::npos; };
+  const auto clean = run(nop, save);
+  CHECK(!leaks(clean));
+  CHECK(clean.find("strlen(") != std::string::npos);
+  CHECK(clean.find("__stack_chk_fail();") != std::string::npos);
+  CHECK(clean == run(nop, save));
+  // The exposed prologue save is still observable and must stay.
+  CHECK(clean.find("in_x21 = __hex_entry_register(21)") != std::string::npos ||
+        clean.find("__hex_save_entry_registers") != std::string::npos);
+
+  // [SP+56] and [SP+64] reach the caller's frame. X2 is an opaque pointer.
+  CHECK(leaks(run(nop, 0xa903dbf5)));
+  CHECK(leaks(run(nop, 0xa9045bf5)));
+  CHECK(leaks(run(nop, 0xa9005855)));
+  // Another store, load or call in the block could publish or read it.
+  CHECK(leaks(run(0xf9000055, save)));              // str x21,[x2]
+  CHECK(leaks(run(0xf94013e9, save, {}, 0xf90003e9)));  // ldr x9,[sp,#32]; str x9,[sp]
+  CHECK(leaks(run(0x94000033, save)));              // bl strlen
+  // A genuine read of the joined register is an input, not a spill.
+  CHECK(leaks(run(nop, save, {}, nop, 0xf9000055)));  // str x21,[x2]
+
+  // STRB W2,[SP+16] changes one byte of saved X21 before the reload.
+  const auto damaged = emit_import_case({
+      0xd10103ff, 0xa9037bfd, 0xb40000c0, 0xa9015bf5,  // sub; stp x29; cbz x0,join; stp x21,x22
+      0x390043e2, 0x910003e0, 0x9400003a, 0xa9415bf5,  // strb w2,[sp,#16]; mov x0,sp; bl strlen; ldp
+      0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0,  // join: cbnz x0,fail; ldp; add; ret
+      0xa9015bf5, 0x94000073,                          // fail: stp x21,x22; bl __stack_chk_fail
+  }, ImportCase{});
+  CHECK(parameter_list(damaged).find("in_x21") != std::string::npos);
+
+  // X21 holds *a3 at the join. Dropping its cold save must not drop the
+  // load: [X2] is foreign memory, unlike a reload from this frame.
+  const auto foreign = emit_import_case({
+      0xd10103ff, 0xa9037bfd, 0xb4000080,  // sub sp; stp x29,x30,[sp,#48]; cbz x0,join
+      0xf9400055, 0x910003e0, 0x9400003b,  // ldr x21,[x2]; mov x0,sp; bl strlen
+      0xb5000080,                          // join: cbnz x0,fail
+      0xa9437bfd, 0x910103ff, 0xd65f03c0,
+      0xa9015bf5, 0x94000075,              // fail: stp x21,x22,[sp,#16]; bl __stack_chk_fail
+  }, ImportCase{});
+  CHECK(!leaks(foreign));
+  CHECK(foreign.find("*a3") != std::string::npos);
+
+  ImportCase c{};
+  c.verify_second = false;  // inferred prototype, as for a symbol-only name
+  CHECK(leaks(run(nop, save, c)));
+  c = {};
+  c.second = "___stack_chk_fail";  // Mach-O spelling
+  CHECK(leaks(run(nop, save, c)));
+  c = {};
+  c.variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+  CHECK(leaks(run(nop, save, c)));
+  c = {};
+  c.second = "abort";  // also void(void) and terminal, but not this guard
+  CHECK(leaks(run(nop, save, c)));
+
+  // The bridge keeps user labels and verified imports in one context.
+  hex::decompiler::UserDecompileContext ctx{};
+  ctx.reset();
+  c = {};
+  c.ctx = &ctx;
+  CHECK(ctx.add_name(0x1100, "strlen", 6) == HEX_OK);
+  CHECK(ctx.add_call_proto(0x1100, 0, 9, 6, nullptr, 0) == HEX_OK);
+  CHECK(ctx.add_name(0x1200, "__stack_chk_fail", 16) == HEX_OK);
+  c.name_only = true;
+  CHECK(leaks(run(nop, save, c)));  // renamed by the user, no prototype entry
+  c.name_only = false;
+  CHECK(ctx.add_call_proto(0x1200, 0, 9, 2, nullptr, 0) == HEX_OK);
+  CHECK(leaks(run(nop, save, c)));  // caller-inferred, no verified-import bit
+  CHECK(ctx.add_call_proto(0x1200, 0, 1, 0, nullptr, 0) == HEX_OK);
+  CHECK(leaks(run(nop, save, c)));  // explicit user prototype
+  CHECK(ctx.add_call_proto(0x1200, 0, 9, 6, nullptr, 0) == HEX_OK);
+  CHECK(!leaks(run(nop, save, c)));
+}
+
+struct TrapSaveCase {
+  const char* label;
+  const char* first;  // import at 0x1100, __stack_chk_fail is at 0x1200
+  bool in_x21, in_x22;  // still declared as parameters
+  std::vector<uint32_t> words;
+};
+
+static void check_trap_saves(const std::vector<TrapSaveCase>& cases) {
+  for (const auto& test : cases) {
+    ImportCase c{};
+    c.first = test.first;
+    const auto params = parameter_list(emit_import_case(test.words, c));
+    const bool x21 = params.find("in_x21") != std::string::npos;
+    const bool x22 = params.find("in_x22") != std::string::npos;
+    if (x21 != test.in_x21 || x22 != test.in_x22)
+      std::fprintf(stderr, "trap save, %s: %s)\n", test.label, params.c_str());
+    CHECK(x21 == test.in_x21 && x22 == test.in_x22);
+  }
+}
+
+// REG-TRAP-SAVE-DEST: he-156-O2 keeps strcat's X0 as the next
+// destination. The caller's buffer is separate from this frame, even
+// though the source string is local. Keep the actual call and trap.
+static void test_trap_save_destination() {
+  constexpr uint32_t nop = 0xd503201f;
+  auto emit = [&](uint32_t before, uint32_t after, bool trusted = true) {
+    ImportCase c{"strcat"};
+    c.verify_first = trusted;
+    return emit_import_case({
+        0xd10103ff, 0xa9037bfd,  // sub sp,sp,#64; stp x29,x30,[sp,#48]
+        0xb4000180, 0xa9015bf5,  // cbz x0,join; stp x21,x22,[sp,#16]
+        0x52800c36, 0x790003f6,  // mov w22,#97; strh w22,[sp] ("a")
+        0x52800055, before,      // mov w21,#2; nop
+        0x910003e1, 0x94000037,  // loop: mov x1,sp; bl strcat
+        after, 0x710006b5,       // nop; subs w21,w21,#1
+        0x54ffff81, 0xa9415bf5,  // b.ne loop; ldp x21,x22,[sp,#16]
+        0xb4000080, 0xa9437bfd,  // join: cbz x0,fail; ldp x29,x30,[sp,#48]
+        0x910103ff, 0xd65f03c0,  // add sp,sp,#64; ret
+        0xa9015bf5, 0x9400006d,  // fail: stp x21,x22,[sp,#16]; bl __stack_chk_fail
+    }, c);
+  };
+  const auto clean = emit(nop, nop);
+  CHECK(parameter_list(clean).find("in_x2") == std::string::npos);
+  CHECK(clean.find("strcat((char*)") != std::string::npos);
+  CHECK(clean.find("while (") != std::string::npos);
+  CHECK(clean.find("in_x21 = __hex_entry_register(21)") != std::string::npos);
+  CHECK(clean.find("__stack_chk_fail();") != std::string::npos);
+  CHECK(emit(nop, nop) == clean);
+  auto leaks = [](const std::string& text) {
+    const auto params = parameter_list(text);
+    return params.find("in_x21") != std::string::npos && params.find("in_x22") != std::string::npos;
+  };
+  CHECK(leaks(emit(0x910043e0, nop)));  // initial X0 = SP+16
+  CHECK(leaks(emit(nop, 0x910043e0)));  // loop backedge X0 = SP+16
+  CHECK(leaks(emit(0x2a0003e0, nop)));  // MOV W0,W0 loses the upper bits
+  CHECK(leaks(emit(nop, 0x91000400)));  // ADD X0,X0,#1 is not the original address
+  CHECK(leaks(emit(nop, nop, false)));  // no verified import
+}
+
+// REG-TRAP-SAVE-MARKS: every case is
+//   cbz x0,join; save; mov x0,sp; bl strlen; reload; join: cbnz x0,fail; ret
+//   fail: save X21 and X22 again; bl __stack_chk_fail
+// X22 is not saved and holds a copy of X21, so it returns clobbered and must
+// stay an input. STP X21,X22 first proved the reload for X21 and then found
+// it already visited for X22, so the result depended on the register order.
+static void test_trap_save_order() {
+  check_trap_saves({
+      {"MOV X22,X21 after the reload; STP X21,X22", "strlen", false, true, {
+          0xd10103ff, 0xa9037bfd, 0xb40000e0, 0xf9000bf5, 0xd503201f, 0x910003e0, 0x9400003a, 0xf9400bf5,
+          0xaa1503f6, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000072}},
+      {"the same, STP X22,X21", "strlen", false, true, {
+          0xd10103ff, 0xa9037bfd, 0xb40000e0, 0xf9000bf5, 0xd503201f, 0x910003e0, 0x9400003a, 0xf9400bf5,
+          0xaa1503f6, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa90157f6, 0x94000072}},
+      {"MOV X22,X21 without a reload", "strlen", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb40000c0, 0xd503201f, 0xaa1503f6, 0x910003e0, 0x9400003a, 0xd503201f,
+          0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000073}},
+      {"ADD X9,SP,X3; LDR X21,[X9]", "strlen", true, false, {
+          0xd10103ff, 0xa9037bfd, 0xb40000e0, 0xa9015bf5, 0xd503201f, 0x910003e0, 0x9400003a, 0x8b2363e9,
+          0xf9400135, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000072}},
+  });
+}
+
+// REG-TRAP-SAVE-ALIAS: the same function with one more access between the save
+// of X21,X22 at [SP+16] and its reload. Each of these may change the slot, so
+// the reload does not return the entry value.
+static void test_trap_save_aliases() {
+  check_trap_saves({
+      {"STLR X2,[SP+16]", "strlen", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb40000e0, 0xa9015bf5, 0x910043e9, 0xc89ffd22, 0x910003e0, 0x94000039,
+          0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000072}},
+      {"LDADD X2,X4,[SP+16]", "strlen", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb40000e0, 0xa9015bf5, 0x910043e9, 0xf8220124, 0x910003e0, 0x94000039,
+          0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000072}},
+      {"CAS X2,X4,[SP+16]", "strlen", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb40000e0, 0xa9015bf5, 0x910043e9, 0xc8a27d24, 0x910003e0, 0x94000039,
+          0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000072}},
+      {"ST1 {V0.D}[1],[SP+16]", "strlen", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb40000e0, 0xa9015bf5, 0x910043e9, 0x4d008520, 0x910003e0, 0x94000039,
+          0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000072}},
+      {"ADD X9,SP,X3; STR X2,[X9]", "strlen", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb40000e0, 0xa9015bf5, 0x8b2363e9, 0xf9000122, 0x910003e0, 0x94000039,
+          0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000072}},
+      {"STR X2,[X3]", "strlen", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb40000c0, 0xa9015bf5, 0xf9000062, 0x910003e0, 0x9400003a, 0xa9415bf5,
+          0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000073}},
+      {"SP + INT64_MAX + 60", "strlen", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb4000120, 0xa9015bf5, 0x92f00009, 0x8b2963e9, 0x9100f129, 0xf9000122,
+          0x910003e0, 0x94000037, 0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5,
+          0x94000070}},
+      {"AND X9,X3,#3; STR X2,[SP,X9,LSL #3]", "strlen", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb40000e0, 0xa9015bf5, 0x92400469, 0xf8297be2, 0x910003e0, 0x94000039,
+          0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000072}},
+      {"memset(sp, 0, 48)", "memset", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb4000160, 0xa9015bf5, 0x910003e0, 0x52800001, 0xd2800602, 0x94000039,
+          0x52800001, 0xd2800202, 0x910003e0, 0x94000035, 0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff,
+          0xd65f03c0, 0xa9015bf5, 0x9400006e}},
+      {"memset(sp + 31, 0, 1)", "memset", false, true, {
+          0xd10103ff, 0xa9037bfd, 0xb4000160, 0xa9015bf5, 0x91007fe0, 0x52800001, 0xd2800022, 0x94000039,
+          0x52800001, 0xd2800202, 0x910003e0, 0x94000035, 0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff,
+          0xd65f03c0, 0xa9015bf5, 0x9400006e}},
+      {"memset(sp, 0, x3)", "memset", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb4000160, 0xa9015bf5, 0x910003e0, 0x52800001, 0xaa0303e2, 0x94000039,
+          0x52800001, 0xd2800202, 0x910003e0, 0x94000035, 0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff,
+          0xd65f03c0, 0xa9015bf5, 0x9400006e}},
+      {"BLR X3", "strlen", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb40000e0, 0xa9015bf5, 0x910003e0, 0xd63f0060, 0x910003e0, 0x94000039,
+          0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000072}},
+      {"strcpy(sp, x1)", "strcpy", true, true, {
+          0xd10103ff, 0xa9037bfd, 0xb40000e0, 0xa9015bf5, 0x910003e0, 0x9400003b, 0x910003e0, 0x94000039,
+          0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000072}},
+      {"LDRB X9; STR W2,[SP,X9,LSL #2], X21 at SP+1016", "strlen", true, false, {
+          0xd11103ff, 0xf9021bfd, 0xf9021ffe, 0xb4000100, 0xf901fff5, 0x39400009, 0x93407d29, 0xb8297be2,
+          0x910003e0, 0x94000037, 0xf941fff5, 0xb50000a0, 0xf9421bfd, 0xf9421ffe, 0x911103ff, 0xd65f03c0,
+          0xf901fff5, 0x9400006f}},
+  });
+}
+
+// The same shape with a write that cannot reach the slot. LDRB gives
+// 255 * 4 + 4 == 1024, and a mask of 1 gives 1 * 8 + 8 == 16.
+static void test_trap_save_disjoint_writes() {
+  check_trap_saves({
+      {"LDRB X9; STR W2,[SP,X9,LSL #2], X21 at SP+1024", "strlen", false, false, {
+          0xd11103ff, 0xf9021bfd, 0xf9021ffe, 0xb4000100, 0xf90203f5, 0x39400009, 0x93407d29, 0xb8297be2,
+          0x910003e0, 0x94000037, 0xf94203f5, 0xb50000a0, 0xf9421bfd, 0xf9421ffe, 0x911103ff, 0xd65f03c0,
+          0xf90203f5, 0x9400006f}},
+      {"STR X2,[SP+32]", "strlen", false, false, {
+          0xd10103ff, 0xa9037bfd, 0xb40000c0, 0xa9015bf5, 0xf90013e2, 0x910003e0, 0x9400003a, 0xa9415bf5,
+          0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000073}},
+      {"AND X9,X3,#1; STR X2,[SP,X9,LSL #3]", "strlen", false, false, {
+          0xd10103ff, 0xa9037bfd, 0xb40000e0, 0xa9015bf5, 0x92400069, 0xf8297be2, 0x910003e0, 0x94000039,
+          0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff, 0xd65f03c0, 0xa9015bf5, 0x94000072}},
+      {"memset(sp, 0, 16)", "memset", false, false, {
+          0xd10103ff, 0xa9037bfd, 0xb4000160, 0xa9015bf5, 0x910003e0, 0x52800001, 0xd2800202, 0x94000039,
+          0x52800001, 0xd2800202, 0x910003e0, 0x94000035, 0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff,
+          0xd65f03c0, 0xa9015bf5, 0x9400006e}},
+      {"memset(sp + 32, 0, 16)", "memset", false, false, {
+          0xd10103ff, 0xa9037bfd, 0xb4000160, 0xa9015bf5, 0x910083e0, 0x52800001, 0xd2800202, 0x94000039,
+          0x52800001, 0xd2800202, 0x910003e0, 0x94000035, 0xa9415bf5, 0xb5000080, 0xa9437bfd, 0x910103ff,
+          0xd65f03c0, 0xa9015bf5, 0x9400006e}},
+  });
+}
+
+// REG-BYTE-INDEX and REG-UNBOUND-X1: he-016-O0 writes seen[c] in a 1024-byte
+// local array with an LDRB index, leaves SP+8 in X1 and calls the nullary
+// __ctype_b_loc. Neither can reach the X29/X30 pair at SP+1040.
+static void test_byte_indexed_frame_record() {
+  constexpr uint32_t ldrb = 0x39400000, base = 0x910023e1, store = 0xb8206820, nop = 0xd503201f;
+  auto run = [](uint32_t load, uint32_t array, uint32_t access, uint32_t before_call = 0xd503201f,
+                ImportCase c = {"__ctype_b_loc"}) {
+    return emit_import_case({
+        0xa9bf7bfd, 0x910003fd, 0xd11043ff,  // stp x29,x30,[sp,#-16]!; mov x29,sp; sub sp,sp,#0x410
+        load, 0x93407c00, 0xd37ef400,        // ldrb w0,[x0]; sxtw x0,w0; lsl x0,x0,#2
+        array, access, before_call,          // add x1,sp,#8; str w0,[x1,x0]; nop
+        0x94000037, 0xb9400be0,              // bl __ctype_b_loc; ldr w0,[sp,#8]
+        0x911043ff, 0xa8c17bfd, 0xd65f03c0,
+    }, c);
+  };
+  auto keeps_record = [](const std::string& text) {
+    return text.find("__hex_entry_register") != std::string::npos ||
+           text.find("__hex_save_entry_registers") != std::string::npos ||
+           text.find("in_x29") != std::string::npos;
+  };
+  const auto clean = run(ldrb, base, store);
+  CHECK(!keeps_record(clean));
+  CHECK(clean.find("__ctype_b_loc()") != std::string::npos);
+  CHECK(clean.find("*(uint32_t*)((uint64_t)&frame.local_418 + ") != std::string::npos);
+  CHECK(!keeps_record(run(ldrb, 0x910043e1, store)));  // 16 + 255*4 + 4 == 1040
+
+  CHECK(keeps_record(run(ldrb, 0x910053e1, store)));        // SP+20 ends at 1044
+  CHECK(keeps_record(run(0x39c00000, base, store)));        // LDRSB may index below the array
+  CHECK(keeps_record(run(0x79400000, base, store)));        // LDRH reaches 65535*4
+  CHECK(keeps_record(run(0xb9400000, base, store)));        // LDR W has no bound
+  CHECK(keeps_record(run(ldrb, 0x910043e1, 0xf8206822)));   // X store ends at 1044
+  // An address inside this function is not an import. X1 may be its argument.
+  std::vector<uint32_t> local = {
+      0xa9bf7bfd, 0x910003fd, 0xd11043ff, ldrb, 0x93407c00, 0xd37ef400, base, store, nop,
+      0x94000037, 0xb9400be0, 0x911043ff, 0xa8c17bfd, 0xd65f03c0};
+  CHECK(!keeps_record(emit_import_case(local, {"__ctype_b_loc"})));
+  local.resize(0x104 / 4, nop);
+  local.push_back(0xd65f03c0);  // 0x1100: nop; ret
+  CHECK(keeps_record(emit_import_case(local, {"__ctype_b_loc"})));
+  ImportCase c{"__ctype_b_loc"};
+  c.verify_first = false;  // X1 may be an argument of an unverified callee
+  CHECK(keeps_record(run(ldrb, base, store, nop, c)));
+  c = ImportCase{"strlen"};  // a verified argument still exposes the frame
+  CHECK(keeps_record(run(ldrb, base, store, 0x910003e0, c)));
+}
+
 int main() {
+  check_elf_ctype_imports();
+  test_trap_block_saves();
+  test_trap_save_destination();
+  test_trap_save_order();
+  test_trap_save_aliases();
+  test_trap_save_disjoint_writes();
+  test_byte_indexed_frame_record();
+  test_indexed_split_save();
+  test_split_save();
+  check_elf_float_converters();
+  test_expanded_operand_budget();
   test_user_named_base_w_index_zero_extends();
   test_half_scalar_parameter();
   test_tagged_mulh_fallback();
@@ -6417,6 +7225,7 @@ int main() {
   test_truncated_printer_fails_closed();
   test_call_clobber_v0_fp_and_v0_v3_hfa_returns();
   test_call_clobber_x0_x3_multi_gp_and_scratch_fail_closed();
+  test_neon_frint_nan_bits();
   test_neon_cluster2_int_bitwise_lane_permute_and_fail_closed();
   test_post_call_x8_and_nzcv_clobber_fail_closed();
   test_self_recursion_callee_saved_in_param_positive_and_fail_closed();

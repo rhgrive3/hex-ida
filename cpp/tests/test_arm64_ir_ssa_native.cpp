@@ -3,11 +3,19 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <string_view>
+#include <vector>
 
 #include "../include/hex_abi.hpp"
+#include "../src/decompiler/ir/ir_decompile.hpp"
+#include "../src/decompiler/ir/ir_library_inputs.hpp"
+#include "../src/decompiler/passes/arm64_ir_pipeline.hpp"
 #include "../src/decompiler/ir/arm64_decode.hpp"
 #include "../src/decompiler/ir/ir_core.hpp"
 #include "../src/decompiler/ir/ir_ssa.hpp"
+#include "../src/decompiler/ir/ir_reduction_display.hpp"
+#include "../src/decompiler/ir/ir_ssa_sccp.hpp"
+#include "../src/decompiler/ir/ir_ssa_types.hpp"
 
 using namespace hex::decompiler::ir;
 
@@ -154,8 +162,8 @@ static SsaFunction run_twice_deterministic(
 }
 
 // Shared reusable arena backing buffers (4 MiB each)
-static uint8_t g_buf1[4u * 1024u * 1024u];
-static uint8_t g_buf2[4u * 1024u * 1024u];
+alignas(IrInst) static uint8_t g_buf1[4u * 1024u * 1024u];
+alignas(IrInst) static uint8_t g_buf2[4u * 1024u * 1024u];
 
 // =============================================================================
 // 1. Straight-line ALU: Constant folding, Copy propagation, DCE
@@ -181,6 +189,10 @@ static void test_straightline_alu_and_opt() {
       enc_ret(),
   };
 
+  // REG-SSA-ARENA-REUSE. The byte-level SSA determinism contract must
+  // hold even when the two arenas last served different functions.
+  std::memset(g_buf1, 0xa5, sizeof(g_buf1));
+  std::memset(g_buf2, 0x5a, sizeof(g_buf2));
   const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
                                                  prog, static_cast<uint32_t>(sizeof(prog) / sizeof(prog[0])));
   assert(fn.num_blocks == 1u);
@@ -674,6 +686,75 @@ static void test_large_function_over_512_words() {
 }
 
 
+// REG-FP-REDUCTION-VIEWS. A separate pointer result with observable FP
+// exceptions is legal even for a full reduction. Keep both SSA roots live.
+static void test_reduction_display_width() {
+  uint32_t words[] = {
+      0x1e220026u, 0x0f000400u, 0x7100003fu, 0x540001adu, // scvtf; zero; cmp; b.le empty
+      0xaa0003e3u, 0x8b21c804u,                          // cursor and end
+      0xbc404462u, 0x1e222800u, 0xeb04007fu, 0x54ffffa1u, // ldr; fadd; cmp; b.ne loop
+      0x36000081u, 0x8b010800u, 0xbd400401u, 0x1e212800u, // optional tail via adjusted X0
+      0x1e261800u, 0xd65f03c0u, 0x1e261800u, 0xd65f03c0u};
+  SsaBuildOptions opts{};
+  opts.preserve_display_returns = true;
+  auto build = [&]() {
+    return run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), words, 18u, &opts);
+  };
+  auto fn = build();
+  assert(fn.ret_abi_ambiguous && !fn.ret_is_fp && fn.has_ret_val);
+  assert(detail::reduction_display_width(fn) == 32u);
+  unsigned returns = 0u;
+  for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+    if (fn.terms[b].op != TERM_RET) continue;
+    ++returns;
+    assert(fn.fp_returns[b].count == 1u && fn.fp_returns[b].width == 32u);
+    assert(fn.terms[b].val < fn.num_insts && !fn.insts[fn.terms[b].val].dead);
+    assert(fn.insts[fn.fp_returns[b].ids[0]].op == OP_FP_DIV);
+    auto& value = fn.insts[fn.terms[b].val];
+    if (value.op == OP_PHI) {
+      assert(value.phi_cnt == 2u);
+      auto& first = fn.phi_args[value.phi_off].val;
+      auto& second = fn.phi_args[value.phi_off + 1u].val;
+      const auto saved = first;
+      first = second;
+      second = saved; // The adjusted pointer now comes from the bypass.
+      assert(detail::reduction_display_width(fn) == 0u);
+      second = first;
+      first = saved;
+    }
+  }
+  assert(returns == 2u);
+  auto reject = [&](unsigned slot, uint32_t replacement) {
+    const auto saved = words[slot];
+    words[slot] = replacement;
+    auto neg = build();
+    assert(detail::reduction_display_width(neg) == 0u);
+    words[slot] = saved;
+  };
+  reject(0u, 0x1e230026u);  // ucvtf s6,w1, unsigned conversion
+  reject(0u, 0x9e220026u);  // scvtf s6,x1, full-width count
+  reject(11u, 0x8b010840u); // add x0,x2,x1,lsl #2, unrelated base
+  reject(12u, 0xbd400441u); // ldr s1,[x2,#4], unconsumed cursor
+  reject(13u, 0x1e222800u); // fadd s0,s0,s2, no tail dependence
+  reject(13u, 0x1e212840u); // fadd s0,s2,s1, drops the loop sum on this edge
+  reject(7u, 0x1e222840u);  // fadd s0,s2,s2, no loop-carried sum
+  reject(16u, 0x1e262800u); // fadd s0,s0,s6, conflicting exit
+  reject(10u, 0xf9000040u); // str x0,[x2], exposed pointer
+  reject(13u, 0x1e202820u); // fadd s0,s1,s0, unsupported operand order
+  reject(16u, 0x14000000u); // b ., no terminating empty-input path
+
+  // FDIV S31,S6,S0 can raise FE_DIVBYZERO even though S31 is dead.
+  uint32_t extra[19]{};
+  std::memcpy(extra, words, 14u * sizeof(uint32_t));
+  extra[3] = 0x540001cdu; // redirect b.le over the extra instruction
+  extra[14] = 0x1e2018dfu;
+  std::memcpy(extra + 15u, words + 14u, 4u * sizeof(uint32_t));
+  const auto dead = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                           extra, 19u, &opts);
+  assert(dead.ret_abi_ambiguous && detail::reduction_display_width(dead) == 0u);
+  ++g_checks;
+}
+
 static void test_float_return_with_x0_residue_ssa() {
   // he-035-O2: running float max over a pointer cursor in x0; the -10000.0f
   // constant is built in w0/w2 by MOVZ/MOVK and moved to s0. x0 is residue.
@@ -1002,7 +1083,1513 @@ static void test_jump_entry_extension() {
   check(ldr_x, 0x8b0b014au, -1);  // unshifted INT64_MIN is outside the function
 }
 
+// REG-SCCP-EDGE. A reachable predecessor can have an infeasible edge to a
+// join. Check the actual lift, optimizer and result IDs, including both arms.
+static void test_conditional_phi_constants() {
+  auto result = [](const uint32_t* code, uint32_t size) {
+    const SsaFunction f = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                 code, size);
+    const auto& ret = f.terms[f.num_blocks - 1];
+    assert(ret.op == TERM_RET && ret.val < f.num_insts && !f.insts[ret.val].dead);
+    return f.insts[ret.val];
+  };
+  // mov x8,1; mov x0,99; cbz x8,join; mov x0,42; join: ret
+  // Block 0 executes but its edge directly to the join does not.
+  uint32_t diamond[] = {enc_movz(true, 8, 1), enc_movz(true, 0, 99), enc_cbz(true, 8, 2),
+                        enc_movz(true, 0, 42), enc_ret()};
+  auto v = result(diamond, 5);
+  assert(v.op == OP_CONST && v.imm == 42 && v.width == 64 && v.phi_cnt == 0);
+  diamond[2] = enc_cbnz(true, 8, 2);
+  v = result(diamond, 5);
+  assert(v.op == OP_CONST && v.imm == 99);
+
+  // W and X tests of 1<<32 have opposite outcomes.
+  diamond[0] = enc_movz(true, 8, 1, 2);
+  diamond[2] = enc_cbz(false, 8, 2);
+  v = result(diamond, 5);
+  assert(v.op == OP_CONST && v.imm == 99);
+  diamond[2] = enc_cbz(true, 8, 2);
+  v = result(diamond, 5);
+  assert(v.op == OP_CONST && v.imm == 42);
+  diamond[2] = enc_cbz(true, 1, 2);
+  assert(result(diamond, 5).op == OP_PHI);  // unknown condition, conflicting values
+  diamond[3] = enc_movz(true, 0, 99);
+  v = result(diamond, 5);
+  assert(v.op == OP_CONST && v.imm == 99);  // same value, distinct definitions
+  diamond[3] = enc_movz(false, 0, 99);
+  assert(result(diamond, 5).op == OP_PHI);  // no W/X join conversion
+  diamond[3] = enc_ldr_uoff_x(0, 2, 0);
+  assert(result(diamond, 5).op == OP_PHI);  // unknown load
+
+  // A third predecessor contributes another 7, while only the edge carrying
+  // 99 is infeasible. A conflict on the last live arm must invalidate the join.
+  uint32_t multi[] = {enc_movz(true, 0, 7), enc_cbz(true, 1, 5), enc_movz(true, 8, 1),
+                      enc_movz(true, 0, 99), enc_cbz(true, 8, 2), enc_movz(true, 0, 7), enc_ret()};
+  v = result(multi, 7);
+  assert(v.op == OP_CONST && v.imm == 7);
+  multi[5] = enc_movz(true, 0, 8);
+  assert(result(multi, 7).op == OP_PHI);
+
+  // Missing or contradictory proof must leave the conflicting PHI alone.
+  diamond[2] = enc_cbz(true, 8, 2);
+  diamond[3] = enc_movz(true, 0, 42);
+  for (unsigned fault = 0; fault < 6; ++fault) {
+    hex::Arena arena;
+    arena.init_fixed(g_buf1, sizeof(g_buf1));
+    SsaFunction f{};
+    if (build_arm64_ssa(arena, diamond, 5, kBase, nullptr, &f) != HEX_OK) std::abort();
+    auto& branch = f.terms[0];
+    auto& phi = f.insts[f.terms[2].val];
+    assert(phi.op == OP_PHI && phi.phi_cnt == 2);
+    auto* arms = f.phi_args + phi.phi_off;
+    switch (fault) {
+      case 0: branch.width = 16; break;
+      case 1: branch.cond = 2; break;
+      case 2: branch.op = TERM_COND_BIT; branch.bit_pos = 64; break;
+      case 3: branch.succ_true = branch.succ_false; break;
+      case 4: arms[0].pred_blk = arms[1].pred_blk; break;
+      case 5: {
+        const uint32_t tmp = arms[0].val;
+        arms[0].val = arms[1].val;
+        arms[1].val = tmp;
+        break;
+      }
+    }
+    if (optimize_arm64_ssa(arena, f) != HEX_OK) std::abort();
+    assert(phi.op == OP_PHI && !phi.dead);
+  }
+
+  // Two diamonds. Only the executable 0 path of the first PHI can reach the
+  // second branch; its value is consumed through a W add before bit testing.
+  const uint32_t nested[] = {
+      enc_movz(false, 8, 0), enc_cbz(false, 8, 3), enc_movz(false, 9, 7), enc_b(2),
+      enc_movz(false, 9, 0), enc_add_imm(false, false, 10, 9, 1),
+      enc_movz(false, 0, 42), 0x3700004au, // tbnz w10, #0, +2
+      enc_movz(false, 0, 99), enc_ret(),
+  };
+  v = result(nested, 10);
+  assert(v.op == OP_CONST && v.imm == 42 && v.width == 32);
+
+  // Keep the adjacent MOVZ shortcut out of the second run: the first join
+  // must be resolved by executable edges before the arithmetic fold.
+  uint32_t separated[11] = {nested[0], enc_nop()};
+  std::memcpy(separated + 2, nested + 1, 9 * sizeof(uint32_t));
+  v = result(separated, 11);
+  assert(v.op == OP_CONST && v.imm == 42 && v.width == 32);
+
+  // The first loop entry is constant, but its backedge changes the value.
+  const uint32_t loop[] = {enc_movz(true, 0, 2), enc_sub_imm(true, false, 0, 0, 1),
+                           enc_cbnz(true, 0, -1), enc_ret()};
+  assert(result(loop, 4).op == OP_SUB);
+  ++g_checks;
+}
+
+// REG-SCCP-LOOP. The latch and header each feed the other. Both values
+// are 7 on every trip, even when the branch bypasses the second MOV.
+static void test_loop_phi_constants() {
+  auto run = [](const auto& words) {
+    return run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                   words, sizeof(words) / sizeof(words[0]));
+  };
+  auto result = [](const SsaFunction& fn) {
+    const auto& t = fn.terms[fn.insn_to_blk[fn.word_count - 1]];
+    assert(fn.loops.num_back_edges && t.op == TERM_RET && t.val < fn.num_insts);
+    assert(!fn.insts[t.val].dead);
+    return fn.insts[t.val];
+  };
+  for (unsigned wide = 0; wide <= 1; ++wide) {
+    uint32_t cycle[] = {enc_movz(wide, 0, 7), enc_cbz(true, 2, 2), enc_movz(wide, 0, 7),
+                        enc_cbnz(true, 1, -2), enc_ret()};
+    auto v = result(run(cycle));
+    assert(v.op == OP_CONST && v.imm == 7 && v.width == (wide ? 64 : 32));
+    cycle[2] = enc_movz(wide, 0, 8);
+    assert(result(run(cycle)).op == OP_PHI);
+    cycle[2] = enc_movz(!wide, 0, 7);
+    assert(result(run(cycle)).op == OP_PHI);  // no implicit W/X conversion
+  }
+
+  // The first header visit sees zero. The backedge adds 1, so a previously
+  // infeasible edge becomes live and the nonlocal exit PHI loses its constant.
+  uint32_t late[] = {enc_movz(true, 1, 0), enc_cbz(true, 1, 3), enc_movz(true, 0, 5),
+                     enc_b(2), enc_movz(true, 0, 9), enc_movz(true, 1, 1),
+                     enc_cbnz(true, 2, -5), enc_ret()};
+  assert(result(run(late)).op == OP_PHI);
+  late[5] = enc_movz(true, 1, 0);
+  const auto stable = result(run(late));
+  assert(stable.op == OP_CONST && stable.imm == 9);
+
+  // Neither the branch block nor its unconditional incoming edge changes
+  // when X1 varies. Only a notification from the header PHI can revisit it.
+  // With X2 initially 1 return 9, with X2 initially 2 return 5.
+  const uint32_t distant[] = {enc_movz(true, 1, 0), enc_b(1), enc_cbz(true, 1, 3),
+                              enc_movz(true, 0, 5), enc_b(2), enc_movz(true, 0, 9),
+                              enc_movz(true, 1, 1), enc_sub_imm(true, false, 2, 2, 1),
+                              enc_cbnz(true, 2, -7), enc_ret()};
+  assert(result(run(distant)).op == OP_PHI);
+
+  // One reachable predecessor, one impossible edge. Keep both the store
+  // and the physical CFG. W8 is zero but X8 is nonzero on every iteration.
+  uint32_t stored[] = {enc_movz(true, 8, 1, 2), enc_movz(true, 0, 9), enc_cbnz(false, 8, 2),
+                       enc_movz(true, 0, 42), enc_str_uoff_x(0, 3, 0), enc_cbnz(true, 2, -4), enc_ret()};
+  auto fn = run(stored);
+  const auto w = result(fn);
+  assert(w.op == OP_CONST && w.imm == 42);
+  unsigned writes = 0;
+  for (uint32_t i = 0; i < fn.num_insts; ++i)
+    if (!fn.insts[i].dead && fn.insts[i].op == OP_MEM_STORE) ++writes;
+  assert(writes == 1 && fn.terms[fn.insn_to_blk[2]].op == TERM_COND_ZERO);
+  stored[2] = enc_cbnz(true, 8, 2);
+  const auto x = result(run(stored));
+  assert(x.op == OP_CONST && x.imm == 9);
+  stored[1] = enc_ldr_uoff_x(0, 3, 0);
+  stored[2] = enc_cbnz(false, 8, 2);
+  fn = run(stored);
+  assert(result(fn).op == OP_PHI);
+  unsigned reads = 0;
+  for (uint32_t i = 0; i < fn.num_insts; ++i)
+    if (!fn.insts[i].dead && fn.insts[i].op == OP_MEM_LOAD) ++reads;
+  assert(reads == 1);  // LDR executes even though its outgoing edge does not
+
+  // The call may change X8. Its snapshot and both outcomes must survive.
+  const uint32_t call[] = {enc_movz(true, 8, 1), enc_bl(64), enc_movz(true, 0, 9),
+                           enc_cbnz(true, 8, 2), enc_movz(true, 0, 42), enc_cbnz(true, 2, -4), enc_ret()};
+  fn = run(call);
+  assert(result(fn).op == OP_PHI);
+  assert(fn.num_call_snaps == 1 && !fn.insts[fn.call_snaps[0].call_inst].dead);
+  ++g_checks;
+}
+
+// REG-SCCP-LOOP. Independent induction check for the actual substitutions.
+// Base: entry has no PHI or incoming edge. Step: close over all successors
+// under the proposed constants. At every arrival, including a backedge,
+// the original PHI arm must carry the exact proposed register bits. This
+// proves the invariant for arbitrary trip counts without assuming the
+// solver's facts, traversal order, predecessor list or branch evaluator.
+static bool verify_loop_certificate(const SsaFunction& fn, const IrInst* before) {
+  const auto nb = fn.num_blocks, ni = fn.num_insts;
+  if (!nb || nb > 64) return false;  // these small witnesses use one bit per predecessor
+  auto literal = [](const IrInst& v) {
+    return v.op == OP_CONST && !v.dead && v.reg_class == REG_CLASS_GP && v.mem_token == kNoVal &&
+           (v.width == 64 || (v.width == 32 && v.imm == static_cast<uint32_t>(v.imm)));
+  };
+  uint64_t structural[64]{}, incoming[64]{};
+  for (uint32_t b = 0; b < nb; ++b) {
+    if (!fn.cfg.reachable_mask[b]) continue;
+    for (uint32_t e = fn.succ_off[b]; e < fn.succ_off[b + 1]; ++e) {
+      const auto dst = static_cast<uint32_t>(fn.succ_dst[e]);
+      if (!dst || dst >= nb) return false;
+      structural[dst] |= 1ULL << b;
+    }
+  }
+  uint32_t queue[64]{}, tail = 1;
+  for (uint32_t head = 0; head < tail; ++head) {
+    const uint32_t b = queue[head];
+    const auto& t = fn.terms[b];
+    const auto lo = fn.succ_off[b], hi = fn.succ_off[b + 1];
+    int32_t only = -1;  // Unsupported predicates require both paths.
+    if (t.val < ni && literal(fn.insts[t.val]) && fn.dominates(before[t.val].block, b) &&
+        hi - lo == 2 && fn.succ_dst[lo] == t.succ_true && fn.succ_dst[lo + 1] == t.succ_false &&
+        (t.width == 32 || t.width == 64) && t.cond < 2 &&
+        (t.op == TERM_COND_ZERO || (t.op == TERM_COND_BIT && t.bit_pos < t.width))) {
+      const auto x = fn.insts[t.val].imm;
+      const auto word = t.width == 32 ? static_cast<uint32_t>(x) : x;
+      const bool nonzero = t.op == TERM_COND_ZERO ? word != 0 : ((word >> t.bit_pos) % 2) != 0;
+      only = nonzero == bool(t.cond) ? t.succ_true : t.succ_false;
+    }
+    for (uint32_t e = lo; e < hi; ++e) {
+      const auto dst = fn.succ_dst[e];
+      if (only >= 0 && dst != only) continue;
+      if (!incoming[dst]) queue[tail++] = dst;
+      incoming[dst] |= 1ULL << b;
+    }
+  }
+  for (uint32_t i = 0; i < ni; ++i) {
+    const auto& old = before[i];
+    const auto& v = fn.insts[i];
+    if (!std::memcmp(&old, &v, sizeof(v))) continue;
+    if (old.op != OP_PHI || !reg_slot_is_gp(old.slot) || !literal(v) ||
+        (old.width != 32 && old.width != 64) || v.width > old.width ||
+        old.block >= nb || !incoming[old.block] || old.phi_off > fn.num_phi_args ||
+        old.phi_cnt > fn.num_phi_args - old.phi_off) return false;
+    IrInst expected;
+    std::memcpy(&expected, &old, sizeof(old));
+    expected.op = OP_CONST;
+    expected.width = v.width;
+    expected.imm = v.imm;
+    expected.slot = kNoVal;
+    expected.phi_cnt = expected.phi_off = 0;
+    if (std::memcmp(&expected, &v, sizeof(v))) return false;
+    uint64_t missing = structural[old.block];
+    for (uint32_t j = 0; j < old.phi_cnt; ++j) {
+      const auto& arm = fn.phi_args[old.phi_off + j];
+      if (arm.pred_blk >= nb || arm.val >= ni) return false;
+      const uint64_t bit = 1ULL << arm.pred_blk;
+      const auto& src = fn.insts[arm.val];
+      if (!(missing & bit) || !fn.dominates(src.block, arm.pred_blk) ||
+          src.dead || src.reg_class != REG_CLASS_GP || src.width != v.width ||
+          (src.op != OP_PHI && !literal(src))) return false;
+      if ((incoming[old.block] & bit) && (!literal(src) || src.imm != v.imm)) return false;
+      missing ^= bit;
+    }
+    if (missing) return false;
+  }
+  return true;
+}
+
+// Snapshot the original lift. The solver may edit only instruction records.
+// Challenge the checker with an invalid answer even on rejected matches.
+static bool checked_loop_propagate(hex::Arena& arena, SsaFunction& fn) {
+  assert(fn.loops.num_back_edges);
+  const size_t size = arena.used();
+  const size_t start = reinterpret_cast<const uint8_t*>(fn.insts) - g_buf1;
+  const size_t end = start + sizeof(IrInst) * fn.num_insts;
+  assert(end <= size && size <= sizeof(g_buf2));
+  std::memcpy(g_buf2, g_buf1, size);
+  auto* before = reinterpret_cast<const IrInst*>(g_buf2 + start);
+  auto* facts = arena.alloc<uint32_t>(fn.num_insts);
+  assert(facts);
+  const bool changed = sccp::propagate(arena, fn, facts);
+  assert(!std::memcmp(g_buf1, g_buf2, start));
+  assert(!std::memcmp(g_buf1 + end, g_buf2 + end, size - end));
+  assert(verify_loop_certificate(fn, before));
+  assert(changed == (std::memcmp(fn.insts, before, end - start) != 0));
+  const auto id = fn.terms[fn.insn_to_blk[fn.word_count - 1]].val;
+  assert(id < fn.num_insts && before[id].op == OP_PHI);
+  auto& ret = fn.insts[id];
+  const auto saved = ret;
+  ret.op = OP_CONST;
+  ret.slot = kNoVal;
+  ret.phi_cnt = ret.phi_off = 0;
+  if (saved.op == OP_CONST) {
+    ret.imm = saved.imm ^ 1;
+    assert(!verify_loop_certificate(fn, before));
+  } else {
+    // Even selecting a real incoming literal is invalid if another
+    // executable edge can disagree (including the late X0=5 path).
+    const auto& orig = before[id];
+    for (uint32_t k = 0; k < orig.phi_cnt; ++k) {
+      const auto& source = before[fn.phi_args[orig.phi_off + k].val];
+      if (source.op != OP_CONST) continue;
+      ret.imm = source.imm;
+      assert(!verify_loop_certificate(fn, before));
+    }
+  }
+  if (saved.op == OP_CONST && saved.width == 32) {
+    ret.imm = saved.imm | (1ULL << 32);
+    assert(!verify_loop_certificate(fn, before));
+  }
+  ret = saved;
+  return changed;
+}
+
+static void test_loop_sccp_certificate() {
+  hex::Arena arena;
+  auto lift = [&](const auto& words) {
+    arena.init_fixed(g_buf1, sizeof(g_buf1));
+    SsaFunction fn{};
+    assert(build_arm64_ssa(arena, words, sizeof(words) / sizeof(words[0]), kBase, nullptr, &fn) == HEX_OK);
+    return fn;
+  };
+  for (unsigned wide = 0; wide <= 1; ++wide) {
+    uint32_t cycle[] = {enc_movz(wide, 0, 7), enc_cbz(true, 2, 2), enc_movz(wide, 0, 7),
+                        enc_cbnz(true, 1, -2), enc_ret()};
+    auto fn = lift(cycle);
+    assert(checked_loop_propagate(arena, fn));
+    unsigned folded = 0;
+    for (uint32_t i = 0; i < fn.num_insts; ++i) {
+      const auto& v = fn.insts[i];
+      if (v.op == OP_CONST && v.imm == 7 && v.width == (wide ? 64 : 32)) ++folded;
+    }
+    assert(folded == 4);  // two MOVs and both mutually dependent PHIs
+    fn = lift(cycle);
+    auto& phi = fn.insts[fn.terms[fn.insn_to_blk[4]].val];
+    assert(phi.phi_cnt == 2);
+    --phi.phi_cnt;
+    assert(!checked_loop_propagate(arena, fn));
+    cycle[2] = enc_movz(wide, 0, 8);
+    fn = lift(cycle);
+    assert(!checked_loop_propagate(arena, fn));
+    cycle[2] = enc_movz(!wide, 0, 7);
+    fn = lift(cycle);
+    assert(!checked_loop_propagate(arena, fn));
+  }
+  // The registered symbolic CBZ/TBZ proof covers the numeric predicate.
+  // Bind both outcomes to the real cyclic matcher for every legal bit.
+  const uint32_t loop[] = {enc_movz(true, 8, 1), enc_movz(true, 0, 99), enc_cbz(true, 8, 2),
+                           enc_movz(true, 0, 42), enc_nop(), enc_cbnz(true, 2, -1), enc_ret()};
+  for (int width = 32; width <= 64; width += 32) {
+    for (int bit = -1; bit <= width; ++bit) {
+      for (unsigned mode = 0; mode < 4; ++mode) {
+        auto fn = lift(loop);
+        auto& term = fn.terms[0];
+        assert(fn.insts[term.val].op == OP_CONST);
+        term.width = width;
+        term.op = bit == -1 ? TERM_COND_ZERO : TERM_COND_BIT;
+        term.bit_pos = bit == -1 ? 0 : bit;
+        term.cond = mode & 1;
+        fn.insts[term.val].imm = mode >= 2 && bit < width ? 1ULL << term.bit_pos : 0;
+        assert(checked_loop_propagate(arena, fn) == (bit < width));
+      }
+    }
+  }
+  for (int bad = 0; bad < 4; ++bad) {
+    auto fn = lift(loop);
+    auto& term = fn.terms[0];
+    if (bad == 0) term.width = 16;
+    if (bad == 1) term.cond = 2;
+    if (bad == 2) term.op = TERM_COND_FLAG;
+    if (bad == 3) term.val = kNoVal;
+    assert(!checked_loop_propagate(arena, fn));
+  }
+  ++g_checks;
+}
+
+// REG-SCCP-LOOP. Require an independent success alongside each rejected
+// fact. A whole-function bailout would otherwise look like convergence.
+static void test_loop_sccp_independent_facts() {
+  auto check = [](const auto& words, bool varying_return, unsigned stored) {
+    hex::Arena arena;
+    arena.init_fixed(g_buf1, sizeof(g_buf1));
+    SsaFunction fn{};
+    assert(build_arm64_ssa(arena, words, sizeof(words) / sizeof(words[0]), kBase, nullptr, &fn) == HEX_OK);
+    assert(checked_loop_propagate(arena, fn));
+    const auto id = fn.terms[fn.insn_to_blk[fn.word_count - 1]].val;
+    assert(id < fn.num_insts);
+    const auto& ret = fn.insts[id];
+    if (varying_return) assert(ret.op == OP_PHI);
+    else assert(ret.op == OP_CONST && ret.imm == 42);
+    unsigned writes = 0;
+    for (uint32_t i = 0; i < fn.num_insts; ++i) {
+      const auto& store = fn.insts[i];
+      if (store.op != OP_MEM_STORE || store.dead) continue;
+      ++writes;
+      assert(store.src1 < fn.num_insts);
+      const auto& value = fn.insts[store.src1];
+      if (stored) assert(value.op == OP_CONST && value.imm == stored && value.width == 64);
+      else assert(value.op == OP_PHI);
+    }
+    assert(writes == 1);
+  };
+  // A changed header input must wake the distant CBZ. Its newly live arm
+  // changes the return but agrees on 7 at the store.
+  const uint32_t distant[] = {
+      enc_movz(true, 1, 0), enc_b(1), enc_cbz(true, 1, 4),
+      enc_movz(true, 0, 5), enc_movz(true, 9, 7), enc_b(3),
+      enc_movz(true, 0, 9), enc_movz(true, 9, 7), enc_str_uoff_x(9, 3, 0),
+      enc_movz(true, 1, 1), enc_sub_imm(true, false, 2, 2, 1), enc_cbnz(true, 2, -10), enc_ret()};
+  check(distant, true, 7);
+  // Only X9 has an incompatible arm. X0 is always 42 since W8 is zero.
+  uint32_t mixed[] = {
+      enc_movz(true, 8, 1, 2), enc_movz(true, 0, 9), enc_movz(true, 9, 20),
+      enc_cbnz(false, 8, 3), enc_movz(true, 0, 42), enc_movz(true, 9, 21),
+      enc_str_uoff_x(9, 3, 0), enc_sub_imm(true, false, 2, 2, 1), enc_cbnz(true, 2, -5), enc_ret()};
+  check(mixed, false, 21);
+  mixed[5] = enc_movz(false, 9, 21);
+  check(mixed, false, 0);
+
+  // A branch on the rejected X9 must now keep both outcomes. The separate
+  // store remains constant, so abandoning the whole solve fails this test.
+  const uint32_t dependent[] = {
+      enc_movz(true, 8, 1, 2), enc_movz(true, 9, 20), enc_movz(true, 10, 8),
+      enc_cbnz(false, 8, 3), enc_movz(false, 9, 21), enc_movz(true, 10, 7),
+      enc_str_uoff_x(10, 3, 0), enc_cbz(true, 9, 3), enc_movz(true, 0, 5),
+      enc_b(2), enc_movz(true, 0, 9), enc_sub_imm(true, false, 2, 2, 1),
+      enc_cbnz(true, 2, -9), enc_ret()};
+  check(dependent, true, 7);
+  ++g_checks;
+}
+
+// REG-SCCP-LOOP. Discard every provisional fact on incomplete work. Exercise
+// the real matcher with all prefix budgets up to its first successful solve.
+static void test_loop_sccp_limits() {
+  const uint32_t loop[] = {enc_movz(true, 0, 7), enc_cbz(true, 2, 2), enc_movz(true, 0, 7),
+                           enc_cbnz(true, 1, -2), enc_ret()};
+  hex::Arena arena;
+  arena.init_fixed(g_buf1, sizeof(g_buf1));
+  SsaFunction fn{};
+  assert(build_arm64_ssa(arena, loop, 5, kBase, nullptr, &fn) == HEX_OK);
+  const auto id = fn.terms[fn.insn_to_blk[4]].val;
+  assert(id < fn.num_insts && fn.insts[id].op == OP_PHI);
+  const size_t mark = arena.used();
+  auto* facts = arena.alloc<uint32_t>(fn.num_insts);
+  assert(facts);
+  auto attempt = [&](hex::Arena& scratch, unsigned budget) {
+    const size_t used = scratch.used();
+    std::memcpy(g_buf2, g_buf1, mark);
+    const bool changed = sccp::propagate(scratch, fn, facts, budget);
+    assert(scratch.used() == used);
+    if (!changed) assert(std::memcmp(g_buf1, g_buf2, mark) == 0);
+    return changed;
+  };
+  hex::Arena tiny;
+  uint8_t small[64];
+  tiny.init_fixed(small, sizeof(small));
+  assert(!attempt(tiny, 1024));
+  auto& back = fn.pred_src[fn.pred_off[fn.insn_to_blk[1] + 1] - 1];
+  const auto pred = back;
+  back = 0;
+  assert(!attempt(arena, 1024));
+  back = pred;
+  auto& arm = fn.phi_args[fn.insts[id].phi_off];
+  const auto source = arm.val;
+  arm.val = kNoVal;
+  assert(!attempt(arena, 1024));
+  arm.val = source;
+  // REG-SCCP-LOOP: individually in-bounds slices can overlap. A PHI
+  // made from a repeated literal slot registers no PHI reader, yet still
+  // costs work. The seed earlier in the graph must not bypass the bound.
+  const uint32_t param = fn.terms[fn.insn_to_blk[1]].val;
+  assert(param < fn.num_insts && fn.insts[param].op == OP_PARAM);
+  const auto original = fn.insts[param];
+  uint32_t literal = 0;
+  while (literal < fn.num_phi_args && fn.insts[fn.phi_args[literal].val].op != OP_CONST) ++literal;
+  assert(literal < fn.num_phi_args);
+  auto& duplicate = fn.insts[param];
+  duplicate.op = OP_PHI;
+  duplicate.slot = reg_slot_gp(2);
+  duplicate.phi_off = literal;
+  duplicate.phi_cnt = 1;
+  assert(!attempt(arena, 1024));
+  duplicate = original;
+  unsigned budget = 0;
+  while (budget < 1024 && !attempt(arena, budget)) ++budget;
+  assert(budget > fn.num_insts && budget < 1024);
+  assert(fn.insts[id].op == OP_CONST && fn.insts[id].imm == 7);
+  ++g_checks;
+}
+
+// REG-SSA-CURSOR. X3 starts at X0, advances by one storage unit, and
+// compares against X0 + ((uint64_t)(int32_t)X1 << 2) in register bits.
+// Signedness from the trip count must not turn the base into an integer.
+static void test_cursor_arguments() {
+  constexpr uint32_t end = 0x8b21c805u;  // add x5,x0,w1,sxtw #2
+  constexpr uint32_t cmp = 0xeb05007fu;  // cmp x3,x5
+  constexpr uint32_t load = 0xb8404464u; // ldr w4,[x3],#4
+  uint32_t code[] = {enc_mov_reg(true, 3, 0), end, load, cmp, enc_b_cond(1, -2),
+                     enc_mov_reg(false, 0, 4), enc_ret()};
+  auto inspect = [](const auto& words, const IrType& expected, bool incomplete = false, bool pinned = false,
+                    bool display = false) {
+    hex::Arena arena;
+    arena.init_fixed(g_buf1, sizeof(g_buf1));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.preserve_display_returns = display;
+    assert(build_and_optimize_arm64_ssa(arena, words, sizeof(words) / sizeof(words[0]),
+                                        kBase, display ? &opts : nullptr, &fn) == HEX_OK);
+    if (display) assert(fn.ret_abi_ambiguous);
+    assert(fn.loops.num_back_edges);
+    if (incomplete) fn.loops.complete = 0;
+    TypeEnv env{};
+    if (pinned) assert(env.add_dwarf_hint("a1", 2u, IrType::int_n(64)));
+    IrTypeMap types{};
+    const size_t used = arena.used();
+    std::memcpy(g_buf2, g_buf1, used);
+    assert(propagate_ssa_types(fn, env, arena, arena, &types) == HEX_OK);
+    assert(!std::memcmp(g_buf2, g_buf1, used)); // no change to memory, flags or arithmetic
+    unsigned found = 0;
+    for (uint32_t i = 0; i < fn.num_insts; ++i) {
+      const auto& v = fn.insts[i];
+      if (v.dead || v.op != OP_PARAM || v.reg_class != REG_CLASS_GP) continue;
+      if (v.imm == 1) assert(types.type_of(i).kind != TypeKind::PTR);
+      if (v.imm != 0) continue;
+      ++found;
+      if (expected.is_unknown()) assert(types.type_of(i).kind != TypeKind::PTR);
+      else {
+        assert(types.type_of(i).equals(expected));
+        assert(types.source_of(i) == (pinned ? TypeSource::DWARF : TypeSource::INFERRED));
+        assert(env.resolve("a1").equals(expected));
+      }
+    }
+    assert(found == 1);
+    ++g_checks;
+  };
+  const auto u32 = IrType::ptr(1u, "uint32_t", 8u);
+  inspect(code, u32);
+  inspect(code, IrType::unknown(), true);
+  inspect(code, IrType::int_n(64), false, true);
+  code[0] = enc_add_imm(true, false, 3, 0, 4);
+  inspect(code, u32);
+  code[0] = enc_add_imm(true, false, 3, 0, 2);
+  inspect(code, IrType::unknown());
+  code[0] = enc_mov_reg(false, 3, 0);
+  inspect(code, IrType::unknown());
+  code[0] = enc_mov_reg(true, 3, 0);
+  code[2] = 0xb8408464u; // ldr w4,[x3],#8: padded records
+  inspect(code, IrType::unknown());
+  code[2] = load;
+  code[5] = 0xb2400000u; // orr x0,x0,#1: integer/tag use
+  inspect(code, IrType::unknown());
+  const uint32_t no_memory[] = {enc_mov_reg(true, 3, 0), end, enc_add_imm(true, false, 3, 3, 4),
+                                cmp, enc_b_cond(1, -2), enc_mov_reg(true, 0, 3), enc_ret()};
+  inspect(no_memory, IrType::unknown());
+  const uint32_t fp[] = {enc_mov_reg(true, 3, 0), end, 0xbc404460u, cmp, enc_b_cond(1, -2), enc_ret()};
+  inspect(fp, IrType::ptr(1u, "float", 5u));
+  // X19 survives a call in a saved register. Passing the cursor in
+  // X0 instead would expose it to an opaque callee.
+  uint32_t saved[] = {
+      enc_mov_reg(true, 19, 0), 0x8b21cc18u, // add x24,x0,w1,sxtw #3
+      enc_ldr_uoff_x(0, 19, 0), enc_nop(), enc_bl(64),
+      enc_add_imm(true, false, 19, 19, 8), 0xeb18027fu, enc_b_cond(1, -5),
+      enc_movz(false, 0, 1), enc_ret()};
+  inspect(saved, IrType::ptr(1u, "uint64_t", 8u));
+  saved[3] = enc_mov_reg(true, 0, 19);
+  inspect(saved, IrType::unknown());
+  // A different endpoint or narrow comparison is not evidence about a
+  // byte walk of the same argument.
+  code[5] = enc_mov_reg(false, 0, 4);
+  code[3] = 0xeb0500dfu; // cmp x6,x5
+  inspect(code, IrType::unknown());
+  code[3] = 0x6b05007fu; // cmp w3,w5
+  inspect(code, IrType::unknown());
+
+  // REG-SSA-MIXED-CURSOR. Scalar and whole-Q passes share an argument.
+  // Neither the Q lane type nor array bounds follow from the scalar load.
+  uint32_t mixed[] = {
+      enc_mov_reg(true, 4, 0), end, 0xbc404480u, 0xbd0000e0u, 0xeb05009fu, enc_b_cond(1, -3),
+      enc_mov_reg(true, 3, 0), 0x8b21d006u, 0x3cc10461u, enc_str_uoff_q(1, 7, 0),
+      0xeb06007fu, enc_b_cond(1, -3), 0xbc61d800u, 0xbd0000e0u, // copy tail [x0,w1,sxtw #2]
+      enc_movz(false, 0, 0), enc_ret()};
+  inspect(mixed, IrType::ptr());
+  mixed[14] = 0xb2400000u; // orr x0,x0,#1
+  inspect(mixed, IrType::unknown());
+  mixed[14] = enc_movz(false, 0, 0);
+  mixed[8] = 0x3cc08461u; // Q access, but only an 8-byte step
+  inspect(mixed, IrType::unknown());
+
+  // Display keeps both return banks. The possible GP result joins the
+  // incoming base and a scaled tail address. An integer use still vetoes.
+  uint32_t joined[21]{};
+  mixed[8] = 0x3cc10461u;
+  std::memcpy(joined, mixed, 12 * sizeof(uint32_t));
+  joined[12] = enc_cbz(true, 2, 7);
+  joined[13] = enc_cbz(true, 3, 5);
+  joined[14] = 0x8b21c800u; // add x0,x0,w1,sxtw #2
+  joined[15] = 0xb9400406u; // ldr w6,[x0,#4]
+  joined[16] = 0xb90000e6u; // str w6,[x7]
+  joined[17] = enc_b(2);
+  joined[18] = enc_nop();
+  joined[19] = 0x1e202800u; // fadd s0,s0,s0
+  joined[20] = enc_ret();
+  inspect(joined, IrType::ptr(), false, false, true);
+  joined[18] = enc_str_uoff_x(0, 7, 0);
+  inspect(joined, IrType::unknown(), false, false, true);
+  joined[18] = enc_mov_reg(true, 0, 6);
+  inspect(joined, IrType::unknown(), false, false, true);
+  joined[18] = enc_nop();
+  joined[15] = 0xb94000e6u; // Load from X7. No memory access on the joined tail.
+  inspect(joined, IrType::unknown(), false, false, true);
+}
+
+// REG-SSA-LIBRARY-INPUT. Only the verified ABI plus full-width reaching
+// register copies establish that the caller's X2 supplies a string.
+static void test_forwarded_string_inputs() {
+  using namespace hex::abi;
+  struct Lookup {
+    const char* name;
+    bool verified;
+    TypeDesc args[8];
+    const char* at(uint64_t target) const { return target == kBase + 0x400u ? "malloc" : name; }
+  };
+  Lookup lookup{"strstr", true, {}};
+  SsaCallProtoLookup protos{};
+  protos.user = &lookup;
+  protos.resolve = [](void* u, uint64_t target, uint32_t, CallPrototype* out) {
+    auto& l = *static_cast<Lookup*>(u);
+    return hex::decompiler::passes::resolve_known_library_call_proto(l.at(target), out, l.args, 8u, l.verified);
+  };
+  uint32_t words[] = {0xa9bf7bfdu, enc_mov_reg(true, 19, 2), enc_mov_reg(true, 1, 19),
+                      enc_bl(64), 0xa8c17bfdu, enc_ret()};
+  auto check = [&](const auto& program, bool expected, IrV2OutputIntent intent = IrV2OutputIntent::Display) {
+    IrV2Inputs in{};
+    in.output_intent = intent;
+    in.words = program;
+    in.word_count = sizeof(program) / 4u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &protos;
+    in.callee_name_user = &lookup;
+    in.callee_name = [](void* user, uint64_t target, uint32_t* len) {
+      const auto* name = static_cast<Lookup*>(user)->at(target);
+      *len = static_cast<uint32_t>(std::strlen(name));
+      return name;
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_buf1, sizeof(g_buf1));
+    scratch.init_fixed(g_buf2, sizeof(g_buf2));
+    IrV2Result result{};
+    assert(decompile_arm64_ir_v2(out, scratch, in, &result) == HEX_OK);
+    assert(result.text && result.text_len < sizeof(g_buf1));
+    const std::string_view text(result.text, result.text_len);
+    assert((text.find("const char* a3") != text.npos) == expected);
+    ++g_checks;
+  };
+  auto inspect = [&](bool expected) { check(words, expected); };
+  inspect(true);
+  lookup.verified = false;
+  inspect(false);
+  lookup.verified = true;
+  words[1] = enc_mov_reg(false, 19, 2); // W19 loses high address bits
+  inspect(false);
+  words[1] = enc_mov_reg(true, 19, 2);
+  words[2] = enc_mov_reg(true, 0, 19);
+  lookup.name = "strlen";
+  inspect(true);
+  words[2] = enc_mov_reg(false, 0, 19);
+  inspect(false);
+  words[1] = enc_add_imm(true, false, 19, 2, 1);
+  words[2] = enc_mov_reg(true, 0, 19);
+  inspect(false); // the library receives X2 + 1, not X2
+  words[1] = enc_mov_reg(true, 19, 2);
+  lookup.name = "strcmp";
+  inspect(true);
+  lookup.name = "memcmp";
+  inspect(false); // const void* and a second use as the byte count
+
+  // REG-SSA-LIBRARY-SPILL. A single private entry save reaches X1
+  // on every iteration even though the call clobbers X2.
+  lookup.name = "strstr";
+  uint32_t frame[] = {
+      0xa9be7bfdu, 0x910003fdu, enc_str_uoff_x(2, 31, 3), enc_nop(),
+      enc_ldr_uoff_x(1, 31, 3), enc_nop(), enc_bl(64), enc_nop(),
+      enc_cbz(true, 0, -4), 0xa8c27bfdu, enc_ret()};
+  check(frame, true);
+  lookup.verified = false;
+  check(frame, false);
+  lookup.verified = true;
+  frame[7] = 0xb9001fffu; // str wzr,[sp,#28] clobbers the high half on the backedge
+  check(frame, false);
+  frame[7] = enc_str_uoff_x(0, 31, 3);
+  check(frame, false);
+  frame[7] = enc_nop();
+  frame[3] = enc_add_imm(true, false, 0, 31, 24); // expose the slot
+  check(frame, false);
+  frame[3] = enc_mov_reg(true, 0, 29); // alias via FP
+  check(frame, false);
+  frame[3] = enc_str_uoff_x(2, 31, 2); // second use as data
+  check(frame, false);
+  frame[3] = enc_nop();
+  frame[5] = enc_mov_reg(false, 1, 1); // register truncation after the reload
+  check(frame, false);
+  frame[5] = enc_nop();
+  frame[4] = 0xb9401be1u; // ldr w1,[sp,#24]
+  check(frame, false);
+  frame[4] = enc_ldr_uoff_x(0, 31, 3);
+  lookup.name = "strlen";
+  check(frame, true);
+  frame[3] = enc_ldr_uoff_x(3, 31, 3); // even a second reload must be accounted for
+  check(frame, false);
+  frame[3] = enc_str_uoff_x(0, 3, 0); // unresolved store base
+  check(frame, false);
+  frame[3] = enc_nop();
+  frame[6] = enc_bl(-2); // known-looking name on a local target
+  check(frame, false);
+  frame[6] = enc_bl(64);
+  frame[2] = enc_cbz(true, 0, 2); // bypass the only store
+  frame[3] = enc_str_uoff_x(2, 31, 3);
+  check(frame, false);
+
+  // A non-frame store needs its own independent proof. The allocated
+  // result is saved apart from the string, written through and returned.
+  uint32_t allocation[] = {
+      0xa9be7bfdu, 0x910003fdu, enc_str_uoff_x(2, 31, 2), enc_ldr_uoff_x(0, 31, 2),
+      enc_bl(64), enc_bl(256 - 5), enc_str_uoff_x(0, 31, 3), enc_ldr_uoff_x(1, 31, 3),
+      enc_str_uoff_x(31, 1, 0), enc_ldr_uoff_x(0, 31, 3), 0xa8c27bfdu, enc_ret()};
+  check(allocation, true);
+  check(allocation, true, IrV2OutputIntent::Recompile);
+  allocation[7] = enc_movz(true, 1, 123);
+  check(allocation, false);
+
+  // REG-SSA-LIBRARY-SPILL-ALIAS. X3 can equal entry SP - 40, so the
+  // store through its reload can replace the X2 spill with X4. strlen
+  // then sees X4 even if the caller supplied the integer 123 in X2.
+  const uint32_t incoming[] = {
+      0xa9bc7bfdu, 0x910003fdu, enc_str_uoff_x(2, 31, 3), enc_str_uoff_x(3, 31, 4),
+      enc_ldr_uoff_x(1, 31, 4), enc_str_uoff_x(4, 1, 0), enc_ldr_uoff_x(0, 31, 3),
+      enc_bl(64), enc_bl(256 - 8), enc_str_uoff_x(0, 31, 5), enc_ldr_uoff_x(0, 31, 5),
+      0xa8c47bfdu, enc_ret()};
+  check(incoming, false);
+  check(incoming, false, IrV2OutputIntent::Recompile);
+
+  // An output written after the last use cannot change that use. Add
+  // one backedge and the same store can feed the next iteration.
+  uint32_t output[] = {
+      0xa9bc7bfdu, 0x910003fdu, enc_str_uoff_x(2, 31, 3), enc_str_uoff_x(3, 31, 4),
+      enc_ldr_uoff_x(0, 31, 3), enc_bl(64), enc_bl(256 - 6), enc_str_uoff_x(0, 31, 5),
+      enc_cbz(true, 0, 4), enc_ldr_uoff_x(1, 31, 4), enc_str_uoff_x(0, 1, 0),
+      enc_nop(), enc_ldr_uoff_x(0, 31, 5), 0xa8c47bfdu, enc_ret()};
+  check(output, true);
+  output[11] = enc_b(-7);
+  check(output, false);
+  output[8] = enc_nop();
+  check(output, false); // the unconditional self-loop makes the exit unreachable
+  // REG-SSA-LIBRARY-SPILL-ALIAS. Keep the exit reachable so the CFG
+  // cannot reject this case before checking the same-block backedge.
+  output[11] = enc_cbz(true, 0, -7);
+  check(output, false);
+  check(output, false, IrV2OutputIntent::Recompile);
+  output[11] = enc_nop(); // the same later write cannot reach an earlier reload
+  check(output, true);
+  output[11] = enc_b(-7);
+  output[8] = enc_cbz(true, 0, 4);
+  output[9] = enc_ldr_uoff_x(1, 31, 5); // write through the allocation instead
+  check(output, true);
+}
+
+// REG-ADDRESS-FLOW. Exercise the actual AAPCS64 lowering in both output modes.
+static void test_address_flow() {
+  using namespace hex::abi;
+  struct Lookup {
+    bool verified = true;
+    TypeDesc args[3]{};
+    const char* other = "strcmp";
+    const char* at(uint64_t target) const { return target == kBase + 0x200u ? other : "strlen"; }
+  } lookup;
+  SsaCallProtoLookup protos{};
+  protos.user = &lookup;
+  protos.resolve = [](void* u, uint64_t target, uint32_t, CallPrototype* proto) {
+    auto& l = *static_cast<Lookup*>(u);
+    return hex::decompiler::passes::resolve_known_library_call_proto(l.at(target), proto, l.args, 3u, l.verified);
+  };
+  auto check = [&](const auto& words, bool pointer, bool both = false, const char* signature = nullptr) {
+    for (auto mode : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+      hex::Arena out, scratch;
+      out.init_fixed(g_buf1, sizeof(g_buf1));
+      scratch.init_fixed(g_buf2, sizeof(g_buf2));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(words) / 4u;
+      in.base_addr = kBase;
+      in.name = "probe";
+      in.name_len = 5u;
+      in.output_intent = mode;
+      in.abi_variant = Arm64AbiVariant::AAPCS64;
+      in.protos = &protos;
+      in.callee_name_user = &lookup;
+      in.callee_name = [](void* user, uint64_t target, uint32_t* len) {
+        const char* name = static_cast<Lookup*>(user)->at(target);
+        *len = static_cast<uint32_t>(std::strlen(name));
+        return name;
+      };
+      IrV2Result result{};
+      assert(decompile_arm64_ir_v2(out, scratch, in, &result) == HEX_OK && result.validate.ok && result.text);
+      const std::string_view text(result.text, result.text_len);
+      if (pointer) assert(text.find("probe(void* a1") != text.npos);
+      else assert(text.find("probe(uint64_t a1") != text.npos || text.find("probe(int64_t a1") != text.npos);
+      if (both) assert(text.find("probe(void* a1, void* a2)") != text.npos);
+      if (signature) assert(text.find(signature) != text.npos);
+      ++g_checks;
+    }
+  };
+
+  // Two latches can each reach the other's first store. Both increment
+  // the zero-seeded counter, but substituting a second base is ambiguous.
+  uint32_t loop[] = {
+      enc_movz(true, 3, 0), enc_cbz(false, 1, 4), 0x38236802u, // strb w2,[x0,x3]
+      enc_add_imm(true, false, 3, 3, 1), enc_b(3), 0x38236802u,
+      enc_add_imm(true, false, 3, 3, 1), enc_cbz(false, 2, -6), enc_movz(false, 0, 0), enc_ret()};
+  check(loop, true);
+  loop[0] = enc_mov_reg(true, 3, 4);
+  check(loop, false);
+  loop[0] = enc_movz(true, 3, 0);
+  loop[3] = loop[6] = enc_mov_reg(true, 3, 4);
+  check(loop, false);
+
+  // Both arrays are independently accessed. Their separation is used
+  // only by CMP. Leaking the difference or masking a base is a conflict.
+  uint32_t overlap[] = {
+      enc_add_imm(true, false, 3, 0, 1), 0xcb030024u, // sub x4,x1,x3
+      enc_sub_imm(true, true, 31, 4, 14), enc_b_cond(9, 6), enc_movz(true, 3, 0),
+      0x38636805u, 0x38236825u, // ldrb w5,[x0,x3]; strb w5,[x1,x3]
+      enc_add_imm(true, false, 3, 3, 1), enc_cbz(false, 2, -3), enc_movz(false, 0, 0), enc_ret()};
+  check(overlap, true);
+  overlap[9] = enc_mov_reg(true, 0, 4);
+  check(overlap, false);
+  overlap[9] = 0x92400800u; // and x0,x0,#7
+  check(overlap, false);
+  overlap[9] = enc_movz(false, 0, 0);
+  overlap[6] = 0x38236845u; // x1 has no independent address witness
+  check(overlap, false);
+
+  // Only a declared pointer argument constrains the base of a slice.
+  uint32_t call[] = {
+      0xa9bf7bfdu, 0x8b21c000u, enc_nop(), enc_bl(64), 0xa8c17bfdu, enc_ret()}; // add x0,x0,w1,sxtw
+  check(call, true);
+  lookup.verified = false;
+  check(call, false);
+  lookup.verified = true;
+  call[2] = enc_mov_reg(false, 0, 0);
+  check(call, false);
+  call[2] = enc_nop();
+  call[1] = enc_add_reg(true, false, 0, 0, 1); // either X register might be the base
+  check(call, false);
+
+  // A private entry spill reaches the word array through a signed
+  // element index. Check overlapping writes, aliases and scalar reloads.
+  uint32_t spill[] = {
+      enc_sub_imm(true, false, 31, 31, 32), enc_str_uoff_x(0, 31, 1), 0xb90007e1u,
+      enc_movz(false, 2, 1), 0xb9001fe2u, enc_nop(), enc_b(9),
+      0xb9801fe2u, 0xd37ef442u, enc_ldr_uoff_x(3, 31, 1), enc_add_reg(true, false, 2, 3, 2),
+      0xb9400040u, 0xb9401fe2u, enc_add_imm(false, false, 2, 2, 1), 0xb9001fe2u,
+      0xb9401fe2u, 0xb94007e3u, 0x6b03005fu, enc_b_cond(11, -11), enc_nop(), enc_nop(),
+      enc_add_imm(true, false, 31, 31, 32), enc_ret()};
+  check(spill, true);
+  spill[5] = 0xb9000fffu; // str wzr,[sp,#12]
+  check(spill, false);
+  spill[5] = enc_str_uoff_x(1, 4, 0); // unknown alias
+  check(spill, false);
+  spill[5] = enc_nop();
+  spill[19] = enc_ldr_uoff_x(1, 31, 1);
+  spill[20] = 0xca010000u; // eor x0,x0,x1
+  check(spill, false);
+  spill[19] = spill[20] = enc_nop();
+  spill[7] = enc_ldr_uoff_x(2, 31, 2); // unknown wide addend
+  check(spill, false);
+
+  // REG-ADDRESS-COUNTERS. An inner loop advances X4, while the outer
+  // loop increments X7 from its own previous value. Each demand must
+  // reach a seed even when the same block carries both registers.
+  uint32_t nested[] = {
+      enc_movz(true, 7, 1), enc_mov_reg(true, 4, 7), enc_cbz(false, 1, 4),
+      0x38246802u, enc_add_imm(true, false, 4, 4, 1), enc_b(3), // strb w2,[x0,x4]
+      0x38246802u, enc_add_imm(true, false, 4, 4, 1), enc_cbz(false, 2, -6),
+      enc_add_imm(true, false, 7, 7, 1), enc_cbz(false, 3, -9), enc_movz(false, 0, 0), enc_ret()};
+  check(nested, true);
+  nested[9] = enc_mov_reg(true, 7, 3);
+  check(nested, false);
+  nested[9] = enc_add_imm(true, false, 7, 7, 1);
+  nested[4] = enc_mov_reg(true, 4, 3);
+  check(nested, false);
+
+  // REG-ADDRESS-COUNTERS. A proven index at the load does not prove
+  // the offset at the comparison. Changing just the latter to X5
+  // introduces another possible base, despite the identical scale.
+  uint32_t indexed_end[] = {
+      0x8b21cc01u, enc_movz(true, 2, 0), 0xf8627803u, // limit = x0 + SXTW(w1)*8, ldr x3,[x0,x2,lsl #3]
+      enc_add_imm(true, false, 2, 2, 1), 0x8b020c04u, // add x4,x0,x2,lsl #3
+      0xeb04003fu, enc_b_cond(1, -4), enc_mov_reg(true, 0, 3), enc_ret()};
+  check(indexed_end, true);
+  indexed_end[4] = 0x8b050c04u; // add x4,x0,x5,lsl #3
+  check(indexed_end, false);
+
+  // REG-ADDRESS-ENDPOINT. The right addend of a commuted endpoint is
+  // still an address. An arbitrary wide left addend is not a word index.
+  uint32_t endpoint[] = {
+      0xa9bf7bfdu, enc_mov_reg(true, 19, 0), enc_bl(64),
+      enc_sub_imm(false, false, 1, 0, 1), enc_add_imm(true, false, 3, 19, 1),
+      enc_add_reg(true, false, 4, 1, 3), 0xeb04027fu, enc_b_cond(0, 2),
+      enc_movz(false, 0, 1), 0xa8c17bfdu, enc_ret()};
+  check(endpoint, true);
+  endpoint[3] = enc_mov_reg(true, 1, 0);
+  check(endpoint, false);
+  endpoint[3] = enc_sub_imm(false, false, 1, 0, 1);
+  endpoint[8] = enc_mov_reg(true, 0, 4);
+  check(endpoint, false);
+
+  // REG-ADDRESS-FLAGS. A signed bound on the original input is a
+  // scalar conflict even when the call receives a verified slice.
+  uint32_t flags[] = {
+      0xa9be7bfdu, 0xa90153f3u, 0x910003fdu, 0xaa0003f3u, 0xaa0103f4u,
+      0x8b21c260u, enc_bl(64), enc_sub_imm(true, true, 31, 19, 4095),
+      0x9a9fd7e9u, enc_add_reg(true, false, 0, 0, 9), // cset x9,gt
+      0xa94153f3u, 0xa8c27bfdu, enc_ret()};
+  check(flags, false);
+  flags[7] = 0xeb14027fu; // cmp x19,x20 with unproven peer
+  check(flags, false);
+  flags[7] = enc_sub_imm(true, true, 31, 19, 0);
+  flags[8] = 0x9a9f17e9u; // cset x9,eq
+  check(flags, true);
+
+  // REG-ADDRESS-ATOMIC. LDAR W9 competes with the full-width reload
+  // through an SP-derived alias. A disjoint atomic read is immaterial.
+  uint32_t atomic[] = {
+      enc_sub_imm(true, false, 31, 31, 32), enc_str_uoff_x(0, 31, 1),
+      enc_cbz(true, 1, 2), enc_str_uoff_x(2, 31, 2), enc_ldr_uoff_x(9, 31, 1),
+      enc_ldr_uoff_x(10, 9, 0), enc_add_imm(true, false, 9, 31, 8),
+      0x88dffd29u, enc_add_reg(true, false, 0, 10, 9), enc_add_imm(true, false, 31, 31, 32), enc_ret()};
+  check(atomic, false);
+  atomic[6] = enc_add_imm(true, false, 9, 31, 16);
+  check(atomic, true);
+  atomic[6] = enc_nop();
+  atomic[7] = 0xb9400be9u; // ldr w9,[sp,#8]
+  check(atomic, false);
+
+  // REG-ADDRESS-ESCAPE. A frame address can itself be saved. The
+  // reloaded address no longer has a direct SSA edge back to SP.
+  uint32_t indirect[] = {
+      enc_sub_imm(true, false, 31, 31, 32), enc_str_uoff_x(0, 31, 1),
+      enc_cbz(true, 1, 2), enc_str_uoff_x(2, 31, 2), enc_ldr_uoff_x(9, 31, 1),
+      enc_ldr_uoff_x(10, 9, 0), enc_add_imm(true, false, 9, 31, 8),
+      enc_str_uoff_x(9, 31, 3), enc_ldr_uoff_x(9, 31, 3), 0x88dffd29u, // ldar w9,[x9]
+      enc_add_reg(true, false, 0, 10, 9), enc_add_imm(true, false, 31, 31, 32), enc_ret()};
+  check(indirect, false);
+  indirect[6] = enc_add_imm(true, false, 9, 31, 16);
+  check(indirect, true);
+  indirect[6] = enc_add_imm(true, false, 9, 31, 12); // high half
+  indirect[9] = 0xb9400129u; // ldr w9,[x9]
+  check(indirect, false);
+
+  // REG-ADDRESS-RELOADED. A stored base can be outside the save
+  // while the final read intersects [SP+8,SP+16), even by two bytes.
+  indirect[6] = enc_add_imm(true, false, 9, 31, 0);
+  indirect[9] = 0xb9400929u; // ldr w9,[x9,#8]
+  check(indirect, false);
+  indirect[9] = 0xb8406129u; // ldur w9,[x9,#6]
+  check(indirect, false);
+  indirect[9] = 0xb9400529u; // ldr w9,[x9,#4] ends exactly at the save
+  check(indirect, true);
+  indirect[9] = 0xb9401129u; // ldr w9,[x9,#16] starts exactly after it
+  check(indirect, true);
+  indirect[9] = 0xb8616929u; // ldr w9,[x9,x1] has no fixed offset
+  check(indirect, false);
+  indirect[6] = enc_add_imm(true, false, 9, 31, 16);
+  indirect[9] = 0xb85f8129u; // ldur w9,[x9,#-8]
+  check(indirect, false);
+  indirect[7] = enc_str_uoff_x(9, 2, 0); // base escapes through X2
+  indirect[8] = enc_ldr_uoff_x(9, 2, 0);
+  check(indirect, false);
+
+  // A known read-only call can still read the save one byte at a time.
+  uint32_t call_slot[] = {
+      0xa9bd7bfdu, 0x910003fdu, enc_str_uoff_x(0, 31, 3), enc_ldr_uoff_x(0, 31, 3),
+      enc_bl(64 - 4), enc_add_imm(true, false, 0, 31, 24), enc_bl(64 - 6), 0xa8c37bfdu, enc_ret()};
+  check(call_slot, false);
+
+  // REG-ADDRESS-UPPER-BUFFER. GCC -O0 is_pal saves s at SP+24 and
+  // passes a local array beginning at SP+32 to strcmp(s, b).
+  call_slot[5] = enc_add_imm(true, false, 0, 31, 16);
+  check(call_slot, false);
+  call_slot[5] = enc_add_imm(true, false, 0, 31, 31);
+  check(call_slot, false);
+  call_slot[5] = enc_add_imm(true, false, 0, 31, 32);
+  check(call_slot, true);
+  call_slot[5] = 0x8b2063e0u; // add x0,sp,x0 with unknown strlen result
+  check(call_slot, false);
+
+  // Clearing the first save is insufficient if X1 was saved higher.
+  uint32_t two_saves[] = {
+      0xa9bd7bfdu, 0x910003fdu, enc_str_uoff_x(0, 31, 2), enc_str_uoff_x(1, 31, 4),
+      enc_ldr_uoff_x(0, 31, 2), enc_bl(64 - 5), enc_ldr_uoff_x(0, 31, 4), enc_bl(64 - 7),
+      enc_add_imm(true, false, 0, 31, 24), enc_bl(64 - 9), 0xa8c37bfdu, enc_ret()};
+  check(two_saves, false, false, "probe(uint64_t a1, uint64_t a2");
+  two_saves[8] = enc_add_imm(true, false, 0, 31, 40);
+  check(two_saves, true, false, "probe(void* a1, void* a2");
+
+  uint32_t buffer[] = {
+      0xa9bd7bfdu, 0x910003fdu, enc_str_uoff_x(0, 31, 3), enc_ldr_uoff_x(0, 31, 3),
+      enc_bl(64 - 4), enc_add_imm(true, false, 1, 31, 32), enc_ldr_uoff_x(0, 31, 3),
+      enc_bl(128 - 7), 0xa8c37bfdu, enc_ret()};
+  check(buffer, true);
+  buffer[5] = enc_add_imm(true, false, 1, 31, 24);
+  check(buffer, false);
+  buffer[5] = enc_add_imm(true, false, 0, 31, 32);
+  buffer[6] = enc_ldr_uoff_x(1, 31, 3);
+  lookup.other = "strcpy";
+  check(buffer, false);
+
+  // REG-ADDRESS-STACK-ARG. A callee can receive SP via [SP] even
+  // when its GP argument is an integer. A verified strlen cannot.
+  uint32_t stack_arg[] = {
+      enc_sub_imm(true, false, 31, 31, 48), enc_str_uoff_x(30, 31, 5), enc_str_uoff_x(0, 31, 1),
+      enc_str_uoff_x(2, 31, 2), enc_cbz(true, 1, 2), enc_str_uoff_x(2, 31, 3),
+      enc_ldr_uoff_x(9, 31, 1), enc_ldr_uoff_x(10, 9, 0), enc_str_uoff_x(10, 31, 4),
+      enc_add_imm(true, false, 9, 31, 0), enc_str_uoff_x(9, 31, 0),
+      enc_ldr_uoff_x(0, 31, 2), enc_bl(64 - 12), enc_ldr_uoff_x(9, 31, 4),
+      enc_add_reg(true, false, 0, 0, 9), enc_ldr_uoff_x(30, 31, 5),
+      enc_add_imm(true, false, 31, 31, 48), enc_ret()};
+  check(stack_arg, true);
+  lookup.other = "malloc";
+  stack_arg[11] = enc_movz(true, 0, 1);
+  stack_arg[12] = enc_bl(128 - 12);
+  check(stack_arg, false);
+  stack_arg[10] = enc_nop();
+  check(stack_arg, true);
+
+  uint32_t moved[] = {
+      enc_sub_imm(true, false, 31, 31, 48), enc_str_uoff_x(0, 31, 1),
+      enc_cbz(true, 1, 2), enc_str_uoff_x(2, 31, 2), enc_ldr_uoff_x(9, 31, 1),
+      enc_ldr_uoff_x(10, 9, 0), enc_add_imm(true, false, 9, 31, 0),
+      enc_str_uoff_x(9, 31, 3), enc_ldr_uoff_x(9, 31, 3),
+      enc_add_imm(true, false, 9, 9, 8), 0x88dffd29u, // ldar w9,[x9]
+      enc_add_reg(true, false, 0, 10, 9), enc_add_imm(true, false, 31, 31, 48), enc_ret()};
+  check(moved, false);
+  moved[9] = enc_add_imm(true, false, 9, 9, 16);
+  check(moved, true);
+  moved[8] = 0xb9001be2u; // str w2,[sp,#24] partially replaces the stored address
+  moved[9] = enc_ldr_uoff_x(9, 31, 3);
+  moved[10] = 0xb9401129u; // ldr w9,[x9,#16] no longer proves disjointness
+  check(moved, false);
+
+  // REG-ADDRESS-TRANSFER. FMOV and DUP carry address bits even when
+  // the value is reloaded through a different register bank or lane.
+  moved[6] = enc_add_imm(true, false, 9, 31, 8);
+  moved[7] = 0x9e670120u; // fmov d0,x9
+  moved[8] = 0xfd000fe0u; // str d0,[sp,#24]
+  moved[9] = enc_ldr_uoff_x(9, 31, 3);
+  moved[10] = 0xb9400129u; // ldr w9,[x9]
+  check(moved, false);
+  moved[7] = 0x4e080d20u; // dup v0.2d,x9
+  moved[8] = 0x3d8007e0u; // str q0,[sp,#16]
+  check(moved, false);
+  moved[7] = 0x9e670120u;
+  moved[8] = 0x9e660009u; // fmov x9,d0
+  moved[9] = enc_nop();
+  check(moved, false);
+
+  // REG-ADDRESS-EQUALITY. EQ and NE between two verified arguments
+  // preserve both types. An unconstrained third input is insufficient.
+  uint32_t distinct[] = {
+      0xa9bd7bfdu, 0xa90153f3u, 0xa9025bf5u, 0x910003fdu,
+      enc_mov_reg(true, 19, 0), enc_mov_reg(true, 20, 1), enc_bl(64 - 6),
+      enc_mov_reg(true, 21, 0), enc_mov_reg(true, 0, 20), enc_bl(64 - 9),
+      enc_add_reg(true, false, 0, 0, 21), 0xeb14027fu, 0x9a9f17e9u, // cmp x19,x20; cset x9,eq
+      enc_add_reg(true, false, 0, 0, 9), 0xa9425bf5u, 0xa94153f3u, 0xa8c37bfdu, enc_ret()};
+  check(distinct, true, true);
+  distinct[12] = 0x9a9f07e9u; // cset x9,ne
+  check(distinct, true, true);
+  distinct[12] = 0x9a9fd7e9u; // cset x9,gt
+  check(distinct, false);
+  distinct[12] = 0x9a9f17e9u;
+  distinct[3] = enc_mov_reg(true, 22, 2);
+  distinct[11] = 0xeb16027fu; // cmp x19,x22
+  check(distinct, false);
+
+  // REG-ADDRESS-PEER. Both inputs reach strlen, but a subsequent
+  // mask or signed bound on X20 invalidates the peer of X19.
+  uint32_t peer[] = {
+      0xa9bd7bfdu, 0xa90153f3u, 0xa9025bf5u, 0x910003fdu,
+      enc_mov_reg(true, 19, 0), enc_mov_reg(true, 20, 1), enc_bl(64 - 6),
+      enc_mov_reg(true, 21, 0), enc_mov_reg(true, 0, 20), enc_bl(64 - 9),
+      enc_add_reg(true, false, 0, 0, 21), 0xeb14027fu, 0x9a9f17e9u,
+      enc_add_reg(true, false, 0, 0, 9), enc_nop(), 0x92400a89u, // and x9,x20,#7
+      enc_add_reg(true, false, 0, 0, 9), 0xa9425bf5u, 0xa94153f3u, 0xa8c37bfdu, enc_ret()};
+  check(peer, false, false, "probe(uint64_t a1, uint64_t a2)");
+  peer[14] = enc_sub_imm(true, true, 31, 20, 4095);
+  peer[15] = 0x9a9fd7e9u; // cset x9,gt
+  check(peer, false, false, "probe(int64_t a1, int64_t a2)");
+
+  // REG-ADDRESS-OVERLAP-PEER. The comparison of X19 - (X20 + 1)
+  // against 16 is harmless only while both strlen witnesses survive.
+  uint32_t gap[] = {
+      0xa9bd7bfdu, 0xa90153f3u, 0xa9025bf5u, 0x910003fdu,
+      enc_mov_reg(true, 19, 0), enc_mov_reg(true, 20, 1), enc_bl(64 - 6),
+      enc_mov_reg(true, 21, 0), enc_mov_reg(true, 0, 20), enc_bl(64 - 9),
+      enc_add_reg(true, false, 0, 0, 21), enc_add_imm(true, false, 12, 20, 1),
+      0xcb0c026cu, enc_sub_imm(true, true, 31, 12, 16), 0x9a9f97ecu, // sub x12,x19,x12; cmp; cset x12,hi
+      enc_add_reg(true, false, 0, 0, 12), enc_nop(), enc_movz(true, 9, 0),
+      enc_add_reg(true, false, 0, 0, 9), 0xa9425bf5u, 0xa94153f3u, 0xa8c37bfdu, enc_ret()};
+  check(gap, true, true);
+  gap[17] = 0x92400a89u; // and x9,x20,#7
+  check(gap, false, false, "probe(uint64_t a1, uint64_t a2)");
+  gap[17] = 0x92400a69u; // and x9,x19,#7
+  check(gap, false, false, "probe(uint64_t a1, uint64_t a2)");
+  gap[16] = enc_sub_imm(true, true, 31, 20, 4095);
+  gap[17] = 0x9a9fd7e9u; // cset x9,gt
+  check(gap, false, false, "probe(uint64_t a1, int64_t a2)");
+
+  // Visit X0 == X1 before X1 != X2 on the reverse scan. The latter
+  // loses its exemption first, and that veto has to reach X0 as well.
+  uint32_t chain[] = {
+      0xa9bd7bfdu, 0xa90153f3u, 0xa9025bf5u, 0x910003fdu,
+      enc_mov_reg(true, 19, 0), enc_mov_reg(true, 20, 1), enc_mov_reg(true, 21, 2),
+      enc_bl(64 - 7), enc_mov_reg(true, 22, 0), enc_mov_reg(true, 0, 20), enc_bl(64 - 10),
+      enc_add_reg(true, false, 22, 0, 22), enc_mov_reg(true, 0, 21), enc_bl(64 - 13),
+      enc_add_reg(true, false, 0, 0, 22), 0xeb15029fu, 0x9a9f07ecu, // cmp x20,x21; cset x12,ne
+      0xeb14027fu, 0x9a9f17e9u, 0x92400aabu, // cmp x19,x20; cset x9,eq; and x11,x21,#7
+      enc_add_reg(true, false, 0, 0, 9), enc_add_reg(true, false, 0, 0, 11),
+      enc_add_reg(true, false, 0, 0, 12), 0xa9425bf5u, 0xa94153f3u, 0xa8c37bfdu, enc_ret()};
+  check(chain, false, false, "probe(uint64_t a1, uint64_t a2, uint64_t a3)");
+  chain[19] = enc_movz(true, 11, 7);
+  check(chain, true, false, "probe(void* a1, void* a2, void* a3)");
+
+  // REG-ADDRESS-RELEASE. A write after the last dereference cannot
+  // read the old payload. A write before the witness kills its proof.
+  atomic[6] = enc_add_imm(true, false, 9, 31, 8);
+  atomic[7] = 0x889ffd3fu; // stlr wzr,[x9]
+  atomic[8] = enc_mov_reg(true, 0, 10);
+  check(atomic, true);
+  atomic[2] = atomic[6];
+  atomic[3] = atomic[7];
+  check(atomic, false);
+}
+
+// REG-POINTER-FLOW. The GCC -O0 out parameter, the strtol endptr cursor and
+// the strcspn-like scan reach memory only through private stack slots.
+static void test_pointer_inputs() {
+  using namespace hex::abi;
+  struct Lookup {
+    std::vector<const char*> names;  // callees at kBase + 0x800, + 0x810, ...
+    bool verified = true;
+    const char* undeclared = "";  // known by symbol name only
+    TypeDesc args[3]{};
+    const char* at(uint64_t target) const {
+      const auto i = (target - kBase - 0x800u) / 16u;
+      return i < names.size() ? names[i] : "unknown_call";
+    }
+  } lookup;
+  SsaCallProtoLookup protos{};
+  protos.user = &lookup;
+  protos.resolve = [](void* u, uint64_t target, uint32_t, CallPrototype* proto) {
+    auto& l = *static_cast<Lookup*>(u);
+    const char* name = l.at(target);
+    return hex::decompiler::passes::resolve_known_library_call_proto(
+        name, proto, l.args, 3u, l.verified && std::strcmp(name, l.undeclared) != 0);
+  };
+  struct Patch { uint32_t at, word; };
+  const auto check = [&](const auto& code, const char* signature, std::initializer_list<Patch> patches = {},
+                         Arm64AbiVariant abi = Arm64AbiVariant::AAPCS64, bool swift = false,
+                         bool recompile = true) {
+    uint32_t words[sizeof(code) / 4u];
+    std::memcpy(words, code, sizeof(code));
+    for (const auto& p : patches) words[p.at] = p.word;
+    for (uint32_t k = 0; k < sizeof(code) / 4u; ++k)
+      if (words[k] >> 8u == 0x940000u) words[k] = enc_bl(static_cast<int32_t>(0x200u + 4u * (words[k] & 255u) - k));
+    for (auto mode : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+      if (mode == IrV2OutputIntent::Recompile && !recompile) continue;  // fails closed on PAC
+      hex::Arena out, scratch;
+      out.init_fixed(g_buf1, sizeof(g_buf1));
+      scratch.init_fixed(g_buf2, sizeof(g_buf2));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(code) / 4u;
+      in.base_addr = kBase;
+      in.name = "probe";
+      in.name_len = 5u;
+      in.output_intent = mode;
+      in.abi_variant = abi;
+      in.swift_abi = swift;
+      in.protos = &protos;
+      in.callee_name_user = &lookup;
+      in.callee_name = [](void* user, uint64_t target, uint32_t* len) {
+        const char* name = static_cast<Lookup*>(user)->at(target);
+        *len = static_cast<uint32_t>(std::strlen(name));
+        return name;
+      };
+      IrV2Result result{};
+      assert(decompile_arm64_ir_v2(out, scratch, in, &result) == HEX_OK && result.validate.ok && result.text);
+      const std::string_view text(result.text, result.text_len);
+      if (text.find(signature) == text.npos)
+        std::fprintf(stderr, "expected %s in\n%.*s\n", signature, static_cast<int>(text.size()), text.data());
+      assert(text.find(signature) != text.npos);
+      ++g_checks;
+    }
+  };
+
+  // he-022-O0. strtol(cursor, &end, 10) stores the end pointer in the
+  // private word [SP+24]. Neither that word nor the cursor overlaps the
+  // saved inputs at [SP+8] and [SP].
+  static constexpr uint32_t parse[] = {
+      0xd10103ffu, 0xa9037bfdu, 0x9100c3fdu, 0xf90007e0u, 0xf90003e1u, 0xf00000e0u, 0xf947f400u,
+      0xf9400001u, 0xf90017e1u, 0xd2800001u, 0xb90013ffu, 0xf94007e0u, 0xf90013e0u, 0x14000043u,
+      0xf94013e0u, 0x91000400u, 0xf90013e0u, 0xf94013e0u, 0x39400000u, 0x7100001fu, 0x54000200u,
+      0x94000000u + 0u, 0xf9400001u, 0xf94013e0u, 0x39400000u, 0x92401c00u, 0xd37ff800u,
+      0x8b000020u, 0x79400000u, 0x12150000u, 0x7100001fu, 0x540000a1u, 0xf94013e0u, 0x39400000u,
+      0x7100b41fu, 0x54fffd61u, 0xf94013e0u, 0x39400000u, 0x7100001fu, 0x540005c0u, 0x910063e0u,
+      0x52800142u, 0xaa0003e1u, 0xf94013e0u, 0x94000000u + 1u, 0xb90017e0u, 0xf9400fe0u,
+      0xf94013e1u, 0xeb00003fu, 0x540002a0u, 0xf9400fe0u, 0x39400000u, 0x7100b01fu, 0x540000a0u,
+      0xf9400fe0u, 0x39400000u, 0x7100001fu, 0x540001a1u, 0xb94013e0u, 0x11000401u, 0xb90013e1u,
+      0x90000101u, 0x91006021u, 0x93407c00u, 0xb94017e2u, 0xb8207822u, 0x1400000cu, 0xf9400fe0u,
+      0x91000400u, 0xf9000fe0u, 0xf9400fe0u, 0x39400000u, 0x7100001fu, 0x540000a0u, 0xf9400fe0u,
+      0x39400000u, 0x7100b01fu, 0x54fffec1u, 0xf9400fe0u, 0xf90013e0u, 0xf94013e0u, 0x39400000u,
+      0x7100001fu, 0x54fff7c1u, 0x14000002u, 0xd503201fu, 0xf94003e0u, 0xb94013e1u, 0xb9000001u,
+      0x90000100u, 0x91006000u, 0xaa0003e1u, 0xf00000e0u, 0xf947f400u, 0xf94017e3u, 0xf9400002u,
+      0xeb020063u, 0xd2800002u, 0x54000040u, 0x94000000u + 2u, 0xaa0103e0u, 0xa9437bfdu,
+      0x910103ffu, 0xd65f03c0u};
+  lookup.names = {"__ctype_b_loc", "strtol", "__stack_chk_fail"};
+  check(parse, "probe(void* a1, void* a2)");
+  check(parse, "probe(uint64_t a1, uint64_t a2", {{40u, 0x910073e0u}});  // &end = SP + 28 splits two words
+  check(parse, "probe(uint64_t a1, uint64_t a2", {{40u, 0x910003e0u}});  // &end = SP replaces the saved X1
+  check(parse, "probe(uint64_t a1, void* a2)", {{10u, 0xb9000fffu}});     // str wzr,[sp,#12] over the saved X0
+  check(parse, "probe(uint64_t a1, void* a2)", {{9u, 0xb9400be1u}});      // ldr w1,[sp,#8] reads half of it
+  check(parse, "probe(uint64_t a1, uint64_t a2", {}, Arm64AbiVariant::DARWIN_ARM64);
+  check(parse, "probe(uint64_t a1, uint64_t a2", {}, Arm64AbiVariant::AAPCS64, true);
+  // The ELF bridge has no declaration for __stack_chk_fail. Its BL ends
+  // the function, so X0 at [SP+8] is no ninth argument. exit(a1) is one.
+  lookup.undeclared = "__stack_chk_fail";
+  check(parse, "probe(void* a1, void* a2)");
+  lookup.names = {"__ctype_b_loc", "strtol", lookup.undeclared = "exit"};
+  check(parse, "probe(uint64_t a1, uint64_t a2");
+  lookup.names = {"__ctype_b_loc", "strtol", "__stack_chk_fail"};
+  lookup.undeclared = "";
+  lookup.verified = false;
+  check(parse, "probe(uint64_t a1, uint64_t a2");
+  lookup.verified = true;
+
+  // he-070-O0 and he-062-O0. The second array is written only. Its
+  // element index comes from a W counter in the same frame.
+  static constexpr uint32_t strange_sort[] = {
+      0xd10103ffu, 0xf9000fe0u, 0xb90017e1u, 0xf90007e2u, 0xb9002bffu, 0x14000031u, 0xb9402be0u,
+      0x11000400u, 0xb9002fe0u, 0x14000026u, 0xb9802be0u, 0xd37ef400u, 0xf9400fe1u, 0x8b000020u,
+      0xb9400001u, 0xb9802fe0u, 0xd37ef400u, 0xf9400fe2u, 0x8b000040u, 0xb9400000u, 0x6b00003fu,
+      0x540002edu, 0xb9802be0u, 0xd37ef400u, 0xf9400fe1u, 0x8b000020u, 0xb9400000u, 0xb9003fe0u,
+      0xb9802fe0u, 0xd37ef400u, 0xf9400fe1u, 0x8b000021u, 0xb9802be0u, 0xd37ef400u, 0xf9400fe2u,
+      0x8b000040u, 0xb9400021u, 0xb9000001u, 0xb9802fe0u, 0xd37ef400u, 0xf9400fe1u, 0x8b000020u,
+      0xb9403fe1u, 0xb9000001u, 0xb9402fe0u, 0x11000400u, 0xb9002fe0u, 0xb9402fe1u, 0xb94017e0u,
+      0x6b00003fu, 0x54fffb0bu, 0xb9402be0u, 0x11000400u, 0xb9002be0u, 0xb94017e0u, 0x51000400u,
+      0xb9402be1u, 0x6b00003fu, 0x54fff98bu, 0xb90033ffu, 0xb94017e0u, 0x51000400u, 0xb90037e0u,
+      0xb9003bffu, 0x14000036u, 0xb94033e1u, 0xb94037e0u, 0x6b00003fu, 0x54000241u, 0xb94033e0u,
+      0x11000401u, 0xb90033e1u, 0x93407c00u, 0xd37ef400u, 0xf9400fe1u, 0x8b000021u, 0xb9403be0u,
+      0x11000402u, 0xb9003be2u, 0x93407c00u, 0xd37ef400u, 0xf94007e2u, 0x8b000040u, 0xb9400021u,
+      0xb9000001u, 0x14000021u, 0xb94033e0u, 0x11000401u, 0xb90033e1u, 0x93407c00u, 0xd37ef400u,
+      0xf9400fe1u, 0x8b000021u, 0xb9403be0u, 0x11000402u, 0xb9003be2u, 0x93407c00u, 0xd37ef400u,
+      0xf94007e2u, 0x8b000040u, 0xb9400021u, 0xb9000001u, 0xb94037e0u, 0x51000401u, 0xb90037e1u,
+      0x93407c00u, 0xd37ef400u, 0xf9400fe1u, 0x8b000021u, 0xb9403be0u, 0x11000402u, 0xb9003be2u,
+      0x93407c00u, 0xd37ef400u, 0xf94007e2u, 0x8b000040u, 0xb9400021u, 0xb9000001u, 0xb94033e1u,
+      0xb94037e0u, 0x6b00003fu, 0x54fff90du, 0xd503201fu, 0xd503201fu, 0x910103ffu, 0xd65f03c0u};
+  static constexpr uint32_t derivative[] = {
+      0xd100c3ffu, 0xf9000fe0u, 0xb90017e1u, 0xf90007e2u, 0x52800020u, 0xb9002fe0u, 0x14000012u,
+      0xbd402fe0u, 0x5e21d801u, 0xb9802fe0u, 0xd37ef400u, 0xf9400fe1u, 0x8b000020u, 0xbd400000u,
+      0xb9802fe0u, 0xd37ef400u, 0xd1001000u, 0xf94007e1u, 0x8b000020u, 0x1e200820u, 0xbd000000u,
+      0xb9402fe0u, 0x11000400u, 0xb9002fe0u, 0xb9402fe1u, 0xb94017e0u, 0x6b00003fu, 0x54fffd8bu,
+      0xd503201fu, 0xd503201fu, 0x9100c3ffu, 0xd65f03c0u};
+  lookup.names = {};
+  check(strange_sort, "probe(void* a1, uint32_t a2, void* a3)");
+  check(strange_sort, "probe(void* a1, uint32_t a2, uint64_t a3)", {{4u, 0xb9000fffu}});   // str wzr,[sp,#12]
+  check(strange_sort, "probe(void* a1, uint32_t a2, uint64_t a3)", {{122u, 0xb9400be9u}}); // ldr w9,[sp,#8]
+  check(strange_sort, "probe(uint64_t a1, uint32_t a2, uint64_t a3)", {}, Arm64AbiVariant::DARWIN_ARM64);
+  check(derivative, "probe(void* a1, uint32_t a2, void* a3)");
+  check(derivative, "probe(uint64_t a1, uint32_t a2, uint64_t a3)", {}, Arm64AbiVariant::AAPCS64, true);
+
+  // REG-ADDRESS-STACK-ARG. printf(format, ...) may read X0 as its ninth
+  // argument from [SP]. The word above the saved X30 is not an argument.
+  const uint32_t outgoing[] = {
+      enc_sub_imm(true, false, 31, 31, 32), enc_str_uoff_x(30, 31, 2), 0xf9400009u, 0x8b0903e9u, // ldr x9,[x0]
+      enc_str_uoff_x(0, 31, 3), 0x90000000u, 0x94000000u, enc_ldr_uoff_x(0, 31, 3),
+      enc_ldr_uoff_x(30, 31, 2), enc_add_imm(true, false, 31, 31, 32), enc_ret()};
+  lookup.names = {"printf"};
+  check(outgoing, "probe(void* a1");
+  check(outgoing, "probe(uint64_t a1", {{4u, enc_str_uoff_x(0, 31, 0)}, {7u, enc_ldr_uoff_x(0, 31, 0)}});
+
+  // REG-FRAME-SEARCH. strchr(SP + 32, c) returns an address anywhere in
+  // that buffer. A step back from it reaches the saved X0 at [SP+16].
+  const uint32_t search[] = {
+      0xa9bd7bfdu, 0x910003fdu, 0xf9000be0u, 0xf9400be0u, 0x94000001u,       // [SP+16] = X0; strlen(saved X0)
+      0xf9000fe0u, 0x910083e0u, 0xf9400fe1u, enc_movz(true, 2, 16), 0x94000000u, // search(SP + 32, x1, 16)
+      enc_nop(), enc_nop(), 0xf9400fe0u, enc_nop(), 0xa8c37bfdu, enc_ret()};
+  const uint32_t add = enc_add_reg(true, false, 0, 0, 9);
+  // The same search, but the only reload of X0 follows the access.
+  const uint32_t rewritten[] = {
+      0xa9bd7bfdu, 0x910003fdu, 0xf9000be0u, 0xf9000fffu, 0x910083e0u, 0xf9400fe1u,
+      enc_movz(true, 2, 16), 0x94000000u, enc_nop(), enc_nop(), 0xf9400be0u, 0x94000001u,
+      0xa8c37bfdu, enc_ret()};
+  for (const char* routine : {"strchr", "strrchr", "memchr", "strstr"}) {
+    lookup.names = {routine, "strlen"};
+    check(search, "probe(void* a1");
+    check(search, "probe(void* a1", {{10u, enc_cbz(true, 0, 1)}});                           // null test only
+    check(search, "probe(uint64_t a1", {{10u, 0x385f4009u}, {13u, add}});                    // ldurb w9,[x0,#-12]
+    check(search, "probe(uint64_t a1", {{10u, 0xd1004009u}, {11u, 0xf9400129u}, {13u, add}}); // sub x9,x0,#16; ldr x9,[x9]
+    check(search, "probe(uint64_t a1", {{10u, 0xd1004000u}, {11u, 0x94000001u}, {12u, enc_nop()}}); // strlen(x0 - 16)
+    check(rewritten, "probe(void* a1");
+    check(rewritten, "probe(uint64_t a1", {{8u, 0x381f401fu}});                      // sturb wzr,[x0,#-12]
+    check(rewritten, "probe(uint64_t a1", {{8u, 0xd1004000u}, {9u, 0xf900001fu}});   // sub x0,x0,#16; str xzr,[x0]
+  }
+
+  // REG-SMASHED-SLOT. Both tests of W1 agree. The W1 == 0 path replaces
+  // [SP+16] = X0 through strchr(SP + 32, 'b') - 17 or SP + W1 + 16 and is
+  // the only one to dereference that slot. With X0 = 0xdeadbeef the
+  // original function returns *(uint32_t*)unk_100000, not *(X0).
+  const uint32_t searched[] = {
+      0xa9bc7bfdu, 0x910003fdu, enc_str_uoff_x(0, 31, 2), 0xb9001be1u, enc_movz(false, 9, 0x6261), 0xb90023e9u,
+      enc_cbnz(false, 1, 8), enc_add_imm(true, false, 0, 31, 32), enc_movz(false, 1, 'b'), 0x94000000u,
+      0xd1004400u, 0x9000000au, 0xf900000au, enc_b(1), 0xb9401be1u, enc_cbnz(false, 1, 4),
+      enc_ldr_uoff_x(8, 31, 2), 0xb9400100u, enc_b(2), enc_movz(false, 0, 0), 0xa8c47bfdu, enc_ret()};
+  lookup.names = {"strchr"};
+  check(searched, "probe(uint64_t a1");
+  check(searched, "probe(void* a1", {{10u, enc_nop()}, {12u, enc_nop()}});
+  const uint32_t indexed[] = {
+      enc_sub_imm(true, false, 31, 31, 32), enc_str_uoff_x(0, 31, 2), enc_cbnz(false, 1, 5), 0x8b2143e9u,
+      0x9000000au, 0xf900092au, enc_b(1), enc_cbnz(false, 1, 4), enc_ldr_uoff_x(8, 31, 2), 0xb9400100u,
+      enc_b(2), enc_movz(false, 0, 0), enc_add_imm(true, false, 31, 31, 32), enc_ret()};
+  lookup.names = {};
+  check(indexed, "probe(uint64_t a1");
+  check(indexed, "probe(void* a1", {{5u, enc_nop()}});
+
+  // he-051-O0 removes vowels in place. STRB W1,[X0] writes through a
+  // cursor loaded from [SP+32], but LDRB W0,[X0] in the loop header runs
+  // before the first such store and therefore reads through X0 itself.
+  static constexpr uint32_t vowels[] = {
+      0xa9bd7bfdu, 0x910003fdu, 0xf9000fe0u, 0x90000000u, 0x91310000u, 0xf90017e0u, 0xf9400fe0u, 0xf90013e0u,
+      0x14000011u, 0xf9400fe0u, 0x39400000u, 0x2a0003e1u, 0xf94017e0u, 0x94000000u, 0xf100001fu, 0x540000e1u,
+      0xf94013e0u, 0x91000401u, 0xf90013e1u, 0xf9400fe1u, 0x39400021u, 0x39000001u, 0xf9400fe0u, 0x91000400u,
+      0xf9000fe0u, 0xf9400fe0u, 0x39400000u, 0x7100001fu, 0x54fffda1u, 0xf94013e0u, 0x3900001fu, 0xd503201fu,
+      0xa8c37bfdu, 0xd65f03c0u};
+  lookup.names = {"strchr"};
+  check(vowels, "probe(void* a1)");
+  check(vowels, "probe(uint64_t a1", {{7u, 0x3821683fu}});  // strb wzr,[x1,x1] ahead of the loop
+  lookup.names = {};
+
+  // REG-INDIRECT-TAIL. BR X2 passes X0 on without a known type, as in
+  // G-RECOMPILE 1819 and 1822. The other path dereferences [SP+16].
+  const uint32_t tail[] = {
+      0x34000041u, 0xd61f0040u, enc_sub_imm(true, false, 31, 31, 32), enc_str_uoff_x(0, 31, 2),
+      enc_ldr_uoff_x(8, 31, 2), 0xb9400100u, enc_add_imm(true, false, 31, 31, 32), enc_ret()};
+  check(tail, "probe(uint64_t a1");
+  check(tail, "probe(void* a1", {{1u, enc_ret()}});
+
+  // REG-AUTHENTICATED-CALL. BLRAAZ X1 receives SP + 16, the address of
+  // the saved X0. Recompile output already fails closed on PAC.
+  const uint32_t authenticated[] = {
+      0xa9be7bfdu, 0x910003fdu, enc_str_uoff_x(0, 31, 2), enc_add_imm(true, false, 0, 31, 16), 0xd63f083fu,
+      enc_ldr_uoff_x(8, 31, 2), 0xb9400100u, 0xa8c27bfdu, enc_ret()};
+  const auto variant = Arm64AbiVariant::AAPCS64;
+  check(authenticated, "probe(uint64_t a1", {}, variant, false, false);
+  check(authenticated, "probe(uint64_t a1", {{4u, 0xd73f0822u}}, variant, false, false);  // blraa x1,x2
+  check(authenticated, "probe(uint64_t a1", {{4u, 0xd63f0c3fu}}, variant, false, false);  // blrabz x1
+  // ... and may release the malloc(64) which is returned in X0.
+  const uint32_t released[] = {
+      0xa9be7bfdu, 0x910003fdu, enc_str_uoff_x(0, 31, 2), enc_movz(true, 0, 64), 0x94000000u,
+      enc_ldr_uoff_x(8, 31, 2), 0xd63f091fu, 0xa8c27bfdu, enc_ret()};
+  lookup.names = {"malloc"};
+  check(released, "int64_t probe(", {}, variant, false, false);
+  check(released, "int64_t probe(", {{6u, 0xd73f0902u}}, variant, false, false);  // blraa x8,x2
+  check(released, "void* probe(", {{6u, enc_nop()}}, variant, false, false);
+
+  // REG-HEAP-ALIGNMENT. Two adjacent pointers in malloc(32) cannot
+  // justify a load across their halves, or survive an overlapping store.
+  const uint32_t heap[] = {
+      0xa9bf7bf3u, enc_movz(true, 0, 32), 0x94000000u, enc_mov_reg(true, 19, 0), enc_movz(true, 0, 8),
+      0x94000000u, enc_str_uoff_x(0, 19, 0), enc_str_uoff_x(0, 19, 1), enc_movz(true, 9, 1),
+      enc_ldr_uoff_x(0, 19, 1), enc_nop(), 0xa8c17bf3u, enc_ret()};
+  check(heap, "int64_t probe(", {{9u, 0xf8404260u}});  // ldur x0,[x19,#4]
+  check(heap, "int64_t probe(", {{7u, 0xf8004260u}, {9u, enc_ldr_uoff_x(0, 19, 0)}});  // stur at +4
+  const Patch misaligned{8u, enc_add_imm(true, false, 9, 19, 4)};
+  check(heap, "int64_t probe(", {misaligned, {9u, 0xa9400520u}});  // ldp x0,x1,[x9]
+  check(heap, "int64_t probe(", {misaligned, {9u, 0xa9000120u}, {10u, enc_ldr_uoff_x(0, 19, 0)}});
+  check(heap, "void* probe(");  // ldr x0,[x19,#8]
+  check(heap, "void* probe(", {{9u, 0xf8697a60u}});  // x9,lsl #3
+  check(heap, "void* probe(", {{9u, 0xf869da60u}});  // w9,sxtw #3
+  check(heap, "void* probe(", {{9u, 0xf8695a60u}});  // w9,uxtw #3
+
+  // REG-HEAP-STRIDE. STR X0,[X19,X9] with X9 = 0, 8 fills two
+  // complete cells. A stride of four overwrites half the first cell.
+  const uint32_t stride[] = {
+      0xa9bf7bf3u, enc_movz(true, 0, 16), 0x94000000u, enc_mov_reg(true, 19, 0), enc_movz(true, 0, 8),
+      0x94000000u, enc_movz(true, 9, 0), 0xf8296a60u, enc_add_imm(true, false, 9, 9, 8), 0xf100413fu,
+      0x54ffffa3u, enc_ldr_uoff_x(0, 19, 0), 0xa8c17bf3u, enc_ret()};
+  check(stride, "void* probe(");
+  check(stride, "int64_t probe(", {{8u, enc_add_imm(true, false, 9, 9, 4)}, {9u, 0xf100213fu}});
+
+  // REG-PRINTF-COUNT. X19 = malloc(16) with *X19 = malloc(8). %n writes
+  // the number of bytes over that element, also without any output.
+  // Recompile output already rejects an unknown number of arguments.
+  const uint32_t counted[] = {
+      0xa9bd7bfdu, 0x910003fdu, enc_str_uoff_x(19, 31, 2), enc_movz(true, 0, 16), 0x94000000u,
+      enc_mov_reg(true, 19, 0), enc_movz(true, 0, 8), 0x94000000u, enc_str_uoff_x(0, 19, 0), 0x90000000u,
+      enc_nop(), enc_mov_reg(true, 1, 19), enc_nop(), 0x94000001u, enc_ldr_uoff_x(0, 19, 0),
+      enc_ldr_uoff_x(19, 31, 2), 0xa8c37bfdu, enc_ret()};
+  lookup.names = {"malloc", "printf"};
+  check(counted, "int64_t probe(", {}, variant, false, false);
+  check(counted, "void* probe(", {{11u, enc_movz(false, 1, 1)}}, variant, false, false);  // printf(format, 1)
+  lookup.names = {"malloc", "snprintf"};
+  const Patch none{9u, enc_movz(true, 0, 0)}, empty{10u, enc_movz(true, 1, 0)}, format{11u, 0x90000002u};
+  check(counted, "int64_t probe(", {none, empty, format, {12u, enc_mov_reg(true, 3, 19)}}, variant, false, false);
+  check(counted, "void* probe(", {none, empty, format, {12u, enc_movz(false, 3, 1)}}, variant, false, false);
+  lookup.names = {"malloc", "sprintf"};
+  check(counted, "int64_t probe(", {{9u, enc_add_imm(true, false, 0, 31, 32)}, {10u, 0x90000001u},
+                                    {11u, enc_mov_reg(true, 2, 19)}}, variant, false, false);
+  lookup.names = {};
+
+  // REG-SHIFTED-ADDRESS. LSL X9,X1,#33 is the page and X0 the offset.
+  const uint32_t page[] = {0xd35f7829u, enc_add_reg(true, false, 9, 0, 9), 0xb9400120u, enc_ret()};
+  check(page, "probe(uint64_t a1, uint64_t a2");
+  check(page, "probe(uint64_t a1, uint64_t a2", {{0u, 0xd3607c29u}});  // lsl x9,x1,#32
+  check(page, "probe(uint32_t* a1", {{0u, 0xd37e7c29u}});              // ubfiz x9,x1,#2,#32
+
+  // REG-CROSS-BLOCK-FLAGS. CMP X0,#0; B.EQ; B.LE orders X0 and zero.
+  const uint32_t ordered[] = {
+      enc_sub_imm(true, false, 31, 31, 32), enc_str_uoff_x(0, 31, 2), 0xf100001fu, 0x540000c0u, 0x540000adu,
+      enc_ldr_uoff_x(8, 31, 2), 0xb9400100u, enc_add_imm(true, false, 31, 31, 32), enc_ret(),
+      enc_movz(false, 0, 0), enc_add_imm(true, false, 31, 31, 32), enc_ret()};
+  check(ordered, "probe(uint64_t a1");
+  check(ordered, "probe(void* a1", {{4u, 0x540000a0u}});     // b.eq
+  check(ordered, "probe(uint64_t a1", {{9u, 0x1a9fa7e0u}});  // cset w0,lt at the target of B.EQ
+
+  // REG-OUTGOING-TAIL-ARG. STR X0,[SP]; B callee passes X0 as the ninth
+  // argument of an unknown callee.
+  const uint32_t ninth[] = {0x34000081u, enc_str_uoff_x(0, 31, 0), 0xb9400009u, 0x14000200u,
+                            enc_movz(false, 0, 0), enc_ret()};
+  check(ninth, "probe(uint64_t a1", {}, variant, false, false);
+}
+
+// REG-STACK-FAIL-PC. The BL to __stack_chk_fail takes no arguments, so
+// X0 at [SP] is none either. Only the decoded instruction at the PC of
+// the live call can certify that.
+static void test_stack_fail_binding() {
+  const uint32_t words[] = {
+      enc_sub_imm(true, false, 31, 31, 32), enc_str_uoff_x(30, 31, 2), enc_str_uoff_x(0, 31, 0),
+      enc_ldr_uoff_x(9, 31, 0), 0xb9400120u, enc_cbnz(false, 0, 4), enc_ldr_uoff_x(30, 31, 2),
+      enc_add_imm(true, false, 31, 31, 32), enc_ret(), enc_bl(0x200)};
+  constexpr uint32_t count = sizeof(words) / 4u, at = count - 1u;
+  const auto proven = [&](auto change) {
+    hex::Arena arena, scratch;
+    arena.init_fixed(g_buf1, sizeof(g_buf1));
+    scratch.init_fixed(g_buf2, sizeof(g_buf2));
+    SsaFunction fn{};
+    assert(build_arm64_ssa(arena, words, count, kBase, nullptr, &fn) == HEX_OK);
+    uint32_t id = 0;
+    while (id < fn.num_insts && fn.insts[id].op != OP_CALL) ++id;
+    assert(id < fn.num_insts && fn.dec[at].kind == DEC_BL);
+    fn.terms[fn.insts[id].block].op = TERM_TRAP;
+    SsaCallSite site{};
+    site.target = fn.insts[id].imm;
+    site.call_inst_id = id;
+    change(fn, fn.insts[id]);
+    SsaCallAbiTable table{};
+    table.sites = &site;
+    table.count = 1u;
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    const char* name = "__stack_chk_fail";
+    const uint32_t len = 16u;
+    detail::PointerFacts facts;
+    detail::PointerFlow flow(in, fn, table);
+    assert(flow.run(scratch, in, &name, &len, [](uint32_t) { return false; }, facts));
+    assert(scratch.used() == 0u);
+    ++g_checks;
+    return (facts.inputs & 1u) != 0u;
+  };
+  assert(proven([](SsaFunction&, IrInst&) {}));
+  assert(!proven([](SsaFunction&, IrInst& call) { call.dead = true; }));
+  assert(!proven([](SsaFunction& fn, IrInst& call) { fn.dec[at].pc = call.pc += 2u; }));
+  assert(!proven([](SsaFunction& fn, IrInst&) { fn.dec[at].kind = DEC_B_TAIL; }));
+  assert(!proven([](SsaFunction& fn, IrInst& call) { fn.dec[at].pc = call.pc = kBase - 4u; }));
+  // Exhaustion at any allocation leaves the arena as it was.
+  for (size_t room = 0;; room += 64u) {
+    hex::Arena arena, scratch;
+    arena.init_fixed(g_buf1, sizeof(g_buf1));
+    scratch.init_fixed(g_buf2, room);
+    SsaFunction fn{};
+    assert(build_arm64_ssa(arena, words, count, kBase, nullptr, &fn) == HEX_OK);
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    detail::PointerFacts facts;
+    const SsaCallAbiTable table{};
+    detail::PointerFlow flow(in, fn, table);
+    const bool done = flow.run(scratch, in, nullptr, nullptr, [](uint32_t) { return false; }, facts);
+    assert(scratch.used() == 0u && (done || !facts.inputs));
+    ++g_checks;
+    if (!done) continue;
+    assert(room);
+    break;
+  }
+}
+
 int main() {
+  test_address_flow();
+  test_pointer_inputs();
+  test_stack_fail_binding();
+  test_forwarded_string_inputs();
+  test_cursor_arguments();
+  test_loop_sccp_certificate();
+  test_loop_sccp_independent_facts();
+  test_loop_sccp_limits();
+  test_loop_phi_constants();
+  test_conditional_phi_constants();
   test_jump_entry_extension();
   test_rescued_instruction_ssa();
   test_straightline_alu_and_opt();
@@ -1013,6 +2600,7 @@ int main() {
   test_simd_pac_atomic_sys_trap_switch();
   test_large_function_over_512_words();
   test_scalar_advsimd_fabd_and_cvt_ssa();
+  test_reduction_display_width();
   test_float_return_with_x0_residue_ssa();
   // P1-2 regression 1: exact counterexample add x0, x1, #1; cbz x0, L; fmov d0, d1; ret; L: fmov d0, d2; ret
   {

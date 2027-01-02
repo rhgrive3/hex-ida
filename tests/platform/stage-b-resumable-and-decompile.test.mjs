@@ -173,3 +173,31 @@ test('WO-4 Stage 0/A/B/C core files have 0 clock-based decisions and G-CLOCK gat
   const gate = runClockGate({ repoRoot: process.cwd() });
   assert.equal(gate.ok, true, `G-CLOCK gate must pass: ${gate.failures.join('; ')}`);
 });
+
+test('REG-FRAME-INPUT-RPC: manual call selection preserves external B targets and provider failures', async () => {
+  const model = {instructions:[
+    {address:0x1000n, word:0x94000400, mnemonic:'bl', callTarget:0x2000n},
+    {address:0x1004n, word:0x17ffffff, mnemonic:'b', branchTarget:0x1000n},
+    {address:0x1008n, word:0x140007fe, mnemonic:'b', branchTarget:0x3000n},
+  ]};
+  const lookups = [];
+  const opts = {primaryNameLimitForCalls:true, fileBytes:new Uint8Array(), symbolFor:a=>{
+    lookups.push(a);
+    if (a === 0x2000n) throw new Error('unavailable');
+    return 'forwarded';
+  }};
+  const client = {async call(op, args) {
+    assert.equal(op, 'decompile');
+    assert.equal(args.directNames.get(0x3000n), 'forwarded');
+    assert.equal(args.directNames.get(0x2000n), false, 'resolver error differs from a missing name');
+    return {ok:true, value:{engine:'wasm'}};
+  }};
+  await decompileOffThread(model,opts,{client});
+  assert.deepEqual(lookups,[0x2000n,0x3000n]);
+  const numeric = {instructions:model.instructions.map(i=>({...i,address:Number(i.address)}))};
+  await decompileOffThread(numeric,opts,{client});
+  assert.deepEqual(lookups,[0x2000n,0x3000n,0x2000n,0x3000n]);
+  for (const err of [new AbortError('cancel'), Object.assign(new Error('requires WASM'),{code:'AUTO_WASM_REQUIRED'})]) {
+    await assert.rejects(decompileOffThread(model,{...opts, symbolFor:()=>{throw err;}},{client}),e=>e===err);
+  }
+});

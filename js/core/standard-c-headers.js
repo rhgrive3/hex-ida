@@ -124,6 +124,10 @@ export const STANDARD_C_LIBRARY_HEADERS = Object.freeze(new Map([
   ['tolower', '<ctype.h>'], ['toupper', '<ctype.h>'],
   ['isascii', '<ctype.h>'], ['toascii', '<ctype.h>'],
   ['__ctype_b_loc', '<ctype.h>'], ['__ctype_tolower_loc', '<ctype.h>'], ['__ctype_toupper_loc', '<ctype.h>'],
+  // REG-TU-JUMP-HEADER (stdlib-header-closure.test.mjs): these are ISO C
+  // names. A fallback for setjmp(env) can expand to a conflicting _setjmp
+  // declaration on glibc. Keep both calls under the same header owner.
+  ['setjmp', '<setjmp.h>'], ['longjmp', '<setjmp.h>'],
   // <errno.h>
   ['__errno_location', '<errno.h>'],
 ]));
@@ -143,7 +147,7 @@ export const STANDARD_POSIX_LIBRARY_HEADERS = Object.freeze(new Map([
   // <regex.h>
   ['regcomp', '<regex.h>'], ['regexec', '<regex.h>'], ['regfree', '<regex.h>'], ['regerror', '<regex.h>'],
   // <signal.h> / <setjmp.h> / <time.h>
-  ['signal', '<signal.h>'], ['raise', '<signal.h>'], ['setjmp', '<setjmp.h>'], ['longjmp', '<setjmp.h>'], ['siglongjmp', '<setjmp.h>'],
+  ['signal', '<signal.h>'], ['raise', '<signal.h>'], ['siglongjmp', '<setjmp.h>'],
   ['time', '<time.h>'], ['clock', '<time.h>'], ['difftime', '<time.h>'], ['mktime', '<time.h>'],
   ['strftime', '<time.h>'], ['localtime', '<time.h>'], ['gmtime', '<time.h>'],
   // <pthread.h>

@@ -62,6 +62,7 @@ struct IrV2Inputs {
   // Proven register/stack uses of direct callees, or null when unavailable.
   const Arm64CalleeReads* callee_reads = nullptr;
   uint32_t callee_reads_count = 0u;
+  const CalleeCode* callee_code = nullptr;  // Same image and lifetime as callee_reads.
 };
 
 struct IrV2Result {

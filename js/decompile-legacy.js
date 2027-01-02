@@ -23,7 +23,8 @@
  *   B. 式の復元       — 命令 1 つ 1 つを式に直し、使い捨ての一時変数をたたむ
  */
 
-import { typeFromAccess, inferTypes, signatureOf } from './types.js';
+import { typeFromAccess, inferTypes, signatureOf, arm64FmovTransfer } from './types.js';
+import { integerSumReduction, lowerAddvCExpr } from './decompiler/arm64-extra-semantics.js';
 import { shortName } from './rtti.js';
 import { objcMessageCallee } from './apple/selector-stubs.js';
 import { buildValues, render as renderExpr, sizeOf as exprSize, blocksWithoutDirectEntry, isUnresolvedIndirectBranch, constOf as exprConst } from './expr.js';
@@ -110,6 +111,9 @@ export function decompile(model, opts) {
   ctx.types = types;
   ctx.pointerReloads = pointerReloadSlots(ctx, insns);
   augmentLegacyFpSignature(model, types, ctx);
+  if (ctx.packedReturn) {
+    types.ret = { type:ctx.packedReturn, conf:0.75, why:[{ why:'FMOV to scalar V0 remains live at RET' }] };
+  }
   const rt = (o.notes && o.notes.typeOf(o.addr, 'ret')) || (types.ret ? types.ret.type : 'void');
   ctx.callerReturnType = rt === 'unknown' ? 'int64' : rt;
   ctx.callerIsVoid = /^void\s*$/i.test(ctx.callerReturnType);
@@ -335,8 +339,10 @@ function buildContext(model, o) {
    *
    * どの値を変数として残し、どの値を式に埋め込むかは decideMaterial が決める。
    */
+  const plan = packedFmovPlan(model, o);
+  const packedFmov = plan?.registers ?? new Set();
   let values = null;
-  try { values = buildValues(model, { symbolFor: o.symbolFor, knownCallSignature, mutableMemoryBases: true }); } catch { values = null; }
+  try { values = buildValues(model, { symbolFor: o.symbolFor, knownCallSignature, mutableMemoryBases: true, packedFmov }); } catch { values = null; }
 
   /*
    * 持ち回っている値には `result` という名前を付ける。
@@ -359,6 +365,28 @@ function buildContext(model, o) {
   const aliases = values ? argAliases(model, values) : new Map();
 
   const material = values ? decideMaterial(model, values) : null;
+  // REG-FMOV-PACKED-BITS: LDR before CSEL is unconditional. Never sink
+  // it into one arm or reload after an aliasing store.
+  if (material && packedFmov.size) {
+    const overwritten = new Set();
+    for (let i = model.instructions.length - 1; i >= 0; --i) {
+      const insn = model.instructions[i];
+      const move = arm64FmovTransfer(insn);
+      const reg = insn.writes[0], value = values.defAt(insn.row, reg);
+      // REG-FMOV-PACKED-BITS: two FMOV reads separated by another
+      // LDR Q1 must not both read the second V1 at a later subtraction.
+      if (value && move?.toGp && overwritten.has(move.v)) {
+        material.material.add(value);
+        material.names.set(value, '__hex_fmov_' + insn.row);
+      }
+      if (!packedFmov.has(reg)) continue;
+      overwritten.add(reg);
+      if (value && (insn.memory?.kind === 'load' || (move && !move.toGp))) {
+        material.material.add(value);
+        material.names.set(value, reg);
+      }
+    }
+  }
   if (material && aliases.size) {
     for (const [v, n] of material.names) {
       if (aliases.has(n)) material.names.set(v, aliases.get(n));
@@ -382,6 +410,10 @@ function buildContext(model, o) {
   }
   const symbolFor = nameReader(o.symbolFor);
   const { scalarFpKinds, vecRegs } = computeFpVecKinds(model, callOf, symbolFor);
+  for (const reg of packedFmov) {
+    vecRegs.add(reg);
+    scalarFpKinds.get(reg)?.add('vec');
+  }
 
   let memWritesByRow = null;
   if (values && Array.isArray(values.memWrites) && values.memWrites.length) {
@@ -438,6 +470,8 @@ function buildContext(model, o) {
     liveOut,
     scalarFpKinds,
     vecRegs,
+    packedFmov,
+    packedReturn: plan?.returnType,
     values,
     material,
     carry,
@@ -1336,6 +1370,137 @@ function isClobberedMatName(ctx, matName, targetNode, atRow, sourceReg = null, r
     if (callerClobbered && i.isCall) return true;
   }
   return false;
+}
+
+// REG-FMOV-PACKED-BITS (arm64-scalar-entry-bits.test.mjs). LDR Q1,[X0]
+// can be unaligned and can overlap STR W1,[X0]. Only admit simple direct
+// accesses whose decoded operands, transfer metadata and encoding agree.
+// Pre/post-indexed loads also define the base and require a separate proof.
+function packedAccess(insn) {
+  const m = insn.memory;
+  if (!m || !/^(?:ldr|str|ldur|stur)$/.test(insn.mnemonic) || insn.ops?.length !== 2 ||
+      m.stack || m.indexed || m.index || m.mode !== 'offset' || m.writebackDisp != null ||
+      m.pcRelativeBase || m.read || m.write || !Number.isInteger(m.size) ||
+      !Array.isArray(insn.reads) || !Array.isArray(insn.writes)) return false;
+  const [op, mem] = insn.ops;
+  const base = mem?.base;
+  const load = insn.mnemonic[0] === 'l', fp = op?.cls === 'fp';
+  if (m.kind !== (load ? 'load' : 'store') || mem?.k !== 'mem' || mem.mode !== 'offset' ||
+      mem.index || mem.shift || mem.writebackDisp || base?.k !== 'reg' || base.cls !== 'gp' ||
+      base.bits !== 64 || !Number.isInteger(base.num) || base.num < 0 || base.num > 30 ||
+      base.num === 29 || base.text !== 'x'+base.num || m.base !== base.text ||
+      op?.k !== 'reg' || !Number.isInteger(op.num) || op.num < 0 || op.num > (fp ? 31 : 30) ||
+      (!fp && (op.cls !== 'gp' || load)) || m.size * 8 !== op.bits) return false;
+  const prefix = fp ? {32:'s',64:'d',128:'q'}[op.bits] : {32:'w',64:'x'}[op.bits];
+  if (!prefix || op.text !== prefix+op.num) return false;
+  const reg = (fp ? 'v' : 'x') + op.num;
+  const reads = new Set(load ? [m.base] : [m.base,reg]);
+  if (insn.reads?.length !== reads.size || !insn.reads.every(r => reads.delete(r)) ||
+      insn.writes?.length !== (load ? 1 : 0) || (load && insn.writes[0] !== reg)) return false;
+  const disp = m.disp ?? 0n;
+  if (typeof disp !== 'bigint' || disp !== (mem.disp?.value ?? 0n) ||
+      disp !== (mem.addressDisp?.value ?? 0n)) return false;
+  const unscaled = insn.mnemonic.endsWith('ur');
+  if (unscaled ? (disp < -256n || disp > 255n)
+      : (disp < 0n || disp % BigInt(m.size) || disp >= BigInt(m.size) * 4096n)) return false;
+  const opcode = {s:0xbd000000,d:0xfd000000,q:0x3d800000,w:0xb9000000,x:0xf9000000}[prefix];
+  const offset = unscaled ? ((Number(disp) & 511) << 12) - 0x1000000 : (Number(disp) / m.size) << 10;
+  const word = opcode + (load ? 0x400000 : 0) + offset + (base.num << 5) + op.num;
+  return insn.word == null || insn.word === word;
+}
+
+// REG-FMOV-PACKED-BITS (arm64-scalar-entry-bits.test.mjs). A chain of
+// UADDLV D2,V1.4S and UADDLV H3,V2.8B must materialize V2 even when only
+// V3 is moved to a GP register. Accept the entire straight-line set of
+// carriers together, so a later mixed FP use cannot invalidate a producer.
+export function packedFmovRegisters(model, opts = {}) {
+  return packedFmovPlan(model, opts)?.registers ?? new Set();
+}
+
+// REG-FMOV-GP-RETURN (arm64-scalar-entry-bits.test.mjs). An FMOV to
+// X8 can feed the returned ADD, but a later write to X8 breaks the link.
+// Follow the same integer expressions the renderer uses, excluding memory
+// addresses, conditionals and unknown definitions.
+function projectedGpBits(model, registers, copies, lastX0) {
+  const dst = lastX0?.ops?.[0];
+  if (!copies.length || dst?.k !== 'reg' || dst.cls !== 'gp' || dst.num !== 0 ||
+      (dst.bits !== 32 && dst.bits !== 64)) return 0;
+  if (copies.includes(lastX0)) return dst.bits;
+  let graph;
+  try { graph = buildValues(model, { mutableMemoryBases:true, packedFmov:registers }); }
+  catch { return 0; }
+  const projections = new Set(copies.map(i => graph.defAt(i.row, i.writes[0])));
+  const stack = [graph.returns[0]?.value], seen = new Set();
+  while (stack.length) {
+    const value = stack.pop();
+    if (!value || seen.has(value)) continue;
+    if (projections.has(value)) return dst.bits;
+    seen.add(value);
+    if (value.k === 'un') stack.push(value.a);
+    if (value.k === 'bin') stack.push(value.a, value.b);
+  }
+  return 0;
+}
+
+export function packedFmovPlan(model, opts = {}) {
+  const insns = model.instructions;
+  if (!insns?.some(i => i.mnemonic === 'fmov') || model.basicBlocks?.length > 1) return null;
+  const widths = new Map(), moved = new Set(), packed = new Set();
+  const copies = [];
+  let lastV0 = null, storedV0 = false, lastX0 = null;
+  for (const insn of insns) {
+    if (insn.isCall || (insn.isBranch && !insn.isReturn) || insn.data || insn.parseError ||
+        insn.unknownMnemonic || (insn.isReturn && insn !== insns.at(-1))) return null;
+    const move = arm64FmovTransfer(insn), reduction = integerSumReduction(insn);
+    const access = packedAccess(insn);
+    if (insn.memory && !access) return null;
+    if (insn.writes?.includes('x0')) lastX0 = insn;
+    if (move?.toGp && move.v === 'v0') copies.push(insn);
+    if (move) moved.add(move.v);
+    if (reduction && (widths.get(reduction.source) ?? 0) < reduction.width) return null;
+    for (const reg of insn.reads || []) {
+      if (!/^v\d+$/.test(reg)) continue;
+      if (!widths.has(reg) || (!move && !reduction && !access)) return null;
+      if (reg === 'v0' && access && insn.memory.kind === 'store') storedV0 = true;
+      if (reduction || widths.get(reg) !== (move?.bits ?? insn.ops[0].bits)) packed.add(reg);
+    }
+    for (const reg of insn.writes || []) {
+      if (!/^v\d+$/.test(reg)) continue;
+      if (!move && !reduction && !access) return null;
+      if (reg === 'v0') {
+        lastV0 = insn;
+        storedV0 = false;
+        copies.length = 0;
+      }
+      widths.set(reg, insn.ops[0].bits);
+      if (reduction) packed.add(reg);
+    }
+  }
+  if (![...moved].some(reg => packed.has(reg))) return null;
+  // REG-FMOV-JS-SELECTOR (arm64-scalar-entry-bits.test.mjs). STR D0
+  // reads but never kills the result of FMOV D0,X1. Keep its scalar
+  // return only if we can expose exactly those bits at RET. An ambiguous
+  // ABI must not fall through to a numeric conversion of the packed bits.
+  const registers = new Set(widths.keys());
+  let returnType = null;
+  if (lastV0 && insns.at(-1).isReturn) {
+    const declared = opts.notes?.typeOf?.(opts.addr, 'ret') ??
+      (opts.functionPrototype ?? model.functionPrototype)?.returnType;
+    const gpBits = projectedGpBits(model, registers, copies, lastX0);
+    const ambiguous = { loss:'unmodeled-arm64-packed-return' };
+    if (gpBits) {
+      const compatible = gpBits === 32
+        ? /^(?:u?int32(?:_t)?|int|(?:unsigned|signed)(?: int)?)$/
+        : /^(?:u?int64(?:_t)?|(?:(?:unsigned|signed) )?long long(?: int)?)$/;
+      if (declared && !compatible.test(declared)) return ambiguous;
+    } else {
+      const scalar = arm64FmovTransfer(lastV0);
+      if (!scalar || !storedV0 || lastX0) return ambiguous;
+      returnType = scalar.bits === 32 ? 'float' : 'double';
+      if (declared && declared !== returnType) return ambiguous;
+    }
+  }
+  return { registers, returnType };
 }
 
 function computeFpVecKinds(model, callOf, symbolFor) {
@@ -3186,12 +3351,47 @@ function statementFor(insn, ctx, node, state) {
     if (vector) return vector;
   }
 
+  // REG-FMOV-PACKED-BITS (arm64-scalar-entry-bits.test.mjs): copy the
+  // exact byte count even at bytes+1. A narrow SIMD write clears high bits.
+  if (ctx.packedFmov.size && insn.memory && packedAccess(insn)) {
+    const m = insn.memory;
+    const addr = operandText(insn.ops[1].base, ctx, insn);
+    const ptr = '(void *)((uintptr_t)(' + addr + ')' + (m.disp ? ' + ' + hexImm(m.disp) : '') + ')';
+    if (m.kind === 'load') {
+      const dst = nameForDef(ctx, row, insn.writes[0]);
+      return mk((m.size < 16 ? dst + ' = 0; ' : '') +
+        '__builtin_memcpy(&' + dst + ', ' + ptr + ', ' + m.size + ');', { dst:insn.writes[0] });
+    }
+    const val = storedValues(insn, ctx)[0] || operandText(insn.ops[0], ctx, insn);
+    const type = m.size === 16 ? 'uint128' : 'uint' + (m.size*8) + '_t';
+    return mk('__builtin_memcpy(' + ptr + ', &(' + type + '){(' + type + ')(' + val + ')}, ' + m.size + ');');
+  }
+
+  // REG-FMOV-PACKED-BITS: UADDLV of 16 bytes of 0xff is 4080.
+  // Only project a proven local vector and integer result. The source
+  // stays materialized even if Rd == Rn (arm64-scalar-entry-bits.test.mjs).
+  if (base === 'uaddlv') {
+    const sum = integerSumReduction(insn);
+    if (sum && ctx.packedFmov.has(sum.destination) && ctx.packedFmov.has(sum.source)) {
+      const expr = lowerAddvCExpr(varOf(sum.source, ctx), sum.arrangement, true);
+      return mk(varOf(sum.destination, ctx) + ' = ' + expr + ';', { dst:sum.destination });
+    }
+  }
+
   const fromValues = valueStatement(insn, ctx, mk);
   if (fromValues !== undefined) return fromValues;
   if (base === 'ret' || base === 'retab' || base === 'retaa') {
     const ret = ctx.callerIsVoid !== undefined
       ? !ctx.callerIsVoid
       : Boolean(ctx.types && ctx.types.ret && ctx.types.ret.type !== 'void');
+    // REG-FMOV-JS-SELECTOR: storage is uint128, so a numeric conversion
+    // would turn 0x3ff8000000000000 into a large integer-valued double.
+    // Reinterpret just the final S0/D0 bits (arm64-scalar-entry-bits.test.mjs).
+    if (ret && ctx.packedReturn) {
+      const type = ctx.packedReturn === 'float' ? 'uint32_t' : 'uint64_t';
+      return mk('return (union { ' + type + ' u; ' + ctx.packedReturn + ' f; }){ .u = (' +
+        type + ')' + varOf('v0', ctx) + ' }.f;', { kind:'ctrl', reads:['v0'] });
+    }
     if (ret && ctx.fpReturnReg) {
       let fpNode = ctx.values ? ctx.values.at(row, ctx.fpReturnReg) : null;
       if (!fpNode && ctx.material?.lastInBlock && ctx.material?.blockOf) {
@@ -3298,6 +3498,11 @@ function statementFor(insn, ctx, node, state) {
     const srcIsFp = !!(src && src.k === 'reg' && (src.cls === 'fp' || src.cls === 'vec'));
     const dstIsGp = !!(dstOp && dstOp.k === 'reg' && dstOp.cls === 'gp');
     const srcIsGp = !!(src && src.k === 'reg' && (src.cls === 'gp' || src.cls === 'zr'));
+    const move = arm64FmovTransfer(insn);
+    if (move && ctx.packedFmov.has(move.v)) {
+      const val = operandText(src, ctx, insn, { unsigned:true });
+      return mk(varOf(dst, ctx) + ' = (uint' + move.bits + ')(' + val + ');', { dst, pure: true });
+    }
     if (base === 'fmov' && dstIsFp && srcIsGp) {
       const w = (src.bits === 32 || dstOp.bits === 32 || fpRegWidth(dstOp) === 'float') ? 32 : 64;
       const val = operandText(src, ctx, insn);
@@ -4917,6 +5122,10 @@ function declarations(ctx, types, o, body) {
   for (const snapshot of ctx.flagSnapshots?.values() || []) {
     if (!hasWholeWord(text, snapshot.left) && !hasWholeWord(text, snapshot.right)) continue;
     out.push(line('decl', 1, 'uint' + snapshot.bits + '_t ' + snapshot.left + ', ' + snapshot.right + ';', null));
+  }
+  if (ctx.packedFmov.size) {
+    const snapshots = new Set(text.match(/\b__hex_fmov_\d+\b/g) || []);
+    for (const name of snapshots) out.push(line('decl', 1, 'uint64_t ' + name + ';', null));
   }
   for (const v of ctx.material?.snapshotLoads || []) {
     const name = ctx.material.names.get(v);

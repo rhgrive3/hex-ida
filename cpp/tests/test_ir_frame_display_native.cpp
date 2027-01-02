@@ -62,6 +62,51 @@ bool lacks(const std::string& code, const char* text) {
 }  // namespace
 
 int main() {
+  {
+    // REG-SPILLED-POINTER-PARAM: save x0, reload the saved address and read a word.
+    const uint32_t direct[] = {0xd10043ffu, 0xf90007e0u, 0xf94007e2u, 0xb9400040u, 0x910043ffu, 0xd65f03c0u};
+    const auto c = display(direct, "spilled");
+
+    assert(has(c, "spilled(void* a1)"));
+    assert(has(c, "(uint64_t)a1"));
+    const auto strict = run(direct, "spilled", IrV2OutputIntent::Recompile);
+    assert(has(strict, "spilled(void* a1)"));
+
+    // LDRSW supplies a signed byte index. A second X register with
+    // unknown provenance, in contrast, could be the address itself.
+    const uint32_t narrow[] = {0xd10043ffu, 0xf90007e0u, 0xb90007e1u, 0xf94007e2u, 0xb98007e3u,
+                               0x8b030042u, 0x39400040u, 0x910043ffu, 0xd65f03c0u};
+    // A signed argument can also encode an address in the low 2 GiB.
+    assert(has(display(narrow, "offset"), "offset(uint64_t a1"));
+    assert(has(run(narrow, "offset", IrV2OutputIntent::Recompile), "offset(uint64_t a1"));
+    // An independent zero-based induction slot does establish an index.
+    const uint32_t scan[] = {0xd10043ffu, 0xf90007e0u, 0xb90007ffu, 0xf94007e2u, 0xb98007e3u,
+                             0x8b030042u, 0x39400040u, 0xb94007e4u, 0x11000484u, 0xb90007e4u,
+                             0x35ffff20u, 0x910043ffu, 0xd65f03c0u};
+    assert(has(display(scan, "indexed"), "indexed(void* a1"));
+    assert(has(run(scan, "indexed", IrV2OutputIntent::Recompile), "indexed(void* a1"));
+    // A counter used only after the loop may hold the address itself.
+    // The caller supplies its limit in W1 and an integer displacement in X0.
+    const uint32_t after[] = {0xd10043ffu, 0xf90007e0u, 0xb90007ffu, 0xb94007e4u, 0x6b01009fu,
+                              0x54000080u, 0x11000484u, 0xb90007e4u, 0x17fffffbu, 0xf94007e2u,
+                              0xb98007e3u, 0x8b030042u, 0x39400040u, 0x910043ffu, 0xd65f03c0u};
+    assert(has(display(after, "after"), "after(uint64_t a1"));
+    assert(has(run(after, "after", IrV2OutputIntent::Recompile), "after(uint64_t a1"));
+    const uint32_t ambiguous[] = {0xd10043ffu, 0xf90007e0u, 0xf94007e2u, 0x8b010042u,
+                                  0x39400040u, 0x910043ffu, 0xd65f03c0u};
+    assert(has(display(ambiguous, "either"), "either(uint64_t a1"));
+    // LDR W3,[X1] may supply a low-address pointer and X0 its offset.
+    const uint32_t low[] = {0xd10043ffu, 0xf90007e0u, 0xf94007e2u, 0xb9400023u,
+                            0x8b030042u, 0x39400040u, 0x910043ffu, 0xd65f03c0u};
+    assert(has(display(low, "low"), "low(uint64_t a1"));
+    assert(has(run(low, "low", IrV2OutputIntent::Recompile), "low(uint64_t a1"));
+    const uint32_t partial[] = {0xd10043ffu, 0xf90007e0u, 0xb9000fe1u, 0xf94007e2u,
+                                0xb9400040u, 0x910043ffu, 0xd65f03c0u};
+    assert(has(display(partial, "overlap"), "overlap(uint64_t a1"));
+    const uint32_t scalar[] = {0xd10043ffu, 0xf90007e0u, 0xf94007e2u, 0x91000440u,
+                               0x910043ffu, 0xd65f03c0u};
+    assert(has(display(scalar, "number"), "number(uint64_t a1"));
+  }
   // Two halves of an 8-byte slot. The escaped address must name the slot, and
   // the upper half must stay at +4 instead of becoming a second variable.
   const uint32_t overlap[] = {

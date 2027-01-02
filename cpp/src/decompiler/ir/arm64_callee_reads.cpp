@@ -1056,6 +1056,12 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
       e.may_write = vec(rd);
       return e;
     case DEC_SIMD_FP_UNOP:
+      if (is_simd_fp_round(d.subop)) {
+        e.reads = vec(rn);
+        e.writes = vec(rd);  // .2S also clears the high 64 bits.
+        return e;
+      }
+      [[fallthrough]];
     case DEC_SIMD_UNOP:
       e.reads = vec(rn) | vec(rd);
       e.may_write = vec(rd);

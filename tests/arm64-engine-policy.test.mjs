@@ -16,7 +16,7 @@ function inMode(mode, run) {
 }
 
 test('REG-ARM64-ENGINE-ONLY: arm64 and arm64e always use the engine, even when a caller says otherwise', () => {
-  for (const mode of ['auto', 'wasm']) inMode(mode, () => {
+  for (const mode of ['auto', 'wasm', 'js']) inMode(mode, () => {
     for (const name of ['arm64', 'arm64e', 'ARM64']) {
       assert.equal(engineRequired(app0(name)), true);
       for (const options of [undefined, {}, () => {}, { autoWasm:false }]) assert.equal(requestUsesEngine(app0(name), options), true);
@@ -24,13 +24,13 @@ test('REG-ARM64-ENGINE-ONLY: arm64 and arm64e always use the engine, even when a
   });
 });
 
-test('REG-ARM64-ENGINE-ONLY: other architectures and the explicit JavaScript mode keep their own choice', () => {
+test('REG-ARM64-ENGINE-ONLY: other architectures and opt-out embedders keep their own choice', () => {
   for (const name of ['x86_64', 'riscv64', 'arm', 'arm64_32', 'unknown', null, undefined]) {
     assert.equal(engineRequired(app0(name)), false);
     assert.equal(requestUsesEngine(app0(name), {}), false);
     assert.equal(requestUsesEngine(app0(name), { autoWasm:true }), true);
   }
-  inMode('js', () => assert.equal(requestUsesEngine(app0('arm64'), {}), false));
+  inMode('js', () => assert.equal(requestUsesEngine(app0('arm64'), {}), true));
   assert.equal(engineRequired(null), false);
   assert.equal(engineRequired({ ...app0('arm64'), engineOnly:undefined }), false);
 });
@@ -87,7 +87,7 @@ test('REG-RECOGNITION-MODE: the automatic report never takes a recognition of th
   assert.equal((await product.ensureRecognition({})).native, true);
 });
 
-test('REG-ARM64-ENGINE-ONLY: a function that the engine rejects is named, and shown in JavaScript only on request', async () => {
+test('REG-ARM64-ENGINE-ONLY: a rejected function retains the same reason even for a legacy manual request', async () => {
   const { createAppAnalysisQueryAdapter } = await import('../js/analysis/query/app-adapter.js');
   const { getFallbackCounts } = await import('../js/core/wasm-telemetry.js');
   const { buildSemanticModel } = await import('../js/blocks.js');
@@ -118,9 +118,12 @@ test('REG-ARM64-ENGINE-ONLY: a function that the engine rejects is named, and sh
   // REG-ARM64-QUERY-AUTO: an automatic query wins over a stale manual option.
   await assert.rejects(show(true, { simpleDecompiler:true, autoWasm:true }), {code:'AUTO_WASM_REQUIRED'});
   assert.equal(js(), before);
-  assert.ok((await show(true, { simpleDecompiler:true })).value?.pseudocode);
-  assert.equal(js(), before + 1);
+  const legacy = await show(true, { simpleDecompiler:true });
+  assert.equal(legacy.value, null);
+  assert.equal(legacy.status.reason, rejected.status.reason);
+  assert.equal(js(), before);
   assert.ok((await show(false)).value?.pseudocode, 'an embedder without the flag keeps the renderer');
+  assert.equal(js(), before + 1);
 });
 
 test('REG-CRYPTO-SHARED: a scan that could not read is asked again', async () => {

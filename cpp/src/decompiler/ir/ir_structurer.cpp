@@ -196,6 +196,7 @@ class CfgStructurer {
       return res;
     }
     classify_loops();
+    allow_guard_joins_ = opts_.compact_display && same_loop_tests_in_layout();
 
     // Compute a linear upper bound on emitted statements during region structuring
     // to stop exponential tail-duplication on diamond/early-exit CFGs before arena exhaustion.
@@ -326,35 +327,90 @@ class CfgStructurer {
     // fused because its assignments belong to the original edge.
     const size_t mark = arena_->used();
     uint32_t* unique_pred = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
-    uint8_t* pred_count = hex::arena_alloc_zeroed<uint8_t>(*arena_, n_);
-    uint8_t* rewritten = hex::arena_alloc_zeroed<uint8_t>(*arena_, n_);
-    if (!unique_pred || !pred_count || !rewritten) return false;
-    const auto record_edge = [&](uint32_t src, int32_t dst) {
-      if (!is_valid_block(dst)) return;
-      if (!pred_count[dst]) {
-        unique_pred[dst] = src;
-        pred_count[dst] = 1u;
-      } else if (unique_pred[dst] != src) {
-        pred_count[dst] = 2u;
-      }
-    };
+    uint8_t* pred_count = arena_->alloc<uint8_t>(n_);
+    uint8_t* predicates = arena_->alloc<uint8_t>(n_);
+    if (!unique_pred || !pred_count || !predicates) return false;
+    hex::mem_set(predicates, 1, n_);
+    StructurerBlock* copy = nullptr;
+    // REG-SCOPE-PREDICATES-ORDER (test_predicate_chains): if B and C
+    // pair first, A && B && C && D needs three rounds. Bound the number
+    // of original predicates separately, and recheck external entries
+    // after each round. Strict output keeps its original single round.
+    const uint32_t rounds = opts_.compact_display ? 3u : 1u;
+    for (uint32_t pass = 0u; pass < rounds; ++pass) {
+      bool changed = false;
+      hex::mem_set(pred_count, 0, n_);
+      if (!fold_predicate_pairs(copy, unique_pred, pred_count, predicates, changed)) return false;
+      if (!changed) break;
+      if (pass == 0u && rounds > 1u && !acyclic_for_predicates(copy, unique_pred, pred_count)) break;
+    }
+    if (copy) cfg_.blocks = copy;
+    else arena_->restore(mark);
+    return true;
+  }
+
+  template <typename Visit>
+  bool visit_predicate_edges(const StructurerBlock& blk, Visit visit) const {
+    if (blk.term_op == TERM_BR || is_cond_term(blk.term_op)) visit(blk.succ_true);
+    if (is_cond_term(blk.term_op)) visit(blk.succ_false);
+    if (blk.term_op == TERM_SWITCH) {
+      if (blk.switch_target_count && !blk.switch_targets) return false;
+      for (uint32_t i = 0u; i < blk.switch_target_count; ++i) visit(blk.switch_targets[i].target_block);
+      visit(blk.switch_default);
+    }
+    return true;
+  }
+
+  // REG-SCOPE-PREDICATES-SPIN (test_predicate_chains): a further fold
+  // can turn an internal exit into a top or bottom loop test, allowing C
+  // to assume termination. Require a complete topological elimination
+  // before any extra fold. Reuse the scratch arrays and decline on overflow.
+  bool acyclic_for_predicates(const StructurerBlock* blocks, uint32_t* ready, uint8_t* pending) const {
+    hex::mem_set(pending, 0, n_);
+    bool overflow = false;
     for (uint32_t b = 0u; b < n_; ++b) {
-      const StructurerBlock& blk = cfg_.blocks[b];
-      if (blk.term_op == TERM_BR || is_cond_term(blk.term_op)) record_edge(b, blk.succ_true);
-      if (is_cond_term(blk.term_op)) record_edge(b, blk.succ_false);
-      if (blk.term_op == TERM_SWITCH) {
-        if (blk.switch_target_count && !blk.switch_targets) return false;
-        for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
-          record_edge(b, blk.switch_targets[i].target_block);
+      if (!visit_predicate_edges(blocks[b], [&](int32_t target) {
+            if (!is_valid_block(target)) return;
+            if (pending[target] == UINT8_MAX) overflow = true;
+            else ++pending[target];
+          }) || overflow) return false;
+    }
+    uint32_t tail = 0u;
+    for (uint32_t b = 0u; b < n_; ++b) {
+      if (!pending[b]) ready[tail++] = b;
+    }
+    for (uint32_t head = 0u; head < tail; ++head) {
+      visit_predicate_edges(blocks[ready[head]], [&](int32_t target) {
+        if (is_valid_block(target) && --pending[target] == 0u) {
+          ready[tail++] = static_cast<uint32_t>(target);
         }
-        record_edge(b, blk.switch_default);
-      }
+      });
+    }
+    return tail == n_;
+  }
+
+  bool fold_predicate_pairs(StructurerBlock*& copy, uint32_t* unique_pred,
+                            uint8_t* pred_count, uint8_t* predicates, bool& changed) {
+    const StructurerBlock* blocks = copy ? copy : cfg_.blocks;
+    for (uint32_t b = 0u; b < n_; ++b) {
+      const auto record_edge = [&](int32_t dst) {
+        if (!is_valid_block(dst)) return;
+        if (!pred_count[dst]) {
+          unique_pred[dst] = b;
+          pred_count[dst] = 1u;
+        } else if (unique_pred[dst] != b) {
+          pred_count[dst] = 2u;
+        }
+      };
+      if (!visit_predicate_edges(blocks[b], record_edge)) return false;
     }
 
-    StructurerBlock* copy = nullptr;
+    // Predecessor counts saturate at two. Exclude both endpoints of
+    // each pair until the next round rebuilds their predecessor facts.
+    constexpr uint8_t kPaired = 3u;
     for (uint32_t b = 0u; b < n_; ++b) {
-      const StructurerBlock& lhs = cfg_.blocks[b];
-      if (rewritten[b] || (b == cfg_.entry_block && pred_count[b]) ||
+      const StructurerBlock& lhs = blocks[b];
+      if (pred_count[b] == kPaired || (b == cfg_.entry_block && pred_count[b]) ||
           !is_cond_term(lhs.term_op) || !lhs.cond ||
           !is_valid_block(lhs.succ_true) || !is_valid_block(lhs.succ_false) ||
           lhs.succ_true == lhs.succ_false) continue;
@@ -363,9 +419,9 @@ class CfgStructurer {
         const int32_t rhs_id = on_true ? lhs.succ_true : lhs.succ_false;
         const int32_t skip = on_true ? lhs.succ_false : lhs.succ_true;
         const uint32_t r = static_cast<uint32_t>(rhs_id);
-        if (r == cfg_.entry_block || r == b || rewritten[r] || pred_count[r] != 1u ||
-            unique_pred[r] != b) continue;
-        const StructurerBlock& rhs = cfg_.blocks[r];
+        if (r == cfg_.entry_block || r == b || pred_count[r] != 1u || unique_pred[r] != b ||
+            predicates[b] + predicates[r] > 4u) continue;
+        const StructurerBlock& rhs = blocks[r];
         if (!is_cond_term(rhs.term_op) || !rhs.cond || rhs.stmt_count ||
             !is_valid_block(rhs.succ_true) || !is_valid_block(rhs.succ_false) ||
             rhs.succ_true == rhs.succ_false) continue;
@@ -389,12 +445,12 @@ class CfgStructurer {
         copy[b].succ_true = on_true ? other : skip;
         copy[b].succ_false = on_true ? skip : other;
         copy[r].term_op = TERM_NONE;
-        rewritten[b] = rewritten[r] = 1u;
+        predicates[b] += predicates[r];
+        pred_count[b] = pred_count[r] = kPaired;
+        changed = true;
         break;
       }
     }
-    if (copy) cfg_.blocks = copy;
-    else arena_->restore(mark);
     return true;
   }
 
@@ -823,24 +879,61 @@ class CfgStructurer {
   // while (1) { work(); if (done()) break; }, test done() exactly once
   // after work(). A continue would start evaluating done() on a path
   // that skipped it, and a preceding label could lose its statement.
-  CStmt* make_display_loop(CExpr* cond, CStmt* body, uint64_t pc, uint32_t block) {
+  const CStmt* trailing_break(const CStmt* body) const {
+    if (!opts_.compact_display || body->stmt_count < 2u || !stats_.num_if || !stats_.num_break)
+      return nullptr;
+    const CStmt* tail = body->stmts[body->stmt_count - 1u];
+    if (tail->kind != CSTMT_IF || !tail->cond || tail->else_body || !tail->comment.empty() ||
+        !tail->body || tail->body->kind != CSTMT_BLOCK || tail->body->stmt_count != 1u ||
+        !tail->body->stmts[0] || tail->body->stmts[0]->kind != CSTMT_BREAK ||
+        !tail->body->stmts[0]->comment.empty() ||
+        body->stmts[body->stmt_count - 2u]->kind == CSTMT_LABEL) return nullptr;
+    return tail;
+  }
+
+  CStmt* make_post_test(CStmt* body, CExpr* cond, uint64_t pc, uint32_t block) {
+    if (!body || !cond) return nullptr;
+    // REG-DOUBLE-LATCH (test_display_double_latch): do { work();
+    // if (stop()) break; } while (more()); must skip more() on stop().
+    // Only absorb the immediately preceding bare break. A PHI copy on
+    // either edge interrupts that shape. A straight-line prefix excludes
+    // other exits, labels and continues that would bypass the first test.
+    if (const CStmt* tail = trailing_break(body)) {
+      bool straight = true;
+      for (uint32_t i = 0u; i + 1u < body->stmt_count; ++i) {
+        const CStmtKind kind = body->stmts[i]->kind;
+        if (kind != CSTMT_EXPR && kind != CSTMT_ASSIGN) {
+          straight = false;
+          break;
+        }
+      }
+      if (straight) {
+        CExpr* first = negate_branch(tail->cond, tail->source_addr, tail->source_block);
+        if (!first) return nullptr;
+        cond = builder_.make_binary(CBIN_LOG_AND, first, cond, CType::bool_t(),
+                                    tail->source_addr, tail->source_block);
+        if (!cond) return nullptr;
+        --body->stmt_count;
+        --stats_.num_if;
+        --stats_.num_break;
+      }
+    }
+    ++stats_.num_do_while;
+    return builder_.make_do_while(body, cond, pc, block);
+  }
+
+  CStmt* make_display_loop(CExpr* cond, CStmt* body, uint64_t pc, uint32_t block,
+                           bool allow_post_test = true) {
     if (!cond || !body) return nullptr;
-    if (opts_.compact_display && cond->kind == CEXPR_CONST_INT && cond->int_val == 1u &&
-        body->stmt_count >= 2u) {
-      const CStmt* tail = body->stmts[body->stmt_count - 1u];
-      if (tail->kind == CSTMT_IF && tail->cond && !tail->else_body && tail->comment.empty() &&
-          tail->body && tail->body->kind == CSTMT_BLOCK && tail->body->stmt_count == 1u &&
-          tail->body->stmts[0] && tail->body->stmts[0]->kind == CSTMT_BREAK &&
-          tail->body->stmts[0]->comment.empty() &&
-          body->stmts[body->stmt_count - 2u]->kind != CSTMT_LABEL &&
-          stats_.num_if && stats_.num_break && !stmt_has_continue(body)) {
+    if (allow_post_test && cond->kind == CEXPR_CONST_INT && cond->int_val == 1u) {
+      const CStmt* tail = trailing_break(body);
+      if (tail && !stmt_has_continue(body)) {
         CExpr* repeat = negate_branch(tail->cond, tail->source_addr, tail->source_block);
         if (!repeat) return nullptr;
         --body->stmt_count;
         --stats_.num_if;
         --stats_.num_break;
-        ++stats_.num_do_while;
-        return builder_.make_do_while(body, repeat, tail->source_addr, tail->source_block);
+        return make_post_test(body, repeat, tail->source_addr, tail->source_block);
       }
     }
     ++stats_.num_while;
@@ -925,9 +1018,8 @@ class CfgStructurer {
                                             static_cast<uint32_t>(body_stmts.size()),
                                             hdr.addr,
                                             lp.header);
-      CStmt* dw = builder_.make_do_while(body_blk, cond, effective_term_addr(lat), lat.id);
+      CStmt* dw = make_post_test(body_blk, cond, effective_term_addr(lat), lat.id);
       if (!dw || !out.push_back(dw)) return false;
-      ++stats_.num_do_while;
       return true;
     }
 
@@ -1002,7 +1094,64 @@ class CfgStructurer {
     int32_t last = -1;
   };
 
+  // REG-GUARDED-RETURN-SWITCH (test_guarded_return_switch): Clang sees
+  // falloff in "if (key <= 3) switch (key) { case 0..3: return ...; }
+  // else return 99;". Use the actual out-of-range successor as default
+  // only when private return arms partition the entire unsigned domain.
+  int32_t guarded_return_table(int32_t source) const {
+    const StructurerBlock& guard = cfg_.blocks[source];
+    const CExpr* cmp = guard.cond;
+    if (guard.stmt_count || !cmp || cmp->kind != CEXPR_COMPARE) return -1;
+    const bool direct = cmp->op == CCMP_LE || cmp->op == CCMP_LT;
+    if (!direct && cmp->op != CCMP_GT && cmp->op != CCMP_GE) return -1;
+    const int32_t index = direct ? guard.succ_true : guard.succ_false;
+    const int32_t fallback = direct ? guard.succ_false : guard.succ_true;
+    const auto private_edge = [&](int32_t from, int32_t to) {
+      return is_valid_block(to) && static_cast<uint32_t>(to) != cfg_.entry_block &&
+             pred_off_[to + 1] - pred_off_[to] == 1u &&
+             pred_src_[pred_off_[to]] == static_cast<uint32_t>(from) && !cfg_.blocks[to].stmt_count;
+    };
+    const auto returns = [&](int32_t from, int32_t to) {
+      return private_edge(from, to) && cfg_.blocks[to].term_op == TERM_RET && cfg_.blocks[to].ret_expr;
+    };
+    if (!private_edge(source, index)) return -1;
+    const StructurerBlock& table = cfg_.blocks[index];
+    if (table.term_op != TERM_SWITCH || table.switch_default != -1 || !table.switch_targets ||
+        !table.switch_target_count || !returns(source, fallback)) return -1;
+
+    // A plain CEXPR_VAR may read volatile storage. Require both reads
+    // to be declared by-value parameters of the same typed origin, with
+    // no intervening statement (including a PHI copy) or alternate entry.
+    const CExpr* key = cmp->lhs;
+    const CExpr* limit = cmp->rhs;
+    const CExpr* selector = table.cond;
+    if (!key || !selector || !limit || key->kind != CEXPR_VAR || selector->kind != CEXPR_VAR ||
+        key->flags != kCExprFlagValueParam || selector->flags != kCExprFlagValueParam ||
+        key->text.empty() || key->text != selector->text ||
+        (cmp->source_addr && cmp->source_block != guard.id) ||
+        key->source_addr != selector->source_addr || key->source_block != selector->source_block ||
+        (!key->type.equals(CType::u(32u)) && !key->type.equals(CType::u(64u))) ||
+        !key->type.equals(selector->type) || limit->kind != CEXPR_CONST_INT ||
+        !key->type.equals(limit->type) || (limit->flags & kCExprFlagSigned)) return -1;
+    for (size_t i = 0; i < key->text.size(); ++i) {
+      const char c = key->text[i];
+      if (c != '_' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+          !(i && c >= '0' && c <= '9')) return -1;
+    }
+
+    // Match the exact interval [0, count) without adding one to a
+    // possibly maximal bound. Sorted dense labels prove no gaps or extras.
+    const bool inclusive = cmp->op == CCMP_LE || cmp->op == CCMP_GT;
+    if (limit->int_val != table.switch_target_count - (inclusive ? 1u : 0u)) return -1;
+    for (uint32_t i = 0u; i < table.switch_target_count; ++i) {
+      const auto& target = table.switch_targets[i];
+      if (target.value != i || !returns(index, target.target_block)) return -1;
+    }
+    return index;
+  }
+
   bool structure_switch(const StructurerBlock& blk,
+                        int32_t default_block,
                         int32_t merge_block,
                         int32_t loop_header,
                         int32_t loop_exit,
@@ -1017,7 +1166,7 @@ class CfgStructurer {
 
     hex::Vec<SwitchGroup> groups(arena_);
     if (!group_switch(blk, groups)) return false;
-    const bool has_default = is_valid_block(blk.switch_default) && blk.switch_default != merge_block;
+    const bool has_default = is_valid_block(default_block) && default_block != merge_block;
     // Inside an enclosing loop, a switch case that exits directly to outer loop_exit
     // (when loop_exit != merge_block) cannot use C `break;` (which only breaks the switch)
     // and would otherwise duplicate loop_exit inside and outside the loop.
@@ -1049,7 +1198,7 @@ class CfgStructurer {
       for (const SwitchGroup& group : groups) {
         if (!seed_target(group.target)) return false;
       }
-      if (has_default && !seed_target(blk.switch_default)) return false;
+      if (has_default && !seed_target(default_block)) return false;
       while (qh < qt) {
         if (!charge_work()) return false;
         const uint32_t u = sw_bfs_q_[qh++];
@@ -1102,19 +1251,19 @@ class CfgStructurer {
 
     if (has_default) {
       hex::Vec<CStmt*> def_stmts(arena_);
-      if (!structure_region(blk.switch_default, merge_block, loop_header, merge_block, -1, depth + 1u, def_stmts)) {
+      if (!structure_region(default_block, merge_block, loop_header, merge_block, -1, depth + 1u, def_stmts)) {
         return false;
       }
       if (def_stmts.empty() || !block_ends_with_terminator_stmt(def_stmts.back())) {
-        const uint64_t daddr = cfg_.blocks[blk.switch_default].addr;
-        CStmt* brk = builder_.make_break(daddr, static_cast<uint32_t>(blk.switch_default));
+        const uint64_t daddr = cfg_.blocks[default_block].addr;
+        CStmt* brk = builder_.make_break(daddr, static_cast<uint32_t>(default_block));
         if (!brk || !def_stmts.push_back(brk)) return false;
         ++stats_.num_break;
       }
       CSwitchCase sc{};
       sc.is_default = 1u;
-      sc.source_addr = cfg_.blocks[blk.switch_default].addr;
-      sc.source_block = static_cast<uint32_t>(blk.switch_default);
+      sc.source_addr = cfg_.blocks[default_block].addr;
+      sc.source_block = static_cast<uint32_t>(default_block);
       sc.body = builder_.make_block(def_stmts.data(), static_cast<uint32_t>(def_stmts.size()),
                                     sc.source_addr, sc.source_block);
       if (!sc.body || !cases.push_back(sc)) return false;
@@ -1151,6 +1300,47 @@ class CfgStructurer {
       if (!reaches_header(blk.switch_targets[i].target_block)) return false;
     }
     return true;
+  }
+
+  // REG-SCOPE-GUARD-SPIN (test_early_return_join): factoring a guard
+  // may make region recovery succeed where layout used while (1). Permit
+  // only unnested top tests whose normal exit is the next lexical sibling
+  // in layout too. The in-loop successor dominates the rest of the body,
+  // so it is first in the loop's RPO scope (or the header is its own body).
+  bool same_loop_tests_in_layout() const {
+    if (!layout_depth_fits()) return false;
+    for (uint32_t i = 0u; i < loop_forest_.loops.size(); ++i) {
+      const LoopInfo& loop = loop_forest_.loops[i];
+      if (loop.parent != kNoVertex || loop.kind != LOOP_WHILE) return false;
+      uint32_t next = static_cast<uint32_t>(rpo_index_[loop.header]) + 1u;
+      while (next < rpo_len_ && loop_forest_.owner[rpo_order_[next]] == i) ++next;
+      if (next == rpo_len_ || rpo_order_[next] != static_cast<uint32_t>(loop.exit_block)) return false;
+    }
+    return true;
+  }
+
+  // REG-SCOPE-GUARD (test_early_return_join): 0 -> {1,2}, 1 -> {ret,2}.
+  // The return prevents 2 from postdominating 0. Walk each exclusive arm
+  // to its first shared block, following only straight edges or tests with
+  // a private returning arm. Normal completion must reach that block.
+  // Stop after eight blocks so a sequence of guards costs bounded work per
+  // branch. Never speculate across a loop boundary or a second entry.
+  int32_t guard_continuation(int32_t arm) const {
+    const auto private_return = [&](int32_t target) {
+      return is_valid_block(target) && cfg_.blocks[target].term_op == TERM_RET &&
+             pred_off_[target + 1] - pred_off_[target] == 1u;
+    };
+    for (uint32_t step = 0u; step < 8u && is_valid_block(arm); ++step) {
+      if (pred_off_[arm + 1] - pred_off_[arm] > 1u) return arm;
+      if (loop_forest_.owner[arm] != kNoVertex) return -1;
+      const StructurerBlock& block = cfg_.blocks[arm];
+      if (block.term_op == TERM_BR) arm = block.succ_true;
+      else if (!is_cond_term(block.term_op) || !block.cond) return -1;
+      else if (private_return(block.succ_true)) arm = block.succ_false;
+      else if (private_return(block.succ_false)) arm = block.succ_true;
+      else return -1;
+    }
+    return -1;
   }
 
   bool structure_region(int32_t cur,
@@ -1276,7 +1466,7 @@ class CfgStructurer {
       if (blk.term_op == TERM_SWITCH && opts_.enable_switch_recovery) {
         int32_t merge = ipdom_[cur];
         if (merge < 0) merge = stop_block;
-        if (!structure_switch(blk, merge, loop_header, loop_exit, depth + 1u, out)) return false;
+        if (!structure_switch(blk, blk.switch_default, merge, loop_header, loop_exit, depth + 1u, out)) return false;
         if (loop_exit >= 0 && merge == loop_exit) {
           // A case break leaves only the switch. Exit the enclosing scope as
           // well, even when the region stops at a loop header, not its exit.
@@ -1303,6 +1493,24 @@ class CfgStructurer {
       if (is_cond_term(blk.term_op)) {
         const int32_t t = blk.succ_true;
         const int32_t f = blk.succ_false;
+
+        if (opts_.enable_switch_recovery && stop_block < 0 && loop_header < 0 && loop_exit < 0) {
+          const int32_t table = guarded_return_table(cur);
+          if (table >= 0) {
+            if (!structure_switch(cfg_.blocks[table], table == t ? f : t, -1, -1, -1, depth + 1u, out))
+              return false;
+            // Keep both the branch and its compare on the dispatch line.
+            auto* addrs = builder_.alloc_zero<uint64_t>(2u);
+            if (!addrs) return false;
+            addrs[0] = effective_term_addr(blk);
+            addrs[1] = blk.cond->source_addr;
+            CStmt* sw = out.back();
+            sw->folded_addrs = addrs;
+            sw->folded_count = 2u;
+            sw->folded_block_plus_one = blk.id + 1u;
+            return true;
+          }
+        }
 
         // Special-case loop break / continue branches:
         // e.g. `if (cond) break;` or `if (cond) continue;`
@@ -1351,6 +1559,11 @@ class CfgStructurer {
 
         // General if / if-else with merge = ipdom[cur] (or stop_block).
         int32_t merge = ipdom_[cur];
+        if (allow_guard_joins_ && merge < 0 && stop_block < 0 && loop_header < 0 &&
+            loop_forest_.owner[cur] == kNoVertex) {
+          const int32_t join = guard_continuation(t);
+          if (join >= 0 && join == guard_continuation(f)) merge = join;
+        }
         if (merge < 0) merge = stop_block;
         // If merge is outside current stop_block (e.g. loop exit), clamp to stop_block
         // only if the stop follows cur, not when it is a dominating loop header.
@@ -1541,7 +1754,67 @@ class CfgStructurer {
            blk.term_op == TERM_RET || blk.term_op == TERM_TAILCALL || blk.term_op == TERM_TRAP;
   }
 
-  void plan_layout_guards(LayoutBlock* layout) const {
+  // REG-PRIVATE-LOOP-EXIT (test_private_loop_exits): for 1 -> 4 -> 6,
+  // place 4's statements and its explicit goto 6 in the exit guard of 1.
+  // A root-scope fallthrough would instead reach the next loop statement,
+  // and a second predecessor would still need 4 at its original location.
+  // REG-PRIVATE-GUARD-ARM (test_private_guard_arms): the same holds
+  // outside loops. In 1 -> {9,2}, 9 -> 11, keep 9's jump to 11 in
+  // the guard. A shared 9 or a fallthrough from 9 cannot move this way.
+  bool plan_private_guard_arm(LayoutBlock* layout, const LayoutScope* scopes, uint32_t block) const {
+    const StructurerBlock& blk = cfg_.blocks[block];
+    const auto t = layout_transfer(layout, scopes, block, blk.succ_true, false);
+    const auto f = layout_transfer(layout, scopes, block, blk.succ_false, false);
+    if (!((t == Transfer::Goto && f == Transfer::Fallthrough) ||
+          (f == Transfer::Goto && t == Transfer::Fallthrough))) return false;
+    const uint32_t exit = layout_target(t == Transfer::Goto ? blk.succ_true : blk.succ_false);
+    const StructurerBlock& arm = cfg_.blocks[exit];
+    if (exit == cfg_.entry_block || layout[exit].owner != kNoVertex ||
+        pred_off_[exit + 1u] - pred_off_[exit] != 1u || arm.term_op != TERM_BR ||
+        layout_transfer(layout, scopes, exit, arm.succ_true, false) != Transfer::Goto) return false;
+    // REG-NESTED-GUARD-JOIN (test_private_guard_arms): 4 -> 6 and
+    // 5 -> 6 can close an outer if/else. Moving 4 into guard 1 hides
+    // its final jump. Preserve it across loops and fallthrough paths,
+    // including either polarity of a conditional (REG-CONDITIONAL-GUARD-JOIN).
+    // Each candidate is a unique non-fallthrough block, so these scans
+    // stop at or before the next candidate, keeping total work linear.
+    if (layout[block].owner == kNoVertex) {
+      const uint32_t join = layout_target(arm.succ_true);
+      for (uint32_t b = layout[exit].next; b != kNoVertex; b = layout[b].next) {
+        const auto& sibling = cfg_.blocks[b];
+        const bool loop = layout[b].owner != kNoVertex;
+        const bool conditional = is_cond_term(sibling.term_op);
+        // REG-INNER-GUARD-JOIN: a later merge must be internal
+        // to the alternative, with no entry from another path.
+        if (!loop && pred_off_[b + 1u] - pred_off_[b] != 1u &&
+            (b == layout[exit].next ? conditional : !dominates(layout[exit].next, b))) break;
+        if (!loop && sibling.term_op != TERM_BR && !conditional) break;
+        const uint32_t next = layout[b].next;
+        const bool falls = layout_target(sibling.succ_true) == next ||
+                           (conditional && layout_target(sibling.succ_false) == next);
+        if (next == join && (loop || !conditional || falls)) return false;
+        if (!loop && !falls) break;
+        // REG-ADJACENT-ALTERNATIVE: the next guard can absorb its
+        // private fallthrough arm even if that arm jumps away. A
+        // fallthrough with one predecessor cannot be a moved exit.
+        if (!loop && conditional && next != kNoVertex && layout[next].owner == kNoVertex &&
+            pred_off_[next + 1u] - pred_off_[next] == 1u &&
+            cfg_.blocks[next].term_op == TERM_BR && layout[next].next != kNoVertex) {
+          const uint32_t other = layout_target(sibling.succ_true) == next ?
+                                 layout_target(sibling.succ_false) : layout_target(sibling.succ_true);
+          if (other == layout[next].next) {
+            if (other == join) return false;
+            b = next;
+          }
+        }
+      }
+    }
+    layout[block].guard_first = exit;
+    layout[exit].arm = GuardArm::KeepTransfer;
+    return true;
+  }
+
+  void plan_layout_guards(LayoutBlock* layout, const LayoutScope* scopes) const {
     // A guard arm can move inside its conditional only if no other CFG
     // edge enters it. A transfer that does not reach the next sibling
     // must be emitted inside the arm, including its destination label reference.
@@ -1549,8 +1822,11 @@ class CfgStructurer {
       const uint32_t block = rpo_order_[i];
       const StructurerBlock& blk = cfg_.blocks[block];
       LayoutBlock& plan = layout[block];
-      if (!is_cond_term(blk.term_op) || !blk.cond || plan.arm != GuardArm::None ||
-          (plan.owner != kNoVertex && loop_forest_.header_loop[block] != kNoVertex)) continue;
+      if (!is_cond_term(blk.term_op) || !blk.cond || plan.arm != GuardArm::None) continue;
+      if (plan.owner != kNoVertex) {
+        if (fold_forward_joins_ && plan_private_guard_arm(layout, scopes, block)) continue;
+        if (loop_forest_.header_loop[block] != kNoVertex) continue;
+      }
       const uint32_t first = plan.next;
       const uint32_t t = layout_target(blk.succ_true);
       const uint32_t f = layout_target(blk.succ_false);
@@ -1581,6 +1857,11 @@ class CfgStructurer {
         plan.next = other;
         layout[first].arm = GuardArm::KeepTransfer;
       } else if (opts_.compact_display) {
+        // REG-ADJACENT-GUARD (test_private_guard_arms): in 1 -> {3,2},
+        // 2 -> 4, 3 -> 5, prefer guarding adjacent 2 above. Moving 3
+        // first leaves a redundant jump from 2 to the very next label 4.
+        if (plan.owner == kNoVertex && fold_forward_joins_ &&
+            plan_private_guard_arm(layout, scopes, block)) continue;
         // REG-GUARD-CHAIN (test_ir_structure_equivalence_native): in
         // 0 -> {1,3}, 1 -> 2 -> 3, guard both statements and fall through
         // to 3. An external edge into 2 would invalidate that layout.
@@ -1640,6 +1921,17 @@ class CfgStructurer {
     return stmt && out.push_back(stmt);
   }
 
+  // REG-SCOPE-FOLLOW (test_nested_loop_follow): when an inner loop
+  // ends the outer body, breaking the inner loop re-enters the outer
+  // header. A following sibling or an intervening switch changes that
+  // destination. Only use this for the loop's own exits, never continue.
+  uint32_t layout_loop_follow(const LayoutBlock* layout, uint32_t owner) const {
+    const LoopInfo& loop = loop_forest_.loops[owner];
+    const uint32_t next = layout[loop.header].next;
+    if (next != kNoVertex || loop.parent == kNoVertex) return next;
+    return loop_forest_.loops[loop.parent].header;
+  }
+
   Transfer layout_transfer(const LayoutBlock* layout, const LayoutScope* scopes,
                            uint32_t block, int32_t dst, bool in_switch) const {
     if (!is_valid_block(dst)) return Transfer::Fallthrough;
@@ -1652,7 +1944,7 @@ class CfgStructurer {
     const uint32_t next = block == header ? scopes[owner].first : layout[block].next;
     if (target == (next == kNoVertex ? header : next)) return Transfer::Fallthrough;
     if (target == header) return Transfer::Continue;
-    if (!in_switch && target == layout[header].next) return Transfer::Break;
+    if (!in_switch && target == layout_loop_follow(layout, owner)) return Transfer::Break;
     return Transfer::Goto;
   }
 
@@ -1810,6 +2102,9 @@ class CfgStructurer {
     if (depth > max_depth_) max_depth_ = depth;
     for (uint32_t block = scopes[scope].first; block != kNoVertex; block = layout[block].next) {
       const StructurerBlock& blk = cfg_.blocks[block];
+      // Private guard arms keep their root layout for transfer accounting
+      // but have already been emitted as part of the guard.
+      if (layout[block].arm != GuardArm::None) continue;
       if (jump_refs_[block]) {
         const auto name = make_label_name(builder_, blk.id);
         uint32_t refs = jump_refs_[block];
@@ -1838,7 +2133,12 @@ class CfgStructurer {
       }
       if (!emit_layout_scope(owner, depth + 1u, layout, scopes, body)) return false;
       CStmt* body_block = builder_.make_block(body.data(), static_cast<uint32_t>(body.size()), blk.addr, blk.id);
-      CStmt* loop = make_display_loop(cond, body_block, pc, blk.id);
+      // REG-SCOPE-FOLLOW-SPIN (test_nested_loop_progress): spin += 2
+      // from zero never reaches 1. A nonconstant loop test would allow C
+      // to assume termination. For a new break to the parent header, keep
+      // while (1) and the explicit test at its original position.
+      const bool ends_parent = layout[block].next == kNoVertex && loop_forest_.loops[owner].parent != kNoVertex;
+      CStmt* loop = make_display_loop(cond, body_block, pc, blk.id, !ends_parent);
       if (!loop || !out.push_back(loop)) return false;
     }
     return true;
@@ -1866,9 +2166,18 @@ class CfgStructurer {
     LayoutBlock* layout = hex::arena_alloc_zeroed<LayoutBlock>(*arena_, n_);
     LayoutScope* scopes = hex::arena_alloc_zeroed<LayoutScope>(*arena_, root_scope + 1u);
     if (!layout || !scopes) return failure;
+    fold_forward_joins_ = opts_.compact_display;
     for (uint32_t i = 0u; i <= root_scope; ++i) scopes[i] = {kNoVertex, kNoVertex};
     for (uint32_t i = 0u; i < rpo_len_; ++i) {
       const uint32_t block = rpo_order_[i];
+      const StructurerBlock& blk = cfg_.blocks[block];
+      // The reference counts cover only generated CFG transfers. A caller
+      // supplying its own control statements also owns their AST nodes.
+      for (uint32_t j = 0; fold_forward_joins_ && blk.stmts && j < blk.stmt_count; ++j) {
+        const CStmt* s = blk.stmts[j];
+        if (s && s->kind != CSTMT_ASSIGN && s->kind != CSTMT_EXPR &&
+            s->kind != CSTMT_RETURN && s->kind != CSTMT_COMMENT) fold_forward_joins_ = false;
+      }
       const uint32_t owner = keep_loops ? loop_forest_.owner[block] : kNoVertex;
       uint32_t scope = root_scope;
       if (owner != kNoVertex) {
@@ -1887,18 +2196,22 @@ class CfgStructurer {
       list.last = block;
     }
 
-    plan_layout_guards(layout);
-    fold_forward_joins_ = opts_.compact_display;
+    plan_layout_guards(layout, scopes);
+    // REG-GUARD-FALLTHROUGH (test_private_guard_arms): after moving 4
+    // into guard 1, block 3 falls through to 5. Splice out moved arms
+    // once before counting and emitting jumps. Walk the root list only,
+    // preserving loop follows, guard-chain ends and the arms' own jumps.
+    if (fold_forward_joins_) {
+      for (uint32_t b = scopes[root_scope].first; b != kNoVertex; b = layout[b].next) {
+        LayoutBlock& plan = layout[b];
+        if (plan.owner != kNoVertex || plan.arm != GuardArm::None || plan.guard_first != kNoVertex) continue;
+        while (plan.next != kNoVertex && layout[plan.next].arm != GuardArm::None)
+          plan.next = layout[plan.next].next;
+      }
+    }
     for (uint32_t i = 0u; i < rpo_len_; ++i) {
       const uint32_t block = rpo_order_[i];
       const StructurerBlock& blk = cfg_.blocks[block];
-      // The reference counts cover only generated CFG transfers. A caller
-      // supplying its own control statements also owns their AST nodes.
-      for (uint32_t j = 0; fold_forward_joins_ && blk.stmts && j < blk.stmt_count; ++j) {
-        const CStmt* s = blk.stmts[j];
-        if (s && s->kind != CSTMT_ASSIGN && s->kind != CSTMT_EXPR &&
-            s->kind != CSTMT_RETURN && s->kind != CSTMT_COMMENT) fold_forward_joins_ = false;
-      }
       // REG-GUARD-JOIN-REF: emit_layout_guard replaces the parent's
       // transfers. Its KeepTransfer arm still emits its own jumps, counted
       // separately here so folding another jump cannot erase their label.
@@ -1937,6 +2250,7 @@ class CfgStructurer {
 
   uint32_t* jump_refs_ = nullptr;
   bool fold_forward_joins_ = false;
+  bool allow_guard_joins_ = false;
   CAstBuilder& builder_;
   hex::Arena* arena_ = nullptr;
   StructurerCfg cfg_;

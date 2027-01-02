@@ -566,13 +566,14 @@ returns the same count and two words for the edited source offset and
 length. A zero output length means unchanged. Both phases reject malformed
 sizes, mismatched counts, exhausted tables or scratch with -1. Limits are
 32,768 distinct spellings and 8 MiB per lease. Automatic use fails closed.
-Manual tools can still use the prior engine and reuse completed lookups
-if a rewrite exceeds the lease.
+Interactive tools keep the original unresolved spellings if the engine
+is unavailable or rejects either phase. The host performs each name
+lookup at most once. No JS rewriting pass is retried.
 
 ### IR v2 global materialization extents
 
-`hex_ida_cleanup` operation 26 takes mode 1 and the UTF-8 source byte
-count. Reserve three u32s followed by that source and scratch in the
+`hex_ida_cleanup` operation 26 takes modes 1, 3, 5 or 6 for text, with the
+UTF-8 source byte count. Reserve three u32s followed by that source and scratch in the
 same lease (8 MiB maximum). The bridge blanks exact printer extern
 declarations first. Other occurrences, including comments and literals,
 participate in the scan. The scanner can blank Unicode whitespace bytes
@@ -588,6 +589,32 @@ ends in the reference column. Starting at the previous row's final end
 and raw byte additions, each in source order. A cast addition contributes
 both its scaled and raw offsets. A finite offset outside 64 KiB forces
 an extent above 65,536 and needs no reference entry.
+
+Mode 1 uses the legacy format with the indexed BSS output width in
+bits 3 and above. Mode 3 adds read evidence instead. Bit 3 indicates
+an address escape, bits 4–20 encode the exclusive read end (65,537
+signals overflow), and bit 21 marks a proven forward index. Mode 5
+uses the same read fields and reserves bits 22 and above for the
+independent BSS output width (0, 2, 4 or 8 bytes). A width requires
+one indexed store and one return. The bridge must verify the actual
+ELF extent separately. See REG-EXTENT-MODES in wasm-pseudoc-batch.
+
+Mode 6 preserves the mode 5 fields. Immediately after the reference
+column it appends two u32s per row in first-use order. These give the
+minimum byte offset and exclusive upper bound of all proven reads for
+selecting linked sections. The pair (0, 0) marks incomplete evidence.
+A byte-pointer load can prove separation from a relocated table without
+proving the size of an entire copied object. The separate mode 5 escape
+and read-end fields keep their existing meanings. Both interactive and
+automatic analysis use the WASM packet. An unavailable packet leaves
+interactive storage unresolved and fails automatic analysis.
+
+Mode 4 verifies an ELF guard slot. It requires a 24-byte header followed
+by the exact image bytes. The length argument excludes the header.
+The header holds the little-endian u64 slot address, then four u32s
+for the relocation, symbol, spelling and linked-image flag (0 or 1).
+It returns 1 for a verified slot, 0 for insufficient evidence, and -1
+for an invalid packet. It never parses the image as source text.
 
 Flag bits 0, 1 and 2 indicate an apparent definition, a scaled index
 requiring the existing masked-table proof, and dynamic access. Raw string

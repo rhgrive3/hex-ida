@@ -657,3 +657,81 @@ test('#10194 ERR-R5-001: a rejected worker initialization can be retried', async
     setDecompileFallbackClientForTest(null);
   }
 });
+
+// REG-ARM64-STRICT-CACHE: manual type overlays cannot certify automatic output.
+function productQuery(model, state = {}) {
+  return createAppAnalysisQueryAdapter({
+    engineOnly:true, store:{ get:key => key === 'architecture' ? 'arm64' : null },
+    symbols:symbolTable(),
+    backend:{gen:1, binaryId:'bin_sha256_' + 'a'.repeat(64), formatId:'elf',
+      platformInfo:{ capability:{ architecture:'arm64' } }},
+    analyzeFunction:async () => ({ model, startAddress:BASE, completeness:{complete:true} }),
+    ...state,
+  });
+}
+
+test('manual ARM64 overlays never satisfy an automatic request', async () => {
+  const notes = new NoteStore(null, [], {memoryOnly:true});
+  notes.types.set(BASE + ':ret', 'double');
+  const api = productQuery(arm64Model(wasmEntries), {notes});
+  const auto = () => api.decompile(null, BASE, {globalDataDisplay:true, autoWasm:true});
+  const rejection = {code:'AUTO_WASM_REQUIRED', operation:'wasm_rejected'};
+  await assert.rejects(auto(), rejection);
+  const manual = await api.decompile(null, BASE, {globalDataDisplay:true, simpleDecompiler:true});
+  assert.match(manual.value.pseudocode, /double sub_10000\(/);
+  await assert.rejects(auto(), rejection);
+});
+
+function rejectedModel() {
+  return arm64Model([0xffffffff, 0xfffffffe, 0xfffffffd, 0xd65f03c0]
+    .map((word,i) => ({word, mn:i === 3 ? 'ret' : 'udf'})));
+}
+
+test('product translation units reject stale JS bodies', async () => {
+  const decompiler = {name:'sub_10000', engine:'js', objcSyntax:'c',
+    pseudocode:'int sub_10000(void) { return 434343; }'};
+  const api = productQuery(rejectedModel(), {
+    symbols:{gen:1, nameAt:() => 'sub_10000'},
+    analyzeFunction:async () => ({model:rejectedModel(), startAddress:BASE, decompiler, completeness:{complete:true}}),
+  });
+  await assert.rejects(api.translationUnit(null, [BASE], {autoWasm:true}),
+    {code:'AUTO_WASM_REQUIRED', operation:'wasm_rejected'});
+  const manual = await api.translationUnit(null, [BASE]);
+  assert.equal(manual.status.reason, 'arm64-display-rejected');
+  assert.equal(manual.value, null);
+});
+
+test('an ARM64 worker rejection keeps the same cause and display reason', async () => {
+  const {setMainThreadWasmGuard, disposeSharedEngineClient} = await import('../../js/platform/engine-worker-client.js');
+  try {
+    for (const worker of [false, true]) {
+      setMainThreadWasmGuard(worker);
+      const api = productQuery(rejectedModel());
+      await assert.rejects(api.decompile(null, BASE, {autoWasm:true, globalDataDisplay:true}),
+        {code:'AUTO_WASM_REQUIRED', domain:'decompile', operation:'wasm_rejected', displayReason:'arm64-display-rejected'});
+    }
+  } finally {
+    setMainThreadWasmGuard(false);
+    await disposeSharedEngineClient();
+  }
+});
+
+test('explicit worker fallback and legacy display settings respect the product engine', async () => {
+  const { arm64DisplayOptions, arm64CodeBreaks } = await import('../../js/decompile.js');
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(() => decompileJsFallback(arm64Model(wasmEntries), {engineOnly:true}),
+      {code:'AUTO_WASM_REQUIRED', domain:'decompile'});
+    for (const arch of ['arm64', 'aarch64', 'arm64e']) {
+      const opts = arm64DisplayOptions({engineOnly:true, store:{get:() => arch}});
+      assert.equal(opts.autoWasm, true);
+      assert.throws(() => decompile(arm64Model(wasmEntries), opts), {code:'AUTO_WASM_REQUIRED'});
+    }
+    assert.deepEqual(arm64CodeBreaks([], BASE), []);
+    assert.throws(() => arm64CodeBreaks([0xd65f03c0], BASE), {domain:'code_breaks'});
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
+});

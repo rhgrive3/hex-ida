@@ -244,11 +244,16 @@ struct CExpr {
   const CFuncSig* call_sig = nullptr;  // optional canonical prototype for direct CEXPR_CALL
 };
 
+// VAR only: a declared, nonvolatile by-value parameter. An unmarked
+// identifier may instead refer to storage with observable reads.
+static constexpr uint8_t kCExprFlagValueParam = 1u << 4u;
 // VAR holding a rendered [super selector] with no embedded argument uses.
 static constexpr uint8_t kCExprFlagNullarySuper = 1u << 3u;
 static constexpr uint8_t kCExprFlagSigned = 1u << 0u;
 static constexpr uint8_t kCExprFlagPreferHex = 1u << 1u;
 static constexpr uint8_t kCExprFlagArrow = 1u << 0u;
+// FIELD only: generated frame members have exact, nonvolatile declarations.
+static constexpr uint8_t kCExprFlagFrameMember = 1u << 1u;
 static constexpr uint8_t kCExprFlagFloat32 = 1u << 0u;
 // CAST: a machine-width coercion, not merely inferred C type decoration.
 // It must survive the printer's redundant-cast elision.
@@ -313,6 +318,9 @@ struct CStmt {
   uint8_t assign_op = CASSIGN_EQ;
   uint8_t reserved = 0u;
   uint8_t resume_write = 0u;
+  // REG-GUARDED-RETURN-SWITCH: folded instructions from a predecessor
+  // retain its block ID. Zero keeps the statement's own block (also ID 0).
+  uint32_t folded_block_plus_one = 0u;
   uint64_t source_addr = 0ULL;
   uint32_t source_block = kNoVal;
 
@@ -400,6 +408,7 @@ struct CFuncAst {
   bool arm64_svc_helper = false;
   bool arm64_vec64_typedef = false;
   bool arm64_vec128_typedef = false;
+  bool arm64_tpidr_el0_helper = false;
   hex::StringView arm64_x8_gp_name{};
   uint8_t arm64_x8_gp_inputs = 0u;
   bool arm64_capture_x8 = false;
@@ -516,6 +525,13 @@ static constexpr uint32_t kNeonHelperExt    = 1u << 4u;
 static constexpr uint32_t kNeonHelperWiden  = 1u << 5u;
 static constexpr uint32_t kNeonHelperReduce = 1u << 6u;
 static constexpr uint32_t kNeonHelperTbl    = 1u << 7u;
+static constexpr uint32_t kNeonLoadS        = 1u << 8u;
+static constexpr uint32_t kNeonLoadD        = 1u << 9u;
+static constexpr uint32_t kNeonStoreS       = 1u << 10u;
+static constexpr uint32_t kNeonStoreD       = 1u << 11u;
+static constexpr uint32_t kNeonHelperFabd   = 1u << 12u;
+static constexpr uint32_t kNeonFrintS       = 1u << 13u;
+static constexpr uint32_t kNeonFrintD       = 1u << 14u;
 
 // -----------------------------------------------------------------------------
 // Arena-Backed AST Builder (zero heap, freestanding C++20)

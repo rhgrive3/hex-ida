@@ -674,7 +674,10 @@ class FrameNamer {
 
   CExpr* member(Field& d) {
     const CType t = d.array ? CType::ptr_to(d.type) : d.type;
-    if (!d.expr) d.expr = b_.make_field(object(), d.name, false, t);
+    if (!d.expr) {
+      d.expr = b_.make_field(object(), d.name, false, t);
+      if (d.expr) d.expr->flags |= kCExprFlagFrameMember;
+    }
     return d.expr;
   }
 

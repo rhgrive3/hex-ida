@@ -75,6 +75,7 @@ enum IrNeonSubop : uint8_t {
   IR_NEON_DUP_SCALAR = 64,
   IR_NEON_TBL = 65,
   IR_NEON_TBL_STEP = 66,
+  IR_NEON_FABD = 69,
   IR_NEON_FSUB = 70,
   IR_NEON_FDIV = 71,
   IR_NEON_FMAX = 72,
@@ -113,6 +114,7 @@ enum IrSysSubop : uint8_t {
 
 // A64 MRS/MSR system register selector, bits [20:5]. FPCR is S3_3_C4_C4_0;
 // FPSR is S3_3_C4_C4_1. Match only these registers, not generic system ops.
+inline constexpr uint64_t kSysRegTpidrEl0 = 0xde82u;  // S3_3_C13_C0_2
 inline constexpr uint64_t kSysRegFpcr = 0xda20u;
 inline constexpr uint64_t kSysRegFpsr = 0xda21u;
 
@@ -297,6 +299,9 @@ struct SsaFunction {
   // True when some reachable RET leaves a value computed in this function in v0.
   // Return inference may still pick an integer return; callers use this to fail closed.
   bool ret_v0_computed = false;
+  // Architectural V0 before return-bank selection, indexed by reachable RET
+  // block. These are provenance IDs only, never additional liveness roots.
+  uint32_t* ret_v0 = nullptr;
   // Return ABI is not uniquely established: GP/FP evidence may conflict,
   // including across PHI/RET joins, opaque calls, Swift tuples and local HFAs.
   // Consumers must distinguish best-effort output from proven return semantics.
@@ -304,6 +309,9 @@ struct SsaFunction {
   FpReturnCandidates* fp_returns = nullptr;
   uint32_t ret_gp_x1 = kNoVal;       // Proven single-block 2-GP {x0, x1} return high lane (Recompile).
   uint8_t hfa_count = 0u;
+  // REG-DECLARED-FP-EFFECTS. Scalar operations to evaluate even when
+  // the declared result is in X0. This is independent of ret_width.
+  uint8_t ordered_fp_width = 0u;
   uint32_t live_inst_count = 0u;
 
   // Pre-call register snapshots (one per emitted OP_CALL / OP_ICALL, dominator-walk order).

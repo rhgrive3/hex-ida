@@ -58,17 +58,17 @@ test('scanArm64EntryArgRegs: forward in-window B #imm26 continues scan without m
     ADD_X0_X1_1,
     RET,
   ]);
-  const res = withEngineMode('js', () => scanArm64EntryArgRegs(bytes));
+  const res = withEngineMode('wasm', () => scanArm64EntryArgRegs(bytes));
   assert.deepEqual(res, { intCount: 2, fpCount: 0, isTailThunk: false });
 });
 
 test('scanArm64EntryArgRegs: out-of-window or backward B #imm26 remains isTailThunk', () => {
   const outOfWindow = wordsToBytes([ADD_X0_X0_1, encodeB(200), RET]);
-  const resOut = withEngineMode('js', () => scanArm64EntryArgRegs(outOfWindow));
+  const resOut = withEngineMode('wasm', () => scanArm64EntryArgRegs(outOfWindow));
   assert.deepEqual(resOut, { intCount: 1, fpCount: 0, isTailThunk: true });
 
   const backward = wordsToBytes([ADD_X0_X0_1, encodeB(-1), RET]);
-  const resBack = withEngineMode('js', () => scanArm64EntryArgRegs(backward));
+  const resBack = withEngineMode('wasm', () => scanArm64EntryArgRegs(backward));
   assert.deepEqual(resBack, { intCount: 1, fpCount: 0, isTailThunk: true });
 });
 
@@ -210,4 +210,81 @@ test('postprocessWasmGeneralC: non-thin multi-BL wrapper remains fail-closed', (
     readBytes: (addr, len) => (addr === 0x2000n ? multiBl.subarray(0, len) : null),
   });
   assert.equal(out.hasUnprovenCallArgs || out.text.includes('/* arguments unknown */'), true);
+});
+
+const unknownCall = 'sub_10100(/* arguments unknown */)';
+const declaration = 'uint64 sub_10100 (__HEX_ANY_ARGS);';
+const caller = (...body) => [declaration, 'uint64 f(uint64 a1)', '{', ...body, '}'].join('\n');
+const namedTarget = addr => addr === 0x10100n ? 'worker_fn' : null;
+
+test('REG-ARG-SCAN-CACHE: late bytes replace a missing direct or wrapped callee', () => {
+  const source = caller('x0 = a1;', 'return ' + unknownCall + ';');
+  for (const wrapped of [false, true]) {
+    const fileBytes = new Uint8Array(4);
+    let body = null;
+    const readBytes = addr => wrapped && addr === 0x10100n ? wordsToBytes([encodeB(64)]) : body;
+    const render = mode => withEngineMode(mode, () => postprocessWasmGeneralC(source,
+      { fileBytes, readBytes, symbolFor: namedTarget }));
+    assert.match(render('wasm').text, /return worker_fn\(x0\);/);
+    body = wordsToBytes([ADD_X0_X2_1, RET]);
+    assert.match(render('auto').text, /return worker_fn\(x0, x1, x2\);/);
+  }
+});
+
+test('REG-ARG-SCAN-WINDOW: zero reads before a limit or BL cannot prove a void parameter list', () => {
+  const truncated = wordsToBytes([...Array(64).fill(NOP), ADD_X0_X2_1, RET]);
+  for (const [entry, target] of [
+    [truncated, null],
+    [wordsToBytes([encodeB(64)]), truncated],
+    [wordsToBytes([MOVZ_X0_0, encodeBL(63), RET]), wordsToBytes([ADD_X0_X2_1, RET])],
+  ]) {
+    for (const mode of ['wasm', 'auto']) {
+      const out = withEngineMode(mode, () => postprocessWasmGeneralC(caller('x0 = a1;', 'return ' + unknownCall + ';'), {
+        symbolFor: namedTarget,
+        readBytes: (addr, len) => (addr === 0x10100n ? entry : target)?.subarray(0, len),
+      }));
+      assert.equal(out.hasUnprovenCallArgs, true, out.text);
+      assert.ok(out.text.includes(unknownCall));
+      assert.doesNotMatch(out.text, /worker_fn\(void\)/);
+    }
+  }
+});
+
+test('REG-ARG-SCAN-PROTO: nested variadic calls retain their unresolved declaration', () => {
+  for (const mode of ['js', 'wasm', 'auto']) {
+    const out = withEngineMode(mode, () => postprocessWasmGeneralC(caller('x0 = a1;', 'return (' + unknownCall + ');'),
+      { symbolFor: () => 'printf' }));
+    assert.ok(out.text.includes(declaration), out.text);
+    assert.ok(out.text.includes(unknownCall));
+    assert.equal(out.hasUnprovenCallArgs, true);
+  }
+});
+
+test('REG-ARG-SCAN-PROTO: dummy declaration does not consume the 16 KiB inference budget', () => {
+  const render = pad => withEngineMode('auto', () => postprocessWasmGeneralC(
+    caller('x0 = a1;', 'x1 = 2;', ' '.repeat(pad) + 'return ' + unknownCall + ';'), { symbolFor: () => 'printf' }));
+  const out = render(16269);
+  assert.match(out.text, /printf\(.*x0, x1\);/);
+  assert.doesNotMatch(out.text, /__HEX_ANY_ARGS|arguments unknown/);
+  assert.equal(out.hasUnprovenCallArgs, false);
+  assert.throws(() => render(16384), { code: 'AUTO_WASM_REQUIRED', operation: 'hex_infer_caller_arg_regs' });
+});
+
+test('REG-ARG-SCAN-PROTO: unresolved siblings keep their declarations outside the scan window', () => {
+  const names = new Map([[0x10100n, 'printf'], [0x10200n, 'fprintf'], [0x10300n, 'scanf']]);
+  const declaration = hex => `uint64 sub_${hex} (__HEX_ANY_ARGS);`;
+  const source = [
+    ...['10100', '10200', '10300'].map(declaration),
+    'uint64 f(uint64 a1)', '{',
+    'if (a1 == 1) return (sub_10100(/* arguments unknown */));',
+    'if (a1 == 2) return (sub_10200(/* arguments unknown */));',
+    'x0 = a1;', 'x1 = 2;',
+    ' '.repeat(16118) + 'return sub_10300(/* arguments unknown */);', '}',
+  ].join('\n');
+  const result = withEngineMode('auto', () => postprocessWasmGeneralC(source, { symbolFor: addr => names.get(addr) }));
+  assert.match(result.text, /scanf\(.*x0, x1\);/);
+  assert.ok(result.text.includes(declaration('10100')));
+  assert.ok(result.text.includes(declaration('10200')));
+  assert.ok(!result.text.includes(declaration('10300')));
+  assert.equal(result.hasUnprovenCallArgs, true);
 });

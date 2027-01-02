@@ -208,6 +208,12 @@ registerHandler('decompile', async (args, { budget, signal, reasons }) => {
   const model = args?.model;
   const opts = {
     ...(args?.opts || {}),
+    ...(args?.directNames instanceof Map ? {symbolFor:address => {
+      const name = args.directNames.get(address);
+      // REG-FRAME-INPUT-RPC: a failed lookup must also veto leaf inference.
+      if (name === false) throw new Error('direct symbol lookup failed');
+      return name ?? null;
+    }} : {}),
     signal,
     budget,
   };
@@ -337,6 +343,12 @@ export function createWorkerMessageDispatcher(postMessageFn) {
           // The handler's own typed cause is separate from the stable
           // dispatcher-level category above.
           causeCode: !isAbort ? rpcCauseCode(err) : undefined,
+          // Send only the structured, cloneable cause used by the UI.
+          ...(!isAbort && err?.code === 'AUTO_WASM_REQUIRED' &&
+              typeof err.domain === 'string' && typeof err.operation === 'string'
+            ? { engineRequired: { domain:err.domain, operation:err.operation,
+                limit:err.limit === 'size' || err.limit === 'memory' ? err.limit : null } }
+            : {}),
         },
         budget: budget?.toJSON() ?? null,
         reasons,

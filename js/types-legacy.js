@@ -117,6 +117,31 @@ export function widthOfRegisterName(text) {
   return null;
 }
 
+// REG-FMOV-PACKED-BITS (arm64-scalar-entry-bits.test.mjs). FMOV W0,S1
+// after LDR Q1,[X0] reads the low word, even when it encodes a NaN.
+// Only the equal-width GP/S and GP/D transfers have this representation.
+// Check the exact word too when the model includes one (D[1] is different).
+export function arm64FmovTransfer(insn) {
+  if (insn.data || insn.parseError || insn.unknownMnemonic) return null;
+  if (insn.mnemonic !== 'fmov' || !Array.isArray(insn.ops) || insn.ops.length !== 2) return null;
+  const [dst, src] = insn.ops;
+  const toGp = dst?.cls === 'gp';
+  const gp = toGp ? dst : src, fp = toGp ? src : dst;
+  if (gp?.k !== 'reg' || gp.cls !== 'gp' || fp?.k !== 'reg' || fp.cls !== 'fp' ||
+      !Number.isInteger(gp.num) || gp.num < 0 || gp.num > 30 ||
+      !Number.isInteger(fp.num) || fp.num < 0 || fp.num > 31 ||
+      (gp.bits !== 32 && gp.bits !== 64) || gp.bits !== fp.bits) return null;
+  const wide = gp.bits === 64;
+  if (gp.text !== (wide ? 'x' : 'w') + gp.num || fp.text !== (wide ? 'd' : 's') + fp.num) return null;
+  const word = (wide ? 0x9e660000 : 0x1e260000) + (toGp ? 0 : 0x10000) + src.num * 32 + dst.num;
+  if (insn.word != null && insn.word !== word) return null;
+  const x = 'x' + gp.num, v = 'v' + fp.num;
+  if (!Array.isArray(insn.reads) || !Array.isArray(insn.writes) ||
+      insn.reads.length !== 1 || insn.reads[0] !== (toGp ? v : x) ||
+      insn.writes.length !== 1 || insn.writes[0] !== (toGp ? x : v)) return null;
+  return { toGp, x, v, bits: gp.bits };
+}
+
 /* ── 型の推定 ───────────────────────────────────────────── */
 
 /*
@@ -301,7 +326,16 @@ export function inferTypes(model) {
     }
 
     /* 小数の命令に出てきたら小数 */
-    if (/^f/.test(base) || insn.category === 'float') {
+    // REG-FMOV-PACKED-BITS: FMOV D1,X0 reads an integer argument.
+    // Inferring double loses low bits of 0x7ff0000000000001 before STR Q1.
+    // Regression: arm64-scalar-entry-bits.test.mjs.
+    const move = arm64FmovTransfer(insn);
+    if (move && !move.toGp) {
+      const owner = alias.get(move.x);
+      // Keep the full X argument. A W read narrows at the FMOV and
+      // does not rule out other uses of the upper word.
+      if (owner) noteSize(argEvi(owner), 8);
+    } else if (/^f/.test(base) || insn.category === 'float') {
       for (const r of reads) {
         const owner = alias.get(r);
         if (owner) argEvi(owner).float++;

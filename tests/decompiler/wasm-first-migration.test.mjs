@@ -1283,6 +1283,83 @@ test('REG-CALLEE-DISPLAY-MAP: linked ARM64 text supplies a forwarded X1 across c
   assert.equal(reads, 1);
 });
 
+test('REG-SSA-MAPPED-LAYOUT: linked ELF forwards the storage type of an unnamed ARM64 leaf', () => {
+  const base = 0x400100n;
+  const words = [0xa9bf7bfd, 0x9400003f, 0xa8c17bfd, 0xd65f03c0];
+  const file = new Uint8Array(1024);
+  const code = new Uint32Array(file.buffer);
+  const header = new DataView(file.buffer);
+  file.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  header.setUint16(16, 2, true);
+  header.setUint16(18, 183, true);
+  header.setUint32(20, 1, true);
+  header.setBigUint64(32, 64n, true);
+  header.setBigUint64(40, 768n, true);
+  header.setUint16(52, 64, true);
+  header.setUint16(54, 56, true);
+  header.setUint16(56, 1, true);
+  header.setUint16(58, 64, true);
+  header.setUint16(60, 2, true);
+  code.set([1, 5], 16); // PT_LOAD, read + execute
+  header.setBigUint64(80, 0x400000n, true);
+  header.setBigUint64(96, 1024n, true);
+  header.setBigUint64(104, 1024n, true);
+  code.set([0, 1, 6], 208); // SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR
+  header.setBigUint64(848, base, true);
+  header.setBigUint64(856, 256n, true);
+  header.setBigUint64(864, 512n, true);
+  code.set(words, 64);
+  code.set([0xa9400801, 0x8b020021, 0xa9410c02, 0x8b020021, 0xf9401002, 0x8b030020,
+    0x8b020000, 0xd65f03c0], 128);
+  const run = (baseAddr = base) => wasmDecompileArm64Function({
+    words, baseAddr, funcName: 'wrapper', fileBytes: file.slice(),
+    autoWasm: true, engineOnly: true, globalDataDisplay: true, allowGeneralObjcWasm: true,
+  }).pseudocode;
+  assert.match(run(), /wrapper\(uint64_t\* a1/);
+  const unproven = () => assert.doesNotMatch(run(), /wrapper\(uint64_t\* a1/);
+  code[17] = 7; // writable segment
+  unproven();
+  code[17] = 5;
+  code[210] = 7; // writable section
+  unproven();
+  code[210] = 6;
+  header.setBigUint64(96, 512n, true); // callee is in the zero-fill tail
+  unproven();
+  header.setBigUint64(96, 1024n, true);
+  header.setBigUint64(856, 252n, true); // section and loader offsets disagree
+  unproven();
+  header.setBigUint64(856, 256n, true);
+  header.setUint16(56, 2, true);
+  code.set([1, 5], 30); // second PT_LOAD aliases only the callee
+  header.setBigUint64(128, 512n, true);
+  header.setBigUint64(136, base + 256n, true);
+  header.setBigUint64(152, 32n, true);
+  header.setBigUint64(160, 32n, true);
+  unproven();
+  code.fill(0, 30, 44);
+  header.setUint16(56, 1, true);
+  code[64] = 0xd503201f; // caller in a different image
+  unproven();
+  code[64] = words[0];
+  header.setUint16(16, 1, true); // unlinked BL
+  unproven();
+  header.setUint16(16, 3, true); // linked PIE
+  assert.match(run(), /wrapper\(uint64_t\* a1/);
+  code[135] = 0xd503201f; // no RET
+  unproven();
+  code[135] = 0xd65f03c0;
+  // REG-ELF-PIE-SYMTAB: a large non-loaded table at sh_addr 0 is
+  // not a runtime alias of the low text addresses in a linked PIE.
+  header.setBigUint64(80, 0n, true);
+  header.setBigUint64(848, 256n, true);
+  header.setUint16(60, 3, true);
+  code[225] = 3; // SHT_STRTAB
+  header.setBigUint64(928, 640n, true);
+  assert.match(run(256n), /wrapper\(uint64_t\* a1/);
+  code[226] = 2; // SHF_ALLOC makes the overlap real
+  assert.doesNotMatch(run(256n), /wrapper\(uint64_t\* a1/);
+});
+
 test('REG-CALLEE-DISPLAY-RANGES: a distant branch must also preserve the forwarded X1 proof', () => {
   const base = 0x100004000n;
   const words = [0xa9bf7bfd, 0xd28000e0, 0x9400003e, 0xa8c17bfd, 0xd65f03c0];
@@ -1458,7 +1535,9 @@ test('REG-MACHO-DELETE-BIND: the linked stub proves operator delete without a sy
     assert.deepEqual(result.lossReasons, []);
     assert.match(result.pseudocode, /extern void __ZdlPv\(void\*\);/);
     assert.match(result.pseudocode, /void dispose\(uint64_t\* a1\)/);
-    assert.match(result.pseudocode, /\n\s+__ZdlPv\(\(void\*\)a1\[1\]\);/);
+    // REG-WORD-ALIAS. Require the exact typed load and the matching file-scope contract.
+    assert.equal(result.pseudocode.split('typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;').length, 2);
+    assert.match(result.pseudocode, /\n\s+__ZdlPv\(\(void\*\)\(\*\(__hex_alias_u64\*\)&a1\[1\]\)\);/);
   }
 });
 
@@ -1473,7 +1552,8 @@ test('REG-MACHO-DISPOSE-VENEER: one mapped B preserves the disposal argument and
   const entry = 0x140003c0;
   const f = via([entry]);
   const linked = f.run({words});
-  assert.match(linked.pseudocode, /__ZdlPv\(\(void\*\)a1\[1\]\);/);
+  assert.equal(linked.pseudocode.split('typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;').length, 2);
+  assert.match(linked.pseudocode, /__ZdlPv\(\(void\*\)\(\*\(__hex_alias_u64\*\)&a1\[1\]\)\);/);
   assert.equal(linked.lossFlags, 0);
   const rejected = r => assert.doesNotMatch(r.pseudocode, /__ZdlPv/);
   rejected(f.run({words, symbolFor: () => 'customDispose'}));
@@ -1541,7 +1621,8 @@ test('REG-OBJC-STUB-X1: a typed selector stub reads its own X1 after a verified 
 test('REG-MACHO-DELETE-BIND: an alias or incomplete binding cannot certify a tail call', () => {
   const {run} = deleteImportFixture();
   const named = run({userOverlayOpts:{notes:{names:new Map([['0x100002000', 'customRelease']])}}});
-  assert.match(named.pseudocode, /customRelease\(a1\[1\]\);/);
+  assert.equal(named.pseudocode.split('typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;').length, 2);
+  assert.match(named.pseudocode, /customRelease\(\(\*\(__hex_alias_u64\*\)&a1\[1\]\)\);/);
   assert.equal(named.partial, true);
   assert.equal(run({symbolFor:() => 'otherFunction'}).partial, true);
   for (const [reason, mutate] of [
@@ -1627,7 +1708,8 @@ test('REG-DARWIN-SCALAR-IMPORTS: bind socket length only with the exact libSyste
 // independent of X0. The selector alone cannot prove the return type.
 test('REG-MACHO-SELECTOR-SLOT: both loads and both chains must agree', () => {
   const result = deleteImportFixture({selector:true}).run();
-  assert.match(result.pseudocode, /_itemCount\(a1\[1\]\);/);
+  assert.equal(result.pseudocode.split('typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;').length, 2);
+  assert.match(result.pseudocode, /_itemCount\(\(\*\(__hex_alias_u64\*\)&a1\[1\]\)\);/);
   assert.ok(result.lossReasons.includes('unknown-call-arguments'));
   const forwarded = deleteImportFixture({selector:true, forward:true}).run();
   assert.match(forwarded.pseudocode, /_setItem_\(a1, a3\);/);
@@ -1800,7 +1882,8 @@ test('REG-MACHO-POST-GP: preserve verified imports across unknown caller-saved r
       assert.ok(read.pseudocode.includes(`__hex_unknown_post_call_x(0x10000100C, ${reg})`));
       assert.deepEqual(read.lossReasons, ['unresolved-post-call-value']);
       const defined = render(true);
-      assert.match(defined.pseudocode, /\*a2 = 42;/);
+      assert.equal(defined.pseudocode.split('typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;').length, 2);
+      assert.match(defined.pseudocode, /\*\(__hex_alias_u64\*\)a2 = 42;/);
       assert.doesNotMatch(defined.pseudocode, /__hex_unknown_post_call_x/);
       assert.deepEqual(defined.lossReasons, []);
       const wrong = render(false, false);

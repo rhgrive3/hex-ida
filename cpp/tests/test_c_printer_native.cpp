@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../src/decompiler/ir/ir_decompile.hpp"
+#include "../src/decompiler/passes/arm64_ir_pipeline.hpp"
 #include "../src/decompiler/ir/c_ast.hpp"
 #include "../src/decompiler/ir/c_printer.hpp"
 
@@ -2277,7 +2278,8 @@ static std::string resolve_exec_temp_base() {
   return base;
 }
 
-static bool compile_and_run_c_cc(const char* cc, const std::string& code) {
+static bool compile_and_run_c_cc(const char* cc, const std::string& code, const char* opt = "-O1",
+                                 bool check_alignment = false, bool strict_c11 = false) {
   // Prefer the runner's writable/executable work dir, falling back to TMPDIR or /tmp
   // so read-only checkouts never write into the repository working directory.
   const std::string tmpl = resolve_exec_temp_base() + "/.hex-c-printer-exec-XXXXXX";
@@ -2296,10 +2298,10 @@ static bool compile_and_run_c_cc(const char* cc, const std::string& code) {
       return false;
     }
   }
-  const char* const build_argv[] = {
+  std::vector<const char*> build_argv = {
       cc,
-      "-std=gnu11",
-      "-O1",
+      strict_c11 ? "-std=c11" : "-std=gnu11",
+      opt,
       "-Werror=int-conversion",
       "-Werror=pointer-to-int-cast",
       "-Werror=implicit-function-declaration",
@@ -2307,9 +2309,13 @@ static bool compile_and_run_c_cc(const char* cc, const std::string& code) {
       src_path.c_str(),
       "-o",
       bin_path.c_str(),
-      nullptr,
   };
-  const int build_rc = run_argv_wait(build_argv);
+  if (check_alignment)
+    build_argv.insert(build_argv.end(), {"-fsanitize=alignment", "-fno-sanitize-recover=alignment"});
+  if (strict_c11)
+    build_argv.insert(build_argv.end(), {"-Wall", "-Werror", "-Waddress-of-packed-member"});
+  build_argv.push_back(nullptr);
+  const int build_rc = run_argv_wait(build_argv.data());
   const char* const run_argv[] = {bin_path.c_str(), nullptr};
   const int run_rc = (build_rc == 0) ? run_argv_wait(run_argv) : -1;
   unlink(bin_path.c_str());
@@ -5341,12 +5347,928 @@ static void test_grouped_display_locals() {
   assert(linemap_has(r.linemap, r.linemap_count, row, 0x4004, 1u));
 }
 
+// REG-WORD-ALIAS. A recovered machine word can hold a pointer or be one
+// element of a long long array even on LP64 where uint64_t is unsigned long.
+static void test_word_alias_access() {
+  static uint8_t storage[1024 * 1024];
+  auto render = [&](CType word, bool index, bool collision = false) {
+    hex::Arena arena;
+    init_arena(storage, sizeof(storage), arena);
+    CAstBuilder b(&arena);
+    auto ptr = CType::ptr_to(word);
+    CDecl params[] = {b.make_decl("dst", ptr), b.make_decl("src", ptr)};
+    auto* src = b.make_var("src", ptr);
+    auto* value = index ? b.make_index(src, b.make_const_int(1, CType::u(32)), word)
+                        : b.make_deref(src);
+    CStmt* body[] = {b.make_assign(b.make_deref(b.make_var("dst", ptr)), value, CASSIGN_EQ),
+                     b.make_return(b.make_deref(src))};
+    CFuncAst f{};
+    f.name = collision ? "__hex_alias_u64" : "copy_word";
+    f.ret_type = word;
+    f.params = params;
+    f.param_count = 2u;
+    f.body = b.make_block(body, 2u);
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    const auto result = print_c_function(arena, f, opts);
+    assert(result.ok);
+    return std::string(result.text, result.text_len);
+  };
+  // A pointer slot in the caller may have a different effective type.
+  auto read_slot = [&](CType base) {
+    hex::Arena arena;
+    init_arena(storage, sizeof(storage), arena);
+    CAstBuilder b(&arena);
+    const auto ptr = CType::ptr_to(CType::u(32));
+    CDecl params[] = {b.make_decl("dst", ptr), b.make_decl("src", base)};
+    auto* addr = b.make_cast(CType::ptr_to(ptr), b.make_var("src", base));
+    CStmt* body[] = {b.make_assign(b.make_var("dst", ptr), b.make_deref(addr), CASSIGN_EQ),
+                     b.make_return(b.make_var("dst", ptr))};
+    CFuncAst f{};
+    f.name = "load_slot";
+    f.ret_type = ptr;
+    f.params = params;
+    f.param_count = 2u;
+    f.body = b.make_block(body, 2u);
+    const auto result = print_c_function(arena, f);
+    assert(result.ok);
+    return std::string(result.text, result.text_len);
+  };
+  const auto slot = read_slot(CType::ptr_to(CType::void_t()));
+  assert(slot.find("__builtin_memmove(&dst, src, sizeof(dst));") != std::string::npos);
+  assert(read_slot(CType::ptr_to(CType::ptr_to(CType::u(32)))).find("__builtin_memmove") == std::string::npos);
+  for (const char* cc : {"gcc", "clang"}) {
+    assert(compile_and_run_c_cc(cc, "#include <stdint.h>\n" + slot + R"(
+int main(void) {
+    int x = 9;
+    int *row = &x;
+    return load_slot(0, &row) != (uint32_t *)&x;
+}
+)", "-O2"));
+  }
+  const auto code = render(CType::u(64), true);
+  const std::string program = code + R"(
+__attribute__((noinline)) int roundtrip(int **out, uint64_t *slot, long long *a) {
+    *out = 0;
+    if (copy_word(slot, (uint64_t *)a) != UINT64_MAX) return 0;
+    return *out != 0;
+}
+int main(void) {
+    int n;
+    int *out = 0;
+    long long a[] = {-1, (long long)(uintptr_t)&n};
+    return !roundtrip(&out, (uint64_t*)&out, a) || out != &n;
+}
+)";
+  for (const char* cc : {"gcc", "clang"}) assert(compile_and_run_c_cc(cc, program, "-O2"));
+  assert(contains(code.c_str(), "may_alias"));
+  assert(contains(code.c_str(), "(*(__hex_alias_u64*)&src[1])"));
+  assert(contains(render(CType::u(64), false).c_str(), "return *(__hex_alias_u64*)src;"));
+  const auto renamed = render(CType::u(64), true, true);
+  assert(!contains(renamed.c_str(), "may_alias"));
+  assert(check_c_syntax_gnu11(renamed.c_str()));
+  for (auto type : {CType::u(32), CType::f(64), CType::ptr_to(CType::u(64))}) {
+    assert(!contains(render(type, true).c_str(), "may_alias"));
+  }
+  // A callback cast can introduce a type name absent from the outer declarations.
+  for (bool collision_in_return : {false, true}) {
+    hex::Arena arena;
+    init_arena(storage, sizeof(storage), arena);
+    CAstBuilder b(&arena);
+    const auto word = CType::u(64);
+    const auto ptr = CType::ptr_to(word);
+    const auto raw = CType::ptr_to(CType::void_t());
+    const auto alias = CType::custom("__hex_alias_u64");
+    const auto arg = collision_in_return ? CType::u(32) : alias;
+    const auto ret = collision_in_return ? alias : CType::i(32);
+    CDecl args[] = {b.make_decl("p", ptr), b.make_decl("raw", raw)};
+    auto* cast = b.make_cast(b.make_func_ptr_type(ret, &arg, 1), b.make_var("raw", raw));
+    cast->flags |= kCExprFlagKeepCast;
+    CExpr* actual[] = {b.make_const_int(1, CType::u(32))};
+    auto* call = b.make_indirect_call(cast, actual, 1, ret);
+    CStmt* body[] = {b.make_return(b.make_binary(CBIN_ADD, b.make_deref(b.make_var("p", ptr)), call, word))};
+    CFuncAst f{};
+    f.name = "read_callback";
+    f.ret_type = word;
+    f.params = args;
+    f.param_count = 2;
+    f.body = b.make_block(body, 1);
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    const auto result = print_c_function(arena, f, opts);
+    assert(result.ok);
+    const std::string source = std::string("#include <stdint.h>\ntypedef uint32_t __hex_alias_u64;\n") + result.text;
+    assert(check_c_syntax_gnu11(source.c_str(), "-Werror"));
+    assert(!contains(result.text, "may_alias"));
+  }
+  // REG-WORD-ALIAS: inferred expression types do not reflect volatile
+  // qualifiers on external members, nor override a narrower declaration.
+  for (int mode = 0; mode < 4; ++mode) {
+    hex::Arena arena;
+    init_arena(storage, sizeof(storage), arena);
+    CAstBuilder b(&arena);
+    const auto word = CType::u(64);
+    const auto ptr = CType::ptr_to(word);
+    const auto box = CType::ptr_to(CType::custom("Box"));
+    auto param = b.make_decl("p", mode == 0 ? box : mode == 1 ? CType::ptr_to(CType::u(32)) : ptr);
+    auto* base = mode == 0 ? b.make_field(b.make_var("p", box), "slot", true, ptr)
+                           : b.make_var("p", ptr);
+    auto* value = b.make_deref(base);
+    if (mode >= 2) {
+      const auto name = mode == 2 ? "hex_word" : "__hex_alias_u64";
+      value = b.make_binary(CBIN_ADD, value, b.make_var(name, word), word);
+    }
+    CStmt* body[] = {b.make_return(value)};
+    CFuncAst f{};
+    f.name = "read_word";
+    f.ret_type = word;
+    f.params = &param;
+    f.param_count = 1;
+    f.body = b.make_block(body, 1);
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    const auto result = print_c_function(arena, f, opts);
+    assert(result.ok);
+    const std::string source = std::string("#include <stdint.h>\n") +
+      "typedef struct { volatile uint64_t *slot; } Box;\n" +
+      (mode == 3 ? "extern uint64_t __hex_alias_u64;\n" : "extern uint64_t hex_word;\n") + result.text;
+    if (mode < 2) assert(!contains(result.text, "may_alias"));
+    if (mode == 0) assert(contains(result.text, "return *p->slot;"));
+    if (mode == 1) assert(contains(result.text, "return *p;"));
+    assert(check_c_syntax_gnu11(source.c_str(), "-Werror -Wunused-local-typedefs"));
+  }
+}
+
+// REG-INDEXED-POINTER-ALIAS. A table of int* seen through a word
+// parameter need not have uint32_t* effective type, even at index 1.
+static void test_indexed_pointer_alias() {
+  static uint8_t storage[1024 * 1024];
+  const auto ptr = CType::ptr_to(CType::u(32));
+  auto render = [&](CType table, CType result_type, bool direct = false, bool indexed = false,
+                    bool commuted = false, unsigned wrappers = 0) {
+    hex::Arena arena;
+    init_arena(storage, sizeof(storage), arena);
+    CAstBuilder b(&arena);
+    const auto word = CType::u(64);
+    const auto address = CType::custom("uintptr_t", 64);
+    CDecl params[] = {b.make_decl("table", table), b.make_decl("index", word)};
+    CDecl local = b.make_decl("dst", result_type);
+    auto* base = b.make_cast(address, b.make_var("table", table));
+    auto* offset = b.make_binary(CBIN_MUL, b.make_var("index", word), b.make_const_int(8, word), word);
+    auto* addr = commuted ? b.make_binary(CBIN_ADD, offset, base, address)
+                          : b.make_binary(CBIN_ADD, base, offset, address);
+    for (unsigned i = 0; i < wrappers; ++i)
+      addr = b.make_cast(i % 2 ? CType::ptr_to(word) : CType::ptr_to(CType::void_t()), addr);
+    auto* slot = b.make_cast(CType::ptr_to(result_type), addr);
+    auto* value = indexed ? b.make_index(b.make_cast(slot->type, b.make_var("table", table)),
+                                         b.make_var("index", word), result_type)
+                          : b.make_deref(slot);
+    auto* dst = b.make_var("dst", result_type);
+    CStmt* body[] = {b.make_assign(dst, value), b.make_return(direct ? value : dst)};
+    CFuncAst f{};
+    f.name = "table_load";
+    f.ret_type = result_type;
+    f.params = params;
+    f.param_count = 2u;
+    f.locals = &local;
+    f.local_count = direct ? 0u : 1u;
+    f.body = b.make_block(body + (direct ? 1 : 0), direct ? 1u : 2u);
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    const auto result = print_c_function(arena, f, opts);
+    assert(result.ok);
+    return std::string(result.text, result.text_len);
+  };
+  const auto code = render(CType::ptr_to(CType::u(64)), ptr);
+  assert(contains(code.c_str(), "__builtin_memmove(&dst, (const void*)"));
+  assert(!contains(render(CType::ptr_to(CType::ptr_to(CType::u(32))), ptr).c_str(), "__builtin_memmove"));
+  const auto raw = CType::ptr_to(CType::void_t());
+  assert(contains(render(raw, ptr, true, true).c_str(), "__builtin_memmove("));
+  assert(!contains(render(CType::ptr_to(ptr), ptr, true, true).c_str(), "__builtin_memmove"));
+  // REG-RAW-SLOTS. Only a matching element type warrants a typed
+  // access. The declaration may also be a register or a byte cursor.
+  const auto bytes = CType::ptr_to(CType::u(8));
+  for (auto table : {CType::u(64), CType::i(64), CType::custom("uintptr_t", 64),
+                     CType::ptr_to(CType::i(64)), ptr, CType::ptr_to(CType::i(32)), bytes,
+                     CType::ptr_to(CType::i(8)), CType::custom("char", 8, 1), CType::ptr_to(raw)}) {
+    assert(contains(render(table, ptr).c_str(), "__builtin_memmove("));
+  }
+  assert(contains(render(raw, ptr, true, false, true).c_str(), "__builtin_memmove("));
+  assert(contains(render(bytes, CType::u(64)).c_str(), "__builtin_memmove("));
+  assert(!contains(render(CType::ptr_to(ptr), ptr, true, false, true).c_str(), "__builtin_memmove"));
+  assert(!contains(render(raw, CType::u(32)).c_str(), "__builtin_memmove"));
+  // REG-COMPUTED-WORD-SLOTS. Stop at eight wrappers, and keep
+  // narrower and floating tables outside the integer-word rule.
+  for (auto word : {CType::i(64), CType::u(64)}) {
+    auto wrapped = [&](CType element, unsigned depth) {
+      return contains(render(CType::ptr_to(element), word, false, false, false, depth).c_str(), "__builtin_memmove(");
+    };
+    assert(wrapped(word, 8) && !wrapped(word, 9));
+    assert(!wrapped(CType::u(32), 1) && !wrapped(CType::f(64), 1));
+  }
+  auto const_ptr = ptr;
+  const_ptr.is_const = 1;
+  std::string cases;
+  unsigned count = 0;
+  for (auto table : {CType::ptr_to(CType::void_t()), CType::ptr_to(CType::u(64))}) {
+    for (unsigned qual : {0u, 1u}) {
+      table.is_const = qual;
+      for (auto type : {ptr, const_ptr, CType::ptr_to(CType::void_t()), CType::ptr_to(CType::f(32)),
+                        CType::ptr_to(CType::f(64)), CType::ptr_to(ptr)}) {
+        for (bool direct : {false, true}) {
+          auto fn = render(table, type, direct);
+          assert(contains(fn.c_str(), "__builtin_memmove("));
+          auto typed = render(CType::ptr_to(type), type, direct);
+          assert(!contains(typed.c_str(), "__builtin_memmove"));
+          const auto name = "slot_" + std::to_string(++count);
+          fn.replace(fn.find("table_load"), 10, name);
+          cases += fn;
+        }
+      }
+    }
+  }
+  std::string calls = "int main(void) { int a, b; int *rows[] = {&a, &b}; volatile int i = 1;\n";
+  for (unsigned n = 1; n <= count; ++n) {
+    calls += "if ((const void*)slot_" + std::to_string(n) + "((void*)rows, i) != &b) return 1;\n";
+  }
+  calls += "return 0; }\n";
+  for (const char* cc : {"gcc", "clang"}) assert(compile_and_run_c_cc(cc, cases + calls, "-O2"));
+  for (const char* cc : {"gcc", "clang"}) {
+    assert(compile_and_run_c_cc(cc, code + R"(
+int main(void) {
+    int a = 10, b = 25;
+    int *rows[] = {&a, &b};
+    return table_load((uint64_t*)rows, 0) != (uint32_t*)&a ||
+           table_load((uint64_t*)rows, 1) != (uint32_t*)&b;
+}
+)", "-O2"));
+  }
+}
+
+// REG-SPILL-BYTES. A W store changes the high four bytes of the
+// previously saved X register. GCC can reorder disjoint typed accesses.
+static void test_overlapping_spill_bytes() {
+  static uint8_t output[1024 * 1024], workspace[2 * 1024 * 1024];
+  const uint32_t words[] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000fe0u, 0xb9001fffu,
+      0xf9400fe0u, 0xa8c27bfdu, 0xd65f03c0u,
+  };
+  hex::Arena out, scratch;
+  init_arena(output, sizeof(output), out);
+  init_arena(workspace, sizeof(workspace), scratch);
+  IrV2Inputs input{};
+  input.words = words;
+  input.word_count = sizeof(words) / sizeof(*words);
+  input.base_addr = 0x100000;
+  input.name = "partial";
+  input.name_len = 7u;
+  input.emit_stdint_header = true;
+  input.output_intent = IrV2OutputIntent::Recompile;
+  input.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+  IrV2Result result{};
+  assert(decompile_arm64_ir_v2(out, scratch, input, &result) == HEX_OK);
+  assert(contains(result.text, "int64_t partial("));
+  assert(contains(result.text, "__builtin_memcpy("));
+  const std::string code(result.text, result.text_len);
+  for (const char* cc : {"gcc", "clang"}) {
+    assert(compile_and_run_c_cc(cc, code + R"(
+int main(void) {
+    return partial(0x1122334455667788ULL) != 0x55667788 ||
+           partial(0xffffffffffffffffULL) != 0xffffffffULL;
+}
+)", "-O2"));
+  }
+}
+
+// REG-SPILL-BYTES. Exercise the real lowering, including aliases introduced by
+// SSA materialization. Keep the execution cases together in one translation unit.
+static std::string recompile_access(const char* name, std::initializer_list<uint32_t> words) {
+  static uint8_t output[1024 * 1024], workspace[2 * 1024 * 1024];
+  hex::Arena out, scratch;
+  out.init_fixed(output, sizeof(output));
+  scratch.init_fixed(workspace, sizeof(workspace));
+  hex::decompiler::DecompSession session{};
+  session.emit = &out;
+  session.scratch = &scratch;
+  session.emit_flags = HEX_EMIT_FLAG_RECOMPILE_C;
+  assert(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+      session, words.begin(), words.size(), 0x100000, name, std::strlen(name)) == HEX_OK);
+  assert(scratch.used() == 0u && session.result.loss_flags == 0u && session.result.text);
+  return std::string(session.result.text, session.result.text_len);
+}
+
+static void test_byte_frame_accesses() {
+  std::string code;
+  auto add = [&](const char* name, std::initializer_list<uint32_t> words) {
+    auto fn = recompile_access(name, words);
+    assert(contains(fn.c_str(), "stack_frame["));
+    assert(contains(fn.c_str(), "__builtin_memcpy("));
+    code += fn;
+  };
+  // CBZ around a partial overwrite, [SP] at offset zero, ADD X8,SP,#24.
+  add("branch_store", {0xa9be7bfd, 0x910003fd, 0xf9000fe0, 0xb4000041, 0xb9001fff,
+                       0xf9400fe0, 0xa8c27bfd, 0xd65f03c0});
+  add("zero_slot", {0xd10043ff, 0xf90003e0, 0xb90007ff, 0xf94003e0, 0x910043ff, 0xd65f03c0});
+  add("via_add", {0xa9be7bfd, 0x910003fd, 0x910063e8, 0xf9000100, 0xb900051f,
+                  0xf9400100, 0xa8c27bfd, 0xd65f03c0});
+  // LDRSW/LDRSH/LDRSB before and after a full-width store.
+  auto difference = [&](const char* name, uint32_t load) {
+    add(name, {0xa9be7bfd, 0x910003fd, 0xf9000fe1, load, 0xf9000fe0, load + 1,
+               0xcb080120, 0xa8c27bfd, 0xd65f03c0});
+  };
+  difference("signed_w", 0xb9801fe8);
+  difference("signed_h", 0x798037e8);
+  difference("signed_b", 0x39806be8);
+  // STR S0 over the upper word, STR D0 over X0 and STR WZR over D0.
+  add("store_s", {0xa9be7bfd, 0x910003fd, 0xf9000fe0, 0xbd001fe0, 0xf9400fe0, 0xa8c27bfd, 0xd65f03c0});
+  add("store_d", {0xa9be7bfd, 0x910003fd, 0xf9000fe0, 0xfd000fe0, 0xf9400fe0, 0xa8c27bfd, 0xd65f03c0});
+  add("load_d", {0xa9be7bfd, 0x910003fd, 0xfd000fe0, 0xb9001fff, 0xfd400fe0, 0xa8c27bfd, 0xd65f03c0});
+  // LDUR X0,[SP,#20] and STUR W1,[SP,#26] are unaligned even at uniform width.
+  add("odd_x", {0xa9be7bfd, 0x910003fd, 0xf80143e0, 0xf9000fe1, 0xf84143e0, 0xa8c27bfd, 0xd65f03c0});
+  add("odd_w", {0xa9be7bfd, 0x910003fd, 0xb9001be0, 0xb801a3e1, 0xb9401be0, 0xa8c27bfd, 0xd65f03c0});
+  // DUP V0.2D,X9 stores two copies of SP+8. LDR X9,[SP,#24] reads the second.
+  add("dup_slot", {0xd100c3ff, 0xf90007e0, 0xb4000041, 0xf9000be2, 0xf94007e9, 0xf940012a,
+                   0x910023e9, 0x4e080d20, 0x3d8007e0, 0xf9400fe9, 0xb9400129, 0x8b090140,
+                   0x9100c3ff, 0xd65f03c0});
+  code += R"(
+int main(void) {
+    volatile uint64_t x = 0x1122334455667788ULL, y = 0xaabbccddeeff0011ULL;
+    uint64_t n = 37;
+    return branch_store(x, 1) != 0x55667788 || branch_store(x, 0) != x ||
+           zero_slot(x) != 0x55667788 || via_add(x) != 0x55667788 ||
+           signed_w(x, y) != 0x66666667 || signed_h(x, y) != 0x6667 ||
+           signed_b(x, y) != 0x67 || store_s(x, 1.5f) != 0x3fc0000055667788ULL ||
+           store_d(x, 1.5) != 0x3ff8000000000000ULL || load_d(1.5) != 0 ||
+           (uint64_t)odd_x(x, y) != 0xeeff001155667788ULL ||
+           odd_w(0x11223344, 0xaabbccdd) != 0xccdd3344u ||
+           dup_slot((uintptr_t)&n, 1, y) != n + (uint32_t)(uintptr_t)&n;
+}
+)";
+  for (const char* cc : {"gcc", "clang"}) assert(compile_and_run_c_cc(cc, code, "-O2", true));
+}
+
+// REG-SPILL-BYTES. Both sides of the same assignment can access the frame.
+// A signed destination must receive the converted value, not a partial copy.
+static void test_byte_frame_expressions() {
+  static uint8_t storage[1024 * 1024], work[128 * 1024];
+  hex::Arena arena, scratch;
+  init_arena(storage, sizeof(storage), arena);
+  init_arena(work, sizeof(work), scratch);
+  CAstBuilder b(&arena);
+  const auto word = CType::u(64), bytes = CType::ptr_to(CType::u(8));
+  CDecl params[] = {b.make_decl("offset", word), b.make_decl("other", CType::ptr_to(CType::u(32)))};
+  CDecl locals[] = {b.make_decl("stack_frame[24]", CType::u(8)), b.make_decl("p", bytes),
+                    b.make_decl("number", CType::i(64))};
+  auto* frame = b.make_var("stack_frame", bytes);
+  auto* p = b.make_var("p", bytes);
+  auto* number = b.make_var("number", CType::i(64));
+  auto* src = b.make_deref(b.make_cast(CType::ptr_to(word), frame));
+  auto* dst = b.make_deref(b.make_cast(CType::ptr_to(word), p));
+  auto* low = b.make_deref(b.make_cast(CType::ptr_to(CType::i(16)), p));
+  auto* other = b.make_deref(b.make_var("other", params[1].type));
+  CExpr* args[] = {dst};
+  auto* call = b.make_call("identity", args, 1, word);
+  call->call_sig = b.make_func_sig(word, &word, 1);
+  CStmt* body[] = {
+      b.make_assign(p, b.make_binary(CBIN_ADD, frame, b.make_var("offset", word), bytes)),
+      b.make_assign(src, b.make_const_int(0xfffe, word)), b.make_assign(dst, src),
+      b.make_assign(number, low), b.make_assign(other, b.make_cast(CType::u(32), dst)),
+      b.make_assign(dst, b.make_const_int(1, word), CASSIGN_ADD),
+      b.make_return(b.make_binary(CBIN_ADD, call, b.make_binary(CBIN_ADD, number, dst, word), word))};
+  CFuncAst f{};
+  f.name = "nested";
+  f.ret_type = word;
+  f.params = params;
+  f.param_count = 2;
+  f.locals = locals;
+  f.local_count = 3;
+  f.body = b.make_block(body, 7);
+  CPrinterOptions opts{};
+  opts.emit_stdint_header = true;
+  const auto r = print_c_function(arena, f, opts, &scratch);
+  assert(r.ok && scratch.used() == 0u);
+  assert(contains(r.text, "*other = ") && !contains(r.text, "*(uint64_t*)p"));
+  const std::string code = std::string(r.text) + R"(
+uint64_t identity(uint64_t x) { return x; }
+int main(void) {
+    uint32_t value = 0;
+    return nested(3, &value) != 131068 || value != 65534;
+}
+)";
+  for (const char* cc : {"gcc", "clang"}) assert(compile_and_run_c_cc(cc, code, "-O2", true));
+}
+
+// REG-INDEXED-POINTER-ALIAS. A word read and a pointer read through the
+// same X0 yield a void* table. At -O2 GCC used to drop the rows[] stores.
+static void test_mixed_pointer_table() {
+  const auto code = recompile_access("mixed_table", {0xf9400009, 0xf8617808, 0xb940010a,
+                                                     0x8b0a0120, 0xd65f03c0});
+  assert(contains(code.c_str(), "mixed_table(void*"));
+  assert(contains(code.c_str(), "__builtin_memmove(") && !contains(code.c_str(), "*(uint32_t**)"));
+  assert(!contains(code.c_str(), "*(uint64_t*)"));
+  const auto program = code + R"(
+__attribute__((noinline)) static int check(int i) {
+    int a = 10, b = 25;
+    int *rows[] = {&a, &b};
+    return mixed_table(rows, i) != (uintptr_t)&a + (i ? 25 : 10);
+}
+int main(void) {
+    volatile int zero = 0, one = 1;
+    return check(zero) | check(one);
+}
+)";
+  for (const char* cc : {"gcc", "clang"}) assert(compile_and_run_c_cc(cc, program, "-O2", true));
+}
+
+// REG-RAW-SLOTS. LDR at +8, both writeback modes, and the second
+// half of LDP use byte arithmetic even when the first slot uses a cast.
+static void test_constant_table_offsets() {
+  std::string code;
+  auto add = [&](const char* name, std::initializer_list<uint32_t> words) {
+    const auto fn = recompile_access(name, words);
+    assert(contains(fn.c_str(), "__builtin_memmove("));
+    assert(!contains(fn.c_str(), "*(uint32_t**)"));
+    code += fn;
+  };
+  add("second_row", {0xf9400408, 0xb9400100, 0xd65f03c0});
+  add("two_rows", {0xf9400009, 0xf9400408, 0xb9400100, 0x8b090000, 0xcb090000, 0xd65f03c0});
+  add("pre_index", {0xf9400009, 0xf8408c08, 0xb9400100, 0x8b090000, 0xcb090000, 0xd65f03c0});
+  add("post_index", {0xf8408409, 0xf9400008, 0xb9400100, 0x8b090000, 0xcb090000, 0xd65f03c0});
+  add("pair_rows", {0xa9402009, 0xb9400100, 0x8b090000, 0xcb090000, 0xd65f03c0});
+  add("integer_base", {0x92400009, 0xf8617808, 0xb9400100, 0x8b090000, 0xd65f03c0});
+  code += R"(
+int main(void) {
+    int a = 10, b = 25;
+    int *rows[] = {&a, &b};
+    volatile int i = 1;
+    return second_row((void*)rows) != b || two_rows(rows) != b || pre_index(rows) != b ||
+           post_index(rows) != b || pair_rows(rows) != b || integer_base((uintptr_t)rows, i) != b;
+}
+)";
+  for (const char* cc : {"gcc", "clang"}) assert(compile_and_run_c_cc(cc, code, "-O2", true));
+}
+
+// REG-RAW-SLOTS. A store through an inferred word pointer can disappear
+// when the caller next reads int *rows[]. Include overlap at i == 0.
+static void test_raw_table_stores() {
+  auto store = recompile_access("store_row", {0xf9400009, 0xf8217809, 0xf8617808, 0xb9400100, 0xd65f03c0});
+  auto swap = recompile_access("swap_rows", {0xf9400009, 0xf9400408, 0xf9000008, 0xf9000409,
+                                              0xb9400100, 0xd65f03c0});
+  for (const auto& fn : {store, swap}) {
+    assert(contains(fn.c_str(), "__builtin_memcpy("));
+    assert(!contains(fn.c_str(), "*(uint64_t*)"));
+  }
+  static uint8_t storage[256 * 1024];
+  hex::Arena arena;
+  init_arena(storage, sizeof(storage), arena);
+  CAstBuilder b(&arena);
+  const auto ptr = CType::ptr_to(CType::u(32)), word = CType::u(64);
+  auto copy = [&](CType table) {
+    CDecl params[] = {b.make_decl("rows", table), b.make_decl("i", word)};
+    auto* rows = b.make_var("rows", table);
+    auto cursor = b.make_decl("cursor", CType::ptr_to(CType::u(8)), rows);
+    auto* base = b.make_cast(CType::ptr_to(ptr), table.ptr_depth == 1u ? b.make_var("cursor", cursor.type) : rows);
+    auto* dst = b.make_index(base, b.make_var("i", word), ptr);
+    CStmt* body[] = {b.make_assign(dst, b.make_deref(base))};
+    CFuncAst f{};
+    f.name = "copy_row";
+    f.locals = &cursor;
+    f.local_count = table.ptr_depth == 1u ? 1u : 0u;
+    f.ret_type = CType::void_t();
+    f.params = params;
+    f.param_count = 2;
+    f.body = b.make_block(body, 1);
+    auto result = print_c_function(arena, f);
+    assert(result.ok);
+    return std::string(result.text, result.text_len);
+  };
+  auto both = copy(CType::ptr_to(CType::void_t()));
+  assert(contains(both.c_str(), "__builtin_memcpy(") && contains(both.c_str(), "__builtin_memmove("));
+  assert(!contains(copy(CType::ptr_to(ptr)).c_str(), "__builtin_mem"));
+  const auto code = store + swap + both + R"(
+int main(void) {
+    int a = 10, b = 25;
+    int *rows[] = {&a, &b};
+    volatile int zero = 0, one = 1;
+    copy_row(rows, zero);
+    if (swap_rows(rows) != b || rows[0] != &b || rows[1] != &a) return 1;
+    if (store_row(rows, one) != b || rows[1] != &b) return 2;
+    rows[0] = &a;
+    copy_row(rows, one);
+    return rows[1] != &a;
+}
+)";
+  for (const char* cc : {"gcc", "clang"}) assert(compile_and_run_c_cc(cc, code, "-O2", true));
+}
+
+// REG-UXTW-SLOTS. The load of rows[0] already uses memmove. The
+// UXTW-indexed load must also copy the pointer representation, even
+// when ADD and LDR are separate or EOR changes the index.
+static void test_uxtw_slots() {
+  std::string code;
+  auto add = [&](const char* name, std::initializer_list<uint32_t> words) {
+    const auto fn = recompile_access(name, words);
+    assert(!contains(fn.c_str(), "*(uint32_t**)"));
+    assert(fn.find("__builtin_memmove(") != fn.rfind("__builtin_memmove("));
+    code += fn;
+  };
+  add("r_pick", {0xf9400002, 0xb4000082, 0xf8615800, 0xb9400000, 0xd65f03c0, 0x52800000, 0x17fffffe});
+  add("r_diff", {0xf8615801, 0xf9400002, 0xf9400400, 0xeb00005f, 0xb9400020, 0x1a800400, 0xd65f03c0});
+  add("r_u1n", {0xf9400008, 0xb40000a8, 0x52000028, 0xf8685808, 0xb9400100, 0xd65f03c0,
+                0x528000e0, 0xd65f03c0});
+  add("add_pick", {0xf9400009, 0xb40000a9, 0x8b214c0a, 0xf9400148, 0xb9400100, 0xd65f03c0,
+                   0x52800000, 0xd65f03c0});
+  code += R"(
+int main(void) {
+    int a = 10, b = 25;
+    int *rows[] = {&a, &b};
+    volatile unsigned i = 1;
+    if (r_pick(rows, i) != 25 || r_diff(rows, i) != 26 ||
+        r_u1n(rows, i) != 10 || add_pick(rows, i) != 25) return 1;
+    rows[0] = 0;
+    return r_pick(rows, i) || r_u1n(rows, i) != 7 || add_pick(rows, i);
+}
+)";
+  for (const char* cc : {"gcc", "clang"}) assert(compile_and_run_c_cc(cc, code, "-O2", true, true));
+}
+
+// REG-COMPUTED-WORD-SLOTS. Swapping pointers never dereferences the
+// elements, so inference sees only integer words. STR XZR in a loop
+// with a shared byte offset must update the caller's pointer array too.
+static void test_computed_word_slots() {
+  auto swap = recompile_access("r_swap", {0xf9400002, 0x2a0103e1, 0xf8617803, 0xf9000003,
+                                          0xf8217802, 0x52800020, 0xd65f03c0});
+  auto rot = recompile_access("r_rot", {0x2a0103e2, 0xf8627803, 0x52000021, 0xf8617804,
+                                        0xf8227804, 0xf8217803, 0x52800020, 0xd65f03c0});
+  auto clear = recompile_access("clear_rows", {0x52800002, 0xd37df021, 0xd37df043, 0xf823681f,
+                                               0x91000442, 0xeb03003f, 0x54ffff88, 0x52800020, 0xd65f03c0});
+  for (const auto& fn : {swap, rot, clear}) {
+    assert(!contains(fn.c_str(), "*(uint64_t*)"));
+    assert(contains(fn.c_str(), "__builtin_memcpy("));
+  }
+  assert(contains(swap.c_str(), "*(__hex_alias_u64*)a1"));
+  assert(contains(swap.c_str(), "__builtin_memmove(") && contains(rot.c_str(), "__builtin_memmove("));
+  const auto code = swap + rot + clear + R"(
+int main(void) {
+    int a, b;
+    int *rows[] = {&a, &b};
+    volatile unsigned zero = 0, one = 1;
+    if (!r_swap((void*)rows, zero) || rows[0] != &a || rows[1] != &b) return 1;
+    if (!r_swap((void*)rows, one) || rows[0] != &b || rows[1] != &a) return 2;
+    if (!r_rot((void*)rows, one) || rows[0] != &a || rows[1] != &b) return 3;
+    if (!clear_rows((void*)rows, zero) || rows[0] || rows[1] != &b) return 4;
+    return !clear_rows((void*)rows, one) || rows[0] || rows[1];
+}
+)";
+  for (const char* cc : {"gcc", "clang"}) assert(compile_and_run_c_cc(cc, code, "-O2", true, true));
+}
+
+// REG-FRAME-ESCAPE. Publish SP through a heap slot, global or call, then
+// recover it without passing SP to the getter. An X store must replace
+// the preceding high W store even through this second address.
+static void test_escaped_frame_accesses() {
+  static uint8_t storage[512 * 1024], work[128 * 1024];
+  std::string code;
+  enum Path { Heap, Call, Unpublished, Field, Global, GlobalGetter };
+  for (auto mode : {Heap, Call, Unpublished, Field, Global, GlobalGetter}) {
+    hex::Arena arena, scratch;
+    init_arena(storage, sizeof(storage), arena);
+    init_arena(work, sizeof(work), scratch);
+    CAstBuilder b(&arena);
+    const auto word = CType::u(64), half = CType::u(32), bytes = CType::ptr_to(CType::u(8));
+    const auto table = CType::ptr_to(bytes);
+    CDecl params[] = {b.make_decl("x", word), b.make_decl("heap", table)};
+    CDecl locals[] = {b.make_decl("stack_frame[16]", CType::u(8)), b.make_decl("p", bytes)};
+    auto* frame = b.make_var("stack_frame", bytes);
+    auto* p = b.make_var("p", bytes);
+    auto* slot = b.make_deref(b.make_var("heap", table));
+    if (mode == Field) {
+      params[1] = b.make_decl("h", CType::struct_t("Holder", 1));
+      slot = b.make_field(b.make_var("h", params[1].type), "p", true, bytes);
+    }
+    if (mode == Call || mode == Global || mode == GlobalGetter) slot = b.make_var("saved", bytes);
+    CExpr* args[] = {frame};
+    auto* publish = b.make_call("publish", args, 1, CType::void_t());
+    publish->call_sig = b.make_func_sig(CType::void_t(), &bytes, 1);
+    auto* getter = b.make_call("getter", nullptr, 0, bytes);
+    getter->call_sig = b.make_func_sig(bytes, nullptr, 0);
+    auto* high = b.make_binary(CBIN_ADD, p, b.make_const_int(4, word), bytes);
+    auto* upper = b.make_deref(b.make_cast(CType::ptr_to(half), high));
+    auto* full = b.make_deref(b.make_cast(CType::ptr_to(word), p));
+    CStmt* setup = mode == Call ? b.make_expr_stmt(publish) : b.make_assign(slot, frame);
+    if (mode == Unpublished) setup = b.make_assign(b.make_deref(frame), b.make_const_int(0));
+    CStmt* body[6];
+    uint32_t count = 0;
+    body[count++] = setup;
+    body[count++] = b.make_assign(p, mode == Heap || mode == Field || mode == Global ? slot : getter);
+    // Keep the recovered pointer local once the publication has been observed.
+    if (mode != Unpublished) body[count++] = b.make_assign(slot, b.make_const_int(0));
+    body[count++] = b.make_assign(upper, b.make_const_int(1, half));
+    body[count++] = b.make_assign(full, b.make_var("x", word));
+    body[count++] = b.make_return(upper);
+    CFuncAst f{};
+    const char* names[] = {"heapesc2", "getter2", "unpublished", "fieldesc", "globalesc", "global_getter"};
+    f.name = names[mode];
+    f.params = params;
+    f.param_count = mode == Heap || mode == Field ? 2 : 1;
+    f.locals = locals;
+    f.local_count = 2;
+    f.ret_type = half;
+    f.body = b.make_block(body, count);
+    const auto r = print_c_function(arena, f, {}, &scratch);
+    assert(r.ok && scratch.used() == 0u);
+    if (mode == Unpublished) {
+      assert(contains(r.text, "*(uint32_t*)") && !contains(r.text, "__builtin_memmove("));
+    } else {
+      assert(!contains(r.text, "*(uint32_t*)(p + 4)"));
+      assert(contains(r.text, "__builtin_memmove("));
+      code += r.text;
+    }
+  }
+  code = "#include <stdint.h>\nstruct Holder { uint8_t *p; };\nstatic uint8_t *saved;\n" + code + R"(
+void publish(uint8_t *p) { saved = p; }
+uint8_t *getter(void) { return saved; }
+int main(void) {
+    uint8_t *heap;
+    volatile uint64_t x = 0x1122334455667788ULL;
+    struct Holder h;
+    return heapesc2(x, &heap) != 0x11223344 || getter2(x) != 0x11223344 ||
+           fieldesc(x, &h) != 0x11223344 || globalesc(x) != 0x11223344 || global_getter(x) != 0x11223344;
+}
+)";
+  for (const char* cc : {"gcc", "clang"}) {
+    assert(check_c_syntax_cc(cc, code.c_str(), "-std=c11", "-Wall -Werror -Waddress-of-packed-member"));
+    assert(compile_and_run_c_cc(cc, code, "-O2", true, true));
+  }
+}
+
+// REG-FRAME-LVALUE. Preserve the identity of frame members and &*p,
+// including a reassigned parameter when there is no room for frame_defs.
+static void test_frame_lvalues() {
+  static uint8_t storage[512 * 1024], work[128 * 1024];
+  hex::Arena arena;
+  init_arena(storage, sizeof(storage), arena);
+  CAstBuilder b(&arena);
+  const auto word = CType::u(64), half = CType::u(32), bytes = CType::ptr_to(CType::u(8));
+  const auto ptr = CType::ptr_to(half), st = CType::struct_t("S");
+  auto* frame = b.make_var("stack_frame", bytes);
+  auto* full = b.make_deref(b.make_cast(CType::ptr_to(word), frame));
+  auto* high = b.make_binary(CBIN_ADD, frame, b.make_const_int(4, word), bytes);
+  auto* high_ptr = b.make_cast(ptr, high);
+  auto* zero = b.make_const_int(0, half);
+  std::string code = "#include <stdint.h>\nstruct S { uint32_t lo, hi; };\n"
+                     "struct N { struct S s; uint32_t tail; };\n";
+  auto render = [&](const char* name, CType ptype, CStmt* init, CExpr* member, bool tiny = false,
+                    CExpr* integer_address = nullptr) {
+    hex::Arena scratch;
+    scratch.init_fixed(work, tiny ? 16u : sizeof(work));
+    CDecl params[] = {b.make_decl("x", word), b.make_decl("p", ptype)};
+    CDecl locals[] = {b.make_decl("stack_frame[16]", CType::u(8)), params[1],
+                      b.make_decl("q", word, integer_address)};
+    CStmt* body[] = {init, b.make_assign(full, b.make_var("x", word)), b.make_assign(member, zero),
+                     b.make_return(b.make_binary(CBIN_ADD, full, member, word))};
+    CFuncAst f{};
+    f.name = name;
+    f.params = params;
+    f.param_count = tiny ? 2 : 1;
+    f.locals = locals;
+    f.local_count = integer_address ? 3 : init && !tiny ? 2 : 1;
+    f.ret_type = word;
+    f.body = b.make_block(body + !init, init ? 4 : 3);
+    auto r = print_c_function(arena, f, {}, &scratch);
+    assert(r.ok && scratch.used() == 0u);
+    code += r.text;
+    return std::string(r.text, r.text_len);
+  };
+  auto* base = b.make_cast(CType::ptr_to(st), frame);
+  auto field = render("by_field", ptr, nullptr, b.make_field(b.make_deref(base), "hi", false, half));
+  assert(contains(field.c_str(), "__builtin_offsetof(struct S, hi)") && !contains(field.c_str(), "sizeof(struct S)"));
+  auto arrow = render("by_arrow", ptr, nullptr, b.make_field(base, "hi", true, half));
+  assert(contains(arrow.c_str(), "__builtin_offsetof(struct S, hi)") && !contains(arrow.c_str(), "stack_frame)->hi"));
+  auto* p = b.make_var("p", ptr);
+  auto address = render("by_address", ptr, b.make_assign(p, b.make_addr_of(b.make_deref(high_ptr))), b.make_deref(p));
+  assert(!contains(address.c_str(), "packed") && !contains(address.c_str(), "*p ="));
+  // REG-FRAME-ADDRESS. Neither &a[i] nor &p->hi takes the address of
+  // a packed temporary. The saved pointer still aliases the byte frame.
+  auto* index = b.make_index(b.make_cast(ptr, frame), b.make_const_int(1, word), half);
+  auto* member = b.make_field(base, "hi", true, half);
+  for (auto* target : {index, member}) {
+    const auto text = render(target == index ? "addr_index" : "addr_field", ptr,
+                             b.make_assign(p, b.make_addr_of(target)), b.make_deref(p));
+    assert(!contains(text.c_str(), "packed") && !contains(text.c_str(), "*p ="));
+  }
+  // REG-FRAME-ADDRESS. &p->s.hi and &p[i].hi reach the member through
+  // another member or element. GCC warned about both, and the saved
+  // pointer was no longer recognized as an alias of the byte frame.
+  auto* outer = b.make_cast(CType::ptr_to(CType::struct_t("N")), frame);
+  auto* nested = b.make_field(b.make_field(outer, "s", true, st), "hi", false, half);
+  auto* element = b.make_field(b.make_index(base, b.make_binary(CBIN_BIT_AND, b.make_var("x", word),
+                                                                b.make_const_int(0, word), word), st),
+                               "hi", false, half);
+  auto* deep = b.make_field(b.make_field(b.make_index(outer, b.make_const_int(0, word), CType::struct_t("N")),
+                                         "s", false, st), "hi", false, half);
+  const struct { const char* name; CExpr* target; const char* offset; } members[] = {
+      {"addr_nested", nested, "__builtin_offsetof(struct N, s.hi)"},
+      {"addr_element", element, "sizeof(struct S) + __builtin_offsetof(struct S, hi)"},
+      {"addr_deep", deep, "sizeof(struct N) + __builtin_offsetof(struct N, s.hi)"}};
+  for (const auto& m : members) {
+    const auto text = render(m.name, ptr, b.make_assign(p, b.make_addr_of(m.target)), b.make_deref(p));
+    assert(contains(text.c_str(), m.offset));
+    assert(!contains(text.c_str(), "packed") && !contains(text.c_str(), "*p ="));
+  }
+  auto tiny = render("by_param", ptr, b.make_assign(p, high_ptr), b.make_deref(p), true);
+  assert(!contains(tiny.c_str(), "*p ="));
+  auto qualified = bytes;
+  qualified.is_const = 1;
+  for (bool integer : {false, true}) {
+    const auto decl = integer ? word : qualified;
+    auto* addr = b.make_var("p", integer ? bytes : qualified);
+    auto* init = b.make_assign(b.make_var("p", decl), integer ? b.make_cast(word, high) : high);
+    auto text = render(integer ? "by_word" : "by_const", decl, init, b.make_deref(b.make_cast(ptr, addr)));
+    assert(contains(text.c_str(), "(void*)(p)") && contains(text.c_str(), "(const void*)(p)"));
+    auto* start = b.make_assign(b.make_var("p", decl), integer ? b.make_cast(word, frame) : frame);
+    auto* sum = b.make_binary(CBIN_ADD, addr, b.make_const_int(4, word), bytes);
+    render(integer ? "word_add" : "const_add", decl, start, b.make_deref(b.make_cast(ptr, sum)));
+    auto* choice = b.make_ternary(b.make_var("x", word), addr, addr, bytes);
+    render(integer ? "word_cond" : "const_cond", decl, init, b.make_deref(b.make_cast(ptr, choice)));
+  }
+  // &*q has pointer type even when the local declaration is an integer.
+  auto* as_ptr = b.make_addr_of(b.make_deref(b.make_var("q", ptr)));
+  render("word_addr", ptr, b.make_assign(p, as_ptr), b.make_deref(p), false, b.make_cast(word, high));
+  code += R"(
+int main(void) {
+    volatile uint64_t x = 0x1122334455667788ULL;
+    const uint32_t low = 0x55667788;
+    return by_field(x) != low || by_arrow(x) != low || by_address(x) != low ||
+           by_param(x, 0) != low || by_const(x) != low || by_word(x) != low ||
+           addr_index(x) != low || addr_field(x) != low || word_addr(x) != low ||
+           addr_nested(x) != low || addr_element(x) != low || addr_deep(x) != low ||
+           word_add(x) != low || const_add(x) != low || word_cond(x) != low || const_cond(x) != low;
+}
+)";
+  for (const char* cc : {"gcc", "clang"}) {
+    assert(check_c_syntax_cc(cc, code.c_str(), "-std=c11", "-Wall -Werror -Waddress-of-packed-member"));
+    assert(compile_and_run_c_cc(cc, code, "-O2", true, true));
+  }
+}
+
+// REG-TRANSFER-CASTS. The copy of an unaligned frame word converts its
+// address to void* once. A chain of pointer casts below it is noise, but
+// a cast to W truncates the address and has to remain.
+static void test_transfer_address_casts() {
+  static uint8_t storage[512 * 1024], work[128 * 1024];
+  hex::Arena arena;
+  init_arena(storage, sizeof(storage), arena);
+  CAstBuilder b(&arena);
+  const auto word = CType::u(64), half = CType::u(32), bytes = CType::ptr_to(CType::u(8));
+  const auto wide = CType::ptr_to(word), any = CType::ptr_to(CType::void_t());
+  auto* frame = b.make_var("stack_frame", bytes);
+  auto* slot = b.make_binary(CBIN_ADD, frame, b.make_const_int(4, word), bytes);
+  auto render = [&](const char* name, CExpr* address) {
+    hex::Arena scratch;
+    scratch.init_fixed(work, sizeof(work));
+    CDecl params[] = {b.make_decl("x", word)};
+    CDecl locals[] = {b.make_decl("stack_frame[16]", CType::u(8)), b.make_decl("q", word, b.make_cast(word, slot))};
+    auto* target = b.make_deref(b.make_cast(wide, address));
+    CStmt* body[] = {b.make_assign(target, b.make_var("x", word)), b.make_return(target)};
+    CFuncAst f{};
+    f.name = name;
+    f.params = params;
+    f.param_count = 1;
+    f.locals = locals;
+    f.local_count = 2;
+    f.ret_type = word;
+    f.body = b.make_block(body, 2);
+    auto r = print_c_function(arena, f, {}, &scratch);
+    assert(r.ok && scratch.used() == 0u);
+    return std::string(r.text, r.text_len);
+  };
+  std::string code = "#include <stdint.h>\n";
+  const struct { const char* name; CExpr* address; } chains[] = {
+      {"cast_void", b.make_cast(any, slot)},
+      {"cast_word", b.make_cast(wide, slot)},
+      {"cast_chain", b.make_cast(any, b.make_cast(wide, b.make_cast(any, slot)))},
+      {"cast_integer", b.make_cast(any, b.make_cast(word, b.make_cast(any, slot)))}};
+  for (const auto& c : chains) {
+    const auto text = render(c.name, c.address);
+    assert(contains(text.c_str(), "__builtin_memcpy((void*)("));
+    for (const char* nested : {"(void*)((void*)(", "(void*)((uint64_t*)(", "(void*)((uint64_t)("})
+      assert(!contains(text.c_str(), nested));
+    for (const char* nested : {"(const void*)((void*)(", "(const void*)((uint64_t*)("})
+      assert(!contains(text.c_str(), nested));
+    code += text;
+  }
+  const auto low = render("cast_low", b.make_cast(wide, b.make_cast(half, b.make_var("q", word))));
+  assert(contains(low.c_str(), "(uint32_t)"));
+  code += R"(
+int main(void) {
+    volatile uint64_t x = 0x1122334455667788ULL;
+    return cast_void(x) != x || cast_word(x) != x || cast_chain(x) != x || cast_integer(x) != x;
+}
+)";
+  for (const char* cc : {"gcc", "clang"}) assert(compile_and_run_c_cc(cc, code, "-O2", true));
+}
+
+// REG-SCALAR-TABLE-WORD-SLOTS. When the table address is also used
+// in integer arithmetic (a_xorp: ((uintptr_t)r ^ (uintptr_t)(r + 1)) & 8),
+// the parameter prints as uint64_t. Computed 64-bit word loads and stores
+// must still copy bytes so GCC/Clang -O2 preserve the caller's pointer swap.
+static void test_scalar_table_computed_word_slots() {
+  const auto fn = recompile_access(
+      "a_xorp", {0xaa0003e2, 0x52800063, 0x4b010063, 0x2a0103e1,
+                 0x91002000, 0x4a020000, 0xf8637845, 0x121d0000,
+                 0xf8617844, 0xf8217845, 0xf8237844, 0xd65f03c0});
+  assert(contains(fn.c_str(), "a_xorp(uint64_t a1"));
+  assert(!contains(fn.c_str(), "*(uint64_t*)"));
+  assert(contains(fn.c_str(), "__builtin_memmove("));
+  assert(contains(fn.c_str(), "__builtin_memcpy("));
+  const auto code = fn + R"(
+int main(void) {
+    int a, b, c, d;
+    int *r[4] = {&a, &b, &c, &d};
+    volatile unsigned i = 1;
+    a_xorp((uint64_t)(uintptr_t)r, i);
+    return r[1] != &c || r[2] != &b;
+}
+)";
+  for (const char* cc : {"gcc", "clang"}) assert(compile_and_run_c_cc(cc, code, "-O2", true, true));
+}
+
+// REG-CTYPE-DECL. C11 7.1.4 allows <ctype.h> to define tolower(c) and
+// isalpha(c) as macros. extern int32_t tolower(int32_t); is a syntax
+// error behind the glibc ones at -O2. extern int32_t (tolower)(int32_t);
+// is valid in both cases. Other names keep the plain declaration.
+static void test_ctype_declarations() {
+  static uint8_t storage[512 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(storage, sizeof(storage));
+  CAstBuilder b(&arena);
+  const auto word = CType::i(32);
+  const auto* sig = b.make_func_sig(word, &word, 1u, false);
+  const char* const names[] = {"isalnum", "isalpha", "isblank", "iscntrl", "isdigit", "isgraph", "islower",
+                               "isprint", "ispunct", "isspace", "isupper", "isxdigit", "tolower", "toupper", "abs"};
+  std::string code, run = "int main(void) {\n    for (int c = -1; c < 256; ++c)\n        if (0";
+  for (const char* name : names) {
+    CDecl params[] = {b.make_decl("c", word)};
+    CExpr* args[] = {b.make_var("c", word)};
+    auto* call = b.make_call(name, args, 1u, word);
+    call->call_sig = sig;
+    CStmt* body[] = {b.make_return(call)};
+    const std::string function = std::string("call_") + name;
+    CFuncAst f{};
+    f.name = function.c_str();
+    f.params = params;
+    f.param_count = 1u;
+    f.ret_type = word;
+    f.body = b.make_block(body, 1u);
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    opts.emit_stdint_header = code.empty();
+    const auto printed = print_c_function(arena, f, opts);
+    assert(printed.ok && !printed.truncated);
+    const bool macro = std::strcmp(name, "abs") != 0;
+    const std::string wanted =
+        macro ? "extern int32_t (" + std::string(name) + ")(int32_t);\n" : "extern int32_t abs(int32_t);\n";
+    assert(contains(printed.text, wanted.c_str()));
+    assert(contains(printed.text, ("return " + std::string(name) + "(c);").c_str()));
+    // REG-CTYPE-UNPROTOTYPED. Even an empty parameter list invokes
+    // function-like macros such as isblank() after <ctype.h>.
+    call->call_sig = nullptr;
+    const auto untyped = print_c_function(arena, f, opts);
+    assert(untyped.ok && !untyped.truncated);
+    const std::string decl = macro ? "extern int32_t (" + std::string(name) + ")();" : "extern int32_t abs();";
+    assert(contains(untyped.text, decl.c_str()));
+    code += printed.text;
+    run += "\n            || !call_" + std::string(name) + "(c) != !(" + name + ")(c)";
+  }
+  run += ") return 1;\n    return call_tolower('Q') != 'q' || call_toupper('q') != 'Q' || !call_isdigit('7');\n}\n";
+  for (const char* cc : {"gcc", "clang"})
+    for (const char* opt : {"-O0", "-O2"})
+      for (const char* header : {"", "#include <ctype.h>\n"})
+        assert(compile_and_run_c_cc(cc, header + code + run, opt, false, true));
+}
+
 int main() {
+  test_scalar_table_computed_word_slots();
+  test_uxtw_slots();
+  test_computed_word_slots();
+  test_escaped_frame_accesses();
+  test_frame_lvalues();
+  test_transfer_address_casts();
+  test_constant_table_offsets();
+  test_raw_table_stores();
+  test_mixed_pointer_table();
+  test_byte_frame_accesses();
+  test_byte_frame_expressions();
+  test_overlapping_spill_bytes();
+  test_indexed_pointer_alias();
+  test_word_alias_access();
   test_grouped_display_locals();
   if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
     std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
     return EXIT_FAILURE;
   }
+  test_ctype_declarations();
   test_indirect_x8_mixed_call_extern_declarations();
   test_complement_address();
   test_conditional_bit_to_pointer();

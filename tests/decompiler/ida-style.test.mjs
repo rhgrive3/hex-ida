@@ -1773,3 +1773,36 @@ test('JS display and re-executable cast passes match 12a004e0 for the same input
     assert.deepEqual(liftReexecutableText(source, opts), { code: reexecutable, applied: true });
   }
 });
+
+test('REG-IDA-HELPER-GUARDS preserves compile directives across function boundaries', () => {
+  const src = `#ifndef HEX_TEST_LOAD
+#define HEX_TEST_LOAD
+static inline unsigned load(unsigned x)
+{
+    return x;
+}
+#endif
+#ifndef HEX_TEST_ADD
+#define HEX_TEST_ADD
+static inline unsigned add(unsigned x)
+{
+    return load(x) + 1;
+}
+#endif
+unsigned target(unsigned x)
+{
+    return add(x);
+}`;
+  for (const _engine of ['js', 'wasm']) {
+    const full = idaStyleText(src, { _engine, hideHelpers: false, hideCompilePrelude: false });
+    assert.equal(full.applied, true);
+    assert.deepEqual(full.code.match(/^#.*$/gm), src.match(/^#.*$/gm));
+    assert.match(full.code, /static inline unsigned load\(/);
+    assert.match(full.code, /static inline unsigned add\(/);
+    const built = spawnSync('cc', ['-std=gnu11', '-fsyntax-only', '-x', 'c', '-'], { input: full.code, encoding: 'utf8' });
+    assert.equal(built.status, 0, built.stderr);
+    const hidden = idaStyleText(src, { _engine, hideHelpers: false }).code;
+    assert.doesNotMatch(hidden, /^#/m);
+    assert.match(hidden, /target\(/);
+  }
+});

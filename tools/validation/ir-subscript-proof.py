@@ -26,6 +26,23 @@ using namespace hex::decompiler::ir;
 static_assert(kByteAddress == 0 && kUxtwIndex == 1 && kSxtwIndex == 2 && kPreviousSlot == 3);
 
 int main() {
+  // REG-INDEXED-SPLIT-SAVE. Check the production predicate, including
+  // the exact end at SP, a one-byte overrun and rejected mask/scale bits.
+  constexpr uint64_t masks[] = {0, 1, 5, INT32_MAX, 1ull << 31, UINT32_MAX, UINT64_MAX};
+  constexpr uint64_t scales[] = {0, 1, 2, 3, 4, 5, 63, 64, UINT64_MAX};
+  for (uint64_t mask : masks)
+  for (uint64_t shift : scales)
+  for (unsigned bytes = 0; bytes <= 16; ++bytes) {
+    const bool valid = mask <= INT32_MAX && shift <= 4 &&
+                       bytes && bytes <= 8 && !(bytes & (bytes - 1));
+    const int64_t span = valid ? int64_t(mask * (1ull << shift) + bytes) : 1;
+    const int64_t bases[] = {INT64_MIN, -span - 1, -span, 1 - span, 0, INT64_MAX};
+    for (int64_t base : bases) {
+      int64_t end = 0;
+      bool ok = indexed_frame_end(base, mask, shift, bytes, end);
+      if (ok != (valid && base <= -span) || (ok && end != base + span)) return 1;
+    }
+  }
   for (unsigned n = 0; n < 64u; ++n) {
     const uint64_t stride = 1ull << n;
     for (uint64_t s = stride - 1u; ; ++s) {
@@ -156,3 +173,39 @@ if proof.stdout.strip() != "unsat":
 print(f"REG-IR-WINDEX: {len(mismatches) - 35} native plans, address mismatch UNSAT")
 print("PR #10139: 32 TIL strides, wrapped byte displacement mismatch UNSAT")
 print("REG-SSA-MIXED-SIGN: 3 native widths, address and extension mismatch UNSAT")
+
+
+# REG-INDEXED-SPLIT-SAVE. For any X or extended W index, the full
+# half-open access stays inside the computed range and cannot touch a
+# disjoint eight-byte save. IR provenance and address uses are checked
+# separately by test_indexed_split_save in test_ir_c_backend_native.
+frame_smt = """
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const m (_ BitVec 64))
+(declare-const k (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(declare-const lo (_ BitVec 64))
+(declare-const slot (_ BitVec 64))
+(assert (bvule m (_ bv2147483647 64)))
+(assert (bvule k (_ bv4 64)))
+(assert (or (= b (_ bv1 64)) (= b (_ bv2 64)) (= b (_ bv4 64)) (= b (_ bv8 64))))
+(define-fun y () (_ BitVec 64) (bvand x m))
+(define-fun delta () (_ BitVec 64) (bvshl y k))
+(define-fun hi () (_ BitVec 64) (bvadd lo (bvadd (bvshl m k) b)))
+(define-fun first () (_ BitVec 64) (bvadd lo delta))
+(define-fun last () (_ BitVec 64) (bvadd first b))
+(assert (and (bvslt lo (_ bv0 64)) (bvsle hi (_ bv0 64)) (bvsle slot (bvneg (_ bv8 64)))))
+(define-fun end () (_ BitVec 64) (bvadd slot (_ bv8 64)))
+(assert (or (bvsle hi slot) (bvsle end lo)))
+(assert (or (distinct y ((_ sign_extend 32) ((_ extract 31 0) y)))
+            (distinct y ((_ zero_extend 32) ((_ extract 31 0) y)))
+            (bvult (bvshl m k) delta) (bvslt first lo) (bvslt last first) (bvsgt last hi)
+            (and (bvslt first end) (bvslt slot last))))
+(check-sat)
+"""
+frame_proof = subprocess.run(["z3", "-in"], input=frame_smt, text=True, capture_output=True,
+                             timeout=30, check=True)
+if frame_proof.stdout.strip() != "unsat":
+    raise RuntimeError(f"frame range counterexample or incomplete proof: {frame_proof.stdout} {frame_proof.stderr}")
+print("REG-INDEXED-SPLIT-SAVE: native range boundaries, out-of-range access or save overlap UNSAT")

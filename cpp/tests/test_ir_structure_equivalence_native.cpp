@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <map>
@@ -302,7 +303,7 @@ struct Fixture {
   Fixture() : builder(&arena) { arena.init_fixed(storage.data(), storage.size()); }
 
   StructurerResult run(const std::vector<Input>& graph, bool force_layout = false,
-                       bool compact_display = false) {
+                       bool compact_display = false, uint32_t decision_bits = 0u) {
     CHECK(graph.size() <= kMaxBlocks);
     std::array<StructurerBlock, kMaxBlocks> blocks{};
     std::array<CStmt*, kMaxBlocks> statements{};
@@ -377,6 +378,12 @@ struct Fixture {
       compare(seed, empty_tape());
     }
     for (const Tape& tape : coverage_tapes(graph)) compare(0x19816723u, tape);
+    // In the acyclic predicate tests, blocks [0, decision_bits) are all
+    // the decisions. The first visit to block b reads seed bit b.
+    CHECK(decision_bits <= graph.size());
+    if (decision_bits) {
+      for (uint32_t seed = 0u; seed < (1u << decision_bits); ++seed) compare(seed, empty_tape());
+    }
     return result;
   }
 
@@ -585,6 +592,308 @@ void test_display_forward_joins() {
   CHECK(chain.num_goto == 2 && k.contains(chain, "L_5:"));
 }
 
+// REG-PRIVATE-GUARD-ARM: all five tests have observable side effects.
+// Exercise all 32 branch-bit combinations, including the cases
+// where block 9 must retain its label or its original fallthrough to 10.
+void test_private_guard_arms() {
+  const std::vector<Input> chain{{10, 1}, {9, 2}, {8, 3}, {7, 4}, {6, 5},
+                                 {11}, {11}, {11}, {11}, {11}, {11}, {-1}};
+  for (bool display : {false, true}) {
+    Fixture f;
+    const auto result = f.run(chain, true, display, 5u);
+    CHECK(f.contains(result, "goto L_9;") == !display);
+    CHECK(f.contains(result, "L_9:") == !display);
+    CHECK(f.contains(result, "goto L_11;") && f.contains(result, "L_11:"));
+  }
+
+  auto shared = chain;
+  shared[5] = {9};
+  Fixture g;
+  const auto result = g.run(shared, true, true, 5u);
+  CHECK(g.contains(result, "goto L_9;") && g.contains(result, "L_9:"));
+
+  // A second, independent control. Taking the edge to 9 must execute
+  // mark(10) next, even if a forward join eliminates the label for 9.
+  auto fallthrough = chain;
+  fallthrough[9] = {10};
+  Fixture h;
+  h.run(fallthrough, true, true, 5u);
+
+  // REG-ADJACENT-GUARD: the cycle has two entries. Keep the backedge
+  // from 5 to 4, but let 2 reach 4 without a second jump to its label.
+  Fixture adjacent;
+  const auto cycle = adjacent.run({{4, 1}, {3, 2}, {4}, {5}, {5, 6}, {4, 6}, {-1}}, false, true);
+  CHECK(cycle.degrade_reason == STRUCT_DEGRADE_IRREDUCIBLE_CFG);
+  CHECK(cycle.num_goto == 3u);
+  CHECK(adjacent.contains(cycle, "goto L_4;") && adjacent.contains(cycle, "L_4:"));
+
+  // REG-GUARD-FALLTHROUGH: moving 4 into the guard at 1 leaves
+  // 2 -> 3 -> 5 adjacent. Only the backedge from 6 needs a jump to 5.
+  Fixture longer;
+  const auto path = longer.run({{5, 1}, {4, 2}, {3}, {5}, {6}, {6, 7}, {5, 7}, {-1}}, false, true);
+  CHECK(path.degrade_reason == STRUCT_DEGRADE_IRREDUCIBLE_CFG);
+  CHECK(path.num_goto == 3u);
+  CHECK(longer.contains(path, "goto L_5;") && longer.contains(path, "L_5:"));
+
+  // Two consecutive arms move. Block 4 now falls through to 7, but
+  // moving 5 must preserve its jump to 7 or it would execute 3 and 4.
+  Fixture pair;
+  const auto moved = pair.run({{7, 1}, {6, 2}, {5, 3}, {4}, {7}, {7}, {8},
+                               {8, 9}, {7, 9}, {-1}}, false, true);
+  CHECK(moved.degrade_reason == STRUCT_DEGRADE_IRREDUCIBLE_CFG);
+  CHECK(moved.num_goto == 3u);
+  CHECK(pair.contains(moved, "goto L_7;") && pair.contains(moved, "L_7:"));
+
+  // Both consecutive private arms still move when their jumps have
+  // the same non-adjacent destination. Both skip block 7.
+  Fixture consecutive;
+  const auto two = consecutive.run({{7, 1}, {6, 2}, {5, 3}, {4}, {7}, {8},
+                                    {8}, {8, 9}, {7, 9}, {-1}}, false, true);
+  CHECK(two.num_goto == 4u);
+  CHECK(consecutive.contains(two, "if (branch(1)) {\n      mark(6);"));
+  CHECK(consecutive.contains(two, "if (branch(2)) {\n      mark(5);"));
+
+  // REG-INNER-GUARD-JOIN: the alternative starts at 5. Its own
+  // branch and fallthrough both enter 7, which can still reach 8.
+  Fixture inner;
+  const auto compact = inner.run({{5, 1}, {4, 2}, {3}, {9}, {8}, {7, 6}, {7},
+                                   {10, 8}, {9}, {8, 10}, {-1}}, false, true);
+  CHECK(compact.num_goto == 3u);
+
+  // REG-ADJACENT-ALTERNATIVE: the two sibling arms can both join
+  // block 8, or the first can leave the enclosing alternative.
+  for (const int dest : {8, 9, 10}) {
+    Fixture sibling;
+    const auto arms = sibling.run({{5, 1}, {4, 2}, {3}, {9}, {8}, {7, 6}, {dest},
+                                   {8}, {9}, {8, 10}, {-1}}, false, true);
+    CHECK(arms.num_goto == (dest == 8 ? 2u : 3u));
+  }
+
+  // REG-EXTERNAL-GUARD-ENTRY: block 3 can enter block 7 without
+  // passing through 5. Folding across it adds a jump to L_7.
+  Fixture external;
+  const auto externalPath = external.run({{5, 1}, {4, 2}, {3}, {7}, {8}, {7, 6}, {9},
+                                     {8}, {9}, {8, 10}, {-1}}, false, true);
+  CHECK(externalPath.num_goto == 3u);
+
+  // REG-CONDITIONAL-GUARD-JOIN: either side of block 5 can fall
+  // through to 6, leaving 4's jump available to the enclosing if.
+  for (const Input other : {Input{8, 6}, Input{6, 8}}) {
+    Fixture conditional;
+    const auto branch = conditional.run({{5, 1}, {4, 2}, {3}, {7}, {6}, other,
+                                         {7}, {6, 8}, {-1}}, false, true);
+    CHECK(branch.num_goto == 3u);
+  }
+
+  // REG-NESTED-GUARD-JOIN: 4 and 5 reach 6. Keep 4 at the tail
+  // of the outer arm so the join can remove its jump without executing
+  // the marks in 2, 3 or 5 when the inner test chooses 4.
+  for (bool loop : {false, true}) {
+    Fixture nested;
+    const Input other = loop ? Input{5, 6} : Input{6};
+    const auto join = nested.run({{5, 1}, {4, 2}, {3}, {7}, {6}, other,
+                                  {7}, {6, 8}, {-1}}, false, true);
+    CHECK(join.degrade_reason == STRUCT_DEGRADE_IRREDUCIBLE_CFG);
+    CHECK(join.num_goto == 2u);
+    CHECK(nested.contains(join, "else {"));
+  }
+  // The outer arm can also be a straight path of more than one block.
+  Fixture straight;
+  const auto span = straight.run({{5, 1}, {4, 2}, {3}, {8}, {7}, {6}, {7},
+                                  {8}, {7, 9}, {-1}}, false, true);
+  CHECK(span.num_goto == 2u);
+  CHECK(straight.contains(span, "else {"));
+}
+
+// REG-PRIVATE-LOOP-EXIT: 1 -> 4 -> 6 used two jumps even though 4 was
+// private to the exit. Check both branch polarities, the side-effect trace
+// on each exit, and the other incoming jump to the common destination.
+void test_private_loop_exits() {
+  for (bool display : {false, true}) {
+    for (bool inverted : {false, true}) {
+      Fixture f;
+      const Input middle = inverted ? Input{4, 2} : Input{2, 4};
+      const Input latch = inverted ? Input{5, 0} : Input{0, 5};
+      const auto result = f.run({{1, 3}, middle, latch, {6}, {6}, {6}, {-1}}, true, display);
+      CHECK(result.num_while == 1 && result.num_break == 1);
+      CHECK(result.num_goto == (display ? 3u : 4u));
+      CHECK(f.contains(result, "goto L_6;") && f.contains(result, "L_6:"));
+      // The last exit falls through to 6. Moving it without an explicit
+      // jump would instead repeat the loop.
+      CHECK(f.contains(result, inverted ? "L_4:" : "L_5:"));
+      CHECK(f.contains(result, inverted ? "L_5:" : "L_4:") == !display);
+    }
+  }
+  // Block 3 can also enter block 4. Its mark must remain reachable there.
+  Fixture shared;
+  const auto result = shared.run({{1, 3}, {2, 4}, {0, 5}, {4}, {6}, {6}, {-1}}, true, true);
+  CHECK(shared.contains(result, "goto L_4;") && shared.contains(result, "L_4:"));
+}
+
+// REG-SCOPE-FOLLOW-SPIN: a pure unsigned loop from spin=0 cannot reach
+// 1 by adding 2. With a nonconstant controlling expression, C17 6.8.5p6
+// lets Clang -O2 assume it terminates and call outer() a second time.
+// Check the actual emitted C for both test positions and output modes.
+void test_nested_loop_progress() {
+  for (bool display : {false, true}) {
+    for (bool latch : {false, true}) {
+      Fixture f;
+      CExpr* spin = f.builder.make_var("spin", CType::u(32u));
+      CExpr* outer = f.builder.make_call("outer", nullptr, 0u, CType::i(32u));
+      CExpr* more = f.builder.make_compare(CCMP_NE, spin, f.builder.make_const_int(1u, CType::u(32u)));
+      CStmt* step = f.builder.make_assign(spin, f.builder.make_const_int(2u, CType::u(32u)), CASSIGN_ADD);
+      StructurerBlock blocks[] = {
+          {0u, 0, 0, nullptr, 0u, TERM_COND_FLAG, outer, nullptr, 1, 3},
+          {1u, 0, 0, nullptr, 0u, TERM_BR, nullptr, nullptr, 2},
+          {2u, 0, 0, &step, 1u, TERM_BR, nullptr, nullptr, 1},
+          {3u, 0, 0, nullptr, 0u, TERM_RET}};
+      auto& test = blocks[latch ? 2 : 1];
+      test.term_op = TERM_COND_FLAG;
+      test.cond = more;
+      test.succ_false = 0;
+      StructurerOptions opts{};
+      opts.max_work_steps = 0;
+      opts.compact_display = display;
+      const auto result = structure_cfg(f.builder, {blocks, 4u, 0u}, opts);
+      CHECK(result.ok && result.degraded_to_goto);
+      CHECK(f.contains(result, "while (1) {") && f.contains(result, "if (spin == 1) {"));
+      CHECK(result.num_while == 2 && !result.num_do_while && result.num_break == 1 && !result.num_goto);
+      CHECK(f.contains(result, "spin += 2;") && f.contains(result, "break;"));
+    }
+  }
+}
+
+// REG-SCOPE-FOLLOW: the inner loop is the final statement in the outer
+// body. Its normal exit reaches the outer test, including all its effects.
+void test_nested_loop_follow() {
+  for (bool inverted : {false, true}) {
+    Fixture f;
+    const auto inner = inverted ? Input{0, 2, false} : Input{2, 0, false};
+    const auto result = f.run({{1, 3, false}, inner, {1}, {-1}}, true, true);
+    CHECK(result.num_while == 2 && !result.num_goto && result.num_break == 1);
+    CHECK(f.contains(result, "while (1) {") && f.contains(result, "break;"));
+    CHECK(f.contains(result, inverted ? "if (branch(1))" : "if (!branch(1))"));
+    CHECK(!f.contains(result, "L_0:"));
+  }
+  Fixture g;
+  const auto latch = g.run({{1, 3, false}, {2}, {1, 0}, {-1}}, true, true);
+  CHECK(latch.num_while == 2 && !latch.num_do_while && !latch.num_goto && latch.num_break == 1);
+  // A double latch in this position must short-circuit both tests before
+  // the outer loop resumes. Its first exit must skip branch(2).
+  Fixture pair;
+  const auto both = pair.run({{1, 3, false}, {2, 0}, {1, 0, false}, {-1}}, true, true);
+  CHECK(both.num_while == 2 && !both.num_do_while && !both.num_goto && both.num_break == 2);
+  CHECK(pair.contains(both, "if (!branch(1))") && pair.contains(both, "if (!branch(2))"));
+  // A switch break cannot leave the inner loop. The outer test still
+  // needs a label here, as it does when an intervening statement is skipped.
+  Fixture s;
+  const auto sw = s.run({{1, 3, false}, {2, 0, true, 1}, {1}, {-1}}, true, true);
+  CHECK(sw.num_switch == 1 && s.contains(sw, "goto L_0;"));
+  Fixture h;
+  const auto bypass = h.run({{1, 4, false}, {2, 3, false}, {0, 1}, {0}, {-1}}, true, true);
+  CHECK(h.contains(bypass, "goto L_0;") && h.contains(bypass, "mark(3);"));
+}
+
+// REG-SCOPE-GUARD: an early return prevents postdominance but both live
+// paths share the entire continuation. Emit its calls just once in the AST.
+void test_early_return_join() {
+  for (bool inverted : {false, true}) {
+    Fixture f;
+    const Input guard = inverted ? Input{2, 1} : Input{1, 2};
+    const Input check = inverted ? Input{2, 3} : Input{3, 2};
+    const auto result = f.run({guard, check, {4, 5}, {-1}, {-1}, {-1}}, false, true, 3u);
+    const auto printed = print_c_stmt(f.arena, result.root_block);
+    CHECK(printed.ok);
+    const std::string code(printed.text, printed.text_len);
+    for (const char* effect : {"mark(2);", "branch(2)", "mark(3);", "mark(4);", "mark(5);"}) {
+      CHECK(code.find(effect) != std::string::npos && code.find(effect) == code.rfind(effect));
+    }
+    CHECK(result.num_if == 3 && !result.num_goto);
+  }
+  // Each arm performs work before reaching the same loop. Without a
+  // shared continuation the second visit to loop 3 aborts region recovery.
+  Fixture loop;
+  const auto shared = loop.run({{1, 2}, {3, 4}, {3}, {5, 6, false}, {-1}, {3}, {-1}}, false, true);
+  CHECK(!shared.degraded_to_goto && !shared.num_goto && shared.num_while == 1);
+  // REG-SCOPE-GUARD-SPIN: sharing this tail also lets region recovery
+  // promote the inner loop test, defeating REG-SCOPE-FOLLOW-SPIN.
+  Fixture nested;
+  const auto inner = nested.run({{1, 2}, {3, 4}, {3}, {5, 7, false},
+                                 {-1}, {6, 3, false}, {5}, {-1}}, false, true);
+  CHECK(inner.degraded_to_goto && inner.num_while == 2 && !inner.num_goto);
+  CHECK(nested.contains(inner, "while (1) {") && nested.contains(inner, "break;"));
+  // Even an unnested loop can have the wrong lexical successor. Here
+  // block 1 reaches return 7 directly and return 6 follows the loop.
+  Fixture outside;
+  const auto bypass = outside.run({{1, 2, false}, {7, -1, false}, {3, 4, false}, {6, 5, false},
+                                   {5, -1, false}, {8, 7, false}, {-1}, {-1}, {5}}, false, true);
+  CHECK(bypass.degraded_to_goto && bypass.num_while == 1 && outside.contains(bypass, "while (1) {"));
+  CHECK(outside.contains(bypass, "goto L_7;"));
+  // The branch to 3 can rejoin after executing another effect. It must
+  // retain its transfer to 2, even though 2 looks like a continuation.
+  Fixture g;
+  g.run({{1, 2}, {3, 2}, {4, 5}, {2}, {-1}, {-1}}, false, true);
+}
+
+// REG-SCOPE-PREDICATES: call order and short circuiting are part of
+// the trace. A statement or another entry must keep its own evaluation.
+void test_predicate_chains() {
+  for (bool layout : {false, true}) {
+    Fixture f;
+    const auto chain = f.run({{1, 5}, {2, 5, false}, {3, 5, false}, {4, 5, false},
+                              {-1}, {-1}}, layout, true);
+    CHECK(chain.num_if == 1 && !chain.num_goto);
+    CHECK(f.contains(chain, "branch(0) && branch(1) && branch(2) && branch(3)"));
+    for (uint32_t mask = 0; mask < 16; ++mask) {
+      std::vector<Input> graph;
+      for (int32_t i = 0; i < 4; ++i) {
+        const bool skip_true = (mask & (1u << i)) != 0u;
+        graph.push_back({skip_true ? 5 : i + 1, skip_true ? i + 1 : 5, i == 0});
+      }
+      graph.push_back({-1});
+      graph.push_back({-1});
+      Fixture variant;
+      const auto scope = variant.run(graph, layout, true, 4u);
+      CHECK(scope.num_if == 1 && !scope.num_goto);
+    }
+    // REG-SCOPE-PREDICATES-SPIN: with a,b,c true and spin initially
+    // zero, spin += 2 can never satisfy spin == 1. Folding the final
+    // pair into the header used to turn while (1) into a C loop whose
+    // termination Clang -O2 may assume. Keep both tests in the body.
+    Fixture cycle;
+    const auto spin = cycle.run({{1}, {2, 5, false}, {3, 5, false}, {4, 5, false},
+                                 {6, 5, false}, {1}, {-1}}, layout, true, 5u);
+    CHECK(spin.num_if == 2 && spin.num_while == 1 && !spin.num_do_while);
+    CHECK(cycle.contains(spin, "while (1) {"));
+    // REG-SCOPE-PREDICATES-ORDER: the middle pair may be visited first.
+    // Entry 0 jumps to the head, so all four predicate IDs can permute.
+    std::array<int32_t, 4> ids{1, 2, 3, 4};
+    do {
+      std::vector<Input> graph(7, Input{-1});
+      graph[0] = {ids.front()};
+      for (size_t i = 0; i < ids.size(); ++i) {
+        graph[ids[i]] = {i + 1 < ids.size() ? ids[i + 1] : 5, 6, false};
+      }
+      Fixture permuted;
+      const auto result = permuted.run(graph, layout, true, 5u);
+      CHECK(result.num_if == 1 && !result.num_goto);
+    } while (std::next_permutation(ids.begin(), ids.end()));
+    Fixture capped;
+    const auto five = capped.run({{1, 6}, {2, 6, false}, {3, 6, false}, {4, 6, false},
+                                  {5, 6, false}, {-1}, {-1}}, layout, true);
+    CHECK(five.num_if == 2);
+    Fixture g;
+    const auto mixed = g.run({{4, 1}, {2, 4, false}, {4, 3, false}, {-1}, {-1}}, layout, true);
+    CHECK(mixed.num_if == 1 && !mixed.num_goto);
+    Fixture h;
+    const auto effect = h.run({{1, 4}, {2, 4, false}, {3, 4}, {-1}, {-1}}, layout, true);
+    CHECK(effect.num_if >= 2 && h.contains(effect, "mark(2);"));
+    Fixture k;
+    const auto shared = k.run({{1, 4}, {2, 4, false}, {3, 4, false}, {-1}, {2, 5}, {-1}}, layout, true);
+    CHECK(shared.num_if >= 2);
+  }
+}
+
 void test_boundaries() {
   {
     Fixture f;
@@ -648,6 +957,40 @@ void test_boundaries() {
     // would hide that entry and bypass its side effect.
     const auto result = f.run({{1, 2, false}, {4}, {3, 4}, {1}, {-1}}, true);
     CHECK(result.num_goto > 0u);
+  }
+}
+
+// REG-DOUBLE-LATCH: the independent CFG and C AST interpreters above
+// compare every branch() and mark() event including repeated iterations.
+void test_display_double_latch() {
+  for (bool layout : {false, true}) {
+    for (bool compact : {false, true}) {
+      for (bool first : {false, true}) {
+        for (bool last : {false, true}) {
+          Fixture f;
+          const auto result = f.run({{first ? 1 : 2, first ? 2 : 1},
+                                     {last ? 0 : 2, last ? 2 : 0, false}, {-1}}, layout, compact);
+          const uint32_t remaining = compact ? 0u : layout ? 2u : 1u;
+          CHECK(result.num_if == remaining);
+          CHECK(result.num_break == remaining);
+          if (compact) {
+            CHECK(result.num_do_while == 1u);
+            CHECK(f.contains(result, " && "));
+          }
+        }
+      }
+    }
+    // Intervening work (including PHI edge copies) and separate exits
+    // must keep their own guards. An early continue skips both tests.
+    Fixture g;
+    const auto copy = g.run({{1, 2}, {0, 2}, {-1}}, layout, true);
+    CHECK(copy.num_if == 1u && !g.contains(copy, " && "));
+    Fixture h;
+    const auto exits = h.run({{1, 2}, {0, 3, false}, {-1}, {-1}}, layout, true);
+    CHECK(!h.contains(exits, " && "));
+    Fixture k;
+    const auto early = k.run({{0, 1}, {2, 3}, {0, 3, false}, {-1}}, layout, true);
+    CHECK(early.num_do_while == 0u);
   }
 }
 
@@ -853,6 +1196,106 @@ void test_cfg_fragment_exit() {
   }
 }
 
+// REG-GUARDED-RETURN-SWITCH: Clang -Werror=return-type sees a missing
+// path for "if (key <= 3) switch (key) { case 0..3: return ...; }
+// else return 99;". Check exact dispatch and original return identities.
+void test_guarded_return_switch() {
+  enum Variant { Exact, Unproven, GuardOnly, SelectorOnly, Signed, Width, Other, Origin, Effect, Text,
+                 Mutation, Label, Gap, Duplicate, Extra, Missing, ExternalEntry, ExistingDefault };
+  const auto run = [](Variant variant, CCmpOp op, bool display, uint8_t width, uint32_t count = 4u) {
+    Fixture f;
+    auto& b = f.builder;
+    const auto ty = variant == Signed ? CType::i(width) : CType::u(width);
+    const auto variable = [&]() {
+      return b.make_var(variant == Text ? "next()" : "key", ty, 0x1000u, 0u);
+    };
+    const bool inclusive = op == CCMP_LE || op == CCMP_GT;
+    const bool direct = op == CCMP_LE || op == CCMP_LT;
+    CExpr* key = variable();
+    CExpr* selector = variable();
+    if (variant == Width) selector = b.make_var("key", CType::u(64u), 0x1000u, 0u);
+    if (variant == Other) selector = b.make_var("other", ty, 0x1000u, 0u);
+    if (variant == Origin) selector = b.make_var("key", ty, 0x1010u, 2u);
+    // A plain identifier can denote an extern volatile object. Only the
+    // producer can establish that each read is a by-value parameter.
+    if (variant != Unproven && variant != SelectorOnly) key->flags = kCExprFlagValueParam;
+    if (variant != Unproven && variant != GuardOnly) selector->flags = kCExprFlagValueParam;
+    if (variant == Effect) key = selector = b.make_call("next", nullptr, 0u, ty);
+    CExpr* cond = b.make_compare(op, key, b.make_const_int(inclusive ? count - 1u : count, ty, false));
+    StructurerSwitchTarget cases[] = {{0, 3}, {1, 6}, {2, 4}, {3, 5}, {4, 5}};
+    if (variant == Gap) cases[1].value = 8;
+    if (variant == Duplicate) cases[2].value = 1;
+    StructurerBlock blocks[8]{};
+    blocks[0] = {0u, 0x1000u, 0x1004u, nullptr, 0u, TERM_COND_FLAG, cond, nullptr, direct ? 2 : 1, direct ? 1 : 2};
+    blocks[1] = {1u, 0, 0, nullptr, 0u, TERM_RET, nullptr, b.make_const_int(99u)};
+    blocks[2] = {2u, 0x1010u, 0x101cu, nullptr, 0u, TERM_SWITCH, selector, nullptr, -1, -1, cases,
+                 variant == Extra ? 5u : variant == Missing ? 3u : count, variant == ExistingDefault ? 7 : -1};
+    for (uint32_t i = 3u; i < 8u; ++i) {
+      blocks[i] = {i, 0, 0, nullptr, 0u, TERM_RET, nullptr, b.make_const_int(i)};
+    }
+    CStmt* prefix = nullptr;
+    if (variant == Mutation) prefix = b.make_assign(key, b.make_const_int(7u));
+    if (variant == Label) prefix = b.make_label("other_entry");
+    if (prefix) {
+      blocks[2].stmts = &prefix;
+      blocks[2].stmt_count = 1u;
+    }
+    if (variant == ExternalEntry) blocks[7] = {7u, 0, 0, nullptr, 0u, TERM_BR, nullptr, nullptr, 2};
+    StructurerOptions options{};
+    options.compact_display = display;
+    const auto result = structure_cfg(b, {blocks, 8u, 0u}, options);
+    CHECK(result.ok && result.num_switch == 1);
+    if (variant != Exact) {
+      CHECK(result.num_if == 1 && f.contains(result, "if ("));
+      CHECK(f.contains(result, "default:") == (variant == ExistingDefault));
+      if (variant == Unproven || variant == GuardOnly || variant == SelectorOnly) {
+        CHECK(result.root_block->stmts[0]->cond == cond);
+        CHECK(f.contains(result, "switch (key)"));
+      }
+      if (variant == Mutation) CHECK(f.contains(result, "key = 7;"));
+      if (variant == Label) CHECK(f.contains(result, "other_entry:"));
+      return;
+    }
+    CHECK(!result.num_if && !result.degraded_to_goto && !result.num_goto);
+    CHECK(f.contains(result, "switch (key)") && f.contains(result, "default:"));
+    CHECK(result.root_block->stmt_count == 1);
+    const CStmt* sw = result.root_block->stmts[0];
+    CHECK(sw->kind == CSTMT_SWITCH && sw->case_count == count + 1u && sw->cond == selector);
+    for (uint32_t i = 0u; i <= count; ++i) {
+      const auto& arm = sw->cases[i];
+      CHECK(arm.is_default == (i == count));
+      if (i < count) CHECK(arm.value_count == 1 && arm.values[0] == i);
+      CHECK(arm.body->stmt_count == 1 && arm.body->stmts[0]->kind == CSTMT_RETURN);
+      const auto& source = blocks[i == count ? 1 : cases[i].target_block];
+      CHECK(arm.body->stmts[0]->expr == source.ret_expr && arm.source_block == source.id);
+    }
+    CHECK(blocks[2].switch_default == -1);
+    const auto printed = print_c_stmt(f.arena, result.root_block);
+    CHECK(printed.ok && printed.linemap_count >= 3u);
+    const auto mapped = [&](uint64_t addr, uint32_t block) {
+      for (uint32_t i = 0u; i < printed.linemap_count; ++i) {
+        const auto& entry = printed.linemap[i];
+        if (entry.addr == addr && entry.block_id == block && entry.line_no == printed.linemap[0].line_no)
+          return true;
+      }
+      return false;
+    };
+    CHECK(mapped(0x1000u, 0u) && mapped(0x1004u, 0u) && mapped(0x101cu, 2u));
+  };
+  for (bool display : {false, true}) {
+    for (Variant v : {Unproven, GuardOnly, SelectorOnly}) run(v, CCMP_LE, display, 32u);
+    for (CCmpOp op : {CCMP_LE, CCMP_LT, CCMP_GT, CCMP_GE}) {
+      run(Exact, op, display, 32u, 2u);
+      run(Exact, op, display, 32u);
+      run(Exact, op, display, 64u);
+    }
+    for (Variant v : {Signed, Width, Other, Origin, Effect, Text, Mutation, Label, Gap,
+                      Duplicate, Extra, Missing, ExternalEntry, ExistingDefault}) {
+      run(v, CCMP_LE, display, 32u);
+    }
+  }
+}
+
 void test_generated_graphs() {
   std::mt19937 random(623231u);
   for (uint32_t i = 0u; i < 4096u; ++i) {
@@ -875,11 +1318,19 @@ void test_generated_graphs() {
 }  // namespace
 
 int main() {
+  test_guarded_return_switch();
+  test_display_double_latch();
   test_oracle_controls();
   test_trap_after_side_effect();
   test_boundaries();
   test_display_guards_and_latches();
   test_display_forward_joins();
+  test_private_guard_arms();
+  test_private_loop_exits();
+  test_nested_loop_progress();
+  test_nested_loop_follow();
+  test_early_return_join();
+  test_predicate_chains();
   test_short_circuit();
   test_short_circuit_oom();
   test_dominance_with_nonreturning_arm();

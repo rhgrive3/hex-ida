@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * P7-5a — DWARF provider.
  *

@@ -15,7 +15,7 @@ const PAGE = 0x2000n, START = 0x1800n, END = 0x2c00n; // the section straddles a
 const value = (address) => Number((address * 7n + (address >> 8n)) & 0xffn) || 1;
 const readBytes = (address, length) => Uint8Array.from({ length }, (_, i) => value(BigInt(address) + BigInt(i)));
 const options = { sections: [{ name: '.rodata', address: START, size: END - START }], readBytes };
-const engines = [['js', { _engine: 'js' }], ['wasm', { autoWasm: true }]];
+const engines = [['interactive WASM', { _engine: 'wasm' }], ['wasm', { autoWasm: true }]];
 
 // The bytes that generated C sees at `name + offset`.
 function copied(text, name) {
@@ -197,3 +197,58 @@ test('REG-UNK-TABLE-EXTENT: display keeps the table external, with and without a
     for (let i = 0; i < 512; i += 1) assert.equal(at(0x400 + i), value(0x2400n + BigInt(i)));
   }
 });
+
+// REG-UNK-Q-EXTENT. AArch64 LDR Q copies 16 bytes even if byte zero
+// looks like a terminator. Passing the address to a different helper or
+// keeping it for another use still requires the complete backing.
+const qHeader = `#include <stdint.h>
+#ifndef HEX_A64_Q_COPY
+#define HEX_A64_Q_COPY
+static inline unsigned __int128 __hex_a64_load_q(const void* p) {
+    unsigned __int128 v; __builtin_memcpy(&v, p, 16); return v;
+}
+static inline void __hex_a64_store_q(void* p, unsigned __int128 v) {
+    __builtin_memcpy(p, &v, 16);
+}
+#endif
+`;
+for (const [name, engine] of engines) {
+  test(`REG-UNK-Q-EXTENT: ${name} bounds constant Q reads in a large section`, () => {
+    const sections = [{ address: PAGE, size: 100000 }];
+    const bytes = (a, n) => readBytes(a, n).map((b, i) => i % 16 ? b : 0);
+    const run = source => materializeIrV2UnkGlobals(source, { ...engine, readBytes: bytes, sections });
+    const load = off => `__hex_a64_load_q((void*)((uint64_t)unk_2000 + ${off}))`;
+    const source = qHeader + `extern unsigned char unk_2000[];
+unsigned __int128 f(void)
+{
+    unsigned __int128 v1;
+    v1 = ${load(384)};
+    return ${load(80)};
+}`;
+    const out = run(source);
+    assert.equal(out.unresolvedUnkCount, 0);
+    const at = copied(out.text, 'unk_2000');
+    for (const off of [80, 384]) {
+      for (let i = 0; i < 16; ++i) assert.equal(at(off + i), i ? value(PAGE + BigInt(off + i)) : 0);
+    }
+    assert.equal(at(448), undefined);
+    // End the mapping at the final byte, then remove exactly that byte.
+    for (const size of [400, 399]) {
+      const limited = materializeIrV2UnkGlobals(source, { ...engine, readBytes: bytes, sections: [{ address: PAGE, size }] });
+      assert.equal(limited.unresolvedUnkCount, size === 400 ? 0 : 1);
+      if (size === 400) assert.equal(copied(limited.text, 'unk_2000')(399), value(PAGE + 399n));
+      else assert.equal(limited.text, source);
+    }
+    for (const bad of [
+      source.replace('p, 16', 'p, 32'), source.replace(qHeader, ''),
+      source.replace('    v1 =', '    consume(unk_2000);\n    v1 ='),
+      source.replace('+ 384', '+ 384 + i'), source.replace('+ 384', '+ 65528'),
+      source.replace('    v1 =', '    unsigned __int128 (*__hex_a64_load_q)(void*) = other;\n    v1 ='),
+      source.replace('#endif', '#endif\n#define __hex_a64_load_q other'),
+    ]) {
+      const rejected = run(bad);
+      assert.equal(rejected.unresolvedUnkCount, 1, bad);
+      assert.equal(rejected.text, bad);
+    }
+  });
+}

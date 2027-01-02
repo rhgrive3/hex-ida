@@ -22,6 +22,18 @@ alignas(16) uint8_t g_e2e_out2[1024 * 1024];
 alignas(16) uint8_t g_e2e_scr1[4 * 1024 * 1024];
 alignas(16) uint8_t g_e2e_scr2[4 * 1024 * 1024];
 
+static int run_argv(const std::vector<const char*>& argv) {
+  const pid_t pid = fork();
+  if (pid < 0) return -1;
+  if (pid == 0) {
+    execvp(argv[0], const_cast<char* const*>(argv.data()));
+    _exit(127);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) < 0) return -1;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
 static bool is_caller_saved_gp(uint8_t reg) {
   return reg <= 17u || reg == 30u;
 }
@@ -483,17 +495,6 @@ static void test_pr2_review_regressions() {
   }
 
   // Compile and execute all 29 decompiled functions under C compiler with strict error flags.
-  auto run_argv = [](const std::vector<const char*>& argv) -> int {
-    const pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-      execvp(argv[0], const_cast<char* const*>(argv.data()));
-      _exit(127);
-    }
-    int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return -1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-  };
   const char* cc_bin = nullptr;
   for (const char* cand : {"clang", "gcc", "cc"}) {
     if (run_argv({cand, "--version", nullptr}) == 0) { cc_bin = cand; break; }
@@ -846,9 +847,324 @@ static void test_pr10061_review_regressions() {
   std::printf("  [PASS] PR #10061 review regressions (void** slot load, long spellings, NEON lane, field address store)\n");
 }
 
+// REG-FP-CURSOR-RETURN. FADD after the load may exist solely to raise
+// floating-point exceptions. The same code can return X0 or S0. Without
+// independent evidence preserve both candidates and refuse strict C.
+static void test_fp_cursor_return() {
+  using hex::abi::Arm64AbiVariant;
+  auto run = [](const auto& words, bool swift, const char* declared) {
+    static hex::decompiler::UserDecompileContext ctx{};
+    ctx.reset();
+    if (declared) {
+      const auto status = ctx.set_func("cursor", 6u, declared, static_cast<uint32_t>(std::strlen(declared)));
+      assert(status == HEX_OK);
+      (void)status;
+    }
+    for (auto intent : {IrV2OutputIntent::Recompile, IrV2OutputIntent::Display}) {
+      hex::Arena out, scratch;
+      out.init_fixed(g_e2e_out1, sizeof(g_e2e_out1));
+      scratch.init_fixed(g_e2e_scr1, sizeof(g_e2e_scr1));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(words) / sizeof(words[0]);
+      in.base_addr = 0x4000u;
+      in.name = "cursor";
+      in.abi_variant = swift ? Arm64AbiVariant::DARWIN_SWIFT_ARM64 : Arm64AbiVariant::AAPCS64;
+      in.output_intent = intent;
+      if (declared) in.user_ctx = &ctx;
+      IrV2Result result{};
+      const auto status = decompile_arm64_ir_v2(out, scratch, in, &result);
+      if (!declared && intent == IrV2OutputIntent::Recompile) {
+        assert(status == HEX_ERR_UNSUPPORTED && result.failed_stage == IRV2_VALIDATE);
+        continue;
+      }
+      assert(status == HEX_OK && result.validate.ok && result.text);
+      const std::string text(result.text, result.text_len);
+      assert(result.validate.ambiguous_return == (declared == nullptr));
+      if (declared) {
+        assert(text.find(std::string(declared) + " cursor(") != std::string::npos);
+        assert(text.find("return ") != std::string::npos);
+      } else {
+        assert(text.find("unresolved GP/FP return") != std::string::npos);
+        assert(text.find("__possible_fp_return(") != std::string::npos);
+      }
+    }
+  };
+  uint32_t words[] = {
+      0x340000a1u, // cbz w1,constant
+      0x8b010000u, // add x0,x0,x1
+      0xbd400401u, // ldr s1,[x0,#4]
+      0xd503201fu, // nop
+      0x14000002u, // b join
+      0x1e2e1001u, // constant: fmov s1,#1
+      0x1e212820u, // join: fadd s0,s1,s1
+      0xd65f03c0u};
+  run(words, false, nullptr);
+  run(words, false, "float");
+  run(words, true, nullptr);   // Swift can return both registers.
+  words[3] = 0xf9000040u;      // str x0,[x2] exposes the pointer.
+  run(words, false, nullptr);
+  words[3] = 0xbd000041u;      // str s1,[x2] independently explains the load.
+  run(words, false, nullptr);
+  words[3] = 0xd503201fu;
+  words[6] = 0x1e222840u;      // fadd s0,s2,s2 ignores the load.
+  run(words, false, nullptr);
+  words[6] = 0x1e624020u;      // fcvt s0,d1 reads beyond the S1 view.
+  run(words, false, nullptr);
+  words[2] = 0xfd400401u;      // ldr d1,[x0,#8]
+  words[5] = 0x1e6e1001u;      // fmov d1,#1
+  words[6] = 0x1e612820u;      // fadd d0,d1,d1
+  run(words, false, nullptr);
+  run(words, false, "double");
+
+  // Two predecessors offer the same adjusted pointer. Only one loads
+  // from it. A second load before the branch covers the bypass.
+  uint32_t bypass[] = {
+      0x340000c1u, 0x8b010000u, 0x1e2e1001u, 0x34000082u,  // cbz w2,join
+      0xbd400401u, 0x14000002u, 0x1e2e1001u, 0x1e212820u, 0xd65f03c0u};
+  run(bypass, false, nullptr);
+  bypass[2] = 0xbd400801u;    // ldr s1,[x0,#8] before cbz
+  run(bypass, false, nullptr);
+  run(bypass, false, "float");
+
+  // Clang 18 -Os, AArch64, #pragma STDC FENV_ACCESS ON:
+  // float *f(float *p, unsigned long n) { float x = 1.0f;
+  //   if (n) { p = (float*)((char*)p+n); x = p[1]; }
+  //   (void)(x+x); return p; }
+  const uint32_t strict_fp[] = {
+      0xb4000081u, 0x8b010000u, 0xbd400400u, 0x14000002u,
+      0x1e2e1000u, 0x1e202800u, 0xd65f03c0u};
+  run(strict_fp, false, nullptr);
+  run(strict_fp, false, "float *");
+  run(strict_fp, false, "float");
+}
+
+// REG-FP-REDUCTION-VIEWS. All exits divide the sum, even on the empty
+// path. The other candidate is the array base or a loaded tail cursor.
+// Keep the same ambiguous signature for TU consumers and refuse strict C.
+static void test_fp_reduction_views() {
+  using hex::abi::Arm64AbiVariant;
+  auto run = [](const auto& words, const char* name, bool header, bool strict) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_e2e_out1, sizeof(g_e2e_out1));
+    scratch.init_fixed(g_e2e_scr1, sizeof(g_e2e_scr1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = 0x8800u;
+    in.name = name;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = strict ? IrV2OutputIntent::Recompile : IrV2OutputIntent::Display;
+    in.emit_stdint_header = header;
+    IrV2Result result{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &result);
+    if (strict) {
+      assert(!result.validate.ok && (result.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+      assert(status == HEX_ERR_UNSUPPORTED && result.failed_stage == IRV2_VALIDATE && !result.text);
+      return std::string{};
+    }
+    assert(status == HEX_OK && result.validate.ok && result.text);
+    assert(result.validate.ambiguous_return && (result.loss_flags & HEX_DECOMP_LOSS_AMBIGUOUS_RETURN));
+    return std::string(result.text, result.text_len);
+  };
+  // Two passes, including a vector sum and a scalar remainder. The last
+  // two incoming edges use the same cursor but load different offsets.
+  const uint32_t mixed[] = {
+      0x1e220026u, 0x7100003fu, 0x5400066du, 0x0f000401u, 0xaa0003e3u, 0x8b21c804u, 0xaa0003e2u,
+      0xd503201fu, 0xbc404442u, 0x1e222821u, 0xeb04005fu, 0x54ffffa1u, 0x1e261823u, 0x51000422u,
+      0x7100085fu, 0x54000529u, 0x53027c22u, 0x0f000400u, 0x4e040465u, 0x8b225002u, 0x3cc10461u,
+      0x6ea5d421u, 0x1e212800u, 0x5e0c0422u, 0x5e140424u, 0x5e1c0421u, 0x1e202842u, 0x1e242842u,
+      0x1e212840u, 0xeb02007fu, 0x54fffec1u, 0x121e7422u, 0xf240043fu, 0x54000240u, 0xbc62d801u,
+      0x11000443u, 0x937e7c44u, 0x7ea3d421u, 0x1e212800u, 0x6b03003fu, 0x5400016du, 0x8b040000u,
+      0x11000842u, 0xbd400401u, 0x7ea3d421u, 0x1e212800u, 0x6b02003fu, 0x5400008du, 0xbd400801u,
+      0x7ea3d421u, 0x1e212800u, 0x1e261800u, 0xd65f03c0u, 0x0f000400u, 0x1e261800u, 0xd65f03c0u,
+      0x0f000400u, 0x52800002u, 0x17ffffe8u};
+  const auto text = run(mixed, "measure", true, false);
+  assert(text.find("/* unresolved GP/FP return */ float measure(") != std::string::npos);
+  assert(text.find("/* unresolved GP/FP return */ int64_t measure(") != std::string::npos);
+  assert(text.find("#ifdef HEX_A64_RETURN_X0") != std::string::npos);
+  assert(text.find("#ifndef HEX_A64_RETURN_FP\n#pragma message") != std::string::npos);
+  assert(text.find("static\n#endif\n/* unresolved GP/FP return */ float measure(") != std::string::npos);
+  // GCC/Clang -O2 commute FADD when there are two distinct NaNs.
+  // With [0x7fc00101,0x7fc00202,0,0], lane 1 takes precedence.
+  // A literal -16777217 must still set FE_INEXACT before division.
+  assert(text.find("scvtf %s0, %w1") != std::string::npos);
+  assert(text.find("hex_ordered_scvtf_measure((int32_t)a2)") != std::string::npos);
+  assert(text.find("fadd %s0, %s1, %s2") != std::string::npos);
+  assert(text.find("hex_ordered_fadd_measure((") != std::string::npos);
+  assert(text.find("volatile float hex_fp_result;") != std::string::npos);
+  assert(text.find("fdiv %s0, %s1, %s2") != std::string::npos);
+  assert(text.find("fsub %s0, %s1, %s2") != std::string::npos);
+  assert(text.find("hex_fp_result = hex_ordered_fdiv_measure(0.0f, ") != std::string::npos);
+  assert(text.find("fabsf(hex_ordered_fsub_measure(") != std::string::npos);
+  assert(text.find("return hex_fp_result;") != std::string::npos);
+  assert(text.find("__possible_fp_return") == std::string::npos);
+  assert(text == run(mixed, "measure", true, false));
+  assert(run(mixed, "measure", false, false).find("__possible_fp_return(") != std::string::npos);
+  run(mixed, "measure", true, true);
+
+  // REG-DECLARED-FP-EFFECTS. With an authoritative signature, only
+  // its bank is exported. Ordered operations are still needed in both
+  // bodies. Even the empty path raises FE_INVALID for a count of zero.
+  auto typed = [](const auto& words, const char* name, const char* type, bool strict,
+                  bool reject = false) {
+    static hex::decompiler::UserDecompileContext ctx{};
+    ctx.reset();
+    const auto bound = ctx.set_func(name, std::strlen(name), type, std::strlen(type));
+    assert(bound == HEX_OK);
+    hex::Arena out, scratch;
+    out.init_fixed(g_e2e_out1, sizeof(g_e2e_out1));
+    scratch.init_fixed(g_e2e_scr1, sizeof(g_e2e_scr1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = 0x5000u;
+    in.name = name;
+    in.user_ctx = &ctx;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = strict ? IrV2OutputIntent::Recompile : IrV2OutputIntent::Display;
+    in.emit_stdint_header = true;
+    IrV2Result r{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (reject) {
+      assert(status == HEX_ERR_UNSUPPORTED && r.failed_stage == IRV2_VALIDATE && !r.text);
+      return std::string{};
+    }
+    assert(status == HEX_OK && r.validate.ok && r.text && r.user_ctx_applied);
+    assert(!r.validate.ambiguous_return && !(r.loss_flags & HEX_DECOMP_LOSS_AMBIGUOUS_RETURN));
+    const std::string c(r.text, r.text_len);
+    assert(c.find("HEX_A64_RETURN_") == std::string::npos);
+    assert(c.find("__possible_fp_return") == std::string::npos);
+    assert(c.find(std::string(type) + " " + name + "(") != std::string::npos);
+    return c;
+  };
+  for (bool strict : {false, true}) {
+    const auto gp = typed(mixed, "advance", "float *", strict);
+    const auto fp = typed(mixed, "deviation", "float", strict);
+    assert(gp.find("hex_ordered_fdiv_advance(0.0f, ") != std::string::npos);
+    assert(gp.find("return a1;") != std::string::npos);
+    assert(fp.find("return hex_ordered_fdiv_deviation(") != std::string::npos);
+    for (const auto* c : {&gp, &fp}) {
+      assert(c->find("scvtf %s0, %w1") != std::string::npos);
+      assert(c->find("fadd %s0, %s1, %s2") != std::string::npos);
+      assert(c->find("fdiv %s0, %s1, %s2") != std::string::npos);
+    }
+    typed(mixed, "wrong_width", "double", strict, true);
+    typed(mixed, "unresolved", "MyOpaqueAlias", strict, true);
+  }
+  // FDIV S31,S0,S1 is not part of either result. Both declarations
+  // must evaluate it, including when a nonzero numerator meets zero.
+  const uint32_t side[] = {0x1e21181fu, 0x1e212800u, 0x91000400u, 0xd65f03c0u};
+  const auto integer = typed(side, "next", "uint64_t", true);
+  const auto scalar = typed(side, "sum", "float", true);
+  assert(integer.find("hex_ordered_fdiv_next(fa1, fa2)") != std::string::npos);
+  assert(integer.find("hex_ordered_fadd_next(fa1, fa2)") != std::string::npos);
+  assert(scalar.find("hex_ordered_fdiv_sum(fa1, fa2)") != std::string::npos);
+  assert(scalar.find("return hex_ordered_fadd_sum(fa1, fa2)") != std::string::npos);
+
+  // REG-DECLARED-FP-EFFECTS. SCVTF S31,W0 loses FE_INEXACT at
+  // -O2 on hosts if only the volatile input survives the unused cast.
+  const uint32_t cvt[] = {0x1e22001fu, 0x1e212800u, 0x91000400u, 0xd65f03c0u};
+  const auto converted = typed(cvt, "converted", "uint64_t", true);
+  assert(converted.find("hex_ordered_scvtf_converted((int32_t)a1)") != std::string::npos);
+  const auto advance = typed(mixed, "advance", "float *", true);
+  const auto deviation = typed(mixed, "deviation", "float", true);
+  // Compile both interfaces from unedited output. Four elements keep
+  // the entry pointer, six advance it by the four-element vector chunk.
+  const auto cursor = run(mixed, "cursor_bits", true, false);
+  char path[] = "/tmp/hex_reduction_XXXXXX";
+  const auto* dir = mkdtemp(path);
+  assert(dir);
+  const std::string src = std::string(dir) + "/views.c";
+  const std::string exe = std::string(dir) + "/views";
+  auto* file = std::fopen(src.c_str(), "w");
+  assert(file);
+  std::fprintf(file, "%s\n", converted.c_str());
+  std::fprintf(file, "#include <fenv.h>\n%s\n%s\n%s\n%s\n", advance.c_str(), deviation.c_str(),
+               integer.c_str(), scalar.c_str());
+  std::fprintf(file, "%s\n#define HEX_A64_RETURN_X0\n%s\n#undef HEX_A64_RETURN_X0\n"
+                     "int main(void) {\n"
+                     "    float v[] = {1, 2, 3, 4, 5, 6};\n"
+                     "    if (advance(v, 6) != v + 4 || deviation(v, 6) != 1.5f) return 5;\n"
+                     "    feclearexcept(FE_ALL_EXCEPT);\n"
+                     "    if (advance(v, 0) != v || !fetestexcept(FE_INVALID)) return 6;\n"
+                     "    feclearexcept(FE_ALL_EXCEPT);\n"
+                     "    if (next(8, 1, 0) != 9 || !fetestexcept(FE_DIVBYZERO)) return 7;\n"
+                     "    feclearexcept(FE_ALL_EXCEPT);\n"
+                     "    if (sum(1, 0) != 1 || !fetestexcept(FE_DIVBYZERO)) return 8;\n"
+                     "    feclearexcept(FE_ALL_EXCEPT);\n"
+                     "    if (converted(16777217, 1, 2) != 16777218 || !fetestexcept(FE_INEXACT)) return 9;\n"
+                     "    if (measure(v, 4) != 1.0f || measure(v, 6) != 1.5f) return 1;\n"
+                     "    if (cursor_bits(v, 4) != (intptr_t)v) return 2;\n"
+                     "    if (cursor_bits(v, 6) != (intptr_t)(v + 4)) return 3;\n"
+                     "    if (cursor_bits(v, 0) != (intptr_t)v || !isnan(measure(v, 0))) return 4;\n"
+                     "    return 0;\n"
+                     "}\n", text.c_str(), cursor.c_str());
+  const int closed = std::fclose(file);
+  assert(closed == 0);
+  const int compiled = run_argv({"cc", "-std=gnu11", "-O2", "-Werror=int-conversion",
+                                 "-Werror=return-type", src.c_str(), "-lm", "-o", exe.c_str(), nullptr});
+  assert(compiled == 0);
+  const int ran = run_argv({exe.c_str(), nullptr});
+  std::remove(src.c_str());
+  std::remove(exe.c_str());
+  rmdir(dir);
+  assert(ran == 0);
+
+  // A second precision or vector FDIV can independently raise
+  // FE_INVALID. Refuse to publish either bank without preserving it.
+  uint32_t extra[sizeof(mixed) / sizeof(mixed[0])];
+  std::memcpy(extra, mixed, sizeof(mixed));
+  for (auto op : {0x1e61183fu, 0x6e21fc3fu}) {  // FDIV D31,D1,D1 or V31.4S,V1.4S,V1.4S
+    extra[7] = op;
+    for (const auto* type : {"float", "uint64_t"}) {
+      typed(extra, "unsupported", type, true, true);
+      typed(extra, "unsupported", type, false, true);
+    }
+  }
+  // REG-DECLARED-FP-EFFECTS. X0=8, S0=-1 in FSQRT S0,S0 returns
+  // X0=9 with FE_INVALID. A zero ordered width must not lose the sqrt.
+  const uint32_t root[] = {0x1e21c000u, 0x91000400u, 0xd65f03c0u};
+  uint32_t discarded[] = {0u, 0x1e2e1000u, 0x91000400u, 0xd65f03c0u};  // op; FMOV S0,#1; ADD; RET
+  extra[7] = 0x4ea1843fu;  // ADD V31.4S,V1.4S,V1.4S is dead, with no FP effect.
+  for (bool strict : {false, true}) {
+    typed(root, "root", "uint64_t", strict, true);
+    for (const auto* type : {"float", "uint64_t"}) {
+      // Dead FSQRT, vector FDIV, FABD and saturating SQADD may set FPSR.
+      for (auto op : {0x1e21c03fu, 0x6e21fc3fu, 0x6ea1d43fu, 0x4ea10c3fu}) {
+        discarded[0] = op;
+        typed(discarded, "discarded", type, strict, true);
+      }
+      discarded[0] = extra[7];
+      typed(discarded, "plain_add", type, strict);
+      const auto clean = typed(mixed, "clean", type, strict);
+      assert(typed(extra, "clean", type, strict) == clean);
+    }
+  }
+  // Scalar loop with a different stride, width and index expression.
+  const uint32_t wide[] = {
+      0x1e620026u, 0x6f00e400u, 0x7100003fu, 0x540001adu, 0xaa0003e3u, 0x8b21cc04u, 0xfc408462u,
+      0x1e622800u, 0xeb04007fu, 0x54ffffa1u, 0x36000081u, 0x8b010c00u, 0xfd400401u, 0x1e612800u,
+      0x1e661800u, 0xd65f03c0u, 0x1e661800u, 0xd65f03c0u};
+  const auto other = run(wide, "hex_fp_result", true, false);
+  assert(other.find("/* unresolved GP/FP return */ double hex_fp_result(") != std::string::npos);
+  assert(other.find("scvtf %d0, %w1") != std::string::npos);
+  assert(other.find("fadd %d0, %d1, %d2") != std::string::npos);
+  assert(other.find("volatile double hex_fp_result_1;") != std::string::npos);
+  assert(other.find("return hex_fp_result_1;") != std::string::npos);
+  run(wide, "mean", true, true);
+  const auto wide_gp = typed(wide, "position", "uint64_t", true);
+  const auto wide_fp = typed(wide, "mean", "double", true);
+  assert(wide_gp.find("fdiv %d0, %d1, %d2") != std::string::npos);
+  assert(wide_fp.find("return hex_ordered_fdiv_mean(") != std::string::npos);
+  typed(wide, "narrow", "float", true, true);
+}
+
 }  // namespace
 
 int main() {
+  test_fp_reduction_views();
+  test_fp_cursor_return();
   uint32_t ok_cnt = 0u;
   uint32_t fail_decode = 0u;
   uint32_t fail_cfg = 0u;

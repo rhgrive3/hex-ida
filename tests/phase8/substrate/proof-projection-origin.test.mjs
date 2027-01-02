@@ -1,4 +1,4 @@
-import { captureProjectionIrData, createProjectionIrObserver, createValidationBatch } from '../../../js/core/identity/live-data.js';
+import { captureProjectionIrData, createProjectionIrObserver, createValidationBatch, ownDataEntries } from '../../../js/core/identity/live-data.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {captureProjectionData,PROJECTION_LIMITS} from '../../../js/decompiler/phase8/projection-origin.js';
@@ -251,4 +251,63 @@ test('validation batch: write-scoped answers are keyed by the exact write list',
     assert.equal(observed.matches(),false);
   });
   assert.equal(batch.settle(),1,'the reused write-scoped answer is revalidated at settle');
+});
+
+test('REG-PROJECTION-KEYS: value-only writes reuse captured keys, replacements still need evidence', () => {
+  const root={ register:1, range:0 }, observation=observedGraph([root]);
+  const update={ object:root, key:'range', before:0, after:3 };
+  root.range=3;
+  const OriginalSet=globalThis.Set;
+  let copies=0;
+  try {
+    globalThis.Set=class extends OriginalSet {
+      constructor(keys) {
+        super(keys);
+        if (Array.isArray(keys) && keys[0]==='register' && keys[1]==='range') copies++;
+      }
+    };
+    assert.equal(observation.matchesThroughWrites([update]),true);
+  } finally { globalThis.Set=OriginalSet; }
+  assert.equal(copies,0,'no duplicate key set for a value-only range update');
+  delete root.range;
+  root.other=3;
+  const removal={object:root,key:'range',before:0,after:undefined,afterPresent:false};
+  assert.equal(observation.matchesThroughWrites([removal]),false,'same count cannot conceal an added key');
+  assert.equal(observation.matchesThroughWrites([removal,
+    {object:root,key:'other',beforePresent:false,after:3}]),true);
+  assert.equal(observation.matches(),false);
+});
+
+test('REG-PROJECTION-SCAN: a cancelled wide object stops before copying every descriptor', () => {
+  const input = Array.from({ length: 4096 }, (_, i) => i);
+  for (const method of ['capture', 'captureGraph', 'captureCertifiedDataGraph']) {
+    const observer = createProjectionIrObserver();
+    let reads = 0;
+    const wrapped = new Proxy(input, {
+      getOwnPropertyDescriptor(target, key) {
+        reads++;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    assert.throws(() => observer[method]([wrapped], () => reads > 0), /projection-capture-cancelled/);
+    assert.ok(reads > 0 && reads < input.length, method + ' must poll within a wide descriptor scan');
+    const next = observer[method]([wrapped]);
+    assert.equal(next.matches(), true);
+    input[0]++;
+    assert.equal(next.matches(), false, 'cancelled work never exempts the next capture from validation');
+  }
+});
+
+test('REG-PROJECTION-KEYS: array length before indexes leaves keys paired with their own values', () => {
+  const array = new Proxy([7, 42], { ownKeys: () => ['length', '1', '0'] });
+  assert.deepEqual(ownDataEntries(array), [['1', 42], ['0', 7]]);
+  for (const [, capture] of captures) {
+    const observed = capture([array]);
+    assert.equal(observed.matches(), true);
+    array[1] = 7;
+    assert.equal(observed.matches(), false);
+    assert.equal(observed.matchesThroughWrites([{ object:array, key:'0', before:42, after:7 }]), false);
+    assert.equal(observed.matchesThroughWrites([{ object:array, key:'1', before:42, after:7 }]), true);
+    array[1] = 42;
+  }
 });

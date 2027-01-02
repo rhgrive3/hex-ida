@@ -475,8 +475,17 @@ export class AnalysisQueryAPI {
     return this.#query("decompile", snapshot, [functionId], options);
   }
 
-  // Compile-oriented source is an explicit opt-in surface. decompile() remains
-  // function-scoped presentation and never silently grows TU declarations.
+  /**
+   * Package compile-oriented C for one snapshot. decompile() stays function-scoped.
+   * Set imageZeroFillProvider:true to request a separate GNU C/ELF file for a
+   * cold start. Pass all consumers together. Compile and link the returned
+   * value.imageZeroFillProvider.source once for this image, or omit it when
+   * using existing live storage. Only the listed objects are provided, before
+   * startup writes. Requires snapshot bytes without fileBytes/bytes overrides
+   * and at most 32 adjacent, verified local BSS objects. Unverified layouts
+   * return source:null and a reason.
+   * This does not resolve other imports or change the TU completeness.
+   */
   async translationUnit(snapshot, functionIds, options = {}) {
     return this.#query("translationUnit", snapshot, [functionIds], options);
   }

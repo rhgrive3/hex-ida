@@ -5,6 +5,11 @@
 #include "decompiler/ir/ir_call_abi.hpp"
 #include "decompiler/ir/ir_ctype_bridge.hpp"
 #include "decompiler/ir/ir_objc_swift.hpp"
+#include "decompiler/ir/ir_nullable_allocator_return.hpp"
+#include "decompiler/ir/ir_reduction_display.hpp"
+#include "decompiler/ir/ir_library_inputs.hpp"
+#include "decompiler/ir/ir_fresh_return.hpp"
+#include "decompiler/ir/ir_sp_analysis.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -1262,6 +1267,513 @@ bool joined_call_results_for_test(hex::Arena& scratch_arena, const SsaFunction& 
 
 namespace {
 
+// REG-NEON-V0-SPILL (test_mixed_vector_returns): STR Q3,[SP] followed
+// by LD1 {V0.S}[1],[SP] reads only Q3's low four bytes. Translate memory
+// demand back to source register bytes, including lane and interleaved stores.
+static uint16_t store_demand(const IrInst& st, uint64_t delta,
+                             unsigned load_size, uint64_t& bytes) {
+  if (!load_size || load_size > 64u || !st.mem_bytes || st.mem_bytes > 16u) return 0xffffu;
+  const bool neon = st.op == OP_NEON_INTRINSIC;
+  const bool interleaved = neon && st.subop == IR_NEON_ST_STRUCT_REG;
+  const unsigned size = interleaved ? 1u << ((st.imm >> 4u) & 3u) : 1u;
+  const unsigned regs = interleaved ? (st.imm >> 16u) & 7u : 1u;
+  const unsigned reg = interleaved ? (st.imm >> 8u) & 7u : 0u;
+  const unsigned first = neon && st.subop == IR_NEON_ST_LANE ? (st.imm & 0xffu) * st.mem_bytes : 0u;
+  if (first + st.mem_bytes > 16u) return 0xffffu;
+  uint16_t result = 0u;
+  for (unsigned i = 0; i < st.mem_bytes; ++i) {
+    // Unsigned subtraction also handles a load starting inside the store.
+    const uint64_t j = delta + (i / size * regs + reg) * size + i % size;
+    if (j < load_size && (bytes & (1ULL << j))) {
+      result |= 1u << (first + i);
+      bytes &= ~(1ULL << j);
+    }
+  }
+  return result;
+}
+
+static bool return_value_store(const IrInst& v) {
+  return v.op == OP_MEM_STORE || v.op == OP_ATOMIC_STORE || v.op == OP_ATOMIC_RMW ||
+         v.op == OP_ATOMIC_CAS || (v.op == OP_NEON_INTRINSIC && v.reg_class == REG_CLASS_MEM);
+}
+
+static bool return_value_load(const IrInst& v) {
+  return v.op == OP_MEM_LOAD || v.op == OP_ATOMIC_LOAD || v.op == OP_ATOMIC_RMW ||
+         v.op == OP_ATOMIC_CAS || (v.op == OP_NEON_INTRINSIC &&
+         (v.subop == IR_NEON_LD1R || v.subop == IR_NEON_LD_STRUCT_LANE || v.subop == IR_NEON_LD_LANE));
+}
+
+static inline bool post_call_dce_has_side_effect(const IrInst& ins);
+
+// REG-NEON-V0-ALIAS / REG-NEON-V0-ADDRESS (test_mixed_vector_returns).
+// STR Q0,[X0]; BL; LDR Q0,[X19] can reload the same bytes, even for
+// distinct pointer arguments. Likewise a masked or selected pointer, or
+// LDR X0 from the high lane of a spilled Q register, may still point at
+// SP+32. Require proof of separation, never proof of frame provenance.
+struct ReturnMemory {
+  const SsaFunction& fn;
+  hex::decompiler::WorkBudget* budget;
+  MemSsaScratch tokens{};
+  struct ByteDemand { uint64_t seen, pending; };
+  ByteDemand* demand = nullptr;
+  uint8_t* effect_input = nullptr;
+  bool exhausted = false;
+  // Charge repeated walks (including PHI edges and address chains) across
+  // all RETs. Exhaustion must never publish a partially checked return.
+  uint32_t remaining = 4u * 1024u * 1024u;
+
+  bool spend(uint32_t cost = 1u) {
+    if (cost > remaining || (budget && !budget->consume(cost))) {
+      exhausted = true;
+      return false;
+    }
+    remaining -= cost;
+    return true;
+  }
+
+  struct Address { uint32_t base; uint64_t offset; };
+  Address* addresses = nullptr;
+
+  // REG-NEON-V0-POSTINDEX (test_postindex_return_cost): a load just
+  // beyond 2,900 post-indexed stores used to walk every prefix afresh.
+  // Normalize each prefix once before the token walk needs the worklist.
+  // Keep offsets modulo 2^64, including a negative displacement followed
+  // by a positive one. Stop at non-affine definitions such as PHIs.
+  void cache_address(uint32_t id, const SpOffsetTable& sp) {
+    uint32_t count = 0;
+    while (id < fn.num_insts && addresses[id].base == kNoVal) {
+      if (!spend()) return;
+      const auto& v = fn.insts[id];
+      if (sp.has_offset(id)) {
+        addresses[id] = {sp.entry_sp_id, static_cast<uint64_t>(sp.offset_of(id))};
+        break;
+      }
+      uint32_t next = v.src0;
+      int64_t delta = 0;
+      if (v.width != 64u || (v.op != OP_COPY && !detail::sp_addsub_shape(v, sp, &next, &delta))) {
+        addresses[id] = {id, 0};
+        break;
+      }
+      if (count >= tokens.cap) { exhausted = true; return; }
+      tokens.worklist[count++] = id;
+      addresses[id].offset = static_cast<uint64_t>(delta);
+      id = next;
+    }
+    if (id >= fn.num_insts) return;
+    Address value = addresses[id];
+    while (count) {
+      auto& entry = addresses[tokens.worklist[--count]];
+      value.offset += entry.offset;
+      entry = value;
+    }
+  }
+
+  // REG-NEON-V0-DEST-CHOICE (test_mixed_vector_returns): the address
+  // of STR Q0,[X0],#16 is the old X0. The ADD at the same PC writes
+  // the new X0, which can also be residue at RET. Include pair and
+  // structure stores, whose writebacks are separate SSA definitions too.
+  bool store_writeback(const IrInst& v) const {
+    if (v.op != OP_ADD || v.pc < fn.base_addr || ((v.pc - fn.base_addr) & 3u)) return false;
+    const uint64_t i = (v.pc - fn.base_addr) / 4u;
+    if (i >= fn.word_count) return false;
+    const auto& d = fn.dec[i];
+    return d.addr_mode == ADDR_POST_INDEX &&
+           (d.kind == DEC_MEM_STORE || d.kind == DEC_STP ||
+            (d.kind == DEC_SIMD_STRUCT_LDST && !(d.aux & 0x80u)));
+  }
+
+  bool init(hex::Arena& arena, bool has_loads) {
+    effect_input = hex::arena_alloc_zeroed<uint8_t>(arena, fn.num_insts);
+    if (!effect_input || !tokens.init(arena, fn.num_insts)) return false;
+    if (has_loads) {
+      addresses = arena.alloc<Address>(fn.num_insts);
+      if (!addresses) return false;
+      hex::ArenaScope scope(arena);
+      SpOffsetTable sp{};
+      if (!compute_sp_offsets(arena, arena, fn.insts, fn.num_insts, fn.phi_args, fn.num_phi_args, &sp))
+        return false;
+      for (uint32_t i = 0; i < fn.num_insts; ++i) addresses[i] = {kNoVal, 0};
+      for (uint32_t i = 0; i < fn.num_insts && !exhausted; ++i) {
+        const auto& v = fn.insts[i];
+        if (fn.cfg.reachable_mask[v.block] && (return_value_load(v) || return_value_store(v)))
+          cache_address(v.src0, sp);
+      }
+    }
+    if (has_loads && !(demand = arena.alloc<ByteDemand>(fn.num_insts))) return false;
+
+    // REG-NEON-V0-INDEX / REG-NEON-V0-EFFECT (test_mixed_vector_returns):
+    // X0 may be live solely to address a store, supply its value (e.g. a
+    // saved end pointer), or choose its destination. Include SELECT flags
+    // and visit each definition at most once.
+    uint32_t count = 0;
+    auto mark = [&](uint32_t id) {
+      if (id >= fn.num_insts || effect_input[id]) return;
+      effect_input[id] = 1;
+      tokens.worklist[count++] = id;
+    };
+    hex::ArenaScope scope(arena);
+    struct ReturnTail { uint32_t lo, hi; uint8_t remaining; bool effect, choice; };
+    auto* tail = hex::arena_alloc_zeroed<ReturnTail>(arena, fn.num_blocks);
+    auto* blocks = arena.alloc<uint32_t>(fn.num_blocks);
+    if (!tail || !blocks) return false;
+    // REG-NEON-V0-RETURN-CHOICE (test_mixed_vector_returns): after
+    // *out = r, a branch on W0 can still choose r or another vector,
+    // either at a PHI or at separate RETs. Only omit return paths from
+    // the control walk if every RET preserves one SSA input to a store.
+    uint32_t common_v0 = kNoVal;
+    for (uint32_t b = 0; b < fn.num_blocks; ++b) {
+      if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+      const uint32_t id = fn.ret_v0[b];
+      if (id >= fn.num_insts || (common_v0 != kNoVal && common_v0 != id)) {
+        common_v0 = kNoVal;
+        break;
+      }
+      common_v0 = id;
+    }
+    for (uint32_t i = 0; i < fn.num_insts; ++i) {
+      const auto& v = fn.insts[i];
+      if (!fn.cfg.reachable_mask[v.block]) continue;
+      if (post_call_dce_has_side_effect(v) || v.op == OP_ATOMIC_LOAD ||
+          detail::ordered_fp_effect(v, fn.ordered_fp_width)) tail[v.block].effect = true;
+      if (return_value_store(v)) {
+        mark(v.src0);
+        mark(v.src1);
+        mark(v.src2);
+      }
+      if (store_writeback(v)) mark(i);
+    }
+    // REG-NEON-V0-STORE-INPUT (test_mixed_vector_returns): lane and
+    // interleaved stores, or a store of r + b, may all leave r in V0.
+    // Close over store inputs before adding branch predicates. Both
+    // phases share the visited set, so each definition is charged once.
+    auto propagate_inputs = [&]() {
+      while (count && !exhausted) {
+        const auto& v = fn.insts[tokens.worklist[--count]];
+        if (!spend(1u + v.phi_cnt)) break;
+        if (v.op == OP_PHI) {
+          for (uint32_t k = 0; k < v.phi_cnt; ++k) {
+            const auto& arm = fn.phi_args[v.phi_off + k];
+            if (arm.pred_blk < fn.num_blocks && fn.cfg.reachable_mask[arm.pred_blk]) mark(arm.val);
+          }
+        } else if (v.op != OP_CALL && v.op != OP_ICALL && v.op != OP_CALL_CLOBBER &&
+                   !return_value_store(v)) {
+          // REG-NEON-V0-EFFECT-LOAD: a load also uses its address. Follow
+          // register operands (including the old vector for a lane load),
+          // leaving memory tokens to the separate byte-demand walk.
+          mark(v.src0);
+          mark(v.src1);
+          mark(v.src2);
+        }
+      }
+    };
+    propagate_inputs();
+    // REG-NEON-V0-POLL / REG-NEON-V0-RETURN-PHI: a post-store
+    // predicate can govern termination or another effect. Walk backwards
+    // from RET only after all successors prove effect-free return paths.
+    // Each block enters the queue at most once and cycles cannot drain.
+    auto conditional = [](TermOp op) {
+      return op == TERM_COND_FLAG || op == TERM_COND_ZERO || op == TERM_COND_BIT;
+    };
+    if (common_v0 != kNoVal && effect_input[common_v0]) {
+      uint32_t pending = 0;
+      for (uint32_t b = 0; b < fn.num_blocks; ++b) {
+        if (!fn.cfg.reachable_mask[b]) continue;
+        const auto& t = fn.terms[b];
+        const uint32_t edges = fn.succ_off[b + 1u] - fn.succ_off[b];
+        if (conditional(t.op) && edges == 2u && t.succ_true != t.succ_false) tail[b].remaining = 2;
+        if (t.op == TERM_BR && edges == 1u) tail[b].remaining = 1;
+        if (!tail[b].effect && t.op == TERM_RET && t.val < fn.num_insts) {
+          tail[b].lo = tail[b].hi = t.val;
+          blocks[pending++] = b;
+        }
+      }
+      // REG-NEON-V0-NESTED-RETURN: keep the lowest and highest SSA
+      // IDs returned by each subtree. Different bounds prove distinct
+      // sets of alternatives. Equal bounds give no such evidence.
+      auto incoming = [&](uint32_t pred, uint32_t lo, uint32_t hi) {
+        if (pred >= fn.num_blocks || !fn.cfg.reachable_mask[pred] || hi >= fn.num_insts) return;
+        auto& path = tail[pred];
+        if (!path.remaining) return;
+        if (fn.terms[pred].op == TERM_BR || path.remaining == 2u) {
+          path.lo = lo;
+          path.hi = hi;
+        } else {
+          if (path.lo == lo && path.hi == hi) return;
+          path.choice = true;
+          // A PHI still awaiting edge translation may collapse on a
+          // predecessor. Do not summarize it as a fixed set of leaves.
+          if (fn.insts[path.lo].op == OP_PHI || fn.insts[lo].op == OP_PHI) return;
+          if (lo < path.lo) path.lo = lo;
+          if (hi > path.hi) path.hi = hi;
+        }
+        if (--path.remaining == 0u && !path.effect) blocks[pending++] = pred;
+      };
+      while (pending && !exhausted) {
+        const uint32_t b = blocks[--pending];
+        const auto& result = fn.insts[tail[b].lo];
+        if (tail[b].lo == tail[b].hi && result.op == OP_PHI && result.block == b) {
+          if (!spend(1u + result.phi_cnt)) break;
+          for (uint32_t k = 0; k < result.phi_cnt; ++k) {
+            const auto& arm = fn.phi_args[result.phi_off + k];
+            incoming(arm.pred_blk, arm.val, arm.val);
+          }
+        } else {
+          if (!spend(1u + (fn.pred_off[b + 1u] - fn.pred_off[b]))) break;
+          for (uint32_t e = fn.pred_off[b]; e < fn.pred_off[b + 1u]; ++e)
+            incoming(static_cast<uint32_t>(fn.pred_src[e]), tail[b].lo, tail[b].hi);
+        }
+      }
+    }
+    for (uint32_t b = 0; b < fn.num_blocks; ++b) {
+      if (!fn.cfg.reachable_mask[b]) continue;
+      const auto& t = fn.terms[b];
+      if (t.op == TERM_SWITCH || (conditional(t.op) && !tail[b].choice)) mark(t.val);
+    }
+    propagate_inputs();
+    return true;
+  }
+
+  // REG-NEON-V0-DEST (test_mixed_vector_returns): LDR X0,[X0];
+  // FRINTA V0,V0; STR Q0,[X0] leaves the destination in X0. Follow
+  // copies and alternatives. A fresh result such as a computed count
+  // can still prove a GP return. Calls are checked separately.
+  bool feeds_effect(uint32_t root) {
+    if (!effect_input) return false;
+    const auto stamp = tokens.next_stamp();
+    uint32_t count = 0;
+    auto push = [&](uint32_t id) {
+      if (id >= fn.num_insts || tokens.stamp[id] == stamp) return;
+      tokens.stamp[id] = stamp;
+      tokens.worklist[count++] = id;
+    };
+    push(root);
+    while (count) {
+      const auto id = tokens.worklist[--count];
+      const auto& v = fn.insts[id];
+      if (!spend(1u + v.phi_cnt)) return true;
+      if (v.op == OP_CALL || v.op == OP_ICALL) continue;
+      if (effect_input[id]) return true;
+      if (v.op == OP_COPY) push(v.src0);
+      if (v.op == OP_SELECT) { push(v.src1); push(v.src2); }
+      if (v.op == OP_PHI) {
+        for (uint32_t k = 0; k < v.phi_cnt; ++k) {
+          const auto& arm = fn.phi_args[v.phi_off + k];
+          if (arm.pred_blk < fn.num_blocks && fn.cfg.reachable_mask[arm.pred_blk]) push(arm.val);
+        }
+      }
+    }
+    return false;
+  }
+
+  // REG-NEON-V0-ATOMIC / REG-NEON-V0-RELOAD: both X0 and V0 may
+  // receive a spill via LDAR, LD1R, an interleaved load or a lane insert.
+  template <typename Visit>
+  bool load_inputs(const IrInst& v, uint16_t bytes, Visit visit) {
+    unsigned size = v.mem_bytes;
+    uint64_t mask = bytes;
+    if (v.op == OP_NEON_INTRINSIC) {
+      if (v.subop == IR_NEON_LD_LANE) {
+        size = 1u << ((v.imm >> 8u) & 3u);
+        const unsigned dst = (v.imm & 0xffu) * size;
+        if (dst + size > 16u) return false;
+        const unsigned lane = ((1u << size) - 1u) << dst;
+        if (bytes & ~lane) visit(v.src1, bytes & ~lane);
+        mask = (bytes & lane) >> dst;
+      } else {
+        const bool replicate = v.subop == IR_NEON_LD1R;
+        const unsigned elem = 1u << ((v.imm >> (replicate ? 0u : 4u)) & 3u);
+        const unsigned regs = replicate ? 0u : (v.imm >> 16u) & 7u;
+        const unsigned reg = replicate ? 0u : (v.imm >> 8u) & 7u;
+        size = replicate ? elem : regs * v.mem_bytes;
+        mask = 0;
+        for (unsigned i = 0; i < v.width / 8u; ++i) {
+          const unsigned j = (i / elem * regs + reg) * elem + i % elem;
+          if (j >= 64u) return false;
+          if (bytes & (1u << i)) mask |= 1ULL << j;
+        }
+      }
+    }
+    if (!size || size > 64u) return false;
+    // REG-NEON-SIGNED-RELOAD (test_mixed_vector_returns): after
+    // LDRSW X9; FMOV D0,X9; INS V0.S[0],W1, bytes 4..7 still
+    // depend on byte 3. A signed W load extends only as far as byte 3.
+    if (v.op == OP_MEM_LOAD && (v.mem_flags & IR_MEM_SIGNED)) {
+      const unsigned width = v.width / 8u;
+      if (size > width || width > 8u) return false;
+      const uint64_t extended = (1ULL << width) - (1ULL << size);
+      if (mask & extended) mask |= 1ULL << (size - 1u);
+    }
+    if (size < 64u) mask &= (1ULL << size) - 1u;
+    if (!mask || !tokens.cap) return true;
+    if (!addresses || v.src0 >= fn.num_insts) return false;
+    Address read = addresses[v.src0];
+    if (v.op == OP_ATOMIC_LOAD) read.offset += v.imm; // second LDXP result
+    if (exhausted || v.mem_token >= fn.num_insts) return false;
+    const auto stamp = tokens.next_stamp();
+    uint32_t count = 0;
+    // REG-NEON-V0-COVER: two STR D writes can replace one STR Q.
+    // Merge remaining bytes at each token. Each byte enters at most once
+    // per token, even if a backedge or a second predecessor adds demand.
+    auto enqueue = [&](uint32_t id, uint64_t needed) {
+      if (id >= fn.num_insts) return false;
+      auto& d = demand[id];
+      if (tokens.stamp[id] != stamp) {
+        tokens.stamp[id] = stamp;
+        d = {};
+      }
+      needed &= ~d.seen;
+      if (needed && !d.pending) tokens.worklist[count++] = id;
+      d.seen |= needed;
+      d.pending |= needed;
+      return true;
+    };
+    enqueue(v.mem_token, mask);
+    while (count) {
+      const auto id = tokens.worklist[--count];
+      const auto& st = fn.insts[id];
+      uint64_t needed = demand[id].pending;
+      demand[id].pending = 0u;
+      if (id == fn.entry_mem_token || !fn.cfg.reachable_mask[st.block]) continue;
+      if (!spend(1u + st.phi_cnt)) return false;
+      if (return_value_store(st)) {
+        if (st.src0 >= fn.num_insts) return false;
+        const Address write = addresses[st.src0];
+        // A loop may visit the same SSA definition with a different
+        // pointer. Only an invariant base proves the distance then.
+        const bool exact = read.base == write.base && read.base < fn.num_insts &&
+            (fn.num_blocks == 1u || fn.insts[read.base].op == OP_PARAM);
+        const uint64_t delta = write.offset - read.offset;
+        uint64_t before = needed;
+        const uint16_t src = exact ? store_demand(st, delta, size, before) : 0xffffu;
+        // CAS and non-swap RMW can mix old and new values. Their
+        // dependence on old bytes may extend beyond this load's mask.
+        if (src && (st.op == OP_ATOMIC_CAS ||
+                    (st.op == OP_ATOMIC_RMW && st.subop != ATOMIC_SWP))) return false;
+        if (src) visit(st.src1, src);
+        if (st.op == OP_ATOMIC_STORE && st.src2 < fn.num_insts) {
+          const uint16_t high = exact ? store_demand(st, delta + st.mem_bytes, size, before) : 0xffffu;
+          if (high) visit(st.src2, high);
+        }
+        // An exclusive store can fail, so its old bytes may still reach us.
+        if (st.op != OP_ATOMIC_STORE || st.subop == ATOMIC_STLR) needed = before;
+        if (!needed) continue;
+      }
+      // A call may preserve memory. Follow its token, never its arguments.
+      if (st.op == OP_PHI) {
+        if (!st.phi_cnt || st.phi_off > fn.num_phi_args || st.phi_cnt > fn.num_phi_args - st.phi_off)
+          return false;
+        for (uint32_t k = 0; k < st.phi_cnt; ++k) {
+          const auto& arm = fn.phi_args[st.phi_off + k];
+          if (arm.pred_blk >= fn.num_blocks ||
+              (fn.cfg.reachable_mask[arm.pred_blk] && !enqueue(arm.val, needed))) return false;
+        }
+      } else if (!enqueue(st.op == OP_COPY ? st.src0 : st.mem_token, needed)) return false;
+    }
+    return true;
+  }
+};
+
+// REG-NEON-X0-LOW (test_mixed_vector_returns): FMOV X0,D1 after
+// LD1 {V1.D}[1] cannot see the high lane. Keep distinct byte requests
+// through joins and spill reloads, even if a later path adds new bytes.
+struct RegisterDemand {
+  uint16_t seen, pending;
+
+  bool add(uint16_t bytes) {
+    bytes &= ~seen;
+    const bool queue = bytes && !pending;
+    seen |= bytes;
+    pending |= bytes;
+    return queue;
+  }
+
+  uint16_t take() {
+    const uint16_t bytes = pending;
+    pending = 0u;
+    return bytes;
+  }
+};
+
+template <typename Push>
+static bool return_copy_inputs(const IrInst& v, uint16_t bytes, Push push) {
+  if (v.op == OP_COPY || v.op == OP_FP_MOV) {
+    if (v.op == OP_FP_MOV && v.subop == FP_MOV_IMM) return true;
+    if (v.width && v.width < 128u) bytes &= (1u << (v.width / 8u)) - 1u;
+    push(v.src0, bytes);
+    return true;
+  }
+  if (v.op != OP_NEON_INTRINSIC) return false;
+  if (v.subop == IR_NEON_ORR && v.src0 == v.src1) {
+    push(v.src0, bytes);
+    return true;
+  }
+  if (v.subop != IR_NEON_LANE_INS_ELEM && v.subop != IR_NEON_LANE_INS_GEN) return false;
+  const unsigned size = ((v.imm >> 16u) & 0xffu) / 8u;
+  const unsigned dst = (v.imm & 0xffu) * size;
+  const unsigned src = ((v.imm >> 8u) & 0xffu) * size;
+  if (!size || size > 8u || dst + size > 16u || src + size > 16u) return false;
+  const unsigned lane = ((1u << size) - 1u) << dst;
+  push(v.src0, bytes & ~lane);
+  push(v.src1, ((bytes & lane) >> dst) << src);
+  return true;
+}
+
+// REG-NEON-V0-CALL (test_mixed_vector_returns): cond_call_store_V joins
+// an untyped BL result with a parameter. A guessed prototype cannot settle
+// the return bank. The ABI table is materialized only after this check.
+static bool untyped_call_reaches_x0(const SsaFunction& fn, uint32_t root,
+                                    const SsaCallProtoLookup* lookup, hex::abi::Arm64AbiVariant abi,
+                                    MemSsaScratch& walk, RegisterDemand* demand, ReturnMemory& memory) {
+  uint32_t count = 0u;
+  const auto stamp = walk.next_stamp();
+  auto push = [&](uint32_t id, uint16_t bytes = 0xffffu) {
+    if (id >= fn.num_insts || !bytes) return;
+    if (walk.stamp[id] != stamp) {
+      walk.stamp[id] = stamp;
+      demand[id] = {};
+    }
+    if (demand[id].add(bytes)) walk.worklist[count++] = id;
+  };
+  push(root, 0xffu); // X0
+  while (count) {
+    const uint32_t id = walk.worklist[--count];
+    const auto& v = fn.insts[id];
+    const uint16_t bytes = demand[id].take();
+    if (!memory.spend(1u + v.phi_cnt)) return true;
+    if (return_copy_inputs(v, bytes, push)) continue;
+    if (v.op == OP_PHI) {
+      for (uint32_t k = 0; k < v.phi_cnt; ++k) {
+        const auto& arm = fn.phi_args[v.phi_off + k];
+        if (arm.pred_blk < fn.num_blocks && fn.cfg.reachable_mask[arm.pred_blk]) push(arm.val, bytes);
+      }
+    } else if (return_value_load(v)) {
+      // REG-NEON-V0-CALL-DATA: STR X0,[SP,#56]; LDR X0,[SP,#56].
+      // Follow stored values, not the load address or the call memory token.
+      if (!memory.load_inputs(v, bytes, push)) return true;
+    } else if (v.op == OP_CALL || v.op == OP_ICALL) {
+      hex::abi::CallPrototype proto{};
+      const uint64_t target = v.op == OP_CALL ? v.imm : 0u;
+      if (!lookup || !lookup->resolve || !lookup->resolve(lookup->user, target, id, &proto) ||
+          !proto.has_return || proto.name_only || proto.caller_inferred || proto.callee_inferred)
+        return true;
+      hex::abi::ClassifiedReturn ret{};
+      hex::abi::classify_call_return(abi, proto, ret);
+      using hex::abi::AbiClass;
+      if (ret.is_void || ret.partial || ret.unsupported || ret.indirect || ret.aggregate ||
+          ret.swift_throws || ret.reg_count != 1u || ret.regs[0].bank != hex::abi::RegBank::GP ||
+          ret.regs[0].index != 0u ||
+          (ret.abi_class != AbiClass::INTEGER && ret.abi_class != AbiClass::POINTER)) return true;
+    } else if (v.op != OP_CALL_CLOBBER && v.op != OP_TAILCALL && !return_value_store(v)) {
+      // A CSEL, shift, mask or arithmetic operation still depends on
+      // its inputs. Stop at calls even when their prototypes are known.
+      push(v.src0);
+      push(v.src1);
+      push(v.src2);
+    }
+  }
+  return false;
+}
+
 static inline bool post_call_dce_has_side_effect(const IrInst& ins) {
   switch (ins.op) {
     case OP_MEM_LOAD:
@@ -1335,7 +1847,7 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
       continue;
     }
     if (ins.block < fn.num_blocks && fn.cfg.reachable_mask[ins.block] &&
-        post_call_dce_has_side_effect(ins)) {
+        (post_call_dce_has_side_effect(ins) || detail::ordered_fp_effect(ins, fn.ordered_fp_width))) {
       mark_live(i);
     }
   }
@@ -1777,6 +2289,110 @@ static uint32_t cstr_len_bounded(const char* s, uint32_t cap) {
   return n;
 }
 
+// REG-SSA-MAPPED-LAYOUT (test_mapped_layout). BL sum reads X0 at
+// offsets 0..32. A prefix ending at LDR X2,[X0,#32] could still escape
+// the pointer. Require the mapped RET, the complete incoming GP mask,
+// and the same direct target in machine code and in the live snapshot.
+// No caller names, ambient prototypes or recursively inferred summaries
+// enter the leaf solver. The returned facts own all of their storage.
+static bool mapped_leaf_layout(const IrV2Inputs& in, const SsaFunction& fn,
+                               const SsaCallAbiTable& table, hex::Arena& scratch,
+                               SsaDataLayout& layout, IrType* gp_types) {
+  if (!in.callee_code || in.callee_code->count > CalleeCode::kMaxRegions ||
+      table.count != 1u || fn.num_call_snaps != 1u || !fn.call_snaps ||
+      (in.budget && (in.budget->max_steps || in.budget->max_nodes))) return false;
+  const auto& site = table.sites[0];
+  const auto target = site.target;
+  if (!target || target == in.base_addr || (target & 3u) ||
+      site.call_inst_id >= fn.num_insts || fn.call_snaps[0].call_inst != site.call_inst_id ||
+      site.library_proto || site.ret_only_bound || site.gp_return_only ||
+      (site.has_proto && !site.proto_inferred && !site.callee_inferred && !site.word_accessor))
+    return false;
+  const auto& call = fn.insts[site.call_inst_id];
+  const uint64_t word = (call.pc - in.base_addr) / 4u;
+  if (call.dead || call.op != OP_CALL || call.imm != target || word >= in.word_count ||
+      fn.dec[word].kind != DEC_BL || fn.dec[word].target_addr != target) return false;
+  const auto* r = find_callee_reads(in.callee_reads, in.callee_reads_count, target);
+  if (!r || r->stack || !r->entry_gp_inputs ||
+      (r->entry_gp_inputs & (r->entry_gp_inputs + 1u)) ||
+      (r->reads & ~(1ULL << 30u)) != r->entry_gp_inputs) return false;
+
+  // The bridge's windows may overlap. Equal copies are harmless, but
+  // choosing the first of two different bytes would invalidate the proof.
+  uint32_t words[64];
+  uint32_t count = 0u;
+  uint32_t observed = 0u;
+  uint64_t incoming = r->entry_gp_inputs;
+  for (; count < 64u; ++count) {
+    const auto pc = target + count * 4u;
+    if (pc < target || (pc >= in.base_addr && (pc - in.base_addr) / 4u < in.word_count))
+      return false;
+    bool found = false;
+    for (uint32_t i = 0; i < in.callee_code->count; ++i) {
+      const auto& map = in.callee_code->regions[i];
+      if (pc < map.va || (pc - map.va) / 4u >= map.count) continue;
+      if (!map.words || (map.va & 3u)) return false;
+      const auto w = map.words[(pc - map.va) / 4u];
+      if (found && words[count] != w) return false;
+      words[count] = w;
+      found = true;
+    }
+    if (!found) return false;
+    if (words[count] == 0xd65f03c0u) break;  // RET X30
+    DecInsn d{};
+    if (!decode_arm64_for_lifting(words[count], pc, target, 64u, &d)) return false;
+    // Cross-check DCE against every decoded memory operand. A dead
+    // second load with a different width still contradicts the layout.
+    if (d.kind == DEC_LDP || d.kind == DEC_STP ||
+        d.kind == DEC_MEM_LOAD || d.kind == DEC_MEM_STORE) {
+      // A W0 write before LDR [X0] clears the high half even when an
+      // optimizer later elides it. Require the original physical base.
+      if (d.rn >= 8u || !(incoming & (1u << d.rn))) return false;
+      observed += (d.kind == DEC_LDP || d.kind == DEC_STP) ? 2u : 1u;
+    } else if (d.kind < DEC_NOP || d.kind > DEC_CCMP_IMM) return false;
+    incoming &= ~arm64_reg_effects(words[count], d).may_write;
+  }
+  if (count == 64u || !observed || observed > SsaDataLayout::capacity ||
+      (in.budget && in.budget->max_words && count + 1u > in.budget->max_words)) return false;
+
+  hex::ArenaScope scope(scratch);
+  SsaFunction leaf{};
+  SsaBuildOptions opts{};
+  opts.run_optimize = true;
+  opts.require_lowerable_entry = true;
+  opts.darwin_abi = in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+  if (build_and_optimize_arm64_ssa(scratch, words, count + 1u, target, &opts, &leaf) != HEX_OK ||
+      leaf.inst_overflow || leaf.num_blocks != 1u || leaf.num_call_snaps ||
+      leaf.terms[0].op != TERM_RET) return false;
+  auto* env = hex::arena_alloc_zeroed<TypeEnv>(scratch, 1u);
+  if (!env) return false;
+  env->reset();
+  auto* local = hex::arena_alloc_zeroed<SsaLayoutAnalysis>(scratch, 1u);
+  if (!local) return false;
+  env->layouts = local;
+  TypePropConfig cfg{};
+  cfg.abi_variant = in.abi_variant;
+  IrTypeMap map{};
+  if (propagate_ssa_types(leaf, *env, scratch, scratch, &map, &cfg) != HEX_OK ||
+      !local->result.complete || local->result.count != observed || env->get_conflict_count()) return false;
+  // The field observations can follow a linked-list PHI. Propagating
+  // an element type requires a stronger proof, namely the very same
+  // unchanged register from caller entry to BL, including all W writes.
+  uint64_t forwarded = call.block == 0u ? r->entry_gp_inputs : 0u;
+  for (uint32_t i = 0u; i < word && forwarded; ++i)
+    forwarded &= ~arm64_reg_effects(in.words[i], fn.dec[i]).may_write;
+  for (uint32_t i = 0u; i < leaf.num_insts; ++i) {
+    const auto& p = leaf.insts[i];
+    if (p.dead || p.op != OP_PARAM || p.reg_class != REG_CLASS_GP || p.width != 64u ||
+        p.imm >= 8u || !(forwarded & (1u << p.imm))) continue;
+    const IrType type = map.type_of(i);
+    if (type.kind == TypeKind::PTR && type.name_len && map.source_of(i) <= TypeSource::INFERRED)
+      gp_types[p.imm] = type;
+  }
+  layout = local->result;
+  return true;
+}
+
 // Sibling branches and proven direct BL/RET wrappers both forward the
 // callee's return registers. Recover that shape only from a known ABI.
 static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite& site,
@@ -1940,6 +2556,271 @@ static CType forwarded_library_gp_type(const IrV2Inputs& in, const SsaFunction& 
     --returns;
   }
   return returns == 0u ? common : CType::unknown();
+}
+
+// REG-ELF-LIBC-SIGNATURES (arm64-signature-recovery.test.mjs).
+// B strdup and STP/MOV/BL/LDP/RET forward the same const char* in X0.
+// Check both machine instructions and argument identities. MOV W0,W0,
+// pointer tagging or a second use of any argument preclude this proof.
+static const CFuncSig* forwarded_string_signature(const IrV2Inputs& in, const SsaFunction& fn,
+                                                   const SsaCallSite& site, hex::StringView name,
+                                                   const IrTypeMap& types, CType result) {
+  // test_verified_macho_imports supplies _strchr even to a default
+  // AAPCS64 session. Do not reinterpret Mach-O aliases as ELF wrappers.
+  if (name.empty() || name[0] == '_' ||
+      in.abi_variant != hex::abi::Arm64AbiVariant::AAPCS64 || in.swift_abi ||
+      !site.library_proto || site.is_variadic || site.partial || site.abi.partial ||
+      !result.equals(CType::ptr_to(CType::void_t())) ||
+      (in.user_ctx && (in.user_ctx->var_type_count || in.user_ctx->var_struct_count ||
+                       in.user_ctx->has_cxx_this_class()))) return nullptr;
+  const auto& call = fn.insts[site.call_inst_id];
+  if (call.imm != site.target || !site.target || site.target == in.base_addr) return nullptr;
+  const auto n = in.word_count;
+  if (call.op == OP_TAILCALL && !call.subop) {
+    if (n != 1u) return nullptr;
+  } else if (call.op == OP_CALL) {
+    if ((n != 4u && n != 5u) || in.words[0] != 0xa9bf7bfdu ||
+        (n == 5u && in.words[1] != 0x910003fdu) ||
+        in.words[n - 2u] != 0xa8c17bfdu || in.words[n - 1u] != 0xd65f03c0u) return nullptr;
+  } else return nullptr;
+  const auto* sig = library_signature(site, name, site.arg_count, result);
+  if (!sig || !sig->ret_type.equals(CType::custom("char", 8u, 1u)) ||
+      !sig->param_count || sig->param_count > 8u) return nullptr;
+  for (uint32_t i = 0u; i < sig->param_count; ++i) {
+    const auto id = site.arg_value_ids[i];
+    const auto& a = site.abi.args[i];
+    if (id >= fn.num_insts || types.source_of(id) >= TypeSource::TIL ||
+        a.reg_count != 1u || a.regs[0].bank != hex::abi::RegBank::GP || a.regs[0].index != i)
+      return nullptr;
+    const auto& param = fn.insts[id];
+    if (param.op != OP_PARAM || param.reg_class != REG_CLASS_GP || param.imm != i ||
+        param.width != 64u) return nullptr;
+  }
+  return sig;
+}
+
+// A width-compatible declaration is not a library contract. Recheck the
+// resolver and the full signature, including a void(void*) release.
+static bool verified_library_call(const IrV2Inputs& in, const SsaCallSite& site, hex::StringView name) {
+  if (name == "free" || name == "__stack_chk_fail") {
+    // REG-SPILL-LIFETIME: a void binding alone does not establish
+    // free(void*). Recheck the declaration against the resolver.
+    hex::abi::CallPrototype proto{};
+    if (!in.protos || !in.protos->resolve ||
+        !in.protos->resolve(in.protos->user, site.target, site.call_inst_id, &proto) ||
+        !proto.library_proto || proto.name_only || proto.caller_inferred || proto.callee_inferred ||
+        !proto.has_args || proto.variadic || !proto.has_return || !proto.ret.is_void ||
+        proto.ret.bits || proto.ret.bytes || proto.swift_throws || proto.swift_async) return false;
+    // REG-ALLOCATOR-STACK-FAIL (test_nullable_allocator_returns).
+    // The ELF guard in he-148-O2 has no arguments. The caller also
+    // requires the BL to terminate a non-returning block.
+    if (name == "__stack_chk_fail") return !proto.arg_count && !site.arg_count;
+    return proto.args && proto.arg_count == 1u &&
+        proto.args[0].is_pointer == hex::abi::TriBool::TRUE_VAL && proto.args[0].bits == 64u &&
+        library_signature(site, name, site.arg_count, CType::void_t());
+  }
+  const CType result = forwarded_call_return_type(in, site, name, true);
+  return result.is_known() && library_signature(site, name, site.arg_count, result);
+}
+
+// REG-NULLABLE-ALLOCATOR. A width-compatible BL is not sufficient:
+// strlen and an inferred malloc name also leave 64 bits in X0.
+static bool returns_nullable_allocation(const IrV2Inputs& in, const SsaFunction& fn,
+                                        const SsaCallAbiTable& table, const IrTypeMap& types,
+                                        const char* const* names, const uint32_t* lens,
+                                        SsaReturnedStorage& storage, CType& result_type, hex::Arena& scratch) {
+  if (!table.count || !names || !lens || in.swift_abi ||
+      in.abi_variant != hex::abi::Arm64AbiVariant::AAPCS64 ||
+      (in.user_ctx && (in.user_ctx->var_type_count || in.user_ctx->var_struct_count ||
+                       in.user_ctx->has_cxx_this_class()))) return false;
+  detail::SpillElement element;
+  const auto verified = [&](const SsaCallSite& site, hex::StringView name) {
+    return verified_library_call(in, site, name);
+  };
+  bool saw_null = false;
+  auto id = detail::allocation_return_root(fn, types, in.words, table, saw_null);
+  if (id == kNoVal) return false;
+  const auto& root = fn.insts[id];
+  if (root.op == OP_MEM_LOAD) {
+    id = detail::spilled_allocation_id(fn, types, in.words, table, root, names, lens, verified,
+                                        &element, nullptr, &scratch);
+  } else {
+    // REG-NULLABLE-RELEASE (test_nullable_allocator_returns). A separate
+    // RET of zero cannot justify returning X19 after free(X19).
+    if (!detail::fresh_register_return(fn, in.words, table, names, lens, verified, id, saw_null))
+      return false;
+  }
+  if (id == kNoVal) return false;
+  for (uint32_t i = 0; i < table.count; ++i) {
+    const auto& site = table.sites[i];
+    if (site.call_inst_id != id) continue;
+    const hex::StringView name{names[i], lens[i]};
+    if (name != "malloc" && name != "calloc" && name != "aligned_alloc" && name != "realloc")
+      return false;
+    if (!site.target || site.target == in.base_addr || site.target != fn.insts[id].imm ||
+        !site.library_proto || !site.has_arg_proto() || site.is_variadic || site.partial ||
+        site.abi.partial || site.abi.ret.partial || site.abi.ret.kind != hex::decomp::ir::CallReturnKind::GPR1 ||
+        site.abi.gp_ret_mask != 1u || site.abi.fp_ret_mask ||
+        site.ret_value_count != 1u || site.ret_value_ids[0] != id) return false;
+    const auto pointer = CType::ptr_to(CType::void_t());
+    if (!forwarded_call_return_type(in, site, name, true).equals(pointer)) return false;
+    result_type = pointer;
+    // REG-SPILL-RESIZE. Use the declared element type for both the
+    // wrapper and its store, avoiding a conflicting integer lvalue.
+    if (element.store != kNoVal && element.producer_site < table.count) {
+      const auto j = element.producer_site;
+      const auto& producer = table.sites[j];
+      const auto* sig = library_signature(producer, {names[j], lens[j]}, producer.arg_count, pointer);
+      if (sig && sig->ret_type.ptr_depth == 1u) {
+        result_type = CType::ptr_to(sig->ret_type);
+        storage.stores[0] = element.store;
+        storage.element_count = 1u;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+// REG-RETURN-POINTER-JOIN. Preserve the inner qualifier and pointer depth
+// from the declaration, not the ABI's generic pointer-sized carrier.
+static CType returned_storage_type(const IrV2Inputs& in, const SsaFunction& fn,
+                                   const SsaCallAbiTable& table, const IrTypeMap& types,
+                                   const char* const* names, const uint32_t* lens,
+                                   SsaReturnedStorage& storage) {
+  if (in.abi_variant != hex::abi::Arm64AbiVariant::AAPCS64 || in.swift_abi ||
+      fn.ret_abi_ambiguous || fn.ret_gp_x1 != kNoVal || fn.hfa_count || fn.ret_width != 64u ||
+      !table.count || table.count > 32u || !names || !lens ||
+      (in.user_ctx && (in.user_ctx->var_type_count || in.user_ctx->var_struct_count ||
+                       in.user_ctx->has_cxx_this_class()))) return CType::unknown();
+  if (!collect_returned_storage(fn, types, in.words, storage)) return CType::unknown();
+
+  // Unknown argument lists can hide an alias, even for calls whose result
+  // is discarded. Only accept fully bound, nonvariadic library calls.
+  for (uint32_t i = 0; i < table.count; ++i) {
+    const auto& site = table.sites[i];
+    if (!site.library_proto || !site.has_arg_proto() || site.is_variadic || site.partial ||
+        site.abi.partial || site.proto_inferred || site.callee_inferred) return CType::unknown();
+  }
+  CType element = CType::unknown();
+  bool fresh = false;
+  for (uint32_t j = 0; j < storage.origin_count + storage.element_count; ++j) {
+    const bool origin = j < storage.origin_count;
+    const auto id = origin ? storage.origins[j]
+                           : fn.insts[storage.stores[j - storage.origin_count]].src1;
+    uint32_t i = 0;
+    while (i < table.count && table.sites[i].call_inst_id != id) ++i;
+    if (i == table.count) return CType::unknown();
+    const auto& site = table.sites[i];
+    const auto& call = fn.insts[id];
+    const auto index = (call.pc - fn.base_addr) / 4u;
+    if (!site.target || site.target == in.base_addr || site.target != call.imm ||
+        index >= fn.word_count || fn.dec[index].kind != DEC_BL || fn.dec[index].target_addr != site.target ||
+        site.abi.ret.partial || site.abi.ret.kind != hex::decomp::ir::CallReturnKind::GPR1 ||
+        site.abi.gp_ret_mask != 1u || site.abi.fp_ret_mask ||
+        site.ret_value_count != 1u || site.ret_value_ids[0] != id) return CType::unknown();
+    const hex::StringView name{names[i], lens[i]};
+    if (name.empty() || name[0] == '_') return CType::unknown();
+    const auto result = forwarded_call_return_type(in, site, name, true);
+    if (result.ptr_depth != 1u) return CType::unknown();
+    const auto* sig = library_signature(site, name, site.arg_count, result);
+    if (!sig || sig->ret_type.ptr_depth != 1u) return CType::unknown();
+    if (origin) {
+      if (!sig->ret_type.equals(CType::ptr_to(CType::void_t()))) return CType::unknown();
+      if (storage.resize[j]) {
+        if (name != "realloc" || site.arg_count != 2u || !call.call_arg_cnt ||
+            site.arg_value_ids[0] != fn.call_args[call.call_arg_off]) return CType::unknown();
+      } else {
+        // REG-RETURN-POINTER-JOIN (test_joined_library_pointers). A store
+        // on one branch cannot type a second allocation on another branch
+        // or a fresh object on the next iteration. Require a single fresh
+        // origin in the non-reentrant entry block. It dominates all of
+        // the accepted PHIs, indexed stores and resizing calls.
+        if (fresh || call.block != 0u || !fn.pred_off || fn.pred_off[0] != fn.pred_off[1] ||
+            (name != "malloc" && name != "calloc" && name != "aligned_alloc")) return CType::unknown();
+        fresh = true;
+      }
+    } else {
+      if (sig->ret_type.kind == CTYPE_VOID || (element.is_known() && !element.equals(sig->ret_type)))
+        return CType::unknown();
+      element = sig->ret_type;
+    }
+  }
+  return fresh && element.is_known() ? CType::ptr_to(element) : CType::unknown();
+}
+
+// REG-ALLOCATOR-EXITS (test_mixed_tail_returns). A BL malloc, stores
+// through X0 and a later RET can coexist with B malloc on the empty path.
+// Unlike a scalar W0 result, the verified pointer fills X0. Require the
+// same SSA call at every local return and check its physical register too:
+// even MOV W0,W0 after the call would discard the high half of the pointer.
+static CType preserved_library_pointer(const IrV2Inputs& in, const SsaFunction& fn,
+                                        const SsaCallAbiTable& table, bool live_allocation,
+                                        const char* const* names, const uint32_t* lens) {
+  if (fn.num_blocks > 64u || fn.ret_abi_ambiguous || fn.ret_gp_x1 != kNoVal ||
+      fn.hfa_count || !fn.pred_off || !fn.pred_src) return CType::unknown();
+  uint32_t id = kNoVal;
+  uint64_t pending = 0u;
+  for (uint32_t b = 0; b < fn.num_blocks; ++b) {
+    if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+    const auto v = fn.terms[b].val;
+    if (v >= fn.num_insts || (id != kNoVal && id != v)) return CType::unknown();
+    id = v;
+    pending |= 1ULL << b;
+  }
+  if (id == kNoVal) return CType::unknown();
+  const auto& call = fn.insts[id];
+  if (call.dead || call.op != OP_CALL || call.width != 64u ||
+      call.reg_class != REG_CLASS_GP || !call.imm) return CType::unknown();
+  uint32_t i = 0u;
+  while (i < table.count && table.sites[i].call_inst_id != id) ++i;
+  if (i == table.count) return CType::unknown();
+  const auto& site = table.sites[i];
+  if (site.target != call.imm || !site.library_proto || !site.has_arg_proto() ||
+      site.is_variadic || site.partial || site.abi.partial || site.abi.ret.partial ||
+      site.abi.ret.kind != hex::decomp::ir::CallReturnKind::GPR1 ||
+      site.abi.gp_ret_mask != 1u || site.abi.fp_ret_mask || site.ret_value_count != 1u ||
+      site.ret_value_ids[0] != id) return CType::unknown();
+  const CType type = forwarded_call_return_type(in, site, {names[i], lens[i]}, true);
+  if (!type.equals(CType::ptr_to(CType::void_t()))) return CType::unknown();
+
+  // REG-SAVED-ALLOCATOR-EXIT (test_saved_allocator_exit). In he-162-O2
+  // X20 keeps malloc's X0 across sprintf, then MOV X0,X20 feeds RET.
+  // PointerFlow proves the object is live on every local exit (free
+  // would invalidate it). Independently trace full-width copies to this
+  // exact BL, since MOV W20,W0 would truncate the address. The caller
+  // still checks the return type of every sibling branch.
+  if (live_allocation && detail::nullable_register_flow(fn, in.words, call, false)) return type;
+
+  // Reverse reachability stops at the verified BL. Each block is scanned
+  // once even when an initialization loop has a back edge or several exits.
+  uint64_t visited = 0u;
+  bool found = false;
+  while (pending) {
+    const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(pending));
+    pending &= pending - 1u;
+    visited |= 1ULL << b;
+    const auto start = fn.blk_start[b], end = fn.blk_end[b];
+    if (start >= end || end > fn.word_count) return CType::unknown();
+    if (fn.terms[b].op == TERM_RET &&
+        (fn.dec[end - 1u].kind != DEC_RET || fn.dec[end - 1u].rn != 30u)) return CType::unknown();
+    for (uint32_t k = end; k > start; --k) {
+      const auto& d = fn.dec[k - 1u];
+      if (b == call.block && d.pc == call.pc && d.kind == DEC_BL && d.target_addr == site.target) {
+        found = true;
+        break;
+      }
+      if (dec_insn_may_write_gp_reg(d, 0u)) return CType::unknown();
+    }
+    if (b == call.block) continue;
+    if (b == 0u) return CType::unknown();
+    for (uint32_t p = fn.pred_off[b]; p < fn.pred_off[b + 1u]; ++p) {
+      const auto pred = static_cast<uint32_t>(fn.pred_src[p]);
+      if (pred >= fn.num_blocks) return CType::unknown();
+      if (fn.cfg.reachable_mask[pred]) pending |= (1ULL << pred) & ~visited;
+    }
+  }
+  return found ? type : CType::unknown();
 }
 
 static uint16_t arm64_long_double_bits(hex::abi::Arm64AbiVariant abi) {
@@ -2577,25 +3458,154 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
                                       &joined_reaches_entry, &joined_has_early_ret,
                                       &joined_has_bare_x0_load, &joined_writes, s_pair));
   if (opaque_result && !joined_result && !single_fwd) return reject_opaque();
+  // REG-DECLARED-FP-EFFECTS (test_fp_reduction_views). Do not fall back
+  // to an ordinary C return after dropping an independently observable
+  // mixed-width divide or a vector subtraction with unused output.
+  if (fn.ordered_fp_width == detail::kUnsupportedFpEffects) return reject_opaque();
+  if (fn.ordered_fp_width) {
+    for (uint32_t i = 0; i < fn.num_insts; ++i) {
+      const auto& v = fn.insts[i];
+      if (v.dead && v.op == OP_NEON_INTRINSIC && v.subop == IR_NEON_FABD &&
+          fn.cfg.reachable_mask[v.block]) return reject_opaque();
+    }
+  }
 
-  // Scalar FP rounding is lowered to libm calls, but return inference does not
-  // yet pick an FP return when x0 also holds a constant used as an FP operand.
-  // A computed v0 at RET with an integer return would publish a wrong value.
-  // #10016: Recompile fails closed; Display marks the return ambiguous
-  // (recording HEX_DECOMP_LOSS_UNSUPPORTED_INSN) and emits best-effort C.
+  // #10016: a reachable scalar FRINT can be lost when X0 also holds a
+  // constant used as an FP operand. Keep that conservative check.
+  // REG-NEON-V0-RET (test_mixed_vector_returns): LDR Q0,[X0]; ADD X0,X1,#1;
+  // FRINTA V0.4S,V0.4S; RET used to publish only X1+1. A dead FRINT or
+  // ADDW/SUBW in another register is not return evidence. Trace the actual
+  // V0 snapshots through the SSA graph, including copies, PHIs and lanes.
   if (!fn.ret_is_fp && fn.ret_v0_computed) {
+    auto is_tracked_vector = [&](const IrInst& v) {
+      if (v.op != OP_NEON_INTRINSIC || v.pc < fn.base_addr ||
+          ((v.pc - fn.base_addr) & 3u) != 0u) return false;
+      const uint64_t index = (v.pc - fn.base_addr) / 4u;
+      if (index >= fn.word_count) return false;
+      const auto& d = fn.dec[index];
+      return (d.kind == DEC_SIMD_FP_UNOP && is_simd_fp_round(d.subop)) ||
+             (d.kind == DEC_SIMD_BINOP && d.subop >= SIMD_SADDW && d.subop <= SIMD_USUBW);
+    };
+    auto is_extension = [](const IrInst& v) {
+      return v.op == OP_NEON_INTRINSIC && !(v.imm & 0xffu) &&
+             (v.subop == IR_NEON_UXTL || v.subop == IR_NEON_SXTL);
+    };
+    auto is_wide_arithmetic = [](const IrInst& v) {
+      // b8 doubles an already widened value. ADDW needs a distinct narrow input.
+      return v.op == OP_NEON_INTRINSIC && v.width == 128u && v.src0 != v.src1 &&
+             (v.subop == IR_NEON_ADD || v.subop == IR_NEON_SUB) &&
+             (v.vec_arrangement == ARR_8H || v.vec_arrangement == ARR_4S || v.vec_arrangement == ARR_2D);
+    };
+    bool ambiguous = false, candidate = false;
+    bool extension = false, arithmetic = false;
+    bool stores = false, loads = false;
     for (uint32_t i = 0u; i < fn.num_insts; ++i) {
-      if (fn.insts[i].op != OP_FP_RINT || !fn.cfg.reachable_mask[fn.insts[i].block]) continue;
-      if (in.output_intent == IrV2OutputIntent::Display) {
-        fn.ret_abi_ambiguous = true;
-        break;
+      const auto& v = fn.insts[i];
+      if (!fn.cfg.reachable_mask[v.block]) continue;
+      if (v.op == OP_FP_RINT) { ambiguous = true; break; }
+      if (is_tracked_vector(v)) candidate = true;
+      extension |= is_extension(v);
+      arithmetic |= is_wide_arithmetic(v);
+      stores |= return_value_store(v);
+      loads |= return_value_load(v);
+    }
+    // REG-NEON-V0-EXTEND: Clang -O0 splits ADDW/SUBW into an extension,
+    // a spill and ADD/SUB. A standalone extension (a3 or c9) is unrelated.
+    const bool split_widen = extension && arithmetic;
+    if ((candidate || split_widen) && !ambiguous) {
+      hex::ArenaScope scope(scratch_arena);
+      // A later INS can replace just the bytes supplied by an earlier INS.
+      // A live stored FRINT may reach both a live V0 and a dropped reload.
+      // Keep independent masks for both paths, even for loop-carried PHIs.
+      enum Path : uint32_t { Live, Dropped, Widen8, Widen16, Widen32 };
+      const uint32_t paths = split_widen ? 5u : 2u;
+      auto* demand = hex::arena_alloc_zeroed<RegisterDemand>(scratch_arena, paths * fn.num_insts);
+      auto* work = scratch_arena.alloc<uint32_t>(paths * fn.num_insts);
+      ReturnMemory memory{fn, in.budget};
+      MemSsaScratch walk{};
+      auto* gp_demand = fn.num_call_snaps ? scratch_arena.alloc<RegisterDemand>(fn.num_insts) : nullptr;
+      if (!demand || !work || (fn.num_call_snaps && (!gp_demand || !walk.init(scratch_arena, fn.num_insts))) ||
+          (stores && !memory.init(scratch_arena, loads))) {
+        out->status = HEX_ERR_OOM;
+        out->failed_stage = IRV2_OOM;
+        return out->status;
       }
-      out->status = HEX_ERR_UNSUPPORTED;
-      out->failed_stage = IRV2_VALIDATE;
-      out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
-      out->validate.ok = false;
-      out->validate.unhandled_op_count = 1u;
-      return out->status;
+      uint32_t count = 0u;
+      auto enqueue = [&](uint32_t id, Path path, uint16_t bytes) {
+        if (id >= fn.num_insts) return;
+        const uint32_t key = paths * id + path;
+        if (demand[key].add(bytes)) work[count++] = key;
+      };
+      for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+        if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+        const bool call_x0 = fn.num_call_snaps &&
+            untyped_call_reaches_x0(fn, fn.terms[b].val, root_ctx.protos, in.abi_variant,
+                                    walk, gp_demand, memory);
+        if (memory.exhausted) break;
+        // REG-NEON-V0-STORED: *p = vrndaq_f32(*q); return *p can
+        // compile as a void store. The input's origin cannot prove void.
+        const bool unproven_gp = ssa_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE &&
+            (!fn.has_ret_val || memory.feeds_effect(fn.terms[b].val));
+        enqueue(fn.ret_v0[b], call_x0 || unproven_gp ? Dropped : Live, 0xffffu);
+      }
+      while (count && !ambiguous && !memory.exhausted) {
+        const uint32_t key = work[--count];
+        const auto& v = fn.insts[key / paths];
+        if (!memory.spend(1u + v.phi_cnt)) break;
+        const uint16_t bytes = demand[key].take();
+        if (!fn.cfg.reachable_mask[v.block]) continue;
+        // A dead PHI or COPY alone can still describe a live store in an
+        // integer-returning loop (loopstorernd in test_mixed_vector_returns).
+        auto path = static_cast<Path>(key % paths);
+        if (path == Live && v.dead && v.op != OP_PHI && v.op != OP_COPY) path = Dropped;
+        if (path != Live && is_tracked_vector(v)) { ambiguous = true; break; }
+        if (path >= Widen8 && is_extension(v) && ((v.imm >> 8u) & 0xffu) == (8u << (path - Widen8))) {
+          ambiguous = true;
+          break;
+        }
+        auto push = [&](uint32_t id, uint16_t mask = 0xffffu) { enqueue(id, path, mask); };
+        if (v.op == OP_PHI) {
+          for (uint32_t k = 0u; k < v.phi_cnt; ++k) {
+            const auto& arm = fn.phi_args[v.phi_off + k];
+            if (arm.pred_blk < fn.num_blocks && fn.cfg.reachable_mask[arm.pred_blk]) push(arm.val, bytes);
+          }
+          continue;
+        }
+        if (return_copy_inputs(v, bytes, push)) continue;
+        if (return_value_load(v)) {
+          if (!memory.load_inputs(v, bytes, push)) ambiguous = true;
+          continue;
+        }
+        if (v.op == OP_CALL || v.op == OP_ICALL || v.op == OP_TAILCALL ||
+            v.op == OP_CALL_CLOBBER || return_value_store(v)) continue;
+        // Only the widening operand of a dropped ADD/SUB may make
+        // a split extension relevant. COPY, PHI and frame reloads above
+        // preserve that path. Other arithmetic ends it.
+        if (path >= Widen8) path = Dropped;
+        if (split_widen && path == Dropped && is_wide_arithmetic(v)) {
+          // REG-NEON-V0-COMMUTE: ADD after UXTL can commute its
+          // operands. Only the subtrahend is widened in SUBW.
+          const auto narrow = v.vec_arrangement == ARR_8H ? Widen8 :
+                              v.vec_arrangement == ARR_4S ? Widen16 : Widen32;
+          enqueue(v.src0, v.subop == IR_NEON_ADD ? narrow : Dropped, 0xffffu);
+          enqueue(v.src1, narrow, 0xffffu);
+          continue;
+        }
+        // Scalar FP or GP arithmetic can carry the result back to V0
+        // (FMAXNM or FMOV/ADD/FMOV in test_mixed_vector_returns).
+        push(v.src0);
+        push(v.src1);
+        push(v.src2);
+      }
+      if (memory.exhausted) {
+        out->status = HEX_ERR_RESOURCE_LIMIT;
+        out->failed_stage = IRV2_BUDGET;
+        return out->status;
+      }
+    }
+    if (ambiguous) {
+      if (in.output_intent != IrV2OutputIntent::Display) return reject_opaque();
+      fn.ret_abi_ambiguous = true;
     }
   }
 
@@ -3262,8 +4272,29 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
 
   IrTypeMap types{};
   TypePropStats type_stats{};
+  // Borrow the automatic summary for this solve only. Restore the
+  // caller's sink even on error, preserving any explicit input summaries.
+  auto* sink = env->layouts;
+  if (root_ctx.mapped && in.callee_code && table.count == 1u &&
+      (!sink || (!sink->callees && !sink->callee_count))) {
+    const size_t mark = scratch_arena.used();
+    auto* automatic = hex::arena_alloc_zeroed<SsaLayoutAnalysis>(scratch_arena, 1u);
+    auto* leaf = scratch_arena.alloc<SsaDataLayout>(1u);
+    auto* gp_types = hex::arena_alloc_zeroed<IrType>(scratch_arena, 8u);
+    if (automatic && leaf && gp_types &&
+        mapped_leaf_layout(in, fn, table, scratch_arena, *leaf, gp_types)) {
+      automatic->callees = leaf;
+      automatic->callee_count = 1u;
+      automatic->direct_gp_types = gp_types;
+      env->layouts = automatic;
+    } else {
+      scratch_arena.restore(mark);
+    }
+  }
   const HexStatus type_st =
       propagate_ssa_types(fn, *env, scratch_arena, scratch_arena, &types, &type_cfg, &type_stats);
+  if (sink && env->layouts != sink) sink->result = env->layouts->result;
+  env->layouts = sink;
   if (type_st != HEX_OK && type_st != HEX_ERR_RESOURCE_LIMIT) {
     out->status = type_st;
     out->failed_stage = (type_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_TYPES;
@@ -3522,6 +4553,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     backend_in.switch_defaults = fn.switch_defaults;
   }
 
+  SsaReturnedStorage storage{};
   IrCBackendConfig backend_cfg{};
   backend_cfg.naming.is_swift_abi = ssa_opts.is_swift_abi;
   backend_cfg.naming.default_func_name = in.name;
@@ -3557,6 +4589,25 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   const bool explicit_return = in.user_ctx && in.user_ctx->has_ret_type();
   CType forwarded_gp = CType::unknown();
 
+  // REG-POINTER-FLOW (test_pointer_flow). One data-flow certifies both the returned objects
+  // and the address inputs missed by the specialized proofs below.
+  detail::PointerFacts facts;
+  if (type_st == HEX_OK) {
+    detail::PointerFlow flow(in, fn, table);
+    const auto verify = [&](uint32_t i) {
+      return callee_names && callee_name_lens && callee_names[i] &&
+             verified_library_call(in, table.sites[i], {callee_names[i], callee_name_lens[i]});
+    };
+    if (!flow.run(scratch_arena, in, callee_names, callee_name_lens, verify, facts)) facts = {};
+  }
+  // A second result register, a competing FP result or a stronger type
+  // of any returned value leaves the integer fallback in place.
+  if (fn.ret_abi_ambiguous || fn.ret_gp_x1 != kNoVal || fn.hfa_count) facts.allocation = facts.pointers = false;
+  for (uint32_t b = 0u; b < fn.num_blocks && (facts.allocation || facts.pointers); ++b) {
+    if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET || fn.terms[b].val >= fn.num_insts) continue;
+    if (types.source_of(fn.terms[b].val) > TypeSource::INFERRED) facts.allocation = facts.pointers = false;
+  }
+
   if (fn.has_ret_val) {
     const uint8_t rw =
         (fn.ret_width == 8u || fn.ret_width == 16u || fn.ret_width == 32u || fn.ret_width == 64u)
@@ -3574,6 +4625,10 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       // type with each sibling exit before committing it to the wrapper.
       forwarded_gp = forwarded_library_gp_type(in, fn, table, local_returns,
                                                 callee_names, callee_name_lens);
+      if (!forwarded_gp.is_known() && has_reachable_tailcall && rw == 64u) {
+        forwarded_gp = preserved_library_pointer(in, fn, table, facts.allocation,
+                                                  callee_names, callee_name_lens);
+      }
       if (!forwarded_gp.is_known() && !has_reachable_tailcall && rw == 64u) {
         CAstBuilder ret_builder(&scratch_arena);
         bool all_ptr = true;
@@ -3619,7 +4674,19 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         }
         if (all_ptr && saw_ptr && common_ptr.is_known()) {
           backend_cfg.ret_type = common_ptr;
+        } else if (type_st == HEX_OK && returns_nullable_allocation(
+                       in, fn, table, types, callee_names, callee_name_lens, storage, backend_cfg.ret_type, scratch_arena)) {
+          backend_cfg.returned_pointer_stores = {storage.stores, storage.element_count};
+        } else if (local_returns == 1u && type_st == HEX_OK) {
+          const auto recovered = returned_storage_type(in, fn, table, types, callee_names,
+                                                        callee_name_lens, storage);
+          if (recovered.is_known()) {
+            backend_cfg.ret_type = recovered;
+            backend_cfg.returned_pointer_stores = {storage.stores, storage.element_count};
+          }
         }
+        if (facts.allocation && backend_cfg.ret_type.equals(CType::i(64u)))
+          backend_cfg.ret_type = CType::ptr_to(CType::void_t());
       }
     }
   } else {
@@ -3651,7 +4718,13 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
           ? (!fn.has_ret_val || !fn.ret_is_fp || declared_fp_bits != fn.ret_width)
           : (declared_vec || fn.ret_is_fp) &&
                 !(user_declares_vec128_return(in.user_ctx) && fn.ret_is_fp && fn.ret_width == 128u));
-    if (declared_return_bank_mismatch) {
+    // REG-DECLARED-FP-EFFECTS (test_fp_reduction_views). An opaque
+    // typedef over competing X0/S0 results would publish a GP body
+    // without the FP operations. No explicit register bank was supplied.
+    const bool unknown_mixed_return = fn.ret_abi_ambiguous && fn.ret_v0_computed &&
+        fn.has_ret_val && !fn.ret_is_fp && declared.is_unknown() &&
+        ssa_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE;
+    if (declared_return_bank_mismatch || unknown_mixed_return) {
       out->status = HEX_ERR_UNSUPPORTED;
       out->failed_stage = IRV2_VALIDATE;
       out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
@@ -3722,6 +4795,49 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
              !unproven_tail_return && inferred_tail_type.is_known()) {
     backend_cfg.ret_type = inferred_tail_type;
   }
+  if (!explicit_return && !unproven_tail_return && table.count == 1u &&
+      (forwarded_gp.is_known() || inferred_tail_type.is_known())) {
+    backend_cfg.forwarded_signature = forwarded_string_signature(
+        in, fn, table.sites[0], {callee_names[0], callee_name_lens[0]}, types, backend_cfg.ret_type);
+    if (backend_cfg.forwarded_signature)
+      backend_cfg.ret_type = backend_cfg.forwarded_signature->ret_type;
+  }
+  // REG-SSA-LIBRARY-INPUT. Project only proven X0..X7 input types.
+  // Keep the independently selected caller return and all other slots.
+  CType library_params[8]{};
+  const CFuncSig library_inputs{CType::unknown(), library_params, 8u};
+  if (!backend_cfg.forwarded_signature && callee_names && callee_name_lens && type_st == HEX_OK &&
+      detail::library_string_inputs(in, fn, types, table, callee_names, callee_name_lens, [&](uint32_t i) -> const CFuncSig* {
+        const auto& site = table.sites[i];
+        const hex::StringView name{callee_names[i], callee_name_lens[i]};
+        if (name.empty() || name[0] == '_') return nullptr;
+        const auto result = forwarded_call_return_type(in, site, name, true);
+        return result.is_known() ? library_signature(site, name, site.arg_count, result) : nullptr;
+      }, library_params))
+    backend_cfg.forwarded_signature = &library_inputs;
+  if ((!backend_cfg.forwarded_signature || backend_cfg.forwarded_signature == &library_inputs) &&
+      type_st == HEX_OK) {
+    if (detail::infer_address_inputs(scratch_arena, in, fn, types, table, callee_names, callee_name_lens,
+                                     library_params))
+      backend_cfg.forwarded_signature = &library_inputs;
+    if (detail::publish_address_inputs(fn, types, facts.inputs, library_params))
+      backend_cfg.forwarded_signature = &library_inputs;
+    // REG-RETURNED-INPUT (test_pointer_flow). Forwarding
+    // X0 alone proves nothing. A returned input must be a pointer in
+    // the recovered signature as well, on every path that returns it.
+    if (facts.pointers && !explicit_return && !has_reachable_tailcall && fn.has_ret_val && !fn.ret_is_fp &&
+        backend_cfg.ret_type.equals(CType::i(64u))) {
+      uint8_t typed = 0u;
+      for (uint32_t i = 0; i < 8u; ++i)
+        if (library_params[i].ptr_depth) typed |= 1u << i;
+      for (uint32_t id = 0; id < fn.num_insts; ++id) {
+        const auto& p = fn.insts[id];
+        if (!p.dead && p.op == OP_PARAM && p.reg_class == REG_CLASS_GP && p.imm < 8u &&
+            types.type_of(id).kind == TypeKind::PTR) typed |= 1u << p.imm;
+      }
+      if (!(facts.returned & ~typed)) backend_cfg.ret_type = CType::ptr_to(CType::void_t());
+    }
+  }
   // #10201 (test_objc_dispatch_display_native): LDR X0,[X0,#8]; B
   // objc_msgSend$count has no local RET. Display the forwarded expression
   // without claiming to know the return bank. Never override a declaration
@@ -3757,6 +4873,13 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.sole_renderer = in.sole_renderer;
   backend_cfg.display_elf = in.display_elf;
   backend_cfg.printer.ambiguous_return = fn.ret_abi_ambiguous;
+  backend_cfg.printer.reduction_display_width = fn.ordered_fp_width;
+  // REG-FP-REDUCTION-VIEWS. A headerless embedding or typed caller owns
+  // its declaration. Keep the unresolved diagnostic in either case.
+  if (backend_cfg.display_abi_gaps && in.emit_stdint_header && !explicit_return &&
+      !in.fold_global_addresses && !ssa_opts.is_swift_abi && !table.count &&
+      backend_cfg.ret_type.equals(CType::i(64u)))
+    backend_cfg.printer.reduction_display_width = detail::reduction_display_width(fn);
   backend_cfg.printer.forward_stack_receiver = table.resume_stack_receiver;
   backend_cfg.printer.forward_opaque_result = opaque_result && (!joined_result || table.resume_stack_receiver);
   backend_cfg.printer.forward_joined_result = joined_result && !table.resume_stack_receiver;

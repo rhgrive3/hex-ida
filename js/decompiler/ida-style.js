@@ -16810,9 +16810,12 @@ function styleLines(lines, options = {}) {
     for (let c = 0; c < chunks.length; c++) {
       const [from, to] = chunks[c];
       const part = unit ? lines.slice(from,to) : demoteNestedDeclKinds(lines.slice(from, to), sigs[c]?.indent);
+      // REG-IDA-HELPER-GUARDS (ida-style.test.mjs): #ifndef around a Q-load
+      // helper ends in the next chunk. Honor the unit's explicit prelude
+      // setting there too, or the following NEON helper loses its #endif.
       const chunkOpts = reexecutable
         ? { ...options, reexecutable: true, hideCompilePrelude: false, hideHelpers: false }
-        : (from === 0 ? options : { ...options, hideCompilePrelude: true });
+        : options;
       let done;
       try { done = idaStyleCore(part, chunkOpts, unit?.plans[c]); } catch (error) {
         // REG-STYLE-HELPER-SCOPE: a `static` helper of the compile prelude that
@@ -16838,7 +16841,7 @@ function styleLines(lines, options = {}) {
         }
       }
       if (done) applied = true;
-      segments.push({ lines: done ?? part, helper: foldHelpers && !!sigs[c] && c !== target, from });
+      segments.push({ lines: done ?? part, helper: foldHelpers && !!sigs[c] && c !== target });
     }
     let tailSlice = lines.slice(tail);
     if (!reexecutable && options.hideCompilePrelude !== false) {
@@ -16878,7 +16881,7 @@ function styleLines(lines, options = {}) {
       }
       tailSlice = filteredTail;
     }
-    segments.push({ lines: tailSlice, helper: false, from: tail });
+    segments.push({ lines: tailSlice, helper: false });
     const rawEngine = options?._engine
       ?? (typeof globalThis !== 'undefined' ? (globalThis.HEX_ENGINE ?? globalThis.__HEX_ENGINE_MODE__) : undefined)
       ?? (typeof process !== 'undefined' && process && process.env ? process.env.HEX_ENGINE : undefined);
@@ -16925,7 +16928,7 @@ function styleLines(lines, options = {}) {
       // keep what precedes the helper (type definitions); compile-only lines are dropped
       for (let k = 0; k < (sigAt < 0 ? 0 : sigAt); k++) {
         const r = recs[k];
-        const hide = r.blank || ((options.hideCompilePrelude !== false || seg.from > 0) && isCompilePrelude(r.code, r.cmt));
+        const hide = r.blank || (options.hideCompilePrelude !== false && isCompilePrelude(r.code, r.cmt));
         if (!hide) out.push(segLines[k]);
       }
     }

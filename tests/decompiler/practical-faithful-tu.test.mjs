@@ -382,3 +382,270 @@ test('sanitizeFloatPointerCasts inserts (uintptr_t) when a float/double expressi
   const cCheck = c11StrictCompileOk(tu.source);
   if (!cCheck.skipped) assert.equal(cCheck.ok, true, cCheck.stderr);
 });
+
+test('REG-TU-ALIGNAS-LOCAL: aligned stack storage is a declaration, never a callee', () => {
+  const body = '{\n    _Alignas(16) uint8_t buf[16] = {0};\n    return buf[1];\n}';
+  const unit = buildCTranslationUnit([makeFn('int read_buf(void)\n' + body)]);
+  assert.deepEqual(unit.unresolved, []);
+  assert.equal(unit.functions[0].syntaxOnly, false);
+  assert.ok(unit.source.includes(body));
+  assert.doesNotMatch(unit.source, /_Alignas\(__HEX_ANY_ARGS/);
+  assert.ok(CC);
+  assert.equal(c11StrictCompileOk(unit.source).ok, true, unit.source);
+  for (const bad of ['_Alignas(3)', '_Alignas(nonconstant)']) {
+    const invalid = buildCTranslationUnit([makeFn('int read_buf(void)\n' + body.replace('_Alignas(16)', bad))]);
+    assert.equal(invalid.functions[0].syntaxOnly, true, invalid.source);
+  }
+});
+
+test('REG-TU-SETJMP-LOCAL: keep the standard macro and its buffer type without an incompatible fallback', () => {
+  const body = '{\n    jmp_buf env;\n    if (setjmp(env)) return 1;\n    longjmp(env, 1);\n}';
+  const source = '#include <setjmp.h>\nint resume(void)\n' + body;
+  for (const ir of [null, { instructions: [makeCallIr(0x2000n, '_setjmp')] }, { instructions: [makeCallIr(0x2000n, 'setjmp'), makeCallIr(0x3000n, 'longjmp')] }]) {
+    const unit = buildCTranslationUnit([makeFn(source, { ir })]);
+    assert.deepEqual(unit.unresolved, []);
+    assert.equal(unit.functions[0].syntaxOnly, false);
+    assert.ok(unit.source.includes(body));
+    assert.equal(unit.source.split('#include <setjmp.h>').length, 2);
+    assert.doesNotMatch(unit.source, /(?:setjmp|longjmp)\(__HEX_ANY_ARGS/);
+    assert.ok(CC);
+    assert.equal(c11StrictCompileOk(unit.source).ok, true, unit.source);
+  }
+  const direct = buildCTranslationUnit([makeFn(source.replace('setjmp(env)', '_setjmp(env)'))]);
+  assert.equal(direct.completeness, 'complete', direct.source);
+  assert.ok(direct.source.includes('if (_setjmp(env))'));
+  assert.equal(c11StrictCompileOk(direct.source).ok, true, direct.source);
+  const unknown = buildCTranslationUnit([makeFn(source.replace('setjmp(env)', 'setjmp(/* arguments unknown */)'))]);
+  assert.equal(unknown.functions[0].syntaxOnly, true, unknown.source);
+  assert.match(unknown.source, /arity-unknown-call-contradicts-stdlib:setjmp/);
+});
+
+test('REG-TU-JUMP-CONTEXT: keep unsupported setjmp expressions visible and explicitly unverified', () => {
+  for (const statement of ['return setjmp(env);',
+    'int ret = setjmp(env);\n    if (ret) return ret;\n    longjmp(env, 1);',
+    'if (setjmp(env) + 1) return 1;\n    return 0;']) {
+    const unit = buildCTranslationUnit([makeFn(`int resume(void)\n{\n    jmp_buf env;\n    ${statement}\n}`)]);
+    assert.equal(unit.completeness, 'partial', unit.source);
+    assert.ok(unit.source.includes(statement));
+    assert.match(unit.source, /unsupported-setjmp-context/);
+  }
+  const unknown = buildCTranslationUnit([makeFn('int resume(void *env)\n{\n    if (_setjmp(env)) return 1;\n    return 0;\n}')]);
+  assert.equal(unknown.completeness, 'partial', unknown.source);
+  assert.match(unknown.source, /unverified-jump-buffer/);
+  const abi = buildCTranslationUnit([makeFn('int resume(jmp_buf env)\n{\n    if (setjmp(env)) return 1;\n    return 0;\n}',
+    {ir:{instructions:[makeCallIr(0x8000n, '_setjmp', {returnType:'double', args:[]})]}})]);
+  assert.match(abi.source, /unverified-setjmp-import/);
+});
+
+test('REG-TU-JUMP-LIFETIME: shadowed or modified storage cannot certify returns-twice state', () => {
+  const cases = [
+    ['void *env', '{ jmp_buf env; (void)env; }\n    if (setjmp(env)) return 1;\n    return 0;', 'unverified-jump-buffer'],
+    ['void', 'jmp_buf env;\n    int value = 0;\n    if (setjmp(env)) return value;\n    value = 15;\n    longjmp(env, 1);', 'unverified-returns-twice-state'],
+    ['int x', 'jmp_buf env;\n    if (setjmp(env)) return x;\n    x++;\n    longjmp(env, 1);', 'unverified-returns-twice-state'],
+  ];
+  for (const [params, body, reason] of cases) {
+    const unit = buildCTranslationUnit([makeFn(`int resume(${params})\n{\n    ${body}\n}`)]);
+    assert.equal(unit.completeness, 'partial', unit.source);
+    assert.ok(unit.unresolved.some(row => row.reason === reason), unit.source);
+    assert.ok(unit.source.includes(body));
+    assert.equal(unit.functions[0].syntaxOnly, false);
+  }
+});
+
+test('REG-TU-JUMP-TARGET: only the initialized environment may be used, indirect effects stay unverified', () => {
+  for (const [signature, body, issue] of [
+    ['void', 'jmp_buf env;\n    jmp_buf other;\n    if (setjmp(env)) return 1;\n    longjmp(other, 1);', 'unverified-jump-target'],
+    ['jmp_buf env, uint64_t address', 'if (setjmp(env)) return 1;\n    (*(void (*)(void))address)();\n    return 0;', 'unverified-returns-twice-state'],
+    ['void', 'jmp_buf env;\n    longjmp(env, 1);', 'unverified-jump-target'],
+    ['jmp_buf env', '(longjmp)(env, 1);', 'unverified-jump-target'],
+    ['jmp_buf env', 'if (setjmp(env)) return 1;\n    longjmp(env, 1);', null],
+  ]) {
+    const unit = buildCTranslationUnit([makeFn(`#include <setjmp.h>\nint probe(${signature})\n{\n    ${body}\n}`)]);
+    assert.equal(unit.completeness, issue ? 'partial' : 'complete', unit.source);
+    if (issue) assert.ok(unit.unresolved.some(r => r.reason === issue), unit.source);
+    assert.equal(unit.functions[0].syntaxOnly, false, unit.source);
+    assert.ok(unit.source.includes(body));
+  }
+});
+
+test('REG-TU-WORD-ALIAS keeps direct and indexed word access bodies and one exact alias', () => {
+  const decl = 'typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;';
+  const input = (name, expr, alias = decl) => ({
+    name, address: name === 'first' ? 4096n : 4104n,
+    pseudocode: ['#include <stdint.h>', alias, 'uint64_t ' + name + '(uint64_t* a1)',
+      '{', '    return ' + expr + ';', '}', ''].join('\n'),
+  });
+  const direct = '*(__hex_alias_u64*)a1';
+  const index = '(*(__hex_alias_u64*)&a1[1])';
+  const tu = buildCTranslationUnit([input('first', direct), input('second', index)]);
+  assert.deepEqual(tu.functions.map(fn => fn.syntaxOnly), [false, false]);
+  assert.equal(tu.source.split(decl).length, 2);
+  assert.ok(tu.source.includes('return ' + direct + ';'));
+  assert.ok(tu.source.includes('return ' + index + ';'));
+  assert.doesNotMatch(tu.source, /__builtin_trap|aligned\(__HEX_ANY_ARGS/);
+  for (const cc of ['gcc', 'clang']) {
+    execFileSync(cc, ['-x', 'c', '-std=gnu11', '-Werror', '-fsyntax-only', '-'], { input: tu.source });
+  }
+  for (const malformed of [decl.replace('uint64_t', 'uint32_t'), decl.replace('may_alias', 'unused'),
+    decl + ' int hidden;', '/*\n' + decl + '\n*/\nint unrelated;']) {
+    const rejected = buildCTranslationUnit([input('first', direct, malformed)]);
+    assert.equal(rejected.functions[0].syntaxOnly, true);
+  }
+});
+
+test('REG-TU-WORD-ENTRY preserves verified entry values alongside word loads', () => {
+  const make = (reg, prologue = '') => ({
+    name: 'probe',
+    pseudocode: [
+      '#include <stdint.h>',
+      'extern uint64_t __hex_entry_register(uint32_t); // implicit register value at entry',
+      prologue + 'typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;',
+      'uint64_t probe(uint64_t* p)',
+      '{',
+      '    uint64_t in_x29 = __hex_entry_register(' + reg + ');',
+      '    return *(__hex_alias_u64*)p + in_x29;',
+      '}',
+    ].join('\n'),
+  });
+  const unit = buildCTranslationUnit([make(29)]);
+  assert.equal(unit.functions[0].syntaxOnly, false, unit.source);
+  assert.equal(unit.completeness, 'partial');
+  assert.ok(unit.source.includes('return *(__hex_alias_u64*)p + in_x29;'));
+  assert.equal(unit.source.split('extern uint64_t __hex_entry_register(uint32_t);').length, 2);
+  for (const cc of ['gcc', 'clang']) {
+    execFileSync(cc, ['-x', 'c', '-std=gnu11', '-Werror', '-fsyntax-only', '-'], { input: unit.source });
+  }
+  for (const bad of [make(30), make(29, 'int unrelated;\n')]) {
+    assert.equal(buildCTranslationUnit([bad]).functions[0].syntaxOnly, true);
+  }
+});
+
+test('REG-FP-REDUCTION-VIEWS: standalone return choices do not publish a TU prototype or helpers', () => {
+  const projection = {
+    name: 'measure', address: 0x4000n, lossReasons: ['ambiguous-return'],
+    signature: 'float measure(void* a1, uint64_t a2)',
+    pseudocode: `#include <stdint.h>
+static inline float hex_ordered_fdiv_measure(float a, float b) {
+#if defined(__aarch64__)
+    return a / b;
+#else
+    volatile float x = a, y = b;
+    return x / y;
+#endif
+}
+#if defined(HEX_A64_RETURN_FP) && defined(HEX_A64_RETURN_X0)
+#error Select only one return bank
+#endif
+#ifdef HEX_A64_RETURN_X0
+/* unresolved GP/FP return */ int64_t measure(void* a1, uint64_t a2)
+#else
+#ifndef HEX_A64_RETURN_FP
+#pragma message("Unresolved GP/FP return. Using a file-local FP projection.")
+static
+#endif
+/* unresolved GP/FP return */ float measure(void* a1, uint64_t a2)
+#endif
+{
+    volatile float reduced = hex_ordered_fdiv_measure(1.0f, (float)a2);
+#ifdef HEX_A64_RETURN_X0
+    return (int64_t)a1;
+#else
+    return reduced;
+#endif
+}`,
+  };
+  const reader = {
+    name: 'read_message', address: 0x5000n,
+    pseudocode: 'int32_t read_message(void)\n{\n    return message;\n}\n',
+    ir: { instructions: [{ loc: { kind: 'global', address: 0x6000n, name: 'message', size: 4 } }] },
+    globalEvidence: [{ address: 0x6000n, name: 'message', type: 'int32_t', size: 4 }],
+  };
+  const unit = buildCTranslationUnit([projection, reader], {
+    symbolFor: a => BigInt(a) === 0x6000n ? 'message' : null,
+  });
+  assert.equal(unit.functions[0].syntaxOnly, true);
+  assert.equal(unit.functions[1].syntaxOnly, false);
+  assert.match(unit.source, /extern int32_t message;/);
+  assert.doesNotMatch(unit.source, /\b(?:message|defined|hex_ordered_fdiv_measure|measure)\s*\(/);
+  assert.ok(unit.unresolved.some(r => r.kind === 'syntax-only-function-body'));
+  const strict = c11StrictCompileOk(unit.source);
+  assert.ok(strict.ok, strict.stderr);
+
+  // An ordinary call with a similar name still needs its declaration.
+  const ordinary = buildCTranslationUnit([{
+    name: 'f', address: 0x7000n, lossReasons: ['ambiguous-return'],
+    pseudocode: 'uint64_t f(void)\n{\n/*\n#ifdef HEX_A64_RETURN_X0\n#ifndef HEX_A64_RETURN_FP\n*/\n    return message();\n}\n',
+  }]);
+  assert.match(ordinary.source, /uint64_t message\(__HEX_ANY_ARGS\)/);
+});
+
+test('REG-TU-ORDERED-FP: retain typed arithmetic without declaring preprocessor names or capturing callers', () => {
+  const add = `static inline float hex_ordered_fadd_lifted(float a, float b) {
+#if defined(__aarch64__)
+    float r;
+    __asm__ volatile("fadd %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+#else
+    volatile float x = a, y = b, r = x + y;
+    return r; /* Host NaN priority is target-specific. */
+#endif
+}`;
+  const signature = 'float lifted(float fa1, float fa2)';
+  const pseudocode = `#include <stdint.h>
+${add}
+${signature}
+{
+    return hex_ordered_fadd_lifted(fa1, fa2);
+}
+`;
+  const lifted = { name:'lifted', address:0x1000n, pseudocode };
+  const unit = buildCTranslationUnit([lifted]);
+  assert.equal(unit.completeness, 'complete');
+  assert.equal(unit.functions[0].syntaxOnly, false);
+  assert.deepEqual(unit.unresolved, []);
+  assert.equal(unit.source.split(add).length, 2);
+  assert.match(unit.source, /return hex_ordered_fadd_lifted\(fa1, fa2\);/);
+  assert.doesNotMatch(unit.source, /__builtin_trap|__HEX_ANY_ARGS/);
+  const strict = c11StrictCompileOk(unit.source);
+  assert.ok(strict.ok, strict.stderr);
+
+  // A guarded NEON prelude remains unsupported. The adjacent ordered
+  // definitions still supply no evidence of external callees.
+  const guarded = `#ifndef HEX_A64_Q_COPY
+#define HEX_A64_Q_COPY
+static inline unsigned __int128 __hex_a64_load_q(const void* p) {
+    unsigned __int128 v; __builtin_memcpy(&v, p, 16); return v;
+}
+#endif
+`;
+  const noArgs = 'float lifted(void)';
+  const compound = buildCTranslationUnit([{ ...lifted, signature:noArgs,
+    pseudocode:pseudocode.replace(add, guarded + add).replace(signature, noArgs)
+      .replace('(fa1, fa2)', '(1.0f, 2.0f)') }]);
+  assert.equal(compound.completeness, 'partial');
+  assert.equal(compound.functions[0].syntaxOnly, true);
+  assert.doesNotMatch(compound.source, /\b(?:defined|hex_ordered_fadd_lifted)\s*\(/);
+  assert.ok(!compound.unresolved.some(row => ['defined', 'hex_ordered_fadd_lifted'].includes(row.subject)));
+  const compoundStrict = c11StrictCompileOk(compound.source);
+  assert.ok(compoundStrict.ok, compoundStrict.stderr);
+
+  const paired = buildCTranslationUnit([lifted, { name:'other', address:0x2000n,
+    pseudocode:pseudocode.replace('float lifted(', 'float other(') }]);
+  assert.equal(paired.completeness, 'complete');
+  assert.equal(paired.source.split(add).length, 2);
+  const pairedStrict = c11StrictCompileOk(paired.source);
+  assert.ok(pairedStrict.ok, pairedStrict.stderr);
+
+  for (const changed of [pseudocode.replace('x + y', 'y - x'),
+    pseudocode.replace('fadd %s0', 'fsub %s0'), pseudocode.replace('(fa1, fa2)', '(fa1)')]) {
+    const bad = buildCTranslationUnit([{ ...lifted, signature, pseudocode:changed }]);
+    assert.equal(bad.functions[0].syntaxOnly, true);
+    assert.ok(!bad.source.includes('y - x') && !bad.source.includes('fsub %s0'));
+  }
+  const ordinary = { name:'other', address:0x2000n,
+    pseudocode:'uint64_t other(void)\n{\n    return hex_ordered_fadd_lifted();\n}\n' };
+  const conflict = buildCTranslationUnit([lifted, ordinary]);
+  assert.equal(conflict.functions[0].syntaxOnly, true);
+  assert.ok(conflict.unresolved.some(row => row.subject === 'hex_ordered_fadd_lifted'));
+  assert.doesNotMatch(conflict.source, /static inline float hex_ordered_fadd_lifted/);
+});

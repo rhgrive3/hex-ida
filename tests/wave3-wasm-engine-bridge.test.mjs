@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 import {
   HEX_OK,
+  postprocessWasmGeneralC,
   wasmDecompileArm64Function,
   resetHexEngineForTest,
 } from '../js/core/hex-engine-bridge.js';
@@ -351,11 +352,11 @@ test('wasmDecompileArm64Function Track A: preserves lossFlags & 2 for 0-arg exte
     symbolFor: (addr) => (addr === 0x2004n ? 'PyEval_SaveThread@plt' : null),
   });
   assert.ok(resZeroArgExt && typeof resZeroArgExt.pseudocode === 'string');
-  if (resZeroArgExt.emitterId === 1) {
-    assert.equal((resZeroArgExt.lossFlags & 2) !== 0, true, 'IR v2 without native protos must remain fail-closed on 0-arg external call');
-  } else {
-    assert.equal((resZeroArgExt.lossFlags & 2) === 0, true, '0-arg named external .plt resolves cleanly as 0-arg call');
-  }
+  assert.equal(resZeroArgExt.lossFlags & 2, 2, 'a symbol alone never proves zero arguments');
+  const legacy = postprocessWasmGeneralC('uint64 f(void)\n{\n  return sub_2004(/* arguments unknown */);\n}',
+    { symbolFor: () => 'PyEval_SaveThread@plt' });
+  assert.equal(legacy.hasUnprovenCallArgs, true);
+  assert.match(legacy.text, /arguments unknown/);
 
   // Commentless rawLossFlags & 2 path (arm64_global_thunk_emit.cpp:237: mov w1, #1; b #0x1000ed8bc) -> fail-closed lossFlags & 2
   const resThunk = wasmDecompileArm64Function({

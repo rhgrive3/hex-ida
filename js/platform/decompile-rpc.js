@@ -12,7 +12,9 @@ import {
 } from './engine-worker-client.js';
 import {
   decompile as syncDecompile,
+  arm64WorkerCallTargets,
   decompileJsFallback,
+  standalonePointerView,
   tryDecompileFastPath,
 } from '../decompile.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
@@ -93,7 +95,29 @@ export async function decompileOffThread(model, opts = {}, rpcOpts = {}) {
 
   if (useWorker && !isInEngineWorker()) {
     const client = rpcOpts.client || getSharedEngineClient();
+    // REG-FRAME-INPUT-RPC (arm64-signature-recovery.test.mjs). A
+    // function cannot cross RPC. Capture the manual query's selected
+    // direct names, including rejected aliases, without cloning the full
+    // symbol index. The worker still verifies imports against the ELF.
+    const directNames = new Map();
+    if (opts.primaryNameLimitForCalls && !opts.autoWasm && !opts.engineOnly &&
+        typeof opts.symbolFor === 'function' && opts.fileBytes instanceof Uint8Array &&
+        Array.isArray(model?.instructions) && model.instructions.length <= 512) {
+      for (const {target} of arm64WorkerCallTargets(model.instructions, opts.addr)) {
+        if (directNames.has(target)) continue;
+        try {
+          const name = opts.symbolFor(target);
+          directNames.set(target, typeof name === 'string' ? name : null);
+        } catch (error) {
+          // Null allows leaf-body inference. Preserve the failed-lookup
+          // veto separately so directSymbol records it inside the worker.
+          if (error?.code === 'AUTO_WASM_REQUIRED' || error?.name === 'AbortError') throw error;
+          directNames.set(target, false);
+        }
+      }
+    }
     const res = await client.call('decompile', {
+      ...(directNames.size ? {directNames} : {}),
       model,
       opts: toSerializableDecompileOpts(opts),
       withProof: Boolean(rpcOpts.withProof),
@@ -112,6 +136,10 @@ export async function decompileOffThread(model, opts = {}, rpcOpts = {}) {
       // REG-X86-UD2 (tests/decompiler/x86_64-wasm-coverage.test.mjs):
       // 0f 0b must offer Assembly on both paths. The dispatcher classifies
       // handler failures as internal and carries the typed error separately.
+      const required = res.error?.engineRequired;
+      if (res.error?.causeCode === 'AUTO_WASM_REQUIRED' && required) {
+        autoWasmRequired(required.domain, required.operation, required.limit);
+      }
       const error = new Error(res.error?.message || 'Worker decompile failed');
       if (res.error?.causeCode) Object.assign(error, { code:res.error.causeCode });
       throw error;
@@ -675,6 +703,9 @@ function rebuildNoteStore(data) {
 /** Reduce a decompile result to what the query adapter can publish from it. */
 export function reduceDecompileResultForTransfer(out) {
   if (!out || typeof out !== 'object') return out;
+  // Only the display transfer drops the graph. Project here while the
+  // evidence is available. TU reconstruction uses the full producer.
+  out = standalonePointerView(out);
   const reduced = {};
   for (const key of Object.keys(out)) {
     if (!INTERNAL_RESULT_FIELDS.has(key)) {

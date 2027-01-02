@@ -17,7 +17,11 @@ import {
   isSynthesizedStructPreludeDeclaration,
   parseSynthesizedStructPreludeDeclaration,
   isStandaloneGlobalPreludeComment,
+  namedGlobalAddressPreludeText,
+  bssCommonDeclaration,
   isStandaloneGlobalPreludeDeclaration,
+  liveReferenceLines,
+  overlappingLiveReferences,
   isStandalonePrototypePreludeComment,
   isStandalonePrototypePreludeDeclaration,
   isIdTypedefPreludeDeclaration,
@@ -32,7 +36,14 @@ import {
   parseBitfieldHelperDefinition,
   standardHeaderForIdentifier,
 } from '../../decompiler/c-output-closure.js';
-import { functionAddressDeclaration, mixedWidthStorageBytes } from '../../decompiler/rendered-globals.js';
+import { wasmElfLocalBssSizes } from '../../core/hex-engine-bridge.js';
+import { functionAddressDeclaration, isReservedGlobalSymbolName, mixedWidthStorageBytes } from '../../decompiler/rendered-globals.js';
+
+// REG-TU-SETJMP-LOCAL (practical-faithful-tu.test.mjs): both the IR and
+// an emitted body may name the libc entry behind the setjmp macro. Keep
+// its POSIX spelling out of the shared ISO C map.
+const TU_LIBRARY_HEADERS = new Map(STANDARD_C_LIBRARY_HEADERS);
+TU_LIBRARY_HEADERS.set('_setjmp', '<setjmp.h>');
 
 const FIXED_WIDTH_ALIASES = Object.freeze(new Map([
   ['int8', 'int8_t'], ['uint8', 'uint8_t'],
@@ -65,7 +76,7 @@ const SAFE_COMPILER_BUILTINS = new Set([
   '__builtin_clz', '__builtin_clzll', '__builtin_ctz', '__builtin_ctzll',
   '__builtin_popcount', '__builtin_popcountll',
   '__builtin_llround', '__builtin_llroundf', '__builtin_trap',
-  '__builtin_expect', '__builtin_unreachable',
+  '__builtin_expect', '__builtin_unreachable', '__builtin_memmove',
 ]);
 
 function isBinaryBackedGlobalPreludeComment(line) {
@@ -91,7 +102,9 @@ const KEYWORDS = new Set([
   'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while',
   // Language constructs that appear as `name(` in emitted text but are never
   // declarable identifiers; a fallback prototype for them would not parse.
-  '_Bool', '_Complex', '_Static_assert', '_Alignof', 'alignof', 'asm', '__asm', '__asm__',
+  // REG-TU-ALIGNAS (stdlib-header-closure.test.mjs): _Alignas(16) on a
+  // global buffer is a declaration specifier, never an unresolved callee.
+  '_Alignas', '_Bool', '_Complex', '_Static_assert', '_Alignof', 'alignof', 'asm', '__asm', '__asm__',
   'true', 'false', 'NULL',
 ]);
 const PSEUDO_INTRINSIC = /^(?:phi|bit_extract|bit_insert|sext|zext|trunc|__arm64_[A-Za-z0-9_]*|__a64_[A-Za-z0-9_]*)$/;
@@ -168,6 +181,7 @@ function headersForText(text, headers) {
   if (/\b(?:NULL|size_t|ptrdiff_t)\b/.test(source)) headers.add('<stddef.h>');
   if (/\b(?:bool|true|false)\b/.test(source)) headers.add('<stdbool.h>');
   if (/\b(?:NAN|INFINITY)\b/.test(source)) headers.add('<math.h>');
+  if (/\bjmp_buf\b/.test(source)) headers.add('<setjmp.h>');
 }
 
 const MAY_ALIAS_TYPEDEFS = Object.freeze(new Map([
@@ -175,6 +189,7 @@ const MAY_ALIAS_TYPEDEFS = Object.freeze(new Map([
   ['__hex_alias_i16', 'typedef int16_t __attribute__((aligned(1), may_alias)) __hex_alias_i16;'],
   ['__hex_alias_u32', 'typedef uint32_t __attribute__((aligned(1), may_alias)) __hex_alias_u32;'],
   ['__hex_alias_i32', 'typedef int32_t __attribute__((aligned(1), may_alias)) __hex_alias_i32;'],
+  ['__hex_alias_u128', 'typedef unsigned __int128 __attribute__((aligned(1), may_alias)) __hex_alias_u128;'],
   ['__hex_alias_u64', 'typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;'],
   ['__hex_alias_i64', 'typedef int64_t __attribute__((aligned(1), may_alias)) __hex_alias_i64;'],
   ['__hex_alias_f32', 'typedef float __attribute__((aligned(1), may_alias)) __hex_alias_f32;'],
@@ -576,7 +591,7 @@ function stripStandaloneGlobalPreludeLines(text) {
       if (looksLikeSignature(trimmed) || (trimmed.includes('{') && !isSynthesizedStructPreludeDeclaration(trimmed) && !isBitfieldHelperPreludeDeclaration(trimmed))) {
         sawSignature = true;
       }
-    } else if (/^#undef\s+global_[0-9A-F]+\s+\/\* hex: global window alias end \*\/$/.test(trimmed)) {
+    } else if (/^#undef\s+(?:global_[0-9A-F]+\s+\/\* hex: global window alias end|[A-Za-z_]\w* \/\* hex: live reference end) \*\/$/.test(trimmed)) {
       continue;
     }
     out.push(line);
@@ -699,6 +714,7 @@ function extractWindowAliasesFromPrelude(text) {
             ptrType: m[3],
             offsetHex: m[5],
             label: m[6],
+            independent: m[5] === '0' && m[4] === m[6] && m[6] === `__hex_live_access_${m[2].toLowerCase()}`,
           });
         }
         continue;
@@ -925,7 +941,7 @@ function extractFaithfulBodyText(original) {
   const closeOffset = findBodyCloseBrace(text, openOffset);
   if (closeOffset < 0) return { ok:false, reason:'body-extent-unaccounted' };
   const trailing = text.slice(closeOffset + 1);
-  const trailingCleaned = trailing.replace(/^\s*#undef\s+global_[0-9A-F]+\s+\/\* hex: global window alias end \*\/\s*$/gm, '');
+  const trailingCleaned = trailing.replace(/^\s*#undef\s+(?:global_[0-9A-F]+\s+\/\* hex: global window alias end|[A-Za-z_]\w* \/\* hex: live reference end) \*\/\s*$/gm, '');
   if (skipBodyTrivia(trailingCleaned, 0) !== trailingCleaned.length) return { ok:false, reason:'body-extent-unaccounted' };
   return { ok:true, bodyText:text.slice(openOffset, closeOffset + 1) };
 }
@@ -945,7 +961,11 @@ function safeSignatureDeclaration(signature, knownStructNames = null) {
     const value = group.trim();
     if (!value || /^void$/i.test(value)) continue;
     const parameter = /^(.*?[\s*])([A-Za-z_][A-Za-z0-9_]*)$/.exec(value);
-    if (!parameter || !normalizedType(parameter[1].trim(), knownStructNames)) return null;
+    // REG-TU-JUMP-HEADER (stdlib-header-closure.test.mjs): recover(jmp_buf env)
+    // is valid, but jmp_buf is an array type and cannot be a return type.
+    if (!parameter) return null;
+    const paramType = parameter[1].trim();
+    if (paramType !== 'jmp_buf' && !normalizedType(paramType, knownStructNames)) return null;
   }
   return `${prefix}(${text.slice(open + 1, close)});`;
 }
@@ -1065,6 +1085,15 @@ function parseLocalDeclaration(segment, context) {
     const m = /^([A-Za-z_][A-Za-z0-9_]*)\b/.exec(text.slice(pos));
     if (!m) break;
     const word = m[1];
+    // REG-TU-ALIGNAS-LOCAL (practical-faithful-tu.test.mjs): _Alignas(16)
+    // uint8_t buf[16] declares buf. Keep the specifier in the emitted body
+    // and accept only the alignment used by our stack declarations.
+    if (word === '_Alignas') {
+      const spec = /^_Alignas\s*\(\s*16\s*\)/.exec(text.slice(pos));
+      if (!spec) return null;
+      pos += spec[0].length;
+      continue;
+    }
     if (DECL_LEADING_MODIFIERS.has(word)) {
       pos += word.length;
       continue;
@@ -1553,7 +1582,7 @@ function bodyEligibilityContext({ prototypes, globals, fallbackDeclarations, sel
     if (row?.declaration && C_IDENTIFIER.test(String(row.name ?? ''))) {
       const gName = String(row.name);
       declaredGlobals.add(gName);
-      if (/\[\s*\d*\s*\]\s*;/.test(String(row.declaration))) declaredArrayGlobals.add(gName);
+      if (row.liveBinding || /\[\s*\d*\s*\]\s*;/.test(String(row.declaration))) declaredArrayGlobals.add(gName);
     }
   }
   for (const aliasName of windowAliasNames) {
@@ -1575,6 +1604,7 @@ function bodyEligibilityContext({ prototypes, globals, fallbackDeclarations, sel
   if (headers.has('<stddef.h>') || headers.has('<stdlib.h>') || headers.has('<string.h>') || headers.has('<stdio.h>')) { knownAliases.add('size_t'); }
   if (headers.has('<stddef.h>')) { knownAliases.add('ptrdiff_t'); }
   if (headers.has('<stdbool.h>')) { knownAliases.add('bool'); }
+  if (headers.has('<setjmp.h>')) knownAliases.add('jmp_buf');
   const synthesizedStructFields = new Set();
   for (const fieldMap of synthesizedStructs.values()) {
     for (const fieldName of fieldMap.keys()) synthesizedStructFields.add(fieldName);
@@ -1594,7 +1624,7 @@ function bodyEligibilityContext({ prototypes, globals, fallbackDeclarations, sel
     if (bounds) knownArityBounds.set(protoName, bounds);
   }
   const stdlibHeaderFunctions = new Set();
-  for (const [fnName, header] of STANDARD_C_LIBRARY_HEADERS) {
+  for (const [fnName, header] of TU_LIBRARY_HEADERS) {
     if (headers.has(header)) stdlibHeaderFunctions.add(fnName);
   }
   for (const fnName of stdlibFunctionAddressNames) {
@@ -1602,6 +1632,122 @@ function bodyEligibilityContext({ prototypes, globals, fallbackDeclarations, sel
   }
   const synthesizedStructNames = new Set(synthesizedStructs.keys());
   return { keywordsLike, prototypeNames, variadicPrototypes, unprototypedFallbacks, knownAritySelected, knownArityBounds, pointerParamPositions, declaredGlobals, declaredArrayGlobals, fallbackNames, fallbackArrayGlobals, knownAliases, synthesizedStructNames, synthesizedStructFields, declaredLocals, selectedNames, stdlibHeaderFunctions, hoistedHelperNames, stdlibFunctionAddressNames };
+}
+
+// REG-TU-TPIDR-EL0 (audit-entry-tu-fixes.test.mjs). A function starting
+// with this register prelude used to lose its body. Accept the exact block
+// emitted by c_printer.cpp, never a caller-defined macro or inline assembly.
+const TPIDR_READ = '__hex_read_tpidr_el0';
+const TPIDR_GUARD = 'HEX_A64_TPIDR_EL0';
+const TPIDR_PROVIDER = 'extern uint64_t __hex_read_tpidr_el0(void);';
+const TPIDR_PRELUDE = `#ifndef HEX_A64_TPIDR_EL0
+#define HEX_A64_TPIDR_EL0
+#if defined(__aarch64__)
+#define __hex_read_tpidr_el0() __extension__ ({ uint64_t __hex_tp; __asm__ volatile("mrs %0, tpidr_el0" : "=r"(__hex_tp) :: "memory"); __hex_tp; })
+#else
+/* Supply this thread's AArch64 TLS image base, with the original layout. */
+${TPIDR_PROVIDER}
+#endif
+#endif`;
+
+// REG-TU-ORDERED-FP (practical-faithful-tu.test.mjs). The C printer's
+// typed FADD prelude used to be parsed as a second function body and
+// "defined" as a callee. Account for the exact definitions, including
+// operand order and the host fallback. Never hoist arbitrary inline asm.
+function orderedFpSource(source) {
+  if (!source.includes(' hex_ordered_')) return null;
+  const lines = source.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length && (!lines[i].trim() || isStandardHeaderInclude(lines[i]))) ++i;
+  const helper = /^static inline (float|double) (hex_ordered_(scvtf|fadd|fsub|fmul|fdiv)_\w+)\(/;
+  // A guarded printer prelude (e.g. NEON) can precede this block.
+  // Preserve the entire prefix for the usual eligibility checks. Only
+  // the exact FP definitions are private to the following function.
+  if (lines[i]?.startsWith('#ifndef HEX_A64_')) {
+    i = lines.findIndex((line, n) => lines[n - 1] === '#endif' && helper.test(line));
+    if (i < 0) return null;
+  }
+  const start = i;
+  const blocks = new Map();
+  const operators = { fadd:'+', fsub:'-', fmul:'*', fdiv:'/' };
+  while (i < lines.length) {
+    const m = helper.exec(lines[i]);
+    if (!m) break;
+    const [, type, name, op] = m;
+    if (blocks.size >= 5 || blocks.has(name)) return null;
+    const lane = type === 'float' ? '%s' : '%d';
+    const cvt = op === 'scvtf';
+    const args = cvt ? 'int32_t a' : `${type} a, ${type} b`;
+    const asm = cvt ? `"scvtf ${lane}0, %w1" : "=w"(r) : "r"(a)`
+      : `"${op} ${lane}0, ${lane}1, ${lane}2" : "=w"(r) : "w"(a), "w"(b)`;
+    const expected = [
+      `static inline ${type} ${name}(${args}) {`,
+      '#if defined(__aarch64__)', `    ${type} r;`,
+      `    __asm__ volatile(${asm});`, '    return r;', '#else',
+    ];
+    if (cvt) {
+      expected.push('    volatile int32_t x = a;');
+      if (lines[i + expected.length] === `    return (${type})x;`) expected.push(`    return (${type})x;`);
+      else expected.push(`    volatile ${type} r = (${type})x;`, '    return r;');
+    } else {
+      expected.push(`    volatile ${type} x = a, y = b, r = x ${operators[op]} y;`,
+        '    return r; /* Host NaN priority is target-specific. */');
+    }
+    expected.push('#endif', '}');
+    if (!expected.every((line, offset) => line === lines[i + offset])) return null;
+    blocks.set(name, { text:expected.join('\n'), arity:cvt ? 1 : 2 });
+    i += expected.length;
+  }
+  if (!blocks.size || !looksLikeSignature(lines[i])) return null;
+  const functionText = lines.slice(i).join('\n');
+  if (!extractFaithfulBodyText(functionText).ok) return null;
+  const adapted = [...lines.slice(0, start), functionText].join('\n');
+  // Only retain used helpers. Unused static definitions otherwise conflict
+  // with real declarations in another function and trigger -Wunused-function.
+  const calls = new Set(callLikeCallees(functionText, declarationBearingText(functionText)));
+  for (const name of blocks.keys()) if (!calls.has(name)) blocks.delete(name);
+  return { adapted, blocks };
+}
+
+// REG-TU-WORD-ALIAS. Only consume the printer's exact file-scope
+// contract. aliasContractsForText owns the single shared declaration.
+function wordAliasSource(source) {
+  const line = MAY_ALIAS_TYPEDEFS.get('__hex_alias_u64') + '\n';
+  const text = source.replace(/\r\n/g, '\n');
+  const start = text.indexOf(line);
+  if (start < 0 || (start && text[start - 1] !== '\n')) return null;
+  const prefix = text.slice(0, start);
+  const headers = prefix.endsWith(TPIDR_PRELUDE + '\n')
+    ? prefix.slice(0, -TPIDR_PRELUDE.length - 1) : prefix;
+  const rest = text.slice(start + line.length);
+  if (!looksLikeSignature(rest.split('\n', 1)[0]) || rest.includes(line)) return null;
+  const adapted = prefix + rest;
+  // REG-TU-WORD-ENTRY. Leave validation of entry declarations and
+  // matching register initializers to the normal entry-context parser.
+  if (!headers.split('\n').every(row => !row.trim() || isStandardHeaderInclude(row)) &&
+      !arm64EntryContext(adapted)) return null;
+  return adapted;
+}
+
+function arm64ThreadPointerSource(source) {
+  if (!source.includes(TPIDR_GUARD)) return null;
+  const text = source.replace(/\r\n/g, '\n');
+  const start = text.indexOf(TPIDR_PRELUDE + '\n');
+  if (start < 0 || (start && text[start - 1] !== '\n')) return null;
+  const prefix = text.slice(0, start);
+  if (!prefix.split('\n').every(line => !line.trim() || isStandardHeaderInclude(line))) return null;
+  const rest = text.slice(start + TPIDR_PRELUDE.length + 1);
+  if (!looksLikeSignature(rest.split('\n', 1)[0]) || rest.includes('#') || rest.includes(TPIDR_GUARD)) return null;
+  const body = extractFaithfulBodyText(rest);
+  if (!body.ok) return null;
+  const code = declarationBearingText(body.bodyText);
+  // A local prototype such as uint64_t __hex_read_tpidr_el0(); would
+  // also expand the macro. Require every use to be a zero-argument read
+  // in an expression, counting only tokens outside comments and strings.
+  const uses = code.match(/\b__hex_read_tpidr_el0\b/g);
+  const calls = code.match(/(?:\breturn|[=(),?:+\/&|^!~-])\s*__hex_read_tpidr_el0\(\)/g);
+  if (!uses || calls?.length !== uses.length) return null;
+  return prefix + rest;
 }
 
 // #10016: a visible escaped FP/LR stack save needs its caller's actual
@@ -1633,6 +1779,248 @@ function arm64EntryContext(source) {
   return { adapted, declarations };
 }
 
+// REG-TU-IR-GLOBAL (reg-ir-v2-unk-symbol-name.test.mjs). An immutable
+// initializer has its own braces, before the signature. Hoist exactly the
+// forms printed by materializeIrV2UnkGlobals, retaining every byte. Keep
+// writable imports bound to their asm label and macros local to each body.
+// Constructors, unrelated declarations and ambiguous aliases stay unhandled.
+function irStoragePrelude(text) {
+  const guardDeclaration = 'extern unsigned long __stack_chk_guard;';
+  if (!text.includes('__hex_live_') && !text.includes('_Alignas(16) static const uint8_t ') &&
+      !text.includes(guardDeclaration)) return null;
+  const lines = text.split('\n');
+  let i = 0;
+  while (i < lines.length && (isStandardHeaderInclude(lines[i]) ||
+      isReemittedPreludeDeclaration(lines[i]) || isIdTypedefPreludeDeclaration(lines[i]) ||
+      isHelperPreludeLine(lines[i]) || !lines[i].trim())) ++i;
+  const start = i;
+  const objects = [], aliases = [], names = new Set(), readBounds = new Map();
+  while (i < lines.length) {
+    const live = /^extern unsigned char (__hex_live_([a-f0-9]{1,16}))\[\] __asm__\("unk_\2"\); \/\* single-image link: bind VA 0x\2 to live storage \*\/$/.exec(lines[i]);
+    const ro = /^_Alignas\(16\) static const uint8_t ((?:__hex_unk_ro_|unk_)([a-fA-F0-9]{1,16}))\[([1-9]\d{0,4})\] = \{(.*)$/.exec(lines[i]);
+    if (!live && !ro) break;
+    const [, name, hex] = live || ro;
+    const address = BigInt('0x' + hex);
+    const prefix = live ? 0 : Number(address & 15n);
+    const direct = name.startsWith('unk_');
+    if (!address || names.has(name) || (direct && prefix)) return null;
+    names.add(name);
+    const begin = i++;
+    let size = null;
+    if (ro) {
+      const count = Number(ro[3]);
+      size = count - prefix;
+      if (size <= 0 || size > 65536 || address + BigInt(size) > 1n << 64n) return null;
+      // Exactly one byte token per element, including the alignment padding.
+      let bytes;
+      if (count <= 16) {
+        if (!ro[4].startsWith(' ') || !ro[4].endsWith(' };')) return null;
+        bytes = ro[4].slice(1, -3);
+      } else {
+        const rows = Math.ceil(count / 16);
+        if (ro[4] || lines[i + rows] !== '};') return null;
+        bytes = lines.slice(i, i + rows).join('\n').replace(/\n    /g, ' ').slice(4);
+        if (!lines[i].startsWith('    ')) return null;
+        i += rows + 1;
+      }
+      const values = bytes.split(', ');
+      if (values.length !== count || values.some((b, j) => j < prefix ? b !== '0x00' : !/^0x[0-9a-f]{2}$/.test(b))) return null;
+    }
+    const declaration = lines.slice(begin, i).join('\n');
+    if (ro) readBounds.set(name, direct ? size : size + prefix);
+    let extent = size ?? 1;
+    if (!direct) {
+      let first = true;
+      while (i < lines.length) {
+        const m = /^#define ([A-Za-z_]\w*) \((\w+) \+ (0|[1-9]\d{0,4})\)$/.exec(lines[i]);
+        if (!m || m[2] !== name) break;
+        const offset = Number(m[3]) - prefix;
+        // The producer may restore a symbol name, preserving the independent
+        // address in the backing identifier and the asm label. Synthetic
+        // aliases must still agree exactly with that address and offset.
+        const numeric = /^unk_([0-9a-fA-F]{1,16})$/.exec(m[1]);
+        if (names.has(m[1]) || offset < 0 || offset >= (size ?? 65536) || (first && offset !== 0) ||
+            (numeric ? address + BigInt(offset) !== BigInt('0x' + numeric[1])
+              : /^unk_/.test(m[1]) || isReservedGlobalSymbolName(m[1]) || KEYWORDS.has(m[1]))) return null;
+        names.add(m[1]);
+        if (ro) readBounds.set(m[1], size - offset);
+        extent = Math.max(extent, offset + 1);
+        aliases.push({ aliasName:m[1], baseLabel:name, offset, defineLine:lines[i++], undefLine:`#undef ${m[1]}` });
+        first = false;
+      }
+      if (first) return null;
+    }
+    // REG-ELF-BSS-COMMON (ir-v2-elf-relocation.test.mjs). A direct
+    // writer can have a standalone default. Drop the complete, canonical
+    // block for this VA only. Keep the TU's external binding requirement.
+    if (live && lines[i] === '#ifndef HEX_EXTERNAL_BSS /* hex: shared output */') {
+      const bytes = /,([1-9]\d{0,4}),/.exec(lines[i+1])?.[1];
+      if (objects.length || aliases.length !== 1 || !bytes || Number(bytes) > 65536 ||
+          lines[i+1] !== bssCommonDeclaration(address, Number(bytes)) ||
+          lines[i+2] !== '#endif /* hex: shared output */') return null;
+      i += 3;
+    }
+    objects.push({ name, address, live:!!live, end:address + BigInt(extent), size, declaration });
+  }
+  // REG-TYPED-GUARD-GOT: the guard has a named external owner. Its
+  // former GOT page is not a storage address for the guard itself.
+  const guard = lines[i] === guardDeclaration ? lines[i++] : null;
+  if (guard) {
+    if (names.has('__stack_chk_guard')) return null;
+    names.add('__stack_chk_guard');
+  }
+  if (!objects.length && !guard) return null;
+  const adapted = [...lines.slice(0, start), ...lines.slice(i)].join('\n');
+  if (!extractFaithfulBodyText(adapted).ok) return null;
+  return { objects, aliases, names, readBounds, adapted, guard };
+}
+
+// REG-ELF-LIVE-EVIDENCE: an import from the native producer can
+// point into the same BSS array as a named legacy getter. Rebase only
+// if a unique live owner contains every advertised address. Otherwise
+// retain the independent VA import and its explicit link requirement.
+function shareLiveBindings(preludes, globals) {
+  const owners = globals.filter(g => g.liveBinding && g.declaration && g.size);
+  if (!owners.length) return;
+  for (const storage of preludes) {
+    if (!storage) continue;
+    // Only rebase with a complete access-width witness. A VA may be
+    // the final byte of a symbol, yet an indexed or wider use may reach
+    // beyond it. Retain the separate import in that case.
+    const body = declarationBearingText(extractFaithfulBodyText(storage.adapted).bodyText);
+    const load = /^\s*\{\s*return\s+\*\(\s*(u?int(?:8|16|32|64)_t|float|double)\s*\*\s*\)\s*([A-Za-z_]\w*)\s*;\s*\}\s*$/.exec(body);
+    const byte = /^\s*\{\s*return\s+([A-Za-z_]\w*)\[0\]\s*;\s*\}\s*$/.exec(body);
+    if (!load && !byte) continue;
+    const access = load ? load[2] : byte[1];
+    const width = load ? mayAliasSpecForCType(load[1]).width : 1;
+    storage.objects = storage.objects.filter(obj => {
+      if (obj.size != null) return true;
+      const found = owners.filter(g => BigInt(g.address) <= obj.address && obj.end <= BigInt(g.address) + BigInt(g.size));
+      if (found.length !== 1 || storage.names.has(found[0].name)) return true;
+      const owner = found[0];
+      const offset = obj.address - BigInt(owner.address);
+      const used = storage.aliases.find(a => a.baseLabel === obj.name && a.aliasName === access);
+      if (!used || offset + BigInt(used.offset + width) > BigInt(owner.size)) return true;
+      for (const alias of storage.aliases) {
+        if (alias.baseLabel !== obj.name) continue;
+        alias.baseLabel = owner.name;
+        alias.defineLine = `#define ${alias.aliasName} (${owner.name} + ${offset + BigInt(alias.offset)})`;
+      }
+      storage.names.delete(obj.name);
+      return false;
+    });
+  }
+}
+
+// Two snapshots of overlapping bytes must never become independent C
+// objects. Equal declarations share storage, all other overlaps fail closed.
+function conflictingIrStorage(preludes, globals) {
+  if (!preludes.some(Boolean)) return new Set();
+  const ranges = globals.filter(g => g.certainty !== 'overlaid-storage').map(g => ({
+    live:g.liveBinding, address:BigInt(g.address), end:BigInt(g.address) + (declaredGlobalByteExtent(g.declaration) ?? BigInt(g.size || 1)),
+  }));
+  for (const prelude of preludes) if (prelude) ranges.push(...prelude.objects);
+  ranges.sort((a, b) => a.address < b.address ? -1 : a.address > b.address ? 1 : 0);
+  const conflicts = new Set();
+  let active;
+  for (const row of ranges) {
+    if (active && active.end > row.address && !(active.live && row.live) &&
+        (row.declaration !== active.declaration || conflicts.has(active.name))) {
+      if (active.name) conflicts.add(active.name);
+      if (row.name) conflicts.add(row.name);
+    }
+    if (!active || active.end < row.end) active = row;
+  }
+  return conflicts;
+}
+
+// REG-TU-IR-ACCESS (reg-ir-v2-unk-symbol-name.test.mjs). The storage
+// element type is a byte, even when the producer prints a word read.
+// Retain the same width, signedness and full address expression. Only
+// change the type token of an immediate memory access to the existing
+// GNU C alignment-one, may_alias typedef. Never edit literals/comments.
+function storageAccessBody(body, storage, declarations, headers, unresolvedRows) {
+  const code = declarationBearingText(body);
+  const access = /\*\(\s*(u?int(?:16|32|64)_t|float|double)\s*\*\s*\)\s*(?:\(\s*\(\s*(?:uint64_t|uintptr_t)\s*\)\s*)?([A-Za-z_]\w*)\b/g;
+  const proven = new Set();
+  let result = '', pos = 0;
+  for (const m of code.matchAll(access)) {
+    if (!storage.names.has(m[2])) continue;
+    const { ptrType:type, width } = mayAliasSpecForCType(m[1]);
+    const atName = m.index + m[0].length - m[2].length;
+    if (storage.readBounds.get(m[2]) >= width &&
+        /^\s*;/.test(code.slice(atName + m[2].length)) &&
+        /\breturn\s*$/.test(code.slice(0, m.index))) proven.add(atName);
+    const at = m.index + m[0].indexOf(m[1]);
+    declarations.add(MAY_ALIAS_TYPEDEFS.get(type));
+    headers.add('<stdint.h>');
+    result += body.slice(pos, at) + type;
+    pos = at + m[1].length;
+  }
+  // Only direct, bounded reads prove complete use of an immutable
+  // snapshot. Preserve other source (including escapes) with its unmet
+  // storage requirement explicit. Live imports are already unresolved.
+  const pending = new Set();
+  for (const m of code.matchAll(/\b[A-Za-z_]\w*\b/g)) {
+    const bound = storage.readBounds.get(m[0]);
+    if (bound == null || proven.has(m.index)) continue;
+    const byte = /^\[(0|[1-9]\d{0,4})\]\s*;/.exec(code.slice(m.index + m[0].length));
+    if (byte && Number(byte[1]) < bound && /\breturn\s*$/.test(code.slice(0, m.index))) continue;
+    pending.add(m[0]);
+  }
+  for (const name of pending) unresolvedRows.push(unresolved('unresolved-global-use', name, 'unverified-immutable-storage-access'));
+  return result + body.slice(pos);
+}
+
+// REG-TU-JUMP-CONTEXT: C 7.13.1.1 does not allow a setjmp macro in
+// an initializer or return expression. Preserve the original body as
+// evidence, but do not claim such a unit is complete. Restrict verified
+// uses to simple controlling expressions over a known jmp_buf.
+function jumpContextIssue(signature, body) {
+  const code = declarationBearingText(body);
+  if (!/\b_?setjmp\s*\(/.test(code)) {
+    if (/\b_?setjmp\b/.test(code)) return 'unverified-jump-buffer';
+    return /\blongjmp\b/.test(code) ? 'unverified-jump-target' : null;
+  }
+  const initialized = new Set();
+  // REG-TU-JUMP-LIFETIME: only a parameter or an earlier top-level
+  // declaration in this function attests to the buffer binding. Decline
+  // to infer shadowing through nested scopes or arbitrary declarators.
+  const parameters = new Set([...signature.matchAll(/\bjmp_buf\s+([A-Za-z_]\w*)\s*(?=[,)])/g)].map(m => m[1]));
+  for (const m of code.matchAll(/\b(_?setjmp)\s*\(/g)) {
+    const rest = code.slice(m.index);
+    const call = /^_?setjmp\s*\(\s*([A-Za-z_]\w*)\s*\)/.exec(rest);
+    const before = code.slice(1, m.index);
+    if (!call || /[{}]/.test(before)) return 'unverified-jump-buffer';
+    const local = new RegExp(`(?:^|;)\\s*jmp_buf\\s+${call[1]}\\s*;`).test(before);
+    if (parameters.has(call[1]) === local) return 'unverified-jump-buffer';
+    initialized.add(call[1]);
+    const control = /\b(?:if|while|switch)\s*\(\s*(!?)\s*$/.exec(code.slice(0, m.index));
+    const tail = rest.slice(call[0].length);
+    if (!control || !(control[1] ? /^\s*\)/ : /^\s*(?:(?:==|!=|<|>|<=|>=)\s*0\s*)?\)/).test(tail)) {
+      return 'unsupported-setjmp-context';
+    }
+  }
+  // REG-TU-JUMP-TARGET: accept only the small control-flow shape for
+  // which the save dominates the matching jump. This also excludes
+  // indirect calls, assignments through aliases, and clobbered locals
+  // without trying to enumerate every possible C side effect.
+  for (const m of code.matchAll(/\blongjmp\s*\(/g)) {
+    const arg = /^\s*([A-Za-z_]\w*)\s*,/.exec(code.slice(m.index + m[0].length));
+    if (!arg || !initialized.has(arg[1])) return 'unverified-jump-target';
+  }
+  const save = /^\{\s*(?:jmp_buf\s+([A-Za-z_]\w*)\s*;\s*)?if\s*\(\s*_?setjmp\s*\(\s*([A-Za-z_]\w*)\s*\)\s*\)\s*return\s+\d+\s*;\s*/.exec(code);
+  if (!save || (save[1] && save[1] !== save[2]) || !code.endsWith('}')) return 'unverified-returns-twice-state';
+  const tail = code.slice(save[0].length, -1).trim();
+  if (/^return\s+\d+\s*;$/.test(tail)) return null;
+  const jump = /^(?:if\s*\(\s*([A-Za-z_]\w*)\s*\)\s*)?longjmp\s*\(\s*([A-Za-z_]\w*)\s*,\s*\d+\s*\)\s*;\s*(return\s+\d+\s*;)?$/.exec(tail);
+  if (!jump || jump[2] !== save[2] ||
+      (jump[1] && (!jump[3] || !new RegExp(`\\bint\\s+${jump[1]}\\s*[,)]`).test(signature)))) {
+    return 'unverified-returns-twice-state';
+  }
+  return null;
+}
+
 function faithfulBodyEligibility(fn, context) {
   const original = String(fn?.pseudocode ?? fn?.source ?? '');
   if (!original.trim()) return { eligible:false, reason:'body-empty' };
@@ -1651,7 +2039,11 @@ function faithfulBodyEligibility(fn, context) {
   const bodyText = extracted.bodyText;
   if (!bodyText.startsWith('{')) return { eligible:false, reason:'body-start-unavailable' };
   if (!hasBalancedBraces(bodyText)) return { eligible:false, reason:'body-braces-unbalanced' };
-  const rawCodeText = declarationBearingText(bodyText);
+  // REG-TU-JUMP-TARGET: (longjmp)(...) is a function call too. Feed
+  // it through the same identifier and arity checks, preserving offsets
+  // and the original emitted body. setjmp itself may be a macro.
+  const rawCodeText = declarationBearingText(bodyText).replace(
+    /\(\s*longjmp\s*\)(?=\s*\()/g, text => text.replace(/[()]/g, ' '));
   const { maskedCodeText: codeText, bitcastMemberTokenOffsets } = maskAnonymousUnionBitcasts(rawCodeText);
   if (/\b(?:typedef|struct|union|enum)\b/.test(codeText)) return { eligible:false, reason:'typelike-declaration-unavailable' };
   const labelAnalysis = analyzeLabelsAndGotos(codeText, context);
@@ -1829,7 +2221,9 @@ function faithfulBodyEligibility(fn, context) {
 
 function emittedFunctionAlias(fn, index) {
   const text = String(fn?.signature ?? fn?.pseudocode ?? '');
-  const match = /^\s*[^();{}]+\s+([^\s(]+)\s*\(/.exec(text);
+  // REG-ELF-LOCAL-BSS: in uint8 *get_bytes(void), the star belongs
+  // to the result type. Keep the same name in the call and body scans.
+  const match = /^\s*[^();{}]+\s+\**([A-Za-z_]\w*)\s*\(/.exec(text);
   const candidate = match?.[1] ?? null;
   return candidate && C_IDENTIFIER.test(candidate) ? candidate : `hex_tu_fn_${index}`;
 }
@@ -2034,8 +2428,18 @@ function globalRecords(fn, symbolFor, preStrippedPseudocode = null, preDeclBeari
     remember(address, match[0], explicitType, explicit?.provenance ?? 'rendered-global-reference', explicit?.size ?? null, true, explicitArray ? { arrayType: `${explicitArray.elem}[${explicitArray.bound}]` } : null);
   }
   for (const entry of fn?.ctx?.renderedGlobals || []) {
-    if (typeof entry?.name !== 'string' || !C_IDENTIFIER.test(entry.name) || /^global_[0-9A-F]+$/.test(entry.name) || entry.address == null) continue;
+    if (typeof entry?.name !== 'string' || !C_IDENTIFIER.test(entry.name) || entry.address == null) continue;
     if (!presentIdentifiers.has(entry.name)) continue;
+    if (/^global_[0-9A-F]+$/.test(entry.name)) {
+      // REG-ELF-LIVE-EVIDENCE: use a rendered, single-width scalar
+      // access to constrain an interior alias. Do not turn its observed
+      // width into an independent type or backing storage declaration.
+      const seen = records.get(addressKey(entry.address));
+      if (seen?.renderedNames.has(entry.name) && !entry.mixedSize && [1, 2, 4, 8, 16].includes(entry.size)) {
+        seen.sizes.add(entry.size);
+      }
+      continue;
+    }
     const explicit = explicitGlobalEvidence(fn, entry.address, entry.name, evidenceIndex);
     const rawExplicit = explicit?.type ?? explicit?.cType ?? '';
     const explicitType = normalizedType(rawExplicit);
@@ -2056,6 +2460,21 @@ function globalRecords(fn, symbolFor, preStrippedPseudocode = null, preDeclBeari
     remember(entry.address, entry.name, normalizedType(entry.type), entry.provenance, null, false);
   }
 
+  // Preserve independent VA evidence even if the parent object is
+  // absent. Require a matching identifier and address in this body.
+  for (const binding of fn?.ctx?.liveGlobalBindings || []) {
+    const row = records.get(addressKey(binding.address));
+    if (!row?.renderedNames.has(binding.name)) continue;
+    if (binding.interior && binding.size == null) {
+      row.liveInterior = true;
+      if (!binding.scalar) row.isRenderedAddress = true;
+    } else {
+      if (!row.isRenderedAddress || !Number.isInteger(binding.size) || binding.size < 1 || binding.size > 65536) continue;
+      (row.liveSizes ??= new Set()).add(binding.size);
+      if (binding.extentConflict) row.liveExtentConflict = true;
+    }
+    row.provenance.add('elf-local-live-binding');
+  }
   const preludeArrayGlobals = extractUnresolvedArrayGlobalsFromPrelude(rawPseudocode);
   const subscriptedNames = new Set();
   for (const match of strippedCode.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\[/g)) {
@@ -2172,6 +2591,157 @@ function declarationSectionText(declarations) {
     .join('\n');
 }
 
+// REG-ELF-IMAGE-LINK (wasm-ir-v2-unk-globals.test.mjs): the linker can
+// resolve a call to unk_20060 against a BSS definition. Check the actual
+// output, including helper blocks and fallback imports, and the standalone
+// consumers that may be compiled separately. Only the owner's own extern
+// may claim its asm label. Unknown assembly cannot prove disjoint names.
+function conflictsWithImageSymbols(owners, functions, source) {
+  const symbols = new Set(owners.map(g => `unk_${BigInt(g.address).toString(16)}`));
+  const declarations = new Set(owners.map(g => g.declaration));
+  for (const g of owners) {
+    declarations.add(namedGlobalAddressPreludeText(g.name, BigInt(g.address), g.size, true));
+    // REG-ELF-BSS-COMMON: the standalone line is stripped. Only ignore its
+    // exact spelling for this verified extent, never arbitrary assembler.
+    declarations.add(bssCommonDeclaration(BigInt(g.address), g.size));
+  }
+  const conflict = text => {
+    const other = text.replace(/\\\r?\n/g, '').split(/\r?\n/).filter(line => !declarations.has(line.trim())).join('\n');
+    const code = declarationBearingText(other);
+    for (const match of code.matchAll(/\b(?:unk_[a-f0-9]+|__asm__|__asm|asm)\b/g)) {
+      if (symbols.has(match[0])) return true;
+      if (match[0].startsWith('unk_')) continue;
+      const label = /^(?:__asm__|__asm|asm)\s*\(\s*"([A-Za-z_]\w*)"\s*\)/.exec(other.slice(match.index));
+      if (!label || symbols.has(label[1])) return true;
+    }
+    return false;
+  };
+  return conflict(source) || functions.some(fn => conflict(fn.originalPseudocode));
+}
+
+// REG-ELF-IMAGE-OWNER (wasm-ir-v2-unk-globals.test.mjs): a getter and a
+// writer compiled separately must observe the same bytes. Emit one strong
+// definition per VA in a separate, explicitly requested cold-start object.
+// Never make the ordinary extern declarations weak or self-initializing.
+function imageZeroFillProvider(globals, unresolved, functions, options, unitSource, liveViews) {
+  const refuse = reason => Object.freeze({source:null, objects:Object.freeze([]), reason});
+  const owners = globals.filter(g => g.liveBinding);
+  if (!owners.length) return refuse('no-local-zero-fill-binding');
+  if (owners.length > 32) return refuse('zero-fill-binding-limit');
+  // A partial live range (including a word starting on the final byte)
+  // needs an independent owner. Do not satisfy even its base by accident.
+  if (functions.some(f => f.syntaxOnly) ||
+      unresolved.some(r => r.kind.startsWith('unresolved-global') && r.reason !== 'requires-live-image-storage') ||
+      globals.some(g => g.provenance.includes('linked-image-binding')) ||
+      owners.some(g => !g.size || g.liveInterior || !g.declaration ||
+        !g.provenance.includes('elf-local-live-binding'))) return refuse('incomplete-live-storage-evidence');
+
+  if (conflictsWithImageSymbols(owners, functions, unitSource)) return refuse('conflicting-zero-fill-symbol');
+
+  // Recheck the selected image in one native batch. Neither DWARF nor
+  // a cached renderer extent can attest to relocation-free NOBITS bytes.
+  const addresses = owners.map(g => BigInt(g.address));
+  const sizes = wasmElfLocalBssSizes(options.fileBytes, addresses, options);
+  if (!sizes || owners.some((g, i) => sizes.get(addresses[i]) !== g.size)) {
+    return refuse('unverified-image-zero-fill');
+  }
+  // globals are in VA order. Preserve all distances without manufacturing
+  // any storage between disjoint objects or coalescing ambiguous aliases.
+  const start = addresses[0];
+  let end = start;
+  for (const [i, g] of owners.entries()) {
+    if (addresses[i] !== end) return refuse('noncontiguous-zero-fill');
+    end += BigInt(g.size);
+  }
+  const viewAddresses = new Map();
+  for (const g of globals) {
+    if (g.liveBinding) continue;
+    // REG-ELF-IMAGE-VIEW: overlaid-storage alone does not prove a
+    // usable alias. Require an actual bounds-checked use of this row.
+    const view = liveViews.get(g.address);
+    if (view && !view.conflict && view.name === g.name && view.width === g.size &&
+        g.certainty === 'overlaid-storage' && !g.declaration &&
+        g.provenance.every(p => p === 'rendered-global-reference')) {
+      if (viewAddresses.has(g.name)) return refuse('ambiguous-zero-fill-overlap');
+      viewAddresses.set(g.name, g.address);
+      continue;
+    }
+    const at = BigInt(g.address);
+    if (at < end && (!g.size || at + BigInt(g.size) > start)) return refuse('ambiguous-zero-fill-overlap');
+  }
+  // REG-ELF-IMAGE-OWNER: display precedence may discard a second,
+  // conflicting 12-byte DWARF record. Check every producer independently,
+  // including the address behind a matching display name.
+  const byAddress = new Map(owners.map(g => [g.address, g]));
+  const byName = new Map(owners.map(g => [g.name, g]));
+  if (byName.size !== owners.length) return refuse('ambiguous-zero-fill-name');
+  for (const fn of functions) {
+    for (const binding of fn.ctx?.liveGlobalBindings || []) {
+      const owner = byAddress.get(addressText(binding.address));
+      if (binding.provenance !== 'elf-local-live-binding' || !owner ||
+          owner.name !== binding.name || binding.size !== owner.size || binding.extentConflict ||
+          binding.type !== owner.type) return refuse('unverified-live-binding');
+    }
+    const evidence = fn.imageGlobalEvidence ?? fn.globalEvidence ?? [];
+    if (!Array.isArray(evidence)) return refuse('unverified-global-evidence');
+    for (const row of evidence) {
+      const address = addressText(row?.address);
+      if (viewAddresses.has(row?.name)) {
+        const view = liveViews.get(address);
+        if (viewAddresses.get(row.name) !== address || !view.users.has(fn.index) ||
+            row.provenance != null || row.size !== view.width ||
+            mayAliasSpecForCType(row.type ?? row.cType)?.ptrType !== view.ptrType ||
+            (row.cType != null && mayAliasSpecForCType(row.cType)?.ptrType !== view.ptrType)) {
+          return refuse('conflicting-zero-fill-witness');
+        }
+        continue;
+      }
+      const owner = byName.get(row?.name) ?? byAddress.get(address);
+      if (!owner) {
+        if (address && BigInt(address) < end) {
+          const extent = addressKey(row.size);
+          if (BigInt(address) >= start || (extent && BigInt(address) + BigInt(extent) > start)) {
+            return refuse('ambiguous-zero-fill-overlap');
+          }
+        }
+        continue;
+      }
+      const type = row.type ?? row.cType;
+      if ((row.address != null && address !== owner.address) || (row.size != null && row.size !== owner.size) ||
+          (type != null && type !== owner.type && type !== 'uint8_t[]')) return refuse('conflicting-zero-fill-witness');
+    }
+  }
+  const objects = owners.map((g, i) => Object.freeze({
+    address:g.address, size:g.size, symbol:`unk_${addresses[i].toString(16)}`, provenance:'elf-local-live-binding',
+  }));
+  // One ELF section keeps adjacent addresses adjacent under optimization
+  // and section GC. Match the original page offset for 4/16/64 KiB pages.
+  // Prefix alignment padding is outside every exported symbol.
+  const asm = ['.pushsection .bss.hex_image,"aw",%nobits', '.balign 65536'];
+  if (start & 65535n) asm.push(`.skip ${start & 65535n}`);
+  for (const {symbol, size} of objects) {
+    asm.push(`.globl ${symbol}`, `.type ${symbol}, %object`, `${symbol}:`, `.zero ${size}`, `.size ${symbol}, ${size}`);
+  }
+  asm.push('.popsection');
+  const source = [
+    '/* Hex ELF cold-start BSS. Compile as GNU C and link exactly once for one image.',
+    ' * Only the listed objects start at zero. Supply startup writes and other imports separately.',
+    ' * Omit this file when binding to existing live state. */',
+    '__asm__(',
+    ...asm.map(line => '    ' + JSON.stringify(line + '\n')),
+    ');', '',
+  ].join('\n');
+  return Object.freeze({source, objects:Object.freeze(objects), reason:null});
+}
+
+/**
+ * Package one image's selected functions. With imageZeroFillProvider:true
+ * and fileBytes from that image, also return a separate cold-start provider
+ * for verified local BSS. Collect every consumer in this call and link the
+ * provider once, even when compiling the consumers as separate files. A
+ * refused provider has source:null and an explicit reason. No change to
+ * unit.source, live link requirements or completeness is implied.
+ */
 export function buildCTranslationUnit(functions, options = {}) {
   if (!Array.isArray(functions) || !functions.length) throw new TypeError('translation-unit-functions-required');
   const symbolFor = typeof options.symbolFor === 'function' ? options.symbolFor : () => null;
@@ -2199,6 +2769,11 @@ export function buildCTranslationUnit(functions, options = {}) {
   const helperMap = new Map();
   const unresolvedRows = [];
   const unresolvedGlobalNames = new Set();
+  const orderedFpSources = new Array(functions.length);
+  const orderedFpDefinitions = new Map();
+  const wordAliasSources = new Array(functions.length);
+  const threadPointerSources = new Array(functions.length);
+  const irStorage = new Array(functions.length);
   const strippedByIndex = new Array(functions.length);
   const windowAliasesByIndex = new Array(functions.length);
   const fnDirectGlobalsByIndex = new Array(functions.length);
@@ -2226,13 +2801,34 @@ export function buildCTranslationUnit(functions, options = {}) {
 
   const usedEmittedNames = new Set();
   const standaloneIncludes = [];
+  const standaloneReturnViews = new Set();
   const normalizedFunctions = functions.map((fn, index) => {
     const originalPseudocode = String(fn?.pseudocode ?? fn?.source ?? '');
+    wordAliasSources[index] = wordAliasSource(originalPseudocode);
+    const ordered = orderedFpSources[index] = orderedFpSource(originalPseudocode);
+    for (const [name, block] of ordered?.blocks ?? []) {
+      if (orderedFpDefinitions.has(name) && orderedFpDefinitions.get(name) !== block.text)
+        orderedFpDefinitions.set(name, null);
+      else orderedFpDefinitions.set(name, block.text);
+    }
+    const input = ordered?.adapted ?? wordAliasSources[index] ?? originalPseudocode;
+    irStorage[index] = irStoragePrelude(input);
+    threadPointerSources[index] = arm64ThreadPointerSource(input);
+    const functionText = irStorage[index]?.adapted ?? threadPointerSources[index] ?? input;
     const suppliedSignature = String(fn?.signature ?? '');
-    const originalSignature = looksLikeSignature(suppliedSignature)
+    // REG-FP-REDUCTION-VIEWS (practical-faithful-tu.test.mjs). A standalone
+    // selector may have a cached "float measure(...)" view. Neither branch
+    // supplies a public prototype. Require both real directives outside
+    // comments and literals so ordinary ambiguous calls keep their context.
+    if (functionText.includes('HEX_A64_RETURN_X0')) {
+      const code = declarationBearingText(functionText);
+      if (/^[ \t]*#ifdef HEX_A64_RETURN_X0[ \t]*$/m.test(code) &&
+          /^[ \t]*#ifndef HEX_A64_RETURN_FP[ \t]*$/m.test(code)) standaloneReturnViews.add(index);
+    }
+    const originalSignature = standaloneReturnViews.has(index) ? '' : looksLikeSignature(suppliedSignature)
       ? suppliedSignature
-      : (signatureFromText(originalPseudocode) ?? (suppliedSignature || originalPseudocode.split(/\r?\n/, 1)[0] || ''));
-    let emittedName = emittedFunctionAlias({ signature: originalSignature, pseudocode: originalPseudocode }, index);
+      : (signatureFromText(functionText) ?? (suppliedSignature || originalPseudocode.split(/\r?\n/, 1)[0] || ''));
+    let emittedName = emittedFunctionAlias({ signature: originalSignature, pseudocode: functionText }, index);
     const baseEmittedName = emittedName;
     if (usedEmittedNames.has(emittedName)) {
       const addrSuffix = addressKey(functionAddress(fn));
@@ -2255,7 +2851,7 @@ export function buildCTranslationUnit(functions, options = {}) {
     for (const header of extractStandardHeaderIncludes(originalPseudocode)) {
       standaloneIncludes.push({ index, header });
     }
-    for (const helperBlock of extractHelperPreludeBlocks(originalPseudocode)) {
+    for (const helperBlock of extractHelperPreludeBlocks(functionText)) {
       const blockText = helperBlock.lines.join('\n');
       if (!hoistedHelperBlocks.has(helperBlock.key)) {
         hoistedHelperBlocks.set(helperBlock.key, blockText);
@@ -2263,7 +2859,7 @@ export function buildCTranslationUnit(functions, options = {}) {
       for (const helperName of helperBlock.names) hoistedHelperNames.add(helperName);
       headersForText(blockText, headers);
     }
-    const strippedPseudocode = stripStandaloneGlobalPreludeLines(originalPseudocode);
+    const strippedPseudocode = stripStandaloneGlobalPreludeLines(functionText);
     strippedByIndex[index] = strippedPseudocode;
     // A function's own typedef lines are never emitted (a faithful body is
     // the text after its signature), so they cannot stand in for the contract.
@@ -2308,7 +2904,7 @@ export function buildCTranslationUnit(functions, options = {}) {
     let attributedToSelected = false;
     for (const id of new Set(text.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || [])) {
       if (HEADER_TYPE_NAME_RE.test(id) && !STDINT_STDDEF_TYPE_NAMES.has(id)) return false;
-      if (standardHeaderForIdentifier(id) !== header) continue;
+      if ((TU_LIBRARY_HEADERS.get(id) ?? standardHeaderForIdentifier(id)) !== header) continue;
       if (!selectedNames.has(id)) return false;
       attributedToSelected = true;
     }
@@ -2339,8 +2935,17 @@ export function buildCTranslationUnit(functions, options = {}) {
         unresolvedRows.push(unresolved('unresolved-call', addressText(call.target) ?? 'unknown_call', 'callee-identity-unavailable'));
         continue;
       }
-      if (!selected && STANDARD_C_LIBRARY_HEADERS.has(name)) {
-        headers.add(STANDARD_C_LIBRARY_HEADERS.get(name));
+      if (!selected && TU_LIBRARY_HEADERS.has(name)) {
+        headers.add(TU_LIBRARY_HEADERS.get(name));
+        if (name === '_setjmp') {
+          const args = call.prototype ? prototypeArguments(call.prototype) : null;
+          const type = call.prototype?.returnType ?? call.prototype?.type;
+          if (!/\b_?setjmp\s*\(/.test(declarationBearingText(strippedByIndex[fn.index])) ||
+              (args && args.length !== 1) || call.prototype?.returnsValue === false ||
+              call.prototype?.variadic || (type && !/^(int|int32_t|int32)$/.test(type))) {
+            unresolvedRows.push(unresolved('unresolved-jump-context', fn.name, 'unverified-setjmp-import'));
+          }
+        }
         continue;
       }
       let declaration = null;
@@ -2416,6 +3021,9 @@ export function buildCTranslationUnit(functions, options = {}) {
         if (global.isRenderedAddress) prior.isRenderedAddress = true;
         for (const provenance of global.provenance) prior.provenance.add(provenance);
         for (const size of global.sizes) prior.sizes.add(size);
+        for (const size of global.liveSizes || []) (prior.liveSizes ??= new Set()).add(size);
+        if (global.liveInterior) prior.liveInterior = true;
+        if (global.liveExtentConflict) prior.liveExtentConflict = true;
         if (global.hasArraySubscriptUse) prior.hasArraySubscriptUse = true;
       }
       for (const name of global.names) registerGlobalName(name, key);
@@ -2450,14 +3058,21 @@ export function buildCTranslationUnit(functions, options = {}) {
       }
     }
 
-    for (const name of callLikeCallees(fnScanSource, fnDeclBearing)) {
+    // REG-FP-REDUCTION-VIEWS. The withheld standalone body can contain
+    // #pragma message(...) alongside a real extern int32_t message in the
+    // unit. Its directives and private helpers do not declare callees.
+    // The independent IR call and global evidence above still applies.
+    const textualCallees = standaloneReturnViews.has(fn.index) ? [] : callLikeCallees(fnScanSource, fnDeclBearing);
+    for (const name of textualCallees) {
+      if (name === TPIDR_READ && threadPointerSources[fn.index]) continue;
+      if (orderedFpSources[fn.index]?.blocks.has(name)) continue;
       if (selectedNames.has(name)) continue;
       if (prototypeNames.has(name)) continue;
       if (helperMap.has(name)) continue;
       if (hoistedHelperNames.has(name)) continue;
       if (SAFE_COMPILER_BUILTINS.has(name)) continue;
-      if (STANDARD_C_LIBRARY_HEADERS.has(name)) {
-        headers.add(STANDARD_C_LIBRARY_HEADERS.get(name));
+      if (TU_LIBRARY_HEADERS.has(name)) {
+        headers.add(TU_LIBRARY_HEADERS.get(name));
         continue;
       }
       if (isReservedCompilerSymbol(name)) {
@@ -2595,6 +3210,21 @@ export function buildCTranslationUnit(functions, options = {}) {
     return Object.freeze({ name:row.name, address:row.address, declaration:null, evidence:'conflicting-prototype-evidence', exact:false });
   }).sort(compareAddressThenName);
 
+  // REG-ELF-DISPUTED-INTERIOR: these are possible live spans, never
+  // bounds for arithmetic. A disagreement about the end does not make
+  // a separately observed VA available for binding by its C name.
+  // REG-ELF-OVERLAP-WIDTH: a different function may be the only
+  // witness for the array. Compare at most 15 following byte addresses,
+  // without treating an observed scalar width as an object extent.
+  const liveStarts = new Set();
+  const disputedSpans = [];
+  for (const row of globalMap.values()) {
+    if (row.liveSizes?.size) liveStarts.add(row.address);
+    if (!row.liveSizes?.size || (!row.liveExtentConflict && row.liveSizes.size === 1)) continue;
+    for (const size of row.liveSizes) disputedSpans.push({ start:row.address, end:row.address + BigInt(size) });
+  }
+  const disputedInterior = address => disputedSpans.some(span => span.start < address && address < span.end);
+
   // REG-GLOBAL-WINDOW-ALIAS / N1 & N4: build a TU-wide address-to-backing-storage
   // map across all functions BEFORE emitting global declarations so a memory
   // address aliased into `garr + offset` in one function is NEVER split into a
@@ -2604,6 +3234,7 @@ export function buildCTranslationUnit(functions, options = {}) {
   const provenExtentByBaseLabel = new Map();
   for (const fn of normalizedFunctions) {
     for (const wa of windowAliasesByIndex[fn.index] || []) {
+      if (wa.independent || disputedInterior(wa.address)) continue;
       const addrKey = addressKey(wa.address);
       if (addrKey == null) continue;
       const offset = BigInt(`0x${wa.offsetHex}`);
@@ -2638,6 +3269,19 @@ export function buildCTranslationUnit(functions, options = {}) {
     // PR #10074 review (Devin 4959285794): an offset-0 window alias
     // (`global_220180` == `garr + 0x0`) shares the BASE's own address; the
     // base row itself must stay declared, or the alias has nothing to name.
+    let leading = false;
+    if (liveStarts.size && !row.liveSizes?.size && !row.isRenderedAddress) {
+      const widths = [...row.sizes, ...[...row.irTypes, ...row.renderedStorageTypes, ...row.closureBinaryTypes].map(typeByteSizeForTu)];
+      const maxWidth = widths.reduce((n, w) => w > n && w <= 16 ? w : n, 0);
+      for (let i = 1; i < maxWidth && !leading; i++) leading = liveStarts.has(row.address + BigInt(i));
+    }
+    const interior = !row.liveSizes?.size && (row.liveInterior || leading || disputedInterior(row.address));
+    if (interior && !row.isRenderedAddress && !row.irArrayTypes.size && !row.hasArraySubscriptUse) {
+      // Recover the width per function, since separate functions can
+      // legitimately use different widths at the same observed VA.
+      tuWindowBackingByAddr.set(key, { independent:true, baseLabel:null, offset:0n, address:row.address });
+      continue;
+    }
     const ownedBacking = tuWindowBackingByAddr.get(key);
     if (ownedBacking && !isWindowBaseRow(row, ownedBacking)) continue;
     const renderedNames = [...row.renderedNames].sort();
@@ -2657,8 +3301,23 @@ export function buildCTranslationUnit(functions, options = {}) {
     // value) AND conflicts with array-typed evidence (`irArrayTypes`, where bare
     // scalar writes like `garr++` do not compile).
     const hasNonArrayObjectEvidence = irTypes.length > 0 || closureBinaryTypes.length > 0 || renderedStorageTypes.length > 0;
+    // REG-ELF-LIVE-IDENTITY: a disputed extent cannot be restored by
+    // merging a second producer that only observed the same ELF size.
+    const liveSize = !row.liveExtentConflict && row.liveSizes?.size === 1 ? [...row.liveSizes][0] : null;
     if (renderedNames.length > 1) {
       reason = 'conflicting-rendered-global-identifiers';
+    } else if (row.liveSizes?.size || interior) {
+      // REG-ELF-LIVE-EVIDENCE: DWARF and linker identity are orthogonal.
+      // Even on a type conflict, retain the named import and report the
+      // conflicting witness rather than linking to an unrelated C name.
+      const va = row.address.toString(16);
+      resolvedType = `uint8_t[${liveSize ?? ''}]`;
+      declaration = `extern uint8_t ${name}[${liveSize ?? ''}] __asm__("unk_${va}");`;
+      if ((!liveSize && !interior) || hasNonArrayObjectEvidence || [...row.sizes].some(n => n !== liveSize) ||
+          irArrayTypes.some(t => t !== resolvedType && t !== 'uint8_t[]')) {
+        unresolvedRows.push(unresolved('unresolved-global', name, 'conflicting-live-storage-extent', {address:addressText(row.address)}));
+      }
+      unresolvedRows.push(unresolved('unresolved-global', name, 'requires-live-image-storage', {address:addressText(row.address)}));
     } else if (row.isRenderedAddress && hasNonArrayObjectEvidence) {
       reason = 'conflicting-global-type-evidence';
     } else if (irArrayTypes.length > 0 && hasNonArrayObjectEvidence) {
@@ -2706,7 +3365,8 @@ export function buildCTranslationUnit(functions, options = {}) {
     }
     globals.push(Object.freeze({
       name, address:addressText(row.address), declaration, type:resolvedType,
-      size:[...row.sizes].sort((a, b) => a - b)[0] ?? null, provenance:[...row.provenance].sort(),
+      size:row.liveSizes?.size || interior ? liveSize : [...row.sizes].sort((a, b) => a - b)[0] ?? null,
+      ...(row.liveSizes?.size || interior ? {liveBinding:true} : {}), ...(interior ? {liveInterior:true} : {}), provenance:[...row.provenance].sort(),
       certainty:declaration ? 'evidence-backed-nonexact' : 'unresolved', exact:false,
     }));
   }
@@ -2715,14 +3375,16 @@ export function buildCTranslationUnit(functions, options = {}) {
   // Compute confirmed byte bounds for every base backing global in the TU.
   const globalDeclByName = new Map();
   const confirmedExtentByBaseLabel = new Map();
+  const liveOwners = new Map();
   const nonOverlaidGlobalAddrs = [];
   for (const row of globals) {
     if (row.declaration && C_IDENTIFIER.test(row.name)) {
       globalDeclByName.set(row.name, row.declaration);
-      const declExt = declaredGlobalByteExtent(row.declaration);
+      if (row.liveBinding) liveOwners.set(row.name, row);
+      const declExt = row.liveBinding && row.size ? BigInt(row.size) : declaredGlobalByteExtent(row.declaration);
       const provExt = provenExtentByBaseLabel.get(row.name) ?? null;
       if (declExt != null) confirmedExtentByBaseLabel.set(row.name, declExt);
-      else if (provExt != null) confirmedExtentByBaseLabel.set(row.name, provExt);
+      else if (!row.liveBinding && provExt != null) confirmedExtentByBaseLabel.set(row.name, provExt);
     }
     const rowKey = addressKey(row.address);
     if (rowKey != null) nonOverlaidGlobalAddrs.push(BigInt(rowKey));
@@ -2762,6 +3424,7 @@ export function buildCTranslationUnit(functions, options = {}) {
   const windowBaseLabels = new Set();
   for (const backing of tuWindowBackingByAddr.values()) windowBaseLabels.add(backing.baseLabel);
   const ownersByIndex = globals.map((row) => {
+    if (row.liveInterior) return [];
     const rowKey = addressKey(row.address);
     if (rowKey == null) return [];
     const addr = BigInt(rowKey);
@@ -2825,12 +3488,13 @@ export function buildCTranslationUnit(functions, options = {}) {
   // object whenever `offset + accessWidth <= confirmedBaseExtent`; otherwise
   // fail closed explicitly (never split one address into two variables and
   // never claim `complete` when bounds are unconfirmed).
+  const liveViews = options.imageZeroFillProvider === true ? new Map() : null;
   const resolvedWindowAliasesByIndex = new Map();
   const addAliasForFn = (fnIdx, aliasName, baseLabel, baseDecl, offsetHex, ptrType) => {
     let list = resolvedWindowAliasesByIndex.get(fnIdx);
     if (!list) { list = []; resolvedWindowAliasesByIndex.set(fnIdx, list); }
     if (list.some((a) => a.aliasName === aliasName)) return;
-    const baseIsArray = /\[\s*\d*\s*\]\s*;/.test(baseDecl);
+    const baseIsArray = /\[\s*\d*\s*\]\s*(?:__asm__\("unk_[0-9a-f]+"\))?;/.test(baseDecl);
     const baseExpr = baseIsArray ? baseLabel : `&${baseLabel}`;
     const defineLine = `#define ${aliasName} (*(${ptrType} *)((uint8_t *)${baseExpr} + 0x${offsetHex})) /* hex: global window alias of ${baseLabel} */`;
     const undefLine = `#undef ${aliasName} /* hex: global window alias end */`;
@@ -2843,11 +3507,45 @@ export function buildCTranslationUnit(functions, options = {}) {
     }
   };
 
+  // REG-ELF-LIVE-BOUNDS: a word at the last byte of a symbol is not
+  // backed by that array. Keep the whole access at its VA and require a
+  // provider for the complete span. Both alias paths use the same proof.
+  const pendingAccesses = new Map();
+  // A shared VA may have several access widths. Keep the widest for
+  // overlap checks only, never as an assumed storage extent.
+  const accessWidths = new Map();
+  const needsSeparateAccess = (fnIdx, aliasName, label, address, offset, ptrType) => {
+    const owner = liveOwners.get(label);
+    if (label != null && !owner) return false;
+    const width = widthOfAliasPtrType(ptrType) ?? (label == null ? typeByteSizeForTu(ptrType) : null);
+    if (owner?.size && width && BigInt(owner.address) + offset === address &&
+        offset + BigInt(width) <= BigInt(owner.size)) return false;
+    const va = address.toString(16);
+    const name = `__hex_live_access_${va}`;
+    const declaration = `extern unsigned char ${name}[] __asm__("unk_${va}");`;
+    if (width) accessWidths.set(name, Math.max(width, accessWidths.get(name) ?? 0));
+    if (!pendingAccesses.has(name)) {
+      pendingAccesses.set(name, Object.freeze({
+        name, address:addressText(address), declaration, size:null, type:'unsigned char[]',
+        provenance:['linked-image-binding'], certainty:'evidence-backed-nonexact', exact:false,
+      }));
+    }
+    const type = ptrType === 'unsigned __int128' ? '__hex_alias_u128' : mayAliasSpecForCType(ptrType)?.ptrType ?? ptrType;
+    addAliasForFn(fnIdx, aliasName, name, declaration, '0', type);
+    unresolvedRows.push(unresolved('unresolved-global-use', aliasName,
+      'live-storage-access-outside-proven-extent', {address:addressText(address), width}));
+    return true;
+  };
+
   for (const fn of normalizedFunctions) {
     const seenForFn = new Set();
     for (const wa of windowAliasesByIndex[fn.index] || []) {
       if (seenForFn.has(wa.aliasName)) continue;
       seenForFn.add(wa.aliasName);
+      if (wa.independent || disputedInterior(wa.address)) {
+        needsSeparateAccess(fn.index, wa.aliasName, null, wa.address, 0n, wa.ptrType);
+        continue;
+      }
       const addrKey = addressKey(wa.address);
       const baseDecl = globalDeclByName.get(wa.label);
       if (!baseDecl || (addrKey != null && backingConflictAddrs.has(addrKey))) {
@@ -2862,7 +3560,8 @@ export function buildCTranslationUnit(functions, options = {}) {
       }
       const offset = BigInt(`0x${wa.offsetHex}`);
       const waWidth = widthOfAliasPtrType(wa.ptrType);
-      const explicitDeclExt = declaredGlobalByteExtent(baseDecl);
+      if (needsSeparateAccess(fn.index, wa.aliasName, wa.label, wa.address, offset, wa.ptrType)) continue;
+      const explicitDeclExt = confirmedExtentByBaseLabel.get(wa.label);
       if (explicitDeclExt != null && waWidth != null && offset + BigInt(waWidth) > explicitDeclExt) {
         if (!unresolvedGlobalNames.has(wa.aliasName)) {
           unresolvedGlobalNames.add(wa.aliasName);
@@ -2898,6 +3597,18 @@ export function buildCTranslationUnit(functions, options = {}) {
             : (directScalarTypes.length === 0 && directSizes.length === 1
               ? mayAliasSpecForCType(({ 1: 'uint8_t', 2: 'uint16_t', 4: 'uint32_t', 8: 'uint64_t' })[directSizes[0]] ?? null)
               : null);
+        if (backing.independent && !aliasSpec) {
+          // Preserve the producer's standalone type without treating a
+          // default spelling as evidence for array bounds or access width.
+          const wide = !directScalarTypes.length && directSizes.length === 1 && directSizes[0] === 16;
+          const fallback = directScalarTypes.length === 1 ? directScalarTypes[0] : wide ? 'unsigned __int128' : 'uint64_t';
+          needsSeparateAccess(fn.index, directName, null, directRec.address, 0n, fallback);
+          unresolvedRows.push(unresolved('unresolved-global-use', directName, 'unverified-live-access-width',
+            {address:addressText(directRec.address)}));
+          continue;
+        }
+        if (!storageConflict && aliasSpec && needsSeparateAccess(fn.index, directName, backing.baseLabel,
+            directRec.address, backing.offset, aliasSpec.ptrType)) continue;
         const boundsConfirmed = Boolean(
           baseDecl
           && !storageConflict
@@ -2909,6 +3620,20 @@ export function buildCTranslationUnit(functions, options = {}) {
         if (boundsConfirmed) {
           seenForFn.add(directName);
           addAliasForFn(fn.index, directName, backing.baseLabel, baseDecl, backing.offsetHex, aliasSpec.ptrType);
+          // REG-ELF-IMAGE-VIEW (wasm-ir-v2-unk-globals.test.mjs):
+          // global_20064 read through buffer+4 is not a second allocation.
+          // Record only direct scalar aliases that passed the unique-owner,
+          // VA and full-width checks above. Mixed evidence stays disputed.
+          if (liveViews && backing.offset > 0n && liveOwners.has(backing.baseLabel)) {
+            const address = addressText(directRec.address);
+            const view = liveViews.get(address) ?? {name:directName, base:backing.baseLabel,
+              ...aliasSpec, users:new Set()};
+            if (view.name !== directName || view.base !== backing.baseLabel || view.ptrType !== aliasSpec.ptrType ||
+                directSizes.length !== 1 || directSizes[0] !== aliasSpec.width ||
+                !directRec.renderedNames.has(directName)) view.conflict = true;
+            view.users.add(fn.index);
+            liveViews.set(address, view);
+          }
         } else {
           const failReason = storageConflict
             ? 'conflicting-global-backing-storage'
@@ -3031,7 +3756,27 @@ export function buildCTranslationUnit(functions, options = {}) {
     const ptrIdx = parsePointerParameterIndices(declaration);
     if (ptrIdx) eligibilityContext.pointerParamPositions.set(fnName, ptrIdx);
   }
+  shareLiveBindings(irStorage, globals);
+  const conflicts = conflictingIrStorage(irStorage, globals);
+  // Hoisting a macro changes every definition in the unit. A separate
+  // function or global must never be turned into a register read.
+  const hasThreadPointer = threadPointerSources.some(Boolean);
+  const threadPointerConflict = hasThreadPointer && (
+    [TPIDR_READ, TPIDR_GUARD].some(name => selectedNames.has(name) || prototypeMap.has(name) ||
+      globalDeclByName.has(name) || fallbackNames.has(name) || hoistedHelperNames.has(name)) ||
+    normalizedFunctions.some(fn => /\b(?:__hex_read_tpidr_el0|HEX_A64_TPIDR_EL0)\b/.test(
+      threadPointerSources[fn.index] ? fn.originalSignature : declarationBearingText(fn.originalPseudocode))));
+  const threadPointerContext = hasThreadPointer && {
+    ...eligibilityContext, hoistedHelperNames:new Set([...hoistedHelperNames, TPIDR_READ]),
+  };
+  const hoistedStorage = new Map();
   for (const fn of normalizedFunctions) {
+    const storage = irStorage[fn.index];
+    if (storage && [...storage.names].some(name => conflicts.has(name) || selectedNames.has(name) ||
+        prototypeMap.has(name) || globalDeclByName.has(name) || fallbackNames.has(name))) {
+      fn.bodyWithheldReason = 'conflicting-global-backing-storage';
+      continue;
+    }
     const fnAliases = resolvedWindowAliasesByIndex.get(fn.index);
     eligibilityContext.functionWindowAliasNames = fnAliases?.length
       ? new Set(fnAliases.map((a) => a.aliasName))
@@ -3044,9 +3789,35 @@ export function buildCTranslationUnit(functions, options = {}) {
       fn.bodyWithheldReason = `${conflictingFnAddrNames.get(conflictingRef).reason}:${conflictingRef}`;
       continue;
     }
-    let verdict = faithfulBodyEligibility(fn, eligibilityContext);
+    if (storage) {
+      eligibilityContext.functionWindowAliasNames = new Set([...(eligibilityContext.functionWindowAliasNames || []), ...storage.names]);
+      eligibilityContext.functionWindowAliasBases = new Set([...(eligibilityContext.functionWindowAliasBases || []), ...storage.names, ...storage.aliases.map(a => a.baseLabel)]);
+    }
+    const threadSource = threadPointerSources[fn.index];
+    if (threadSource && threadPointerConflict) {
+      fn.bodyWithheldReason = 'conflicting-thread-pointer-provider';
+      continue;
+    }
+    // REG-TU-ORDERED-FP. Never bind an unrelated call to a private FP
+    // helper. Check the whole unit before publishing any definition.
+    const ordered = orderedFpSources[fn.index];
+    let context = threadSource ? threadPointerContext : eligibilityContext;
+    if (ordered) {
+      const names = [...ordered.blocks.keys()];
+      if (names.some(name => !orderedFpDefinitions.get(name) || selectedNames.has(name) ||
+          prototypeMap.has(name) || globalDeclByName.has(name) || fallbackNames.has(name))) {
+        fn.bodyWithheldReason = 'conflicting-ordered-fp-helper';
+        continue;
+      }
+      const knownArityBounds = new Map(context.knownArityBounds);
+      for (const [name, { arity }] of ordered.blocks) knownArityBounds.set(name, { min:arity, max:arity });
+      context = { ...context, knownArityBounds,
+        hoistedHelperNames:new Set([...hoistedHelperNames, ...names]) };
+    }
+    const adapted = storage?.adapted ?? threadSource ?? ordered?.adapted ?? wordAliasSources[fn.index];
+    let verdict = faithfulBodyEligibility(adapted ? { ...fn, pseudocode:adapted } : fn, context);
     if (verdict.reason === 'body-prefix-unaccounted') {
-      const entry = arm64EntryContext(fn.originalPseudocode);
+      const entry = arm64EntryContext(wordAliasSources[fn.index] ?? fn.originalPseudocode);
       // This standalone export must not add a conflicting declaration to a
       // multi-function unit or override recovered prototype evidence.
       if (entry && normalizedFunctions.length === 1 &&
@@ -3097,12 +3868,49 @@ export function buildCTranslationUnit(functions, options = {}) {
       }
     }
     if (verdict.eligible) {
-      fn.sourcePseudocode = `${verdict.signature.slice(0, -1)} ${verdict.bodyText}`;
+      for (const [name, block] of ordered?.blocks ?? []) {
+        if (block.arity === 1) headers.add('<stdint.h>');
+        hoistedHelperBlocks.set('ordered-fp:' + name, block.text);
+      }
+      if (threadSource && !hoistedHelperBlocks.has(TPIDR_GUARD)) {
+        headers.add('<stdint.h>');
+        hoistedHelperBlocks.set(TPIDR_GUARD, TPIDR_PRELUDE);
+        helperMap.set(TPIDR_READ, Object.freeze({
+          name:TPIDR_READ, kind:'thread-pointer-provider', declaration:TPIDR_PROVIDER,
+          external:true, requires:'aarch64-tls-layout-or-provider',
+        }));
+        unresolvedRows.push(unresolved('unresolved-thread-pointer', TPIDR_READ, 'requires-aarch64-tls-layout-or-provider'));
+      }
+      if (storage) {
+        if (storage.guard && !hoistedHelperBlocks.has('__stack_chk_guard')) {
+          hoistedHelperBlocks.set('__stack_chk_guard', storage.guard);
+          unresolvedRows.push(unresolved('unresolved-global', '__stack_chk_guard', 'requires-external-symbol'));
+        }
+        for (const obj of storage.objects) hoistedStorage.set(obj.name, obj);
+        resolvedWindowAliasesByIndex.set(fn.index, [...(fnAliases || []), ...storage.aliases]);
+      }
+      const issue = jumpContextIssue(verdict.signature, verdict.bodyText);
+      if (issue) unresolvedRows.push(unresolved('unresolved-jump-context', fn.name, issue));
+      const body = storage ? storageAccessBody(verdict.bodyText, storage, typeDeclarations, headers, unresolvedRows) : verdict.bodyText;
+      fn.sourcePseudocode = `${verdict.signature.slice(0, -1)} ${body}`;
       fn.syntaxOnly = false;
     } else {
       fn.bodyWithheldReason = verdict.reason;
     }
   }
+  for (const { name, address, declaration, size } of hoistedStorage.values()) {
+    const live = size == null;
+    if (live) unresolvedRows.push(unresolved('unresolved-global', name, 'requires-live-image-storage', {address:addressText(address)}));
+    else headers.add('<stdint.h>');
+    globals.push(Object.freeze({
+      name, address:addressText(address), declaration, size,
+      type:live ? 'unsigned char[]' : 'const uint8_t[]',
+      provenance:[live ? 'linked-image-binding' : 'immutable-image-bytes'],
+      certainty:'evidence-backed-nonexact', exact:false,
+    }));
+  }
+  for (const access of pendingAccesses.values()) globals.push(access);
+  if (hoistedStorage.size || pendingAccesses.size) globals.sort(compareAddressThenName);
   eligibilityContext.functionWindowAliasNames = null;
   eligibilityContext.functionWindowAliasBases = null;
 
@@ -3122,7 +3930,7 @@ export function buildCTranslationUnit(functions, options = {}) {
   const FUNCTION_FREE_HEADERS = new Set(['<stdint.h>', '<stddef.h>', '<stdbool.h>', '<stdarg.h>', '<limits.h>', '<float.h>', '<stdalign.h>', '<stdnoreturn.h>', '<iso646.h>']);
   const functionDeclaringHeaders = [...headers].filter((h) => !FUNCTION_FREE_HEADERS.has(h)).sort();
   for (const fn of normalizedFunctions) {
-    const header = standardHeaderForIdentifier(fn.name, { functionsOnly: true });
+    const header = TU_LIBRARY_HEADERS.get(fn.name) ?? standardHeaderForIdentifier(fn.name, { functionsOnly: true });
     if (!header) continue;
     if (headers.has(header)) {
       unresolvedRows.push(unresolved('unresolved-function-definition', fn.name, 'definition-name-declared-by-included-header', { header }));
@@ -3185,18 +3993,38 @@ export function buildCTranslationUnit(functions, options = {}) {
   if (selectedDefinitionDeclarations.length) sections.push(selectedDefinitionDeclarations.join('\n'));
   if (emittedFallbacks.length) sections.push(`/* hex-tu-fallback-declarations: syntax-only fallbacks for evidence-missing externals; unresolved entries below stay explicit. */\n${emittedFallbacks.join('\n')}`);
   if (unresolvedList.length) sections.push(unresolvedList.map(unresolvedComment).join('\n'));
+  const independent = declaredGlobals.filter(g => g.liveInterior || pendingAccesses.has(g.name));
+  const independentNames = new Set(independent.map(g => g.name));
+  const ownerNamesByVA = new Map(declaredGlobals.filter(g => g.liveBinding).map(g => [BigInt(g.address), g.name]));
+  const spans = disputedSpans.map(span => ({ ...span, name:ownerNamesByVA.get(span.start) })).filter(span => span.name);
+  for (const g of declaredGlobals) {
+    if (!g.liveBinding || !g.size) continue;
+    const start = BigInt(g.address);
+    spans.push({name:g.name, start, end:start + BigInt(g.size)});
+  }
+  const overlap = overlappingLiveReferences(spans,
+    independent.map(g => ({name:g.name, address:BigInt(g.address), width:accessWidths.get(g.name)})));
+  for (const name of overlap) independentNames.add(name);
   const emittedFunctionChunks = orderedFunctions.map((fn) => {
     const body = String(fn.sourcePseudocode ?? fn.pseudocode).trim();
     if (fn.syntaxOnly) return body;
-    const aliases = resolvedWindowAliasesByIndex.get(fn.index);
-    if (!aliases || !aliases.length) return body;
-    const defines = aliases.map((a) => a.defineLine).join('\n');
-    const undefs = aliases.map((a) => a.undefLine).join('\n');
+    const aliases = resolvedWindowAliasesByIndex.get(fn.index) || [];
+    const references = new Set(aliases.map(a => a.baseLabel).filter(name => independentNames.has(name)));
+    for (const rec of fnDirectGlobalsByIndex[fn.index]?.values() || []) {
+      for (const name of rec.renderedNames) if (independentNames.has(name)) references.add(name);
+    }
+    if (!aliases.length && !references.size) return body;
+    const refs = [...references].map(name => liveReferenceLines(name, false, overlap.has(name)));
+    const defines = [...refs.flatMap(r => r.declarations), ...aliases.map(a => a.defineLine)].join('\n');
+    const undefs = [...aliases.map(a => a.undefLine), ...refs.map(r => r.undef)].join('\n');
     return `${defines}\n${body}\n${undefs}`;
   });
   sections.push(emittedFunctionChunks.join('\n\n'));
+  const source = `${sections.filter(Boolean).join('\n\n')}\n`;
 
   return Object.freeze({
+    ...(options.imageZeroFillProvider === true
+      ? { imageZeroFillProvider:imageZeroFillProvider(globals, unresolvedList, orderedFunctions, options, source, liveViews) } : {}),
     schema:'c-translation-unit/v1', includes:Object.freeze(includes), typeDeclarations:Object.freeze(typeDecls),
     fallbackDeclarations:Object.freeze(fallbacks),
     prototypes:Object.freeze(prototypes), globals:Object.freeze(globals), helpers:Object.freeze(helpers), unresolved:Object.freeze(unresolvedList),
@@ -3205,7 +4033,7 @@ export function buildCTranslationUnit(functions, options = {}) {
       originalPseudocode:fn.originalPseudocode, pseudocode:fn.pseudocode,
       emittedPseudocode:fn.sourcePseudocode ?? fn.pseudocode, syntaxOnly:fn.syntaxOnly === true,
     }))),
-    source:`${sections.filter(Boolean).join('\n\n')}\n`,
+    source,
     completeness:unresolvedList.length ? 'partial' : 'complete',
     reason:unresolvedList.length ? 'translation-unit-evidence-incomplete' : null,
   });

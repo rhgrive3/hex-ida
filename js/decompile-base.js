@@ -1,6 +1,8 @@
 /* IR-first compatibility facade. Legacy decompilation is used only when Semantic IR cannot faithfully cover a function/instruction. */
-import { decompile as legacyDecompile } from './decompile-legacy.js';
+import { decompile as legacyDecompile, packedFmovPlan } from './decompile-legacy.js';
 import { decompileSemantic } from './decompiler/semantic.js';
+import { arm64FmovTransfer } from './types-legacy.js';
+import { getEngineMode } from './core/hex-engine-bridge.js';
 import { repairCanonicalPostTestLoop } from './decompiler/loop-repair.js';
 import { structureKnownSwitches } from './decompiler/switch.js';
 import { normalizeProjectedCompatibilityLine } from './decompiler/phase8/projection.js';
@@ -10,7 +12,7 @@ import { buildRenderProvenance } from './decompiler/phase8/render-provenance.js'
 import { applyDecompilerProfile } from './decompiler/profiles.js';
 import { closeFunctionOutput } from './decompiler/c-output-closure.js';
 import { eliminateAvoidableGotos } from './decompiler/goto-closure.js';
-import { lowerArm64RawAssembly } from './decompiler/arm64-extra-semantics.js';
+import { integerSumReduction, lowerArm64RawAssembly } from './decompiler/arm64-extra-semantics.js';
 
 // Preserve every historical helper export (stackNaming, decompiledText, etc.).
 // Explicit exports below intentionally override only the public decompile entry.
@@ -175,6 +177,9 @@ function closePublicCOutput(result, opts = {}, internal = {}) {
     onLinesChanged: noteLinesChanged,
   });
   const closureOptions = {
+    _engine: opts?._engine,
+    autoWasm: opts?.autoWasm,
+    engineOnly: opts?.engineOnly,
     ...(opts?.context !== undefined ? { context: opts.context } : {}),
     ...(opts?.binary !== undefined ? { binary: opts.binary } : {}),
     ...(opts?.image !== undefined ? { image: opts.image } : {}),
@@ -764,7 +769,64 @@ function preferLegacyForUnsupported(model, opts, semantic, getLegacy) {
   return asmCount(legacy) < semanticAsm ? legacy : semantic;
 }
 
+// REG-FMOV-PACKED-BITS: do not publish the result of a missing widening
+// producer, or reinterpret a Q load numerically in scalar FP arithmetic.
+// Only follow the actual def-use path in this single block. An unrelated
+// UADDLV or an intervening overwrite does not establish a dependency.
+function unmodeledBitTransfer(model) {
+  if (model.basicBlocks?.length > 1) return null;
+  const unresolvedSums = new Set(), vectors = new Set(), mixed = new Set();
+  for (const insn of model.instructions) {
+    const move = arm64FmovTransfer(insn);
+    if (move?.toGp) {
+      if (unresolvedSums.has(move.v)) return 'unmodeled-arm64-reduction-chain';
+      if (mixed.has(move.v)) return 'unmodeled-arm64-vector-fp-transfer';
+    }
+    const sum = integerSumReduction(insn);
+    const unresolvedSum = sum && (sum.widen || unresolvedSums.has(sum.source) ||
+      (sum.source === sum.destination && vectors.has(sum.source)));
+    // REG-FMOV-JS-SELECTOR (arm64-scalar-entry-bits.test.mjs). FSQRT
+    // of the low word 0x40800000 must see 4.0f. Track scalar FP reads of
+    // packed storage and propagate unresolved results until overwritten.
+    // REG-FMOV-GP-RETURN: EXT writes another packed register. Only a
+    // scalar source, never the S destination of ADDV S1,V1.4S, consumes
+    // that representation as a float.
+    const scalarRead = Array.isArray(insn.ops) && insn.ops.some((op,i) => i > 0 && op?.k === 'reg' &&
+      op.cls === 'fp' && op.bits <= 64 && vectors.has('v' + op.num) &&
+      insn.reads?.includes('v' + op.num));
+    const fp = scalarRead || insn.reads?.some(r => mixed.has(r));
+    for (const reg of insn.writes || []) {
+      if (!/^v\d+$/.test(reg)) continue;
+      if (unresolvedSum) unresolvedSums.add(reg); else unresolvedSums.delete(reg);
+      const dst = insn.ops?.[0];
+      if ((insn.memory?.kind === 'load' && insn.memory.size === 16) ||
+          (dst?.k === 'reg' && 'v' + dst.num === reg && (dst.cls === 'vec' || dst.bits === 128))) vectors.add(reg);
+      else vectors.delete(reg);
+      if (fp) mixed.add(reg); else mixed.delete(reg);
+    }
+  }
+  return null;
+}
+
 export function decompile(model, opts = {}) {
+  // REG-FMOV-PACKED-BITS (arm64-scalar-entry-bits.test.mjs). Explicit
+  // manual JS cannot publish a semantic temporary for a dropped UADDLV.
+  // Use the proven bit renderer only for this manual mode. If a reaching
+  // definition is ambiguous, report the unsupported chain as a whole.
+  // REG-FMOV-JS-SELECTOR: HEX_ENGINE=js must use the same projection
+  // as _engine:'js' or a chained UADDLV reads a missing temporary.
+  // Automatic requests remain WASM-only (arm64-scalar-entry-bits.test.mjs).
+  if (!opts.autoWasm && model?.instructions?.some(i => i.mnemonic === 'fmov') &&
+      (getEngineMode(opts) === 'js' || opts.forceLegacyDecompiler === true ||
+       (opts._engine == null && opts.engine === 'js'))) {
+    const plan = packedFmovPlan(model, opts);
+    if (plan?.registers?.size) return finalize(legacyDecompile(model, opts), model, opts);
+    const loss = plan?.loss ?? unmodeledBitTransfer(model);
+    if (loss) {
+      return { unsupported:true, completeness:'unsupported', semantic:false, lossReasons:[loss],
+        warnings:[loss], pseudocode:'', lines:[], sourceMap:[], evidence:[] };
+    }
+  }
   if (opts.semanticIR === false || opts.forceLegacyDecompiler === true) {
     return finalize(legacyDecompile(model, opts), model, opts);
   }
