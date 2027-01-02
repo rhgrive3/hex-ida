@@ -1982,6 +1982,7 @@ for (const [entry, load] of [
   ['base', async () => (await import('../../js/decompile-base.js')).decompile],
   ['legacy', async () => (await import('../../js/decompile-legacy.js')).decompile],
   ['semantic', async () => (await import('../../js/decompile.js')).decompileSemantic],
+  ['semantic-core', async () => (await import('../../js/decompiler/semantic-core.js')).decompileSemantic],
 ]) {
   test('REG-ARM64-RENDERER-BOUNDARY: ' + entry + ' is manual only', async () => {
     const manual = await load();
@@ -2025,6 +2026,12 @@ for (const [op, domain] of [[17,'ida_lift'],[1,'ida_aliases'],[7,'ida_layouts'],
     assert.ok(declined > 0);
     assert.equal(getFallbackCounts()['decompile_result:js'] ?? 0, 0);
     assert.equal(getWasmCallCounts().decompile_result_wasm ?? 0, 0);
+    if (op === 17) {
+      const manual = decompile(model, opts);
+      assert.equal(manual.engine, 'wasm');
+      assert.match(manual.pseudocode, /return/);
+      assert.ok(manual.warnings.includes('wasm-style-skipped:native-unavailable'));
+    }
   });
 }
 
@@ -2037,8 +2044,17 @@ test('REG-ARM64-RENDERER-BOUNDARY: missing landing-pad operation never reports z
     hex_auto_structure(...args) { return args[2] === 23 ? -1 : ex.hex_auto_structure(...args); },
   }));
   resetAllTelemetry();
-  assert.throws(() => decompile(model, {...opts, engineOnly:true}),
-    {code:'AUTO_WASM_REQUIRED',domain:'unshown_entries',operation:'hex_auto_structure'});
+  for (const mode of [{engineOnly:true}, {autoWasm:true}]) {
+    assert.throws(() => decompile(model, {...opts, ...mode}),
+      {code:'AUTO_WASM_REQUIRED',domain:'unshown_entries',operation:'hex_auto_structure'});
+  }
+  const manual = decompile(model, opts);
+  assert.equal(manual.engine, 'wasm');
+  assert.match(manual.pseudocode, /return/);
+  assert.equal(manual.partial, true);
+  assert.equal(manual.completeness, 'partial');
+  assert.ok(manual.lossReasons.includes('unshown-entries-unavailable'));
+  assert.ok(manual.warnings.includes('unshown-entries-unavailable'));
   assert.equal(getFallbackCounts()['decompile_result:js'] ?? 0, 0);
 });
 

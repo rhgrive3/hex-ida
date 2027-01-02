@@ -7,6 +7,7 @@
  */
 
 import { capHistoryLimit as historyCap } from './phase8/contract.js';
+import { autoWasmRequired } from '../core/wasm-telemetry.js';
 import { irFor, readModifyWrite, OP, VK, MK, COND, inverseCondition, mayAliasProvenance } from '../ir.js';
 import { abiAdapterForIr } from '../ir-core.js';
 import { analyzeGraph } from '../controlflow.js';
@@ -5634,6 +5635,9 @@ function runtimeFromOpts(opts) {
 
 /** Main IR-first entry point. */
 export function decompileSemantic(model, rawOpts = {}) {
+  // REG-ARM64-RENDERER-BOUNDARY. Direct imports bypass semantic.js,
+  // including ADD W0,W0,#1 and RET (wasm-first-migration.test.mjs).
+  if (rawOpts?.autoWasm || rawOpts?.engineOnly) autoWasmRequired('decompile', 'js_fallback');
   // #10201: an explicit signature prevents implicit receiver forwarding.
   /** @type {ReturnType<typeof applyDecompilerProfile> & { prototype?: { params?: unknown }, functionPrototype?: { params?: unknown }, argTypes?: unknown, paramTypes?: unknown }} */
   const opts = applyDecompilerProfile(rawOpts);

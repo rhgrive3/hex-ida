@@ -385,7 +385,10 @@ export function normalizeStackSlotAliases(inputLines, options = {}) {
 // a declined lift of ADD W0,W0,#1; RET used to be admitted by a regexp.
 // Only native C reaches this decision. Keep false and work-budget distinct.
 function liftDecision(text, options) {
-  return liftHintWasm([text], false, options) ?? autoWasmRequired('ida_lift', 'hex_ida_cleanup');
+  const hint = liftHintWasm([text], false, options);
+  if (hint != null) return hint;
+  if (options.autoWasm || options.engineOnly) autoWasmRequired('ida_lift', 'hex_ida_cleanup');
+  return 'native-unavailable';
 }
 
 // REG-RET-ONLY-BODY (bainary-test 0x10056a320, applicationWillTerminate:):
@@ -666,7 +669,7 @@ function tryWasmDecompile(model, opts, pointerViewProofOnly = false) {
     && opts?.preserveRegisterLevel !== true
     && typeof wasmRes.pseudocode === 'string'
     && liftDecision(wasmRes.pseudocode,opts);
-  if (lift === 'work-budget') skippedStyle = lift;
+  if (typeof lift === 'string') skippedStyle = lift;
   if (lift === true) {
     try {
       const inputLines = Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0
@@ -699,8 +702,15 @@ function tryWasmDecompile(model, opts, pointerViewProofOnly = false) {
   // instructions even a missing ADD/RET suffix can look like an empty body.
   const capped = isArm64 && model.truncated === true && !wholeWords;
   if (capped) lossReasons.unshift('truncated-input');
-  const partial = capped || Boolean(wasmRes.partial);
-  const completeness = capped ? 'partial' : wasmRes.completeness || (partial ? 'partial' : 'complete');
+  // REG-ARM64-RENDERER-BOUNDARY. Embedders may keep native C if the
+  // separate landing-pad scan fails, but coverage is then unverified.
+  const unshown = landingPadCount(model, wasmRes.sourceMap, opts);
+  if (unshown == null) {
+    if (opts.autoWasm || opts.engineOnly) autoWasmRequired('unshown_entries', 'hex_auto_structure');
+    lossReasons.push('unshown-entries-unavailable');
+  }
+  const partial = capped || unshown == null || Boolean(wasmRes.partial);
+  const completeness = capped || unshown == null ? 'partial' : wasmRes.completeness || (partial ? 'partial' : 'complete');
   const lossFlags = wasmRes.lossFlags ?? 0;
   const warnings = lossReasons.map(reason => reason === 'unknown-call-arguments' && wasmRes.uncertainCallPc != null
     ? reason + ':0x' + wasmRes.uncertainCallPc.toString(16).toUpperCase()
@@ -709,7 +719,6 @@ function tryWasmDecompile(model, opts, pointerViewProofOnly = false) {
   if (isArm64Ilp32 && !warnings.includes('arm64_32_ilp32_pointer_width:4')) {
     warnings.push('arm64_32_ilp32_pointer_width:4');
   }
-  const unshown = unshownEntryBlocks(model, wasmRes.sourceMap, opts);
   if (unshown) warnings.push(`unshown-exception-code:${unshown}`);
   const baseOut = {
     pseudocode: finalPseudocode,
@@ -782,11 +791,14 @@ export function arm64CodeBreaks(words, baseAddr, options = {}) {
  * Regression: tests/issue-bainary-call-conservation.test.mjs.
  */
 export function unshownEntryBlocks(model, sourceMap, options = {}) {
+  // A standalone count has no partial-result channel.
+  return landingPadCount(model, sourceMap, options) ?? autoWasmRequired('unshown_entries', 'hex_auto_structure');
+}
+
+function landingPadCount(model, sourceMap, options) {
   if (!Array.isArray(sourceMap) || !Array.isArray(model?.basicBlocks)) return 0;
   if (model.basicBlocks.length<2) return 0;
-  // REG-ARM64-RENDERER-BOUNDARY: a failed landing-pad scan is
-  // unknown. Never infer zero missing calls from a second JS scan.
-  return unshownWasm(model, sourceMap, options) ?? autoWasmRequired('unshown_entries', 'hex_auto_structure');
+  return unshownWasm(model, sourceMap, options);
 }
 
 function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr = null, funcName = '' } = {}) {
