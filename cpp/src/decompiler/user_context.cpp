@@ -240,6 +240,8 @@ void UserDecompileContext::reset() {
   selref_count = objc_slot_count = 0u;
   func_name_len = 0u;
   ret_type_len = 0u;
+  integer_formal_count = 0u;
+  for (auto &kind : integer_formal_kind) kind = 0u;
   func_name[0] = '\0';
   ret_type[0] = '\0';
 
@@ -665,6 +667,16 @@ HexStatus apply_type_batch(UserDecompileContext& ctx, const char* data, uint32_t
       m.slot_len = n;
       m.key_len = struct_key(type, t, m.key);
       m.matched = false;
+    } else if (kind == 4 && !in_struct && n == 0u && t == 0u) {
+      // Capability query, only in a standalone empty declaration packet.
+      // Old generated artifacts reject this without changing context.
+      if (offset == UINT32_MAX && size == 0u && rows == 1u && !bytes) return HEX_OK;
+      if (offset != ctx.integer_formal_count || offset >= 8u ||
+          (size & 0x7fu) == 0u || size > 255u) return HEX_ERR_INVALID_ARG;
+      const auto bits = size & 0x7fu;
+      if (bits != 8u && bits != 16u && bits != 32u && bits != 64u) return HEX_ERR_INVALID_ARG;
+      ctx.integer_formal_kind[offset] = static_cast<uint8_t>(size);
+      ++ctx.integer_formal_count;
     } else if (kind == 2 && t == 0) {
       in_struct = true;
       declared_len = struct_key(name, n, declared);
@@ -1147,9 +1159,12 @@ HexStatus hex_engine_user_ctx_bind_var_struct(
   // UCT1 reserves an invalid scalar call. Older engines reject the null
   // slot, and malformed batches never leave partial tables visible.
   if (!var_name && var_name_len == 0x31544355u) {
-    if (ctx.var_type_count || ctx.struct_field_count || ctx.var_struct_count) return HEX_ERR_INVALID_ARG;
+    if (ctx.var_type_count || ctx.struct_field_count || ctx.var_struct_count || ctx.integer_formal_count) return HEX_ERR_INVALID_ARG;
     const HexStatus st = hex::decompiler::apply_type_batch(ctx, struct_name, struct_name_len);
-    if (st != HEX_OK) ctx.var_type_count = ctx.struct_field_count = ctx.var_struct_count = 0;
+    if (st != HEX_OK) {
+      ctx.var_type_count = ctx.struct_field_count = ctx.var_struct_count = 0;
+      ctx.integer_formal_count = 0u;
+    }
     return st;
   }
   return ctx.bind_var_struct(

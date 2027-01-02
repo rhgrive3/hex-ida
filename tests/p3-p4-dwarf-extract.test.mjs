@@ -436,6 +436,37 @@ test('local homogeneous scalar FP evidence is exact and fails closed', () => {
   }
 });
 
+test('REG-DWARF-GP-FORMAL-BITS local complete GP declaration excludes split banks and incomplete types', () => {
+  const abbrev = Uint8Array.from([
+    ...abbrevEntry(1, 0x11, true, [[0x13, 0x0b]]),
+    ...abbrevEntry(2, 0x24, false, [[0x03, 0x08], [0x0b, 0x0b], [0x3e, 0x0b]]),
+    ...abbrevEntry(3, 0x2e, true, [[0x03, 0x08], [0x11, 0x01], [0x12, 0x06], [0x27, 0x0c], [0x49, 0x13]]),
+    ...abbrevEntry(4, 0x05, false, [[0x49, 0x13]]),
+    ...abbrevEntry(5, 0x18, false, []),
+    0,
+  ]);
+  const get = ({ type='int32_t', size=4, enc=5, argType='same', prototyped=1,
+                 language=0x1d, variadic=false, count=2 } = {}) => {
+    const b = [1, language];
+    const result = 11 + b.length;
+    b.push(2, ...cstr(type), size, enc);
+    const other = 11 + b.length;
+    b.push(2, ...cstr('double'), 8, 4);
+    b.push(3, ...cstr('norm'), ...u64le(0x1000n), ...u32le(16), prototyped, ...u32le(result));
+    for (let i = 0; i < count; ++i) b.push(4, ...u32le(argType === 'same' ? result : other));
+    if (variadic) b.push(5);
+    b.push(0, 0);
+    const parsed = parseDebugInfo({ debug_abbrev:abbrev, debug_info:makeDebugInfoCU(b) });
+    return extractFunctionPrototypes(parsed)['4096']?.dwarfIntegerFormals;
+  };
+  assert.deepEqual(get(), {name:'norm',size:16,returnType:'int32_t',params:['int32_t','int32_t']});
+  assert.deepEqual(get({type:'uint16_t',size:2,enc:7,count:1}), {name:'norm',size:16,returnType:'uint16_t',params:['uint16_t']});
+  for (const c of [{enc:4}, {size:3}, {prototyped:0}, {count:0}, {count:9},
+                   {argType:'fp'}, {variadic:true}, {language:0x04}]) {
+    assert.equal(get(c), undefined, JSON.stringify(c));
+  }
+});
+
 // clang 18 --target=aarch64-linux-gnu -g -O2 -ffreestanding -fPIE -fno-math-errno
 // -nostdlib -fuse-ld=lld -Wl,-pie,--build-id=none,-e,forward; source:
 // #define KEEP __attribute__((noinline,used))
@@ -502,5 +533,135 @@ test('actual ELF queries keep FP leaf result and the dependent calculation', asy
   } finally {
     await product?.close();
     await fs.rm(dir, {recursive:true,force:true});
+  }
+});
+
+
+// GCC14.2 AArch64 -nostdlib -Wl,-e,word_as_u -static -O2 -g -gdwarf-4.
+// Source: #include <stdint.h>
+// uint64_t word_as_u(int32_t x){return (uint32_t)x;}
+test('REG-DWARF-GP-FORMAL-BITS ordinary product query keeps signed formal and independent raw view', async () => {
+  const {openProduct} = await import('../tools/validation/public-benchmark/product-host.mjs');
+  const {NoteStore} = await import('../js/names.js');
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const {gunzipSync} = await import('node:zlib');
+  const {createHash} = await import('node:crypto');
+  const bytes = gunzipSync(Buffer.from([
+    'H4sIAAAAAAACA6VWzW8bRRSf8fordWKa2rRxgpoVCjStumvHmMhpaTBNaRSpooEK6G016x3bW+zdaHeWOHyoRzhy44KEuFUcUE9wQvTGP1CBEBWK',
+    'KlUKR24IDubNesasTVauxJNn35vfvN/bN2/e7vru6zeuJzBGUhLoO8RnKm6E84bAP82MXACrIwWuc2g29E2hqDTG9K4IvTu6xdBIinEk0CPhL/WK',
+    'wKVOCv3mE2al0dPLyQi/CEOBsf3G2+jxX7d+MfofFhov7jzzzZn7pdLDm7eP4x8q6MIDxfhJxsEfvIWS/bN4aXY5jL0A49FgMMiK9e2trUvq6jVq',
+    '2sRR12p6Va9oaxvnhYkuhiXmMiTIMmdj0n802noWb8J19ke4nIshJnC2wlUi8zVXycwiV9nMs+FauhqupR7yKnzP7fPFJg+fTNkOQ8oJDl04fTnk',
+    'pL7iXr9xW1u6Ooy9waEf+GWx8C5Xs5y9WLzD7UNuLxU/lu2AEyfuHZMm/iLdh7XnPuP2Lox5/EK+kFPyS/l5fCpz8gzcaQXlcpsAQdTTSMlfyl3O',
+    'beR2ChBfrECwlI5fLcm1c6WdAmc3Fj6/WkIonUJKVrIS/IB+Dqv4Lb9i/Hd+DmEctjwMXN53vff8PdKkZb/pEdbslCmpv2yRdbNV36iXTeo0Oxrx',
+    'eus1jblut9khtqPdIU6lWvZcl5UD3ysT4jU74NC1naCvtZ2gbDvNbmDRsmkzHyGfEcciXdehOi85Ygd71Nc7PAGfWVB+DYYzBgT/Iih1Fs0kZCkL',
+    'qWWcqqaxmsCwD8jeMohvBMgwOOWlqsEQ3KitBo5vtx1qqfx0yy27zwKPohEK+/D4k6Bura2J7lS1XtdmrEs16li8f7UeMe0r3b31mqq14WftE6+l',
+    'weRmVdUgzyuwU2BrLeIfQJU813EDXwucfduxNEbMLvWHufAU/I7rsfGsDENmPFagoefQge9pvQYeTyEKFOto9P6J4olRI47jClo9Fk/GxE/F4OkY',
+    'PBODZ2Pwmf9gOGzdPwaTeF68rSf3NS8ivTKBa+G7UEFHg9fG8GIM/jyMU5H4MuOLMf71GPxaDH4jBr8Vg493yEofrVjQHabvG7DgMcNA0SeB49DD',
+    'gEZ8wBYYtQgjiM8Q0v2DHrQqaOYNdUdajsuoDi2um4HdtTTbQjqjfYZ02jFaHulRpDfdXo9Co+oWNYO2QTzitKHpxdR2Wu5oyTQ9+r6cwYuCShtu',
+    'h/63LMHIjD4u0e/p+HcUTXxPpeii12Qny3NXxXd7smPViXlN8OX95XO1KvirE/6T8TYFvzKBy/8Ny8c8F1G9HbGj4gqwEsOX8k4M/0sBHk7hmzH8',
+    'u6IgrSn8vRj+E8H/dQr/o5j6PVCG+vcp9YueXVTui0b5UzjmYMxFzm9B6Bnx32pS7omGuj0l//kYvnyFfjKF/w9BqXdYyAoAAA==',
+  ].join(''),'base64'));
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), '8751a02dc8f690dd5edd4fdf8ba44498160ee08de9e2a608d8b6e857f75d8840');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(),'hex-dwarf-gp-formals-'));
+  let product;
+  try {
+    const file = path.join(dir,'word.elf');
+    await fs.writeFile(file,bytes);
+    product = await openProduct(file);
+    const {app,query} = product;
+    const addr = Array.from(app.symbols.funcs).find(a=>app.symbols.nameAt(a)==='word_as_u');
+    assert.deepEqual(app.symbols.functionPrototypeAt(addr)?.dwarfIntegerFormals?.params,['int32_t']);
+    // Input with a getter supplies MOV W0,W0 on proof reads and LSR W0,W0,#1
+    // on later engine reads. A source declaration for one image must never
+    // authenticate execution of the other, including ordinary display mode.
+    const {wasmDecompileArm64Function}=await import('../js/core/hex-engine-bridge.js');
+    for (const globalDataDisplay of [false,true]) {
+      let reads=0;
+      const unstable=[0x2a0003e0,0xd65f03c0];
+      Object.defineProperty(unstable,0,{get:()=>++reads<=2 ? 0x2a0003e0 : 0x53017c00});
+      const changed=wasmDecompileArm64Function({words:unstable,baseAddr:addr,funcName:'word_as_u',
+        fileBytes:new Uint8Array(bytes),functionPrototype:app.symbols.functionPrototypeAt(addr),
+        allowLinkedStorageDisplay:false,globalDataDisplay});
+      assert.ok(changed?.pseudocode);
+      assert.doesNotMatch(changed.pseudocode,/hex_formal_1/);
+      assert.ok(reads>2);
+    }
+
+    for (const options of [{}, {autoWasm:true}]) {
+      const q=await query.decompile(await query.snapshot(),addr,options);
+      assert.equal(q.value?.wasmAccelerated,true);
+      assert.match(q.value.pseudocode,/word_as_u\(int32_t hex_formal_1\)/);
+      // Assignment to uint32_t is the same defined modulo conversion if the printer elides the cast.
+      assert.match(q.value.pseudocode,/uint32_t a1 = (?:\(uint32_t\))?hex_formal_1;/);
+    }
+    const unit=await query.translationUnit(await query.snapshot(),[addr]);
+    assert.equal(unit.status?.completeness,'complete');
+    assert.match(unit.value.source,/word_as_u\(int32_t hex_formal_1\)/);
+    // Alternate supplied bytes cannot establish the active file's declaration.
+    for (const alternate of [{bytes},{fileBytes:bytes}]) {
+      const q=await query.decompile(await query.snapshot(),addr,alternate);
+      assert.match(q.value.pseudocode,/word_as_u\(uint32_t a1\)/);
+    }
+    app.notes=new NoteStore(null);
+    app.notes.types.set(String(addr)+':a1','uint32_t');
+    app.projectRevision++;
+    const edited=await query.decompile(await query.snapshot(),addr);
+    assert.match(edited.value.pseudocode,/word_as_u\(uint32_t a1\)/);
+  } finally {
+    await product?.close();
+    await fs.rm(dir,{recursive:true,force:true});
+  }
+});
+
+
+// GCC14.2 AArch64 -nostdlib -Wl,-e,type_alias_return -static -O2 -g -gdwarf-4.
+// Deliberately misleading source typedef names, not the definitions in stdint.h:
+// typedef unsigned long int64_t; typedef signed int int32_t;
+// int64_t type_alias_return(int32_t x){return (unsigned int)x;}
+test('REG-DWARF-GP-FORMAL-BITS return typedef spelling cannot activate the trusted wire', async () => {
+  const {openProduct}=await import('../tools/validation/public-benchmark/product-host.mjs');
+  const fs=await import('node:fs/promises');
+  const os=await import('node:os');
+  const path=await import('node:path');
+  const {gunzipSync}=await import('node:zlib');
+  const {createHash}=await import('node:crypto');
+  const bytes=gunzipSync(Buffer.from([
+    'H4sIAAAAAAACA61Wz2/TMBR+bpquU7eKscE2Jo1IbLANErZRTWxQGAyYEAgGEkhwiZLF7SK17pS40PFDcECCExx3QULiX+DACQnxLyA4ceAC2pUb',
+    'EodiZ3bJQq1y4CnO8/vyvmf7+bnuo/OXL6QQAikpeAvcMtBiZC8KfD3TcmHYcdDYuxd6Il8d4rK4Q6+I0CutIbY7adG2BLol/KUeE7jUaaGvfaNe',
+    'Bv5ddsX4A6xprC1fuQGfnFujCwtk88PDty82i1MnX7+7/7wd/6sGU+81+7OMg+5dh3RjFI307I9iD7H2pdlsZsX35aWlBWPiHHZ9hxgzBWvWmjZn',
+    '5idFF45EKeayTZBpziqmf7+19CxaYe+eonBuR4wCo9TgPF9ntuswhw5wSBu4zOOkdZ9Q0Ps4lO4220RBLzMN9u0AR/l4qA+N5/tzWn4k34d2d+0a',
+    'ZBH3gpZfyJ3Izecu9rNxxiCXO8U8WHzRZcF0C50elm6Hhi/2c/bi0ObZYYCMziYnA6R4/i5Fi5zib4R+5XsBoagiEX+qflh16Ooa9kyn4juhtRrN',
+    'VB+H7pSc/h79INKLGWSkEOOyRc4VbApHS36D1gMMdGMd2xHZDjBDCDCXY7PMpVIjZaNOQr9MsGfw7LQZjpWLsTQzI7bQMKsVn9IKNjHx+CabVcf1',
+    'i5X1uYJhltnj3XWCksmMq7OGGVKvWCZ1xjZLTrhBVteCGqnVQ7NO7vrEM6njVnDYoYY1loat1rmK46nWDu7ENZhoi6cV8XUFnlHgXQo8q8C7/8JQ',
+    'tOc/mkl8QFRycl2DItLJBD4ZnXENtppnduD7FPiEAi8ocD7a7th85AqvK/xvK3BHgbcruLEGjHlg224Y2iF1AmrbwmIl1+pHX9rUti29sOdQB7gF',
+    'YIUbVVZrTNNgW6/JHqlRbLEatdy6X/FM3wOL4gYFC6/ZpcCpYrBWa9UqZofD8rBbL9tO4JAyq1ph+qRUa31y3QDfkVbFJ1j22XDwH2SEta7Wj2j8',
+    '3th5X0Di3pBiidqTlS331RD3U7KCjYRdEHw5vjxnE+hPfcUlGe+U4E8ncHk/7m9zTuJ6OdaPS02A0wq+lJsK/isBPurAdxX8UZGQUgf+uoL/RPCv',
+    'duA/UOTvo+C/6ZC/+N7F5Zm2rX8KxxxrvbH9GxK6W/yHSMpj/d/W36fgfxf8px34vwGl9T9LsAkAAA==',
+  ].join(''),'base64'));
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), '74a27f56e62dea3a9a76d85cf93fff06390a5ec03a155a59fb3f03141b3222e0');
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'hex-dwarf-gp-alias-'));
+  let product;
+  try {
+    const file=path.join(dir,'alias.elf');
+    await fs.writeFile(file,bytes);
+    product=await openProduct(file);
+    const {app,query}=product;
+    const addr=Array.from(app.symbols.funcs).find(a=>app.symbols.nameAt(a)==='type_alias_return');
+    const proto=app.symbols.functionPrototypeAt(addr);
+    assert.equal(proto.returnType,'int64_t');
+    assert.equal(proto.dwarfIntegerFormals.returnType,'uint64_t');
+    for (const options of [{},{autoWasm:true}]) {
+      const q=await query.decompile(await query.snapshot(),addr,options);
+      assert.equal(q.value?.wasmAccelerated,true);
+      // Existing display may retain the user typedef spelling. It is not a
+      // trustworthy canonical return kind for the new signed-formal wire.
+      assert.match(q.value.pseudocode,/type_alias_return\(uint32_t a1\)/);
+      assert.doesNotMatch(q.value.pseudocode,/hex_formal_1/);
+    }
+  } finally {
+    await product?.close();
+    await fs.rm(dir,{recursive:true,force:true});
   }
 });

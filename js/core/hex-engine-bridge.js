@@ -9206,12 +9206,46 @@ const sanitizeSymbol = (raw) => {
   return /^[A-Za-z_$~][A-Za-z0-9_$:<>~]*$/.test(t) && hasBalancedAngles(t) ? t : '';
 };
 
+// Generated artifacts can lag a source PR. Query the optional native wire
+// action on an already reset context, and never retry a rejected nonempty
+// declaration batch. The older runtime continues its old inference path.
+const integerFormalSupport = new WeakMap();
+function supportsIntegerFormals(ex) {
+  const known = integerFormalSupport.get(ex);
+  if (known !== undefined) return known;
+  if (typeof ex.hex_engine_user_ctx_bind_var_struct !== 'function') return false;
+  const ptr = allocEngineScratch(ex, 24);
+  if (!ptr) return false;
+  new Uint32Array(ex.memory.buffer, ptr, 6).set([0, 4, 0, 0, 0xffffffff, 0]);
+  const supported = ex.hex_engine_user_ctx_bind_var_struct(0, 0x31544355, ptr, 24) === HEX_OK;
+  integerFormalSupport.set(ex, supported);
+  return supported;
+}
+
+// Normal interactive WASM and translation-unit queries may run without the
+// strict autoWasm flag. Give verified source declarations their own minimal
+// native context only when no existing manual edit or special overlay is active.
+function manualIntegerFormalsAllowed(overlay) {
+  if (!overlay) return true;
+  if (overlay.cxxEvidence || overlay.objcMethod || overlay.beginner === true) return false;
+  const notes = overlay.notes;
+  if (notes == null) return true;
+  if (typeof notes !== 'object' ||
+      ![null, Object.prototype].includes(Object.getPrototypeOf(notes))) return false;
+  return Object.entries(notes).every(([key, value]) =>
+    ['names','comments','types','vars','structs'].includes(key) &&
+    (value == null || (value instanceof Map && value.size === 0) ||
+      (Array.isArray(value) && value.length === 0) ||
+      (typeof value === 'object' && [null, Object.prototype].includes(Object.getPrototypeOf(value)) &&
+       Object.keys(value).length === 0)));
+}
+
 function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) {
   if (!userOverlayOpts || typeof userOverlayOpts !== 'object') {
     return { active: false, synced: true, dirty: false, namedAddrs: new Set() };
   }
   const hasAnyOpts = Boolean(
-    (autoWasm && userOverlayOpts.functionPrototype?.returnType)
+    ((autoWasm || Array.isArray(userOverlayOpts.integerFormals)) && userOverlayOpts.functionPrototype?.returnType)
     || userOverlayOpts.objcMethod != null
     || userOverlayOpts.objcSyntax === 'c'
     || userOverlayOpts.beginner === true
@@ -9225,6 +9259,11 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
 
   ex.hex_engine_user_ctx_reset();
   try {
+  const explicitFormals = Array.isArray(userOverlayOpts.integerFormals) &&
+    supportsIntegerFormals(ex) ? userOverlayOpts.integerFormals : null;
+  // On old generated engines, historical manual rendering remains unchanged.
+  if (!autoWasm && userOverlayOpts.integerFormals && !explicitFormals)
+    return { active: false, synced: true, dirty: false, namedAddrs: new Set() };
   let ok = true;
   let anySet = false;
   let needsFallback = false;
@@ -9315,11 +9354,15 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
   const notes = userOverlayOpts.notes && typeof userOverlayOpts.notes === 'object' ? userOverlayOpts.notes : null;
   let funcNameOverride = '';
   // #10212: a verified v16@0:8 tail must still evaluate the call (decompile-engine-field).
-  let retTypeOverride = (autoWasm && sanitizeType(userOverlayOpts.functionPrototype?.returnType)) ||
+  let retTypeOverride = ((autoWasm || explicitFormals) && sanitizeType(userOverlayOpts.functionPrototype?.returnType)) ||
     // REG-OBJC-BOOL-FORWARD (decompile-engine-field): B40@0:8@16@24@32
     // establishes the IMP's GP result even when its tail target is dynamic.
     (method?.returnType === 'id' || method?.returnType === 'void' || method?.returnType === 'bool' ? method.returnType : '');
-  const typeRows = autoWasm || (!notes && arm64) || supportsTypeBatch(ex) ? [] : null;
+  const typeRows = autoWasm || explicitFormals || (!notes && arm64) || supportsTypeBatch(ex) ? [] : null;
+  if (arm64 && explicitFormals) {
+    explicitFormals.forEach((kind, i) => typeRows.push([4, '', '', i, kind]));
+    anySet = true;
+  }
   const syncedTypePairs = typeRows ? null : [];
   const explicitlyBoundVars = typeRows ? null : new Set();
   const renamedVars = typeRows ? null : new Set();
@@ -9907,6 +9950,23 @@ function elfPrintfCallImageMatches(words, baseAddr, fileBytes) {
   return true;
 }
 
+// Source evidence applies only to the unchanged function bytes in a linked
+// LP64 AArch64 ELF; never infer declarations from display names alone.
+function verifiedIntegerFormals(words, baseAddr, fileBytes, proto) {
+  const d = proto?.dwarfIntegerFormals;
+  if (!d || !Array.isArray(d.params) || d.params.length < 1 || d.params.length > 8 ||
+      d.returnType !== proto.returnType || !/^(u?int)(8|16|32|64)_t$/.test(d.returnType) ||
+      d.size !== words.length * 4 || d.params.length !== proto.params?.length ||
+      !d.params.every((t, i) => t === proto.params[i]?.type && /^(u?int)(8|16|32|64)_t$/.test(t))) return null;
+  if (!elfPrintfCallImageMatches(words, baseAddr, fileBytes)) return null;
+  const h = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
+  if (![2, 3].includes(h.getUint16(16, true)) || h.getUint16(18, true) !== 183) return null;
+  const elf = parseElf64SectionsAndSyms(fileBytes);
+  if (!elf || elf.syms.get(baseAddr) !== d.size ||
+      (elf.globalFuncSyms.get(baseAddr) ?? elf.localFuncSyms.get(baseAddr)) !== d.name) return null;
+  return d.params.map(t => Number(t.match(/[0-9]+/)[0]) | (t.startsWith('u') ? 0 : 128));
+}
+
 function verifiedLinkedDwarfCalls(words, baseAddr, fileBytes, evidence, caller, allowGp, allowFp) {
   if (!evidence || words.length > 4096 || !(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
   const segs = parseElf64LoadSegments(fileBytes);
@@ -10012,7 +10072,12 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
   // REG-MCP-ELF-PRINTF-TAIL: source identity and the actual instructions
   // passed to WASM must name the same canonical snapshot, even when an input
   // callback changes the caller's array while resolving a symbol.
-  const elfProofWords = !globalDataDisplay && allowLinkedStorageDisplay === true &&
+  // REG-DWARF-GP-FORMAL-BITS: a getter returning MOV W0,W0 for the
+  // image proof and LSR W0,W0,#1 for engine upload may not carry the
+  // declaration across those different words. Snapshot once, including
+  // normal and global-display requests, or decline this source witness.
+  const elfProofWords = ((!globalDataDisplay && allowLinkedStorageDisplay === true) ||
+    functionPrototype?.dwarfIntegerFormals != null) &&
     fileBytes instanceof Uint8Array && fileBytes.length >= 64 && fileBytes.length <= MAX_DISPLAY_ELF_BYTES &&
     fileBytes[0] === 0x7f && fileBytes[1] === 0x45 && fileBytes[2] === 0x4c && fileBytes[3] === 0x46
     ? snapshotElfProofWords(words) : null;
@@ -10059,6 +10124,8 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       || rawProtoCc === 'swiftasynccc'
       || rawProtoCc === 'swift-arm64'
       || rawProtoCc === 'darwin-swift-arm64';
+    const integerFormals = elfProofWords && !ilp32 && pointerSizeBytes !== 4 && !isSwiftAbiCall
+      ? verifiedIntegerFormals(words, BigInt(baseAddr), fileBytes, functionPrototype) : null;
     const provenDwarfCalls = (allowLinkedStorageDisplay || globalDataDisplay) && dwarfLinkedGpCalls &&
       !ilp32 && pointerSizeBytes !== 4 && !isSwiftAbiCall
       ? verifiedLinkedDwarfCalls(words, BigInt(baseAddr), fileBytes, dwarfLinkedGpCalls, functionPrototype,
@@ -10107,7 +10174,11 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
         ))
       )
     );
-    const deferUserOverlayToJs = Boolean(userOverlayOpts && !autoWasm && (functionPrototype || hasObjcVarOrCxxOverlay));
+    const manualFormals = !autoWasm && integerFormals && !isGeneralObjcMethod &&
+      /^(?:u?int)(8|16|32|64)_t$/.test(functionPrototype?.returnType ?? '') &&
+      manualIntegerFormalsAllowed(userOverlayOpts);
+    const deferUserOverlayToJs = Boolean(userOverlayOpts && !autoWasm && !manualFormals &&
+      (functionPrototype || hasObjcVarOrCxxOverlay));
 
     // #10195 (wasm-first-migration.test.mjs): resolving the BL in ADD;
     // BL; RET may decompile another function. Its scratch reset replaced
@@ -10211,10 +10282,12 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       // #10212 (decompile-engine-field): a rename on another function
       // can defer the manual overlay. Sync verified IMP evidence separately
       // so the native call still sees its return and forwarded registers.
-      const nativeContext = !deferUserOverlayToJs ? userOverlayOpts
+      const nativeContext = manualFormals ? {functionPrototype, integerFormals}
+        : !deferUserOverlayToJs ? userOverlayOpts
         : displayGlobals && !functionPrototype && !userOverlayOpts.cxxEvidence && userOverlayOpts.objcMethod
           ? {objcMethod:userOverlayOpts.objcMethod} : null;
-      userCtxState = syncUserContextToWasm(ex, nativeContext, baseAddr, 'decompile', autoWasm);
+      userCtxState = syncUserContextToWasm(ex, autoWasm && integerFormals && nativeContext
+        ? { ...nativeContext, integerFormals } : nativeContext, baseAddr, 'decompile', autoWasm);
       if (deferUserOverlayToJs) userCtxState.synced = false;
       if (autoWasm && !userCtxState.synced) autoWasmRequired('user_context', 'native_overlay');
       // A rejected manual overlay clears all native names. Resolve the

@@ -2974,6 +2974,42 @@ function dwarfLinkedGpCallEvidence(die, dies, definition, paramDies) {
   return { name, argCount:paramDies.length, size:Number(size) };
 }
 
+// REG-DWARF-GP-FORMAL-BITS: only local, complete C integer declarations.
+function linkedIntegerFormals(die, dies, definition, formals) {
+  if (!definition || !formals?.length || formals.length > 8 || die.children.length < formals.length) return null;
+  const integer = owner => {
+    for (let depth = 0; depth < 8; depth++) {
+      const t = localDwarfType(owner, dies, DW_TAG.base_type);
+      if (t) {
+        const bytes = Number(attributeValue(t, DW_AT.byte_size));
+        const enc = Number(attributeValue(t, DW_AT.encoding));
+        if (![1, 2, 4, 8].includes(bytes) || ![5, 6, 7, 8].includes(enc)) return null;
+        return (enc === 5 || enc === 6 ? '' : 'u') + 'int' + bytes * 8 + '_t';
+      }
+      owner = localDwarfType(owner, dies, DW_TAG.typedef);
+      if (!owner) return null;
+    }
+    return null;
+  };
+  const returnType = integer(die);
+  if (!returnType) return null;
+  const params = [];
+  for (let i = 0; i < formals.length; i++) {
+    const p = formals[i];
+    if (!p.complete || p.unit !== die.unit || p.parent !== die.offset ||
+        p.offset !== die.children[i] || p.attributes.has(DW_AT.artificial) ||
+        p.attributes.has(DW_AT.abstract_origin) || p.attributes.has(DW_AT.specification)) return null;
+    const type = integer(p);
+    if (!type) return null;
+    params.push(type);
+  }
+  for (const off of die.children.slice(formals.length)) {
+    const child = dies.get(off);
+    if (!child?.complete || child.parent !== die.offset || child.tag !== DW_TAG.variable) return null;
+  }
+  return { ...definition, returnType, params };
+}
+
 /**
  * Formals the machine function really receives.
  *
@@ -3090,6 +3126,7 @@ export function extractFunctionPrototypes(parsed) {
       ? dwarfRetX0Evidence(die, dies, lowPcBig, paramDies[0])
       : null;
     const definition = !hadEntry ? linkedCDefinition(die, dies, lowPcBig) : null;
+    const dwarfIntegerFormals = linkedIntegerFormals(die, dies, definition, paramDies);
     const dwarfLinkedScalarFpCall = linkedScalarFpCall(die, dies, definition, paramDies);
     const dwarfLinkedGpCall = dwarfLinkedGpCallEvidence(die, dies, definition, paramDies);
     // REG-ELF-ENTRY-DATA: no inherited formals, unspecified parameters
@@ -3113,6 +3150,7 @@ export function extractFunctionPrototypes(parsed) {
       ...(dwarfRetX0 ? { dwarfRetX0 } : {}),
       ...(dwarfVoidEntry ? { dwarfVoidEntry } : {}),
       ...(dwarfIntResult ? { dwarfIntResult } : {}),
+      ...(dwarfIntegerFormals ? { dwarfIntegerFormals } : {}),
       ...(dwarfLinkedScalarFpCall ? { dwarfLinkedScalarFpCall } : {}),
       ...(dwarfLinkedGpCall ? { dwarfLinkedGpCall } : {}),
     };
