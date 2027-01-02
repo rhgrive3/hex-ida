@@ -398,6 +398,24 @@ export function createWasmInstance() {
   return true;
 }
 
+// The LLVM dispatcher needs the selected language backends at compile time.
+export function demanglerCompileArgs(source, stubDir, object) {
+  const args = [
+    '--target=wasm32', '-std=c++20', sourceOptLevel(source),
+    '-nostdlib', '-fno-exceptions', '-fno-rtti', '-mbulk-memory',
+    '-ffunction-sections', '-fdata-sections', '-DHEX_UNIFIED_WASM=1',
+  ];
+  if (path.basename(source) === 'llvm_demangle_wasm.cpp') {
+    if (fs.existsSync(path.join(ROOT, 'cpp/src/analysis/swift_demangle_wasm.cpp'))) args.push('-DHEX_HAS_SWIFT_DEMANGLE=1');
+    if (fs.existsSync(path.join(ROOT, 'cpp/src/analysis/msvc_demangle_wasm.cpp'))) args.push('-DHEX_HAS_MSVC_DEMANGLE=1');
+  }
+  args.push(`-I${path.join(ROOT, 'cpp/include')}`);
+  if (path.basename(source) === 'swift_demangle_wasm.cpp') {
+    args.push(`-I${path.join(ROOT, 'third_party/swift-demangle/include')}`);
+  }
+  return [...args, `-I${stubDir}`, '-c', '-o', object, source];
+}
+
 function buildHexEngineUnified(tmpDir) {
   const srcs = [];
   for (const rel of HEX_ENGINE_CPP_SRCS) {
@@ -441,26 +459,8 @@ function buildHexEngineUnified(tmpDir) {
       fs.writeFileSync(path.join(stubInc, rel), '#pragma once\n', 'utf8');
     }
     const demangleObj = path.join(tmpDir, 'llvm_demangle_wasm.o');
-    runWasmCompiler(CLANGXX, [
-      '--target=wasm32',
-      '-std=c++20',
-      sourceOptLevel(llvmDemangleSrc),
-      '-nostdlib',
-      '-fno-exceptions',
-      '-fno-rtti',
-      '-mbulk-memory',
-      '-ffunction-sections',
-      '-fdata-sections',
-      '-DHEX_UNIFIED_WASM=1',
-      ...(fs.existsSync(path.join(ROOT, 'cpp/src/analysis/swift_demangle_wasm.cpp')) ? ['-DHEX_HAS_SWIFT_DEMANGLE=1'] : []),
-      ...(fs.existsSync(path.join(ROOT, 'cpp/src/analysis/msvc_demangle_wasm.cpp')) ? ['-DHEX_HAS_MSVC_DEMANGLE=1'] : []),
-      `-I${path.join(ROOT, 'cpp/include')}`,
-      `-I${stubInc}`,
-      '-c',
-      '-o',
-      demangleObj,
-      llvmDemangleSrc,
-    ], { stdio: 'inherit', env: TOOL_ENV });
+    runWasmCompiler(CLANGXX, demanglerCompileArgs(llvmDemangleSrc, stubInc, demangleObj),
+      { stdio: 'inherit', env: TOOL_ENV });
     extraObjs.push(demangleObj);
   }
 
@@ -513,25 +513,8 @@ function buildHexEngineUnified(tmpDir) {
     ].join('\n'), 'utf8');
 
     const swiftObj = path.join(tmpDir, 'swift_demangle_wasm.o');
-    runWasmCompiler(CLANGXX, [
-      '--target=wasm32',
-      '-std=c++20',
-      sourceOptLevel(swiftDemangleSrc),
-      '-nostdlib',
-      '-fno-exceptions',
-      '-fno-rtti',
-      '-mbulk-memory',
-      '-ffunction-sections',
-      '-fdata-sections',
-      '-DHEX_UNIFIED_WASM=1',
-      `-I${path.join(ROOT, 'cpp/include')}`,
-      `-I${path.join(ROOT, 'third_party/swift-demangle/include')}`,
-      `-I${swiftStubInc}`,
-      '-c',
-      '-o',
-      swiftObj,
-      swiftDemangleSrc,
-    ], { stdio: 'inherit', env: TOOL_ENV });
+    runWasmCompiler(CLANGXX, demanglerCompileArgs(swiftDemangleSrc, swiftStubInc, swiftObj),
+      { stdio: 'inherit', env: TOOL_ENV });
     extraObjs.push(swiftObj);
   }
 
@@ -561,24 +544,8 @@ function buildHexEngineUnified(tmpDir) {
       'utf8'
     );
     const msvcObj = path.join(tmpDir, 'msvc_demangle_wasm.o');
-    runWasmCompiler(CLANGXX, [
-      '--target=wasm32',
-      '-std=c++20',
-      sourceOptLevel(msvcDemangleSrc),
-      '-nostdlib',
-      '-fno-exceptions',
-      '-fno-rtti',
-      '-mbulk-memory',
-      '-ffunction-sections',
-      '-fdata-sections',
-      '-DHEX_UNIFIED_WASM=1',
-      `-I${path.join(ROOT, 'cpp/include')}`,
-      `-I${msvcStubInc}`,
-      '-c',
-      '-o',
-      msvcObj,
-      msvcDemangleSrc,
-    ], { stdio: 'inherit', env: TOOL_ENV });
+    runWasmCompiler(CLANGXX, demanglerCompileArgs(msvcDemangleSrc, msvcStubInc, msvcObj),
+      { stdio: 'inherit', env: TOOL_ENV });
     extraObjs.push(msvcObj);
   }
 
