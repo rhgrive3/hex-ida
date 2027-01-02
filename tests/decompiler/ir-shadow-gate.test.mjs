@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { assertFixtureC } from '../../tools/decompiler/quality/fixture-c-oracle.mjs';
+import { wasmDecompileArm64Function } from '../../js/core/hex-engine-bridge.js';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -57,6 +59,57 @@ function assertTierGroupSchema(group, label, shadowExportPresent) {
     );
   }
 }
+
+// PR #10308. The two changed byte snapshots must also preserve actual
+// memory effects. In particular the previous plain uint64_t dereference
+// miscompiled the pointer-slot roundtrip under strict aliasing at -O2
+// on GCC and Clang (and AArch64 GCC). Keep the original golden verifier.
+test('golden memory fixtures preserve the complete caller buffer and aliases', () => {
+  const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+  const fixture = id => {
+    const f = manifest.functions.find(row => row.id === id);
+    assert.ok(f, id);
+    const result = wasmDecompileArm64Function({ words: f.words_hex.map(Number),
+      baseAddr: BigInt(f.base), funcName: f.name, emitFlags: f.emit_flags });
+    assert.ok(result?.pseudocode, id);
+    assert.equal(result.emitterId, 1, id);
+    assert.equal(result.lossFlags, 0, id);
+    assert.equal(result.partial, false, id);
+    return result.pseudocode;
+  };
+  assertFixtureC(fixture('p01_memory_01_threaded_int_entry'), `
+int main(int argc,char **argv) {
+  (void)argv;
+  const uint64_t inputs[]={0,1,UINT64_MAX,0x8000000000000000ULL,0x0123456789abcdefULL};
+  for (unsigned i=0;i<5;++i) {
+    _Alignas(16) unsigned char buffer[48], ref[48];
+    memset(buffer,0xa5,sizeof buffer);memcpy(ref,buffer,sizeof ref);
+    uint64_t want=0x2000u^(argc>1?1u:0u);memcpy(ref+16,&want,8);
+    entry(inputs[i],buffer+16);
+    if(memcmp(buffer,ref,sizeof ref))return 1;
+  }
+  return 0;
+}`, 'golden threaded stack entry');
+  assertFixtureC(fixture('p01_memory_02_copy_word'), `
+_Static_assert(sizeof(void*)==sizeof(uint64_t),"64-bit fixture");
+__attribute__((noinline)) static int typed_slot(int **out,uint64_t *slot,uint64_t *value) {
+  *out=0;copy_word(value,slot);return *out!=0;
+}
+int main(int argc,char **argv) {
+  (void)argv;
+  const uint64_t inputs[]={0,1,UINT64_MAX,0x8000000000000000ULL,0x0123456789abcdefULL};
+  for(unsigned i=0;i<5;++i) {
+    for(unsigned a=0;a<3;++a)for(unsigned b=0;b<3;++b) {
+      uint64_t values[]={7,19,31},ref[3];values[a]=inputs[i];memcpy(ref,values,sizeof ref);
+      ref[b]=inputs[i]^(argc>1?1u:0u);copy_word(&values[a],&values[b]);
+      if(memcmp(ref,values,sizeof ref))return 1;
+    }
+  }
+  int object=42;int *want=&object,*out=0;uint64_t bits;memcpy(&bits,&want,8);
+  if(!typed_slot(&out,(uint64_t*)(void*)&out,&bits)||out!=want)return 2;
+  return 0;
+}`, 'golden word copy: pointer storage is not a uint64_t object');
+});
 
 test('HEX_EMIT_FLAG_IR_SHADOW equals 256 (1 << 8)', () => {
   assert.equal(HEX_EMIT_FLAG_IR_SHADOW, 256);

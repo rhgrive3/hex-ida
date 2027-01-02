@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { assertFixtureC } from '../tools/decompiler/quality/fixture-c-oracle.mjs';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import {
@@ -41,10 +42,25 @@ test('WS-1: ARM64 IR and decoder — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, 
     funcName: 'fn_ldr_sxtw',
   });
   assert.ok(ldrSxtw?.pseudocode, 'LDR reg SXTW should decompile');
-  assert.match(ldrSxtw.pseudocode, /^uint32_t fn_ldr_sxtw\(int64_t a1, int32_t a2\)$/m);
+  // The base is used as an address, not a signed integer. The index
+  // remains signed and is extended before scaling. Exercise both signs
+  // and only aligned effective addresses for this typed-load fixture.
+  assert.match(ldrSxtw.pseudocode, /^uint32_t fn_ldr_sxtw\(void\* a1, int32_t a2\)$/m);
   assert.match(ldrSxtw.pseudocode, /\(uint64_t\)a1 \+ 1 \+ \(\(uint64_t\)a2 << 2\)/, 'extend signed W1 before scaling');
   assert.match(ldrSxtw.pseudocode, /(\*\s*4|<<\s*2)/, 'S=1 on 32-bit LDR must scale by 4 (<< 2)');
   assertValidC11(ldrSxtw.pseudocode, 'LDR reg SXTW');
+  assertFixtureC(ldrSxtw.pseudocode, `
+int main(int argc, char **argv) {
+  (void)argv;
+  uint32_t values[] = {0, 1, 0x87654321u, UINT32_MAX, 0x80000000u, 6, 17}, saved[7];
+  memcpy(saved, values, sizeof saved);
+  // +1 precedes the indexed load; compensate in the input and keep
+  // every [-3,+3] effective address within the same live array object.
+  void *base = (unsigned char *)(void *)values + 3 * sizeof(uint32_t) - 1;
+  for (int32_t i = -3; i <= 3; ++i)
+    if (fn_ldr_sxtw(base, i) != (saved[3+i] ^ (argc > 1 ? 1u : 0u))) return 1;
+  return memcmp(saved, values, sizeof saved) != 0;
+}`, 'signed indexed load');
 
   // 2) ADD X0, X0, #1; LDRSB W0, [X0] = 0x39C00000; RET = 0xD65F03C0
   const ldrsbW = wasmDecompileArm64Function({

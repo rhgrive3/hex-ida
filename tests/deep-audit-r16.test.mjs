@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { assertFixtureC } from '../tools/decompiler/quality/fixture-c-oracle.mjs';
 
 import {
   getFallbackCount,
@@ -83,7 +84,29 @@ test('R16-T03-1: rejects unallocated GPR Load/Store, PRFM variants, reg-offset b
     const out = await decompileWords([NOP, tc.word, RET], 'fn_gpr_ok');
     const type = tc.word === 0xF8400800 ? 'uint64_t' : 'int32_t';
     assert.ok(out.pseudocode.includes(`int64_t fn_gpr_ok(${type}* a1)`), tc.label);
-    assert.match(out.pseudocode, /return \*a1;/, tc.label);
+    if (tc.word === 0xF8400800) {
+      assert.match(out.pseudocode, /typedef uint64_t __attribute__\(\(aligned\(1\), may_alias\)\) __hex_alias_u64;/, tc.label);
+      assert.match(out.pseudocode, /return \*\(__hex_alias_u64\*\)a1;/, tc.label);
+      assertFixtureC(out.pseudocode, `
+int main(int argc, char **argv) {
+  (void)argv;
+  uint64_t values[] = {0, 1, 0x8000000000000000ULL, UINT64_MAX, 0x1234567890abcdefULL};
+  uint64_t saved[5]; memcpy(saved, values, sizeof saved);
+  for (unsigned i = 0; i < 5; ++i)
+    if ((uint64_t)fn_gpr_ok(&values[i]) != (saved[i] ^ (argc > 1 ? 1u : 0u))) return 1;
+  return memcmp(saved, values, sizeof saved) != 0;
+}`, tc.label);
+    } else {
+      assert.match(out.pseudocode, /return \*a1;/, tc.label);
+      assertFixtureC(out.pseudocode, `
+int main(int argc, char **argv) {
+  (void)argv;
+  int32_t values[] = {INT32_MIN, -1, 0, 1, INT32_MAX}, saved[5]; memcpy(saved, values, sizeof saved);
+  for (unsigned i = 0; i < 5; ++i)
+    if (fn_gpr_ok(&values[i]) != ((int64_t)saved[i] ^ (argc > 1 ? 1 : 0))) return 1;
+  return memcmp(saved, values, sizeof saved) != 0;
+}`, tc.label);
+    }
     assert.equal(out.lossFlags, 0, `${tc.label}: expected lossFlags=0, got ${out.lossFlags}`);
     assert.equal(out.partial, false, `${tc.label}: expected partial=false`);
   }
@@ -101,7 +124,28 @@ test('R16-T03-2: rejects unallocated LDNPSW (mode==0, opc==1, L==1) while preser
 
   // Valid LDNP x0, x1, [x2] (mode=0, V=0, opc=2, L=1): 0xA8400440
   const validLdnp = await decompileWords([NOP, 0xA8400440, RET], 'fn_ldnp_ok');
-  assert.match(validLdnp.pseudocode, /uint64_t\* a3\)\s*\{\s*return \*a3;/);
+  assert.match(validLdnp.pseudocode, /typedef uint64_t __attribute__\(\(aligned\(1\), may_alias\)\) __hex_alias_u64;/);
+  assert.match(validLdnp.pseudocode, /uint64_t\* a3\)\s*\{\s*return \*\(__hex_alias_u64\*\)a3;/);
+  // Both words must be in a readable range. Test the live X0 return with
+  // distinct neighboring X1 data and unchanged backing storage.
+  assertFixtureC(validLdnp.pseudocode, `
+int main(int argc, char **argv) {
+  (void)argv;
+  uint64_t values[] = {0, 0x8000000000000000ULL, UINT64_MAX, 7, 0x1234567890abcdefULL, 42}, saved[6];
+  memcpy(saved, values, sizeof saved);
+  for (unsigned i = 0; i < 5; ++i)
+    if ((uint64_t)fn_ldnp_ok(9, 19, &values[i]) != (saved[i] ^ (argc > 1 ? 1u : 0u))) return 1;
+  return memcmp(saved, values, sizeof saved) != 0;
+}`, 'LDNP');
+  assertFixtureC(validLdpsw.pseudocode, `
+int main(int argc, char **argv) {
+  (void)argv;
+  int32_t values[] = {INT32_MIN, -1, 0, 1, INT32_MAX, 42}, saved[6];
+  memcpy(saved, values, sizeof saved);
+  for (unsigned i = 0; i < 5; ++i)
+    if (fn_ldpsw_ok(9, 19, &values[i]) != ((int64_t)saved[i] ^ (argc > 1 ? 1 : 0))) return 1;
+  return memcmp(saved, values, sizeof saved) != 0;
+}`, 'LDPSW');
   assert.equal(validLdnp.lossFlags, 0, `LDNP: expected lossFlags=0, got ${validLdnp.lossFlags}`);
   assert.equal(validLdnp.partial, false, 'LDNP: expected partial=false');
 });

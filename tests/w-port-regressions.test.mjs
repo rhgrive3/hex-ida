@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { assertFixtureC } from '../tools/decompiler/quality/fixture-c-oracle.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -71,7 +72,18 @@ test('Lane 6 unified ARM64 IR preserves multicall frame and load widths', () => 
   assert.match(text, /sub_100000490\(frame\.local_30, 7\);\s+return \*\(uint32_t\*\)\(\(uint8_t\*\)&frame\.saved_x30 \+ 4\);/);
   assert.match(text, /frame\.local_10 = 100;\s+frame\.local_c = 3;\s+sub_100000490\(frame\.local_30, 7\);/);
   assert.match(decompile([0xb9400000, 0xd65f03c0]), /demo\(uint32_t\* a1\)\s*\{\s*return \*a1;/);
-  assert.match(decompile([0xf9400000, 0xd65f03c0]), /demo\(uint64_t\* a1\)\s*\{\s*return \*a1;/);
+  const load64 = decompile([0xf9400000, 0xd65f03c0]);
+  assert.match(load64, /typedef uint64_t __attribute__\(\(aligned\(1\), may_alias\)\) __hex_alias_u64;/);
+  assert.match(load64, /demo\(uint64_t\* a1\)\s*\{\s*return \*\(__hex_alias_u64\*\)a1;/);
+  assertFixtureC(load64, `
+int main(int argc, char **argv) {
+  (void)argv;
+  uint64_t values[] = {0, 1, UINT64_MAX, 0x8000000000000000ULL, 0x1234567890abcdefULL}, saved[5];
+  memcpy(saved, values, sizeof saved);
+  for (unsigned i = 0; i < 5; ++i)
+    if ((uint64_t)demo(&values[i]) != (saved[i] ^ (argc > 1 ? 1u : 0u))) return 1;
+  return memcmp(saved, values, sizeof saved) != 0;
+}`, 'plain 64-bit load');
 
   // The IR printer retains the sign correction before the arithmetic shift.
   const div = decompile([0x0b407c00, 0x13017c00, 0xd65f03c0]);
