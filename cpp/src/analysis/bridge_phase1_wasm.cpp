@@ -1414,8 +1414,11 @@ int32_t hex_parse_format_specifiers(
       // establish a destination. POSIX %m applies only to string inputs.
       const bool string_input = conv == '[' || conv == 's' || conv == 'c' ||
                                 conv == 'S' || conv == 'C';
+      // PR10308-SCANF-BINARY (wasm-phase1-bridge-parity): C23 %b
+      // reads "101" as 5 into an unsigned integer destination. It has
+      // the same pointer ABI as %u, not the string-only allocation flag.
       if (!string_input && (allocate ||
-          !(conv == 'd' || conv == 'i' || conv == 'o' || conv == 'u' ||
+          !(conv == 'd' || conv == 'i' || conv == 'o' || conv == 'u' || conv == 'b' ||
             conv == 'x' || conv == 'X' || conv == 'p' || conv == 'n' ||
             conv == 'a' || conv == 'A' || conv == 'e' || conv == 'E' ||
             conv == 'f' || conv == 'F' || conv == 'g' || conv == 'G'))) {

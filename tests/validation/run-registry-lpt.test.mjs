@@ -502,6 +502,11 @@ test('REG-CLI-CANCEL: an interrupted registry reaps running work and never start
     const cli = path.join(root, 'tools/validation/run-registry.mjs');
     fs.mkdirSync(path.dirname(cli), { recursive: true });
     fs.copyFileSync(path.join(ROOT, 'tools/validation/run-registry.mjs'), cli);
+    // #10308: exercise the real registry CLI including its newly shared
+    // compiler preflight dependency. A missing module exits before ready.
+    const compilerProbe = path.join(root,'tools/ci/c-compilers.mjs');
+    fs.mkdirSync(path.dirname(compilerProbe),{recursive:true});
+    fs.copyFileSync(path.join(ROOT,'tools/ci/c-compilers.mjs'), compilerProbe);
     fs.mkdirSync(path.join(root, 'tests/registry'), { recursive: true });
     fs.writeFileSync(path.join(root, 'tests/registry/a.json'), JSON.stringify({ owner: 'FIX', tests: [
       nt('a.mjs', { runner: 'node-script' }), nt('z.mjs', { runner: 'node-script' }),

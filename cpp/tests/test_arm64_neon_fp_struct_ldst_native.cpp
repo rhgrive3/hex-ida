@@ -70,7 +70,9 @@ template <size_t N>
 const char* decompile_check(const uint32_t (&words)[N], const char* name, bool expect_ok,
                             const char* must_contain = nullptr,
                             uint32_t expect_loss_mask = 0u,
-                            const char* forbidden = nullptr) {
+                            const char* forbidden = nullptr,
+                            IrV2OutputIntent intent = IrV2OutputIntent::Display,
+                            const hex::decompiler::UserDecompileContext* ctx = nullptr) {
   hex::Arena out_arena;
   hex::Arena scratch_arena;
   out_arena.init_fixed(g_out, sizeof(g_out));
@@ -82,6 +84,8 @@ const char* decompile_check(const uint32_t (&words)[N], const char* name, bool e
   in.base_addr = 0x2000u;
   in.name = name;
   in.name_len = std::strlen(name);
+  in.output_intent = intent;
+  in.user_ctx = ctx;
 
   IrV2Result out{};
   const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &out);
@@ -217,6 +221,36 @@ void test_vector_rounding() {
       while ((cur = std::strstr(cur, call))) { ++count; ++cur; }
       assert(count == (q && !dbl ? 4u : 2u));
       if (!q) assert(!std::strstr(out, " << 64") && !std::strstr(out, " << 96"));
+    }
+  }
+}
+
+// PR10308-FRINT-HELPER-NAMES: an enabled helper macro must never
+// expand an input function's definition. A distinct or unused helper name
+// must remain accepted, including in the strict C projection.
+void test_round_helper_name_collisions() {
+  const uint32_t s[] = {0x0ea18800u, kRet}; // FRINTP V0.2S,V0.2S
+  const uint32_t d[] = {0x4ee18800u, kRet}; // FRINTP V0.2D,V0.2D
+  const uint32_t b[] = {0x6ea1d400u, kRet}; // FABD V0.4S,V0.4S,V1.4S
+  for (auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+    for (const char* name : {"HEX_A64_FRINT_S", "__hex_frint_s", "__hex_frint_arg_s"})
+      decompile_check(s, name, false, nullptr, 0u, nullptr, intent);
+    for (const char* name : {"HEX_A64_FRINT_D", "__hex_frint_d", "__hex_frint_arg_d"})
+      decompile_check(d, name, false, nullptr, 0u, nullptr, intent);
+    for (const char* name : {"HEX_A64_NEON_FABD", "__hex_neon_fabd"})
+      decompile_check(b, name, false, nullptr, 0u, nullptr, intent);
+    decompile_check(s, "HEX_A64_FRINT_D", true, "__hex_frint_s(", 0u, nullptr, intent);
+    decompile_check(d, "HEX_A64_FRINT_S", true, "__hex_frint_d(", 0u, nullptr, intent);
+    decompile_check(b, "HEX_A64_FRINT_S", true, "__hex_neon_fabd(", 0u, nullptr, intent);
+    // PR10308-FRINT-MACRO-LOCAL: an accepted rename of entry V0
+    // becomes the raw scalar in the macro initializer. The local union
+    // would capture the name in its own initializer instead.
+    for (const char* name : {"__hex_lane_s", "__hex_lane_d", "numeric_input"}) {
+      hex::decompiler::UserDecompileContext ctx{};
+      ctx.reset();
+      assert(ctx.add_var_rename("fa1", 3u, name, std::strlen(name)) == HEX_OK);
+      decompile_check(s, "ordinary", std::strcmp(name, "__hex_lane_s") != 0, nullptr, 0u, nullptr, intent, &ctx);
+      decompile_check(d, "ordinary", std::strcmp(name, "__hex_lane_d") != 0, nullptr, 0u, nullptr, intent, &ctx);
     }
   }
 }
@@ -914,6 +948,7 @@ int main() {
   test_scalar_copy_octets();
   test_widen_add_sub();
   test_vector_rounding();
+  test_round_helper_name_collisions();
   test_mixed_vector_returns();
   test_postindex_return_cost(false);
   test_postindex_return_cost(true);

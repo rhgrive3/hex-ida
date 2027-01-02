@@ -15069,13 +15069,26 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // #10308 / 5120583455: a function named __hex_a64_load_s is
   // macro-expanded in its own definition. Reject only colliding enabled
   // helper/guard names (test_arm64_neon_fp_struct_ldst_native).
-  const struct { uint32_t bit; hex::StringView macro, guard; } copies[] = {
-      {kNeonLoadS, "__hex_a64_load_s", "HEX_A64_LOAD_S"},
-      {kNeonStoreS, "__hex_a64_store_s", "HEX_A64_STORE_S"},
-      {kNeonLoadD, "__hex_a64_load_d", "HEX_A64_LOAD_D"},
-      {kNeonStoreD, "__hex_a64_store_d", "HEX_A64_STORE_D"}};
-  for (const auto& h : copies)
-    if ((neon_helper_mask & h.bit) && (helper_conflict(h.macro) || helper_conflict(h.guard)))
+  // PR10308-FRINT-HELPER-NAMES: FRINTP V0.2S,V0.2S; RET named
+  // HEX_A64_FRINT_S lost its function identifier to an empty macro
+  // despite returning HEX_OK. Include both rounding macros and the
+  // FABD helper in the same enabled-prelude collision check.
+  const struct { uint32_t bit; hex::StringView name; } helpers[] = {
+      {kNeonLoadS, "__hex_a64_load_s"}, {kNeonLoadS, "HEX_A64_LOAD_S"},
+      {kNeonStoreS, "__hex_a64_store_s"}, {kNeonStoreS, "HEX_A64_STORE_S"},
+      {kNeonLoadD, "__hex_a64_load_d"}, {kNeonLoadD, "HEX_A64_LOAD_D"},
+      {kNeonStoreD, "__hex_a64_store_d"}, {kNeonStoreD, "HEX_A64_STORE_D"},
+      {kNeonFrintS, "__hex_frint_s"}, {kNeonFrintS, "__hex_frint_arg_s"},
+      // PR10308-FRINT-MACRO-LOCAL: renaming fa1 to __hex_lane_s/d
+      // makes the raw lane operand read the macro's own union binding
+      // instead of the original integer variable. The store helper's
+      // __auto_type initializer has no such early binding.
+      {kNeonFrintS, "HEX_A64_FRINT_S"}, {kNeonFrintS, "__hex_lane_s"},
+      {kNeonFrintD, "__hex_frint_d"}, {kNeonFrintD, "__hex_frint_arg_d"},
+      {kNeonFrintD, "HEX_A64_FRINT_D"}, {kNeonFrintD, "__hex_lane_d"},
+      {kNeonHelperFabd, "__hex_neon_fabd"}, {kNeonHelperFabd, "HEX_A64_NEON_FABD"}};
+  for (const auto& h : helpers)
+    if ((neon_helper_mask & h.bit) && helper_conflict(h.name))
       ++res.unhandled_op_count;
   if (lctx.reads_tpidr_el0) {
     // REG-TPIDR-EL0. Never bind an MRS to a program symbol of the same name.

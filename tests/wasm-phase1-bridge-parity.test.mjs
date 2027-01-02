@@ -371,6 +371,21 @@ test('hex_parse_format_specifiers: printf/scanf registers, flags, widths, scanse
       args: ['(void *)(uintptr_t)x1', '(void *)(uintptr_t)x2', '(void *)(uintptr_t)x3'],
       regs: ['x1', 'x2', 'x3'], needUintptr: true,
     }],
+    // PR10308-SCANF-BINARY: C23 scanf("%b", &n) reads an unsigned
+    // integer into one pointer destination (101 -> 5). Suppression
+    // consumes no destination; widths and positions preserve the GP bank.
+    ['%b %u', 'scanf', 0, {
+      args: ['(void *)(uintptr_t)x1', '(void *)(uintptr_t)x2'],
+      regs: ['x1', 'x2'], needUintptr: true,
+    }],
+    ['%*b %6llb', 'scanf', 0, {
+      args: ['(void *)(uintptr_t)x1'],
+      regs: ['x1'], needUintptr: true,
+    }],
+    ['%2$b %1$u', 'scanf', 0, {
+      args: ['(void *)(uintptr_t)x1', '(void *)(uintptr_t)x2'],
+      regs: ['x1', 'x2'], needUintptr: true,
+    }],
     ['%1$lc %1$u', 'printf', 0, { args: ['(int)x1'], regs: ['x1'], needUintptr: false }],
     ['error: %m %d', 'printf', 0, { args: ['(int)x1'], regs: ['x1'], needUintptr: false }],
     ['%*m %f', 'printf', 0, { args: ['(int)x1', 'd0'], regs: ['x1', 'd0'], needUintptr: false }],
@@ -422,6 +437,27 @@ test('hex_parse_format_specifiers: printf/scanf registers, flags, widths, scanse
     const kinds = Array.from(new Uint8Array(ex.memory.buffer, outPtr, n));
     assert.deepEqual(kinds, [3 /* FP64 */, 1 /* INT32 */]);
   }
+  // Assert the raw argument packet too; a malformed format must not
+  // pass merely because the bridge happened to project the same registers.
+  for (const [fmt, count, status] of [
+    ['%b %u', 2, 0], ['%*b %6llb', 1, 0], ['%*b', 0, 0],
+    ['%2$b %1$u', 2, 8 /* HAS_POSITIONAL */], ['%mb', 0, 2 /* MALFORMED */],
+    ['%Q', 0, 2 /* MALFORMED */],
+  ]) {
+    const bytes = enc.encode(fmt);
+    ex.hex_engine_scratch_reset();
+    const inPtr = ex.hex_engine_scratch_alloc(bytes.length);
+    const outPtr = ex.hex_engine_scratch_alloc(16);
+    const totPtr = ex.hex_engine_scratch_alloc(4);
+    const stPtr = ex.hex_engine_scratch_alloc(4);
+    new Uint8Array(ex.memory.buffer, inPtr, bytes.length).set(bytes);
+    const n = ex.hex_parse_format_specifiers(inPtr, bytes.length, 1 /* SCANF */, outPtr, 16, totPtr, stPtr);
+    const view = new DataView(ex.memory.buffer);
+    assert.equal(n, count, fmt);
+    assert.equal(view.getUint32(totPtr, true), count, fmt);
+    assert.equal(view.getUint32(stPtr, true), status, fmt);
+    assert.deepEqual(Array.from(new Uint8Array(ex.memory.buffer, outPtr, n)), Array(count).fill(5 /* PTR_VOID */), fmt);
+  }
 });
 
 test('REG-CALL-REWRITE: disabled and over-budget operations cannot supply guessed arguments or a void return', () => {
@@ -441,7 +477,7 @@ test('REG-CALL-REWRITE: disabled and over-budget operations cannot supply guesse
   for (const fmt of ['%1$d %1$f', '%1$p %1$d', '%1$n %1$s', '%1$ls %1$p', '%1$p %1$ls', '%1$s %1$p %1$ls']) {
     unavailable('auto', parse, () => parseFormatSpecifiers(fmt, 'printf', 0));
   }
-  for (const fmt of ['%65$d', '%3$d', '%1$d %s', '%Q']) {
+  for (const fmt of ['%65$d', '%3$d', '%1$d %s', '%Q', '%mb', '%3$b', '%1$b %u']) {
     unavailable('auto', parse, () => parseFormatSpecifiers(fmt, 'scanf', 0));
   }
 });

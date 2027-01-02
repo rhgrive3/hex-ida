@@ -272,10 +272,7 @@
     {
       "path": "tests/claude-review-agent-e.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "needs": [
-        "c-compiler"
-      ]
+      "lane": "pr-full"
     },
     {
       "path": "tests/dev-agent/agent-loop-resilience.mjs",

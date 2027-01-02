@@ -88,10 +88,7 @@
     {
       "path": "tests/reg-ir-v2-unk-symbol-name.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "needs": [
-        "c-compiler"
-      ]
+      "lane": "pr-fast"
     },
     {
       "path": "tests/reg-elf-data-globals.test.mjs",
@@ -620,10 +617,7 @@
     {
       "path": "tests/c2-c3-c5-c6-regressions.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "needs": [
-        "c-compiler"
-      ]
+      "lane": "pr-full"
     },
     {
       "path": "tests/cache-consolidated-regressions.test.mjs",
@@ -783,10 +777,7 @@
     {
       "path": "tests/deep-audit-r16.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "needs": [
-        "c-compiler"
-      ]
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r17.test.mjs",
@@ -801,10 +792,7 @@
     {
       "path": "tests/deep-audit-r19.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "needs": [
-        "c-compiler"
-      ]
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r2-track-01.test.mjs",
@@ -1012,11 +1000,7 @@
     {
       "path": "tests/deep-audit-wasm-10swarm.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "needs": [
-        "c-compiler",
-        "clang"
-      ]
+      "lane": "pr-full"
     },
     {
       "path": "tests/delta-session.mjs",
@@ -19183,10 +19167,7 @@
     {
       "path": "tests/w-port-regressions.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "needs": [
-        "c-compiler"
-      ]
+      "lane": "pr-full"
     },
     {
       "path": "tests/w12-w13-selective-port.test.mjs",
@@ -19236,10 +19217,7 @@
     {
       "path": "tests/wasm-ir-v2-unk-globals.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "needs": [
-        "c-compiler"
-      ]
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wasm-jumptable-scanner.test.mjs",

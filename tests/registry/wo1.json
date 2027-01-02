@@ -1164,10 +1164,7 @@
     {
       "path": "tests/decompiler/decompile-engine-field.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "needs": [
-        "c-compiler"
-      ]
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/faithful-emitter-hygiene.test.mjs",
@@ -1307,10 +1304,7 @@
     {
       "path": "tests/decompiler/ir-shadow-gate.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "needs": [
-        "c-compiler"
-      ]
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/landing-pad-registers.test.mjs",
@@ -1520,10 +1514,7 @@
     {
       "path": "tests/decompiler/practical-faithful-tu.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "needs": [
-        "c-compiler"
-      ]
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pr9993-stack-join-controller-rowless.test.mjs",

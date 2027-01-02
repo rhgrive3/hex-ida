@@ -20,7 +20,9 @@ import {
   wasmDecompileArm64Function,
 } from '../js/core/hex-engine-bridge.js';
 
-const [CC] = requireCCompilers();
+// #10308: compiler-dependent oracles must not prevent the independent
+// symbol and translation-unit checks in this file from registering.
+function cCompiler() { return requireCCompilers()[0]; }
 
 // Minimal ELF64 with one writable PT_LOAD so the IR v2 globals materialize.
 function elfWithData(vaddr, bytes) {
@@ -263,7 +265,7 @@ int main(void) {
     ${update}
     return second_read() != ${writable ? 87 : 42};
 }`;
-    execFileSync(CC, ['-x', 'c', '-std=gnu11', '-Wall', '-Werror', '-o', exe, '-'],
+    execFileSync(cCompiler(), ['-x', 'c', '-std=gnu11', '-Wall', '-Werror', '-o', exe, '-'],
       { input:unit.source + driver });
     execFileSync(exe);
     const forged = { ...first, pseudocode:first.pseudocode.replace(/ \+ \d+\)/, ' + 1000)') };
@@ -348,7 +350,7 @@ test('REG-TU-IR-ACCESS: named aliases, helper preludes, uppercase labels and mis
     assert.equal(unit.functions[0].syntaxOnly, false, unit.source);
     assert.match(unit.source, /aligned\(1\), may_alias/);
     const exe = join(dir, label);
-    execFileSync(CC, ['-x', 'c', '-std=gnu11', '-O2', '-fstrict-aliasing',
+    execFileSync(cCompiler(), ['-x', 'c', '-std=gnu11', '-O2', '-fstrict-aliasing',
       '-fsanitize=alignment', '-fno-sanitize-recover=alignment', '-Wall', '-Werror', '-o', exe, '-'],
       {input:unit.source + driver});
     execFileSync(exe);

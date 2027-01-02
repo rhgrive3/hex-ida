@@ -701,6 +701,34 @@ test('product translation units reject stale JS bodies', async () => {
   assert.equal(manual.value, null);
 });
 
+test('#10308 strict TU never accepts a presentation-only canonical cache', async () => {
+  const {decorateFunctionAnalysisForUi} = await import('../../js/ui/function-analysis-presentation.js');
+  const model = rejectedModel();
+  const cache = {name:'sub_10000', engine:'js', completeness:'complete', wasmAccelerated:true,
+    pseudocode:'int sub_10000(void) { return 434343; }'};
+  const decorated = decorateFunctionAnalysisForUi({architectureId:'arm64',
+    pipeline:{legacyV1:{...model, blocks:model.basicBlocks}}, decompiler:cache,
+    startAddress:BASE, completeness:{complete:true}});
+  // Same instructions, with a stale UI projection and a deliberately forged
+  // engine flag. The cache remains usable for non-strict presentation.
+  assert.equal(decompile(decorated.model).engine,'canonical');
+  const api = productQuery(decorated.model,{analyzeFunction:async()=>decorated});
+  await assert.rejects(api.translationUnit(null,[BASE],{autoWasm:true}),{code:'AUTO_WASM_REQUIRED'});
+  const manual = await api.translationUnit(null,[BASE]);
+  assert.equal(manual.value,null);
+  assert.equal(manual.status.reason,'arm64-display-rejected');
+  // A valid native request must independently run the engine, not reject every
+  // UI model. Even an identical bogus cached return cannot supply the result.
+  const good = arm64Model(wasmEntries);
+  const ok = decorateFunctionAnalysisForUi({architectureId:'arm64',
+    pipeline:{legacyV1:{...good, blocks:good.basicBlocks}}, decompiler:cache,
+    startAddress:BASE, completeness:{complete:true}});
+  const recovered = await productQuery(ok.model,{analyzeFunction:async()=>ok})
+    .translationUnit(null,[BASE],{autoWasm:true});
+  assert.match(recovered.value.source,/return/);
+  assert.doesNotMatch(recovered.value.source,/434343|__builtin_trap/);
+});
+
 test('an ARM64 worker rejection keeps the same cause and display reason', async () => {
   const {setMainThreadWasmGuard, disposeSharedEngineClient} = await import('../../js/platform/engine-worker-client.js');
   try {
@@ -752,15 +780,18 @@ test('#10308 strict TU keeps C++ symbol evidence but does not send a JS IR to th
     const result = await api.translationUnit(await api.snapshot(),[BASE],{autoWasm:true});
     assert.equal(fallback(),jsBefore,name);
     assert.ok(getWasmCallCount('decompile_result_wasm') > wasmBefore,name);
-    if (name === 'plain_numeric') {
-      assert.equal(result.status.completeness,'complete',name);
-    } else {
-      // A receiver is proven, not the entire Local layout: do not upgrade
-      // the packaged TU to complete merely because its producer succeeded.
-      assert.equal(result.status.completeness,'partial',name);
-      assert.equal(result.status.reason,'translation-unit-evidence-incomplete');
-      assert.match(result.value.functions[0].originalPseudocode,/Local\s*\*\s*this\b/);
-      assert.match(result.value.functions[0].originalPseudocode,/this->field_0x10\b/);
+    assert.equal(result.status.completeness,'complete',name);
+    assert.equal(result.value.functions[0].syntaxOnly,false,name);
+    assert.doesNotMatch(result.value.source,/__builtin_trap/);
+    if (name !== 'plain_numeric') {
+      // Keep receiver evidence on the native display route, but never require
+      // an unavailable C class declaration to compile an ordinary word load.
+      const shown = await api.decompile(await api.snapshot(),BASE,
+        {autoWasm:true,globalDataDisplay:true,awaitCxxIndex:true});
+      assert.match(shown.value.pseudocode,/Local\s*\*\s*this\b/);
+      assert.match(shown.value.pseudocode,/this->field_0x10\b/);
+      assert.doesNotMatch(result.value.functions[0].originalPseudocode,/Local\s*\*/);
+      assert.equal(fallback(),jsBefore,name);
     }
     assert.equal(result.value.functions.length,1,name);
     assert.match(result.value.functions[0].originalPseudocode,/return\b/,name);

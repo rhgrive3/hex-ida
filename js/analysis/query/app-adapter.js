@@ -3452,9 +3452,14 @@ export function createAppAnalysisQueryAdapter(app) {
           // Only positive return evidence is forwarded: `false` would force a void
           // return, while an absent fact must leave return inference to the IR.
           const returnsValue = (result.value.setsReturnValue ?? result.value.model?.facts?.setsReturnValue) === true ? true : undefined;
-          let cxxEvidence = options.cxxEvidence ?? null;
+          // #10308 (arm64-engine-policy.test.mjs): the display receiver
+          // Player* has no verified C layout/declaration. In a compile-oriented
+          // strict TU, use the native producer's C memory operands, not a
+          // display-only overlay. Single-function C++ presentation is unchanged.
+          const strictUnit = engineOnly || strictQuery;
+          let cxxEvidence = strictUnit ? null : options.cxxEvidence ?? null;
           let projectionIr = null;
-          if (!cxxEvidence && supportsArm64SemanticAnalysis(architectureOf(app))) {
+          if (!strictUnit && !cxxEvidence && supportsArm64SemanticAnalysis(architectureOf(app))) {
             const entry = ensureCxxEvidenceProviderForApp(app);
             if (entry) {
               const builtIndex = await entry.buildPromise;
@@ -3487,12 +3492,6 @@ export function createAppAnalysisQueryAdapter(app) {
               }
             }
           }
-          // #10308: strict TU and single-function display share the same
-          // scoped native receiver evidence. Full host IR/projection objects
-          // are not a native overlay. See decompile-offthread-fallback.
-          if ((engineOnly || strictQuery) && projectionIr) {
-            cxxEvidence = nativeCppDisplay(cxxEvidence, projectionIr, address)?.evidence ?? null;
-          }
           const imageOptions = imageDecompilerOptions(
             app,
             result.value.model,
@@ -3520,8 +3519,7 @@ export function createAppAnalysisQueryAdapter(app) {
             ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
             ...(dwarfGlobals ? { dwarfGlobals } : {}),
             ...(returnsValue ? { returnsValue } : {}),
-            // #10308: constructor evidence may need a host projection, but a
-            // strict TU producer rejects host IR. Keep only the evidence.
+            // #10308: a strict TU producer must never receive a JS IR.
             ...(engineOnly ? { engineOnly } : !strictQuery && projectionIr ? { ir:projectionIr } : {}),
             ...(cxxEvidence ? { cxxEvidence } : {}),
           });

@@ -1,6 +1,7 @@
 /** REG-ARM64-ENGINE-ONLY: one engine-backed producer serves ARM64 screens and automatic analysis. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { assertFixtureC } from '../tools/decompiler/quality/fixture-c-oracle.mjs';
 import { App } from '../js/app.js';
 import { onSignalAbort } from '../js/analysis/producer-wait.js';
 import { installDemandDrivenAnalysis } from '../js/analysis/demand-driven-runtime.js';
@@ -173,6 +174,21 @@ test('REG-ARM64-ENGINE-ONLY: C++ receiver evidence does not select the JavaScrip
   assert.equal(getFallbackCounts()['decompile_result:js'] || 0, before);
   const unit = await api.translationUnit(await api.snapshot(), [base], {});
   assert.match(unit.value.source, /return/);
+  assert.equal(unit.value.functions[0].syntaxOnly, false);
+  assert.equal(unit.status.completeness,'complete');
+  assert.doesNotMatch(unit.value.source,/Player\s*\*|__builtin_trap/);
+  assertFixtureC(unit.value.source, `
+int main(int argc,char **argv){
+  (void)argv;
+  uint32_t words[3]={17,23,0};
+  const uint32_t inputs[]={0,1,UINT32_MAX,UINT32_C(0x80000000)};
+  for(size_t i=0;i<sizeof(inputs)/sizeof(inputs[0]);++i){
+    words[2]=inputs[i];
+    if(ZNK6Player5getHPEv(words)!=(inputs[i]^(argc>1)))return 1;
+    if(words[0]!=17||words[1]!=23||words[2]!=inputs[i])return 1;
+  }
+  return 0;
+}`,'receiver TU reads byte offset 8');
   assert.equal(getFallbackCounts()['decompile_result:js'] || 0, before);
 });
 

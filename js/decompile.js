@@ -2156,7 +2156,10 @@ export function tryDecompileFastPath(model, opts = {}) {
 }
 
 function decompileFast(model, opts) {
-  const canonical = canonicalSnapshot(model);
+  // #10308: a UI presentation can retain stale JS C (even with copied
+  // native status flags). Strict requests need a native result for this
+  // model/options; the cached DTO is not that authority.
+  const canonical = opts.autoWasm || opts.engineOnly ? null : canonicalSnapshot(model);
   if (canonical) {
     recordFallback('decompile_result:canonical');
     const arch = detectModelArchitecture(model, opts);

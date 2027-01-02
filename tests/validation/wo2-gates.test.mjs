@@ -1880,7 +1880,12 @@ test('PR #10308: C-tool registry and compilations agree on a single available co
     ['common', 'tests/reg-ir-v2-unk-symbol-name.test.mjs'],
     ['common', 'tests/wasm-ir-v2-unk-globals.test.mjs'], ['wo4', 'tests/claude-review-agent-e.test.mjs']]) {
     const registry = JSON.parse(fs.readFileSync(new URL('../registry/' + reg + '.json', import.meta.url), 'utf8'));
-    assert.ok(registry.tests.find(row => row.path === name)?.needs?.includes('c-compiler'), name);
+    const entry=registry.tests.find(row => row.path === name);
+    assert.ok(entry,name);
+    // These are mixed suites. Keep the independently executable checks
+    // scheduled without C tools; requireCCompilers above still fails the
+    // compiler-specific oracle rather than claiming it passed.
+    assert.equal(entry.needs?.includes('c-compiler') ?? false,false,name);
   }
 });
 
@@ -1909,4 +1914,44 @@ test('REG-REGISTRY-NEEDS: malformed prerequisites cannot turn into a passing or 
     assert.equal(result.skipped, 1);
     for (let i = 0; i < entries.length; i++) assert.equal(fs.existsSync(path.join(root, 'ran-' + i)), i < 3);
   }
+});
+
+
+// #10308: compiler oracles live beside independent JS/native checks in
+// these mixed suites. A missing C compiler must fail the dependent oracle
+// explicitly rather than silently skip the entire file at registry preflight.
+test('#10308 mixed compiler oracle suites keep independent checks scheduled', () => {
+  const mixed = {
+    common:['reg-ir-v2-unk-symbol-name','c2-c3-c5-c6-regressions','deep-audit-r16','deep-audit-r19',
+      'deep-audit-wasm-10swarm','w-port-regressions','wasm-ir-v2-unk-globals'].map(n=>`tests/${n}.test.mjs`),
+    wo1:['decompile-engine-field','ir-shadow-gate','practical-faithful-tu','wasm-first-migration'].map(n=>`tests/decompiler/${n}.test.mjs`),
+    wo4:['tests/claude-review-agent-e.test.mjs'],
+    wo5:['tests/swift-abi-ir.test.mjs'],
+  };
+  for (const [owner, paths] of Object.entries(mixed)) {
+    const json = JSON.parse(fs.readFileSync(new URL(`../registry/${owner}.json`,import.meta.url),'utf8'));
+    for (const path of paths) {
+      const entry = json.tests.find(row=>row.path === path);
+      assert.ok(entry,path);
+      assert.ok(!entry.needs?.includes('c-compiler') && !entry.needs?.includes('clang'),path);
+    }
+  }
+});
+
+
+test('#10308 compiler-free mixed suites execute independent tests without passing the C oracle', () => {
+  const env = { ...process.env, PATH:'', CC:'' };
+  delete env.NODE_TEST_CONTEXT;
+  const files = ['tests/decompiler/practical-faithful-tu.test.mjs',
+    'tests/reg-ir-v2-unk-symbol-name.test.mjs'];
+  const run = pattern => spawnSync(process.execPath,['--test','--test-reporter=tap',
+    '--test-name-pattern='+pattern,...files], { cwd:new URL('../../',import.meta.url), env,
+      encoding:'utf8', timeout:30000 });
+  const js = run('existing contract: undefined goto label|ignores strings, comments, and C/libc keywords');
+  assert.equal(js.status,0,js.stderr+js.stdout);
+  assert.match(js.stdout,/# pass 2\b/);
+  const dependent = run('emits C11 warning-free|preserve the WASM global backing');
+  assert.equal(dependent.status,1,dependent.stderr+dependent.stdout);
+  assert.match(dependent.stdout,/C compiler required/);
+  assert.match(dependent.stdout,/# fail 2\b/);
 });

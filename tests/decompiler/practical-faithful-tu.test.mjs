@@ -9,12 +9,15 @@ import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.
 
 import { requireCCompilers } from '../../tools/ci/c-compilers.mjs';
 
-const C_COMPILERS = requireCCompilers();
-const [CC] = C_COMPILERS;
+// #10308: probe compilers at the execution oracle, never at module load.
+// Non-compiling TU regressions must still register and run without C tools.
+let confirmedCompilers;
+function cCompilers() { return confirmedCompilers ??= requireCCompilers(); }
+function firstCCompiler() { return cCompilers()[0]; }
 
 function c11StrictCompileOk(code) {
   try {
-    execFileSync(CC, ['-x', 'c', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsyntax-only', '-'], {
+    execFileSync(firstCCompiler(), ['-x', 'c', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsyntax-only', '-'], {
       input: code,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -140,7 +143,7 @@ test('applyLabelHygiene inserts empty statement for same-line labels before } an
   assert.ok(res.pseudocode.includes('int t = a ? b : 0;'));
   assert.ok(res.pseudocode.includes('loc_expr: t += 1;'));
 
-  assert.doesNotThrow(() => execFileSync(CC, ['-x', 'c', '-std=c11', '-fsyntax-only', '-'],
+  assert.doesNotThrow(() => execFileSync(firstCCompiler(), ['-x', 'c', '-std=c11', '-fsyntax-only', '-'],
     { input:res.pseudocode, stdio:['pipe', 'pipe', 'pipe'] }));
 
   // Strictly idempotent on second call
@@ -376,7 +379,7 @@ test('REG-TU-ALIGNAS-LOCAL: aligned stack storage is a declaration, never a call
   assert.equal(unit.functions[0].syntaxOnly, false);
   assert.ok(unit.source.includes(body));
   assert.doesNotMatch(unit.source, /_Alignas\(__HEX_ANY_ARGS/);
-  assert.ok(CC);
+  assert.ok(firstCCompiler());
   assert.equal(c11StrictCompileOk(unit.source).ok, true, unit.source);
   for (const bad of ['_Alignas(3)', '_Alignas(nonconstant)']) {
     const invalid = buildCTranslationUnit([makeFn('int read_buf(void)\n' + body.replace('_Alignas(16)', bad))]);
@@ -394,7 +397,7 @@ test('REG-TU-SETJMP-LOCAL: keep the standard macro and its buffer type without a
     assert.ok(unit.source.includes(body));
     assert.equal(unit.source.split('#include <setjmp.h>').length, 2);
     assert.doesNotMatch(unit.source, /(?:setjmp|longjmp)\(__HEX_ANY_ARGS/);
-    assert.ok(CC);
+    assert.ok(firstCCompiler());
     assert.equal(c11StrictCompileOk(unit.source).ok, true, unit.source);
   }
   const direct = buildCTranslationUnit([makeFn(source.replace('setjmp(env)', '_setjmp(env)'))]);
@@ -469,7 +472,7 @@ test('REG-TU-WORD-ALIAS keeps direct and indexed word access bodies and one exac
   assert.ok(tu.source.includes('return ' + direct + ';'));
   assert.ok(tu.source.includes('return ' + index + ';'));
   assert.doesNotMatch(tu.source, /__builtin_trap|aligned\(__HEX_ANY_ARGS/);
-  for (const cc of C_COMPILERS) {
+  for (const cc of cCompilers()) {
     execFileSync(cc, ['-x', 'c', '-std=gnu11', '-Werror', '-fsyntax-only', '-'], { input: tu.source });
   }
   for (const malformed of [decl.replace('uint64_t', 'uint32_t'), decl.replace('may_alias', 'unused'),
@@ -498,7 +501,7 @@ test('REG-TU-WORD-ENTRY preserves verified entry values alongside word loads', (
   assert.equal(unit.completeness, 'partial');
   assert.ok(unit.source.includes('return *(__hex_alias_u64*)p + in_x29;'));
   assert.equal(unit.source.split('extern uint64_t __hex_entry_register(uint32_t);').length, 2);
-  for (const cc of C_COMPILERS) {
+  for (const cc of cCompilers()) {
     execFileSync(cc, ['-x', 'c', '-std=gnu11', '-Werror', '-fsyntax-only', '-'], { input: unit.source });
   }
   for (const bad of [make(30), make(29, 'int unrelated;\n')]) {
@@ -536,7 +539,7 @@ test('PR #10308: compose exact call declarations, word access, and ordered FP wi
     assert.equal(unit.source.includes(add), op === sum);
     const driver = 'int main(void) { uint64_t p[] = {0, 7, 64}; return sample(p,-0.5f) != -0.5f || sample(p+1,0.25f) != 7.25f || sample(p+2,-2.0f) != 62.0f; }';
     const exe = join(dir, 'sample');
-    execFileSync(CC, ['-x', 'c', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-', '-o', exe], { input:unit.source + driver });
+    execFileSync(firstCCompiler(), ['-x', 'c', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-', '-o', exe], { input:unit.source + driver });
     execFileSync(exe);
   }
   // Retaining a body must not certify an unrelated external helper when

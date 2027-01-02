@@ -15,6 +15,7 @@ import {
   getWasmCallCounts,
   resetAllTelemetry,
 } from '../../js/core/wasm-telemetry.js';
+import { assertFixtureC } from '../../tools/decompiler/quality/fixture-c-oracle.mjs';
 import { attributeEngine } from '../../tools/validation/reexec/subject.mjs';
 
 function makeArm64Fixture(entries, extra = {}) {
@@ -1526,6 +1527,44 @@ function deleteImportFixture({print = null, weak = false, stripped = false, loca
   return {run, u16, u32, u64, ascii, dylib, fixups, start, stubHeader, gotHeader, symtab, dysymtab, nlist, strings, indirect};
 }
 
+// #10308: explicit call-value snapshot emission may wrap the original
+// may_alias 64-bit load in a same-type C compound literal. Require exactly
+// one matching callee and the original width/address in either spelling,
+// and verify the unmodified C at -O0/-O2 with independent boundary values
+// and an intentionally incorrect expected value.
+function linkedWordCallPattern(name, pointer = false) {
+  const load = String.raw`\(\*\(__hex_alias_u64\*\)&a1\[1\]\)`;
+  const word = String.raw`(?:${load}|\(\(uint64_t\)\{${load}\}\))`;
+  const arg = pointer ? String.raw`\(void\*\)${word}` : word;
+  return new RegExp(String.raw`^[ \t]+${name}\(${arg}\);$`,'m');
+}
+
+function assertLinkedWordCall(source, name, pointer = false) {
+  // One matching statement does not excuse another call to the same callee.
+  assert.equal([...source.matchAll(new RegExp(String.raw`^[ \t]+${name}\(`,'gm'))].length,1,source);
+  const sig = /^void dispose\(uint64_t\* a1(, uint64_t a2)?\)$/m.exec(source);
+  assert.ok(sig,source);
+  const callback = pointer ? `void ${name}(void *p){seen=(uintptr_t)p;count++;}`
+    : `uint64_t ${name}(uint64_t p){seen=p;count++;return 19;}`;
+  const values = pointer ? '{0,(uintptr_t)&first,(uintptr_t)&last}' : '{0,1,UINT64_MAX,UINT64_C(0x87654321abcdef12)}';
+  assertFixtureC(source,`
+static uint64_t seen;
+static int count;
+${callback}
+int main(int argc,char **argv){
+  (void)argv;
+  static int first,last;
+  uint64_t values[]=${values};
+  uint64_t words[2]={23,0};
+  for (size_t j=0;j<sizeof(values)/sizeof(values[0]);++j) {
+    words[1]=values[j];count=0;
+    dispose(words${sig[1]?',0':''});
+    if(count!=1 || seen!=(values[j]^(argc>1)) || words[0]!=23 || words[1]!=values[j])return 1;
+  }
+  return 0;
+}`,'linked 64-bit call operand '+name);
+}
+
 test('REG-MACHO-DELETE-BIND: the linked stub proves operator delete without a symbol callback', () => {
   for (const options of [{}, {weak:true}, {weak:true, stripped:true}]) {
     const result = deleteImportFixture(options).run();
@@ -1537,7 +1576,8 @@ test('REG-MACHO-DELETE-BIND: the linked stub proves operator delete without a sy
     assert.match(result.pseudocode, /void dispose\(uint64_t\* a1\)/);
     // REG-WORD-ALIAS. Require the exact typed load and the matching file-scope contract.
     assert.equal(result.pseudocode.split('typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;').length, 2);
-    assert.match(result.pseudocode, /\n\s+__ZdlPv\(\(void\*\)\(\*\(__hex_alias_u64\*\)&a1\[1\]\)\);/);
+    assert.match(result.pseudocode, linkedWordCallPattern('__ZdlPv', true));
+    assertLinkedWordCall(result.pseudocode, '__ZdlPv', true);
   }
 });
 
@@ -1553,7 +1593,8 @@ test('REG-MACHO-DISPOSE-VENEER: one mapped B preserves the disposal argument and
   const f = via([entry]);
   const linked = f.run({words});
   assert.equal(linked.pseudocode.split('typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;').length, 2);
-  assert.match(linked.pseudocode, /__ZdlPv\(\(void\*\)\(\*\(__hex_alias_u64\*\)&a1\[1\]\)\);/);
+  assert.match(linked.pseudocode, linkedWordCallPattern('__ZdlPv', true));
+  assertLinkedWordCall(linked.pseudocode, '__ZdlPv', true);
   assert.equal(linked.lossFlags, 0);
   const rejected = r => assert.doesNotMatch(r.pseudocode, /__ZdlPv/);
   rejected(f.run({words, symbolFor: () => 'customDispose'}));
@@ -1622,7 +1663,8 @@ test('REG-MACHO-DELETE-BIND: an alias or incomplete binding cannot certify a tai
   const {run} = deleteImportFixture();
   const named = run({userOverlayOpts:{notes:{names:new Map([['0x100002000', 'customRelease']])}}});
   assert.equal(named.pseudocode.split('typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;').length, 2);
-  assert.match(named.pseudocode, /customRelease\(\(\*\(__hex_alias_u64\*\)&a1\[1\]\)\);/);
+  assert.match(named.pseudocode, linkedWordCallPattern('customRelease'));
+  assertLinkedWordCall(named.pseudocode, 'customRelease');
   assert.equal(named.partial, true);
   assert.equal(run({symbolFor:() => 'otherFunction'}).partial, true);
   for (const [reason, mutate] of [
@@ -1709,7 +1751,8 @@ test('REG-DARWIN-SCALAR-IMPORTS: bind socket length only with the exact libSyste
 test('REG-MACHO-SELECTOR-SLOT: both loads and both chains must agree', () => {
   const result = deleteImportFixture({selector:true}).run();
   assert.equal(result.pseudocode.split('typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;').length, 2);
-  assert.match(result.pseudocode, /_itemCount\(\(\*\(__hex_alias_u64\*\)&a1\[1\]\)\);/);
+  assert.match(result.pseudocode, linkedWordCallPattern('objc_0000000100002200_itemCount'));
+  assertLinkedWordCall(result.pseudocode, 'objc_0000000100002200_itemCount');
   assert.ok(result.lossReasons.includes('unknown-call-arguments'));
   const forwarded = deleteImportFixture({selector:true, forward:true}).run();
   assert.match(forwarded.pseudocode, /_setItem_\(a1, a3\);/);
