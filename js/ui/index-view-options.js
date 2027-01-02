@@ -3,6 +3,7 @@
 import { h, uiButton } from './primitives.js';
 import { icon } from './icons.js';
 import { pick } from '../i18n.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { EXPLORER_SCOPES } from './registry.js';
 import { rowGroup, controlRow, switchRow, selectControl } from './setting-rows.js';
 import { columnLabel } from './index-columns.js';
@@ -87,6 +88,9 @@ export function toggleIndexView(app, anchor, options = {}) {
       order: rows().map(row => row.dataset.columnId),
       hidden: rows().filter(row => row.querySelector('[role="switch"]')?.getAttribute('aria-checked') === 'false').map(row => row.dataset.columnId),
     }));
+    // REG-INDEX-DRAG (index-table.browser.mjs): keep a rejected reorder out
+    // of the next switch save. Only the capturing pointer can commit a move.
+    let dragging = false;
     for (const id of order) {
       const label = columnLabel(id);
       const row = h('div', 'ui-column-row');
@@ -98,19 +102,26 @@ export function toggleIndexView(app, anchor, options = {}) {
       grip.setAttribute('aria-description', pick('上下の矢印キーで動かせます', 'Use the up and down arrow keys'));
       grip.addEventListener('keydown', event => {
         const other = event.key === 'ArrowUp' ? row.previousElementSibling : event.key === 'ArrowDown' ? row.nextElementSibling : null;
-        if (!other) return;
+        if (!other || dragging) return;
         event.preventDefault();
+        const next = row.nextElementSibling;
         if (event.key === 'ArrowUp') other.before(row); else other.after(row);
+        if (!save()) list.insertBefore(row, next);
         grip.focus();
-        save();
       });
       grip.addEventListener('pointerdown', event => {
-        if (event.button) return;
+        if (event.button || dragging) return;
         event.preventDefault();
-        grip.setPointerCapture?.(event.pointerId);
+        try { grip.setPointerCapture(event.pointerId); }
+        catch {
+          recordFallback('ui:index-view:set-pointer-capture-failed', { isWasmTrap: false });
+          return;
+        }
+        dragging = true;
         row.classList.add('is-moving');
-        const before = rows().map(item => item.dataset.columnId).join();
+        const next = row.nextElementSibling;
         const move = (at) => {
+          if (at.pointerId !== event.pointerId) return;
           for (const other of rows()) {
             if (other === row) continue;
             const box = other.getBoundingClientRect();
@@ -124,18 +135,24 @@ export function toggleIndexView(app, anchor, options = {}) {
             else if (!down && at.clientY < box.top + box.height / 2) while (other.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING) row.after(/** @type {Node} */ (row.previousElementSibling));
           }
         };
-        const end = () => {
+        const end = (at) => {
+          if (at.pointerId !== event.pointerId) return;
+          dragging = false;
           row.classList.remove('is-moving');
           grip.removeEventListener('pointermove', move);
           grip.removeEventListener('pointerup', end);
           grip.removeEventListener('pointercancel', end);
-          if (rows().map(item => item.dataset.columnId).join() !== before) save();
+          grip.removeEventListener('lostpointercapture', end);
+          if (row.nextElementSibling !== next && (at.type !== 'pointerup' || !save())) {
+            list.insertBefore(row, next);
+          }
         };
         grip.addEventListener('pointermove', move);
         grip.addEventListener('pointerup', end);
         grip.addEventListener('pointercancel', end);
+        grip.addEventListener('lostpointercapture', end);
       });
-      row.append(grip, switchRow(label, !hidden.includes(id), () => save()));
+      row.append(grip, switchRow(label, !hidden.includes(id), () => !dragging && save()));
       list.append(row);
     }
     return list;
