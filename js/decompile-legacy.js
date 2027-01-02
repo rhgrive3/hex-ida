@@ -1212,7 +1212,7 @@ function decideMaterial(model, vg) {
       }
     }
   }
-  return { material, snapshotLoads, uses, crossed, blockOf, names, lost, canonical, liveOutNonCanonical, liveOut, lastInBlock, lastInBlockRow, killedByCall };
+  return { material, snapshotLoads, rawReadNodes, uses, crossed, blockOf, names, lost, canonical, liveOutNonCanonical, liveOut, lastInBlock, lastInBlockRow, killedByCall };
 }
 
 /** 変数として残したところで止めた、見た目の大きさ。 */
@@ -3949,6 +3949,12 @@ function valueStatement(insn, ctx, mk) {
   const name = ctx.material.names.get(value);
   if (name) {
     ctx.usedVars.add(name);
+    // REG-FMOV-PACKED-BITS: the private copy survives vector reloads,
+    // while raw asm still reads the architectural destination.
+    if (name.startsWith('__hex_fmov_') && ctx.material.rawReadNodes.has(value)) {
+      ctx.usedVars.add(dst);
+      return mk(dst + ' = ' + name + ' = ' + text + ';', { dst, pure: false, fromValues: true });
+    }
     return mk(name + ' = ' + text + ';', { dst, pure: false, fromValues: true });
   }
   /*

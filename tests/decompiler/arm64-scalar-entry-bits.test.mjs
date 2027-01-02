@@ -793,3 +793,24 @@ test('#10308 malformed manual instruction entries are removed before every packe
   assert.deepEqual([...packedFmovRegisters(mixed)], [...packedFmovRegisters(model)]);
   assert.equal(mixed.instructions.length,entries.length+2);
 });
+
+test('#10308 packed FMOV initializes the GP register that raw asm reads before a vector reload', async () => {
+  const { decompile: emit } = await import('../../js/decompile.js');
+  const model = fmovModel([
+    ['ldr','q1, [x0]',0x3dc00001], ['fmov','x8, d1',0x9e660028],
+    ['crc32x','w10, w1, x8',0x9ac84c2a], ['ldr','q1, [x0, #16]',0x3dc00401],
+    ['fmov','x0, d1',0x9e660020], ['add','x0, x0, x10',0x8b0a0000], ['ret','',0xd65f03c0],
+  ], 'raw_input');
+  // A manual model may carry decoded CRC operands even when the renderer uses asm.
+  model.instructions[2].unknownMnemonic = false;
+  assert.ok(packedFmovRegisters(model).has('v1'));
+  const body = emit(model,{_engine:'js',arch:'arm64',name:'raw_input',forceLegacyDecompiler:true}).pseudocode;
+  assert.match(body, /\bx8 = __hex_fmov_1 = [^;]+;\s*__asm\("crc32x w10, w1, x8"\)/);
+  // Stand in for the raw instruction with a consumer of its physical input.
+  runC(`#define __asm(op) (x10 = x8)
+    ${body}
+    int main(void) {
+      uint64_t data[4] = {17,0,83,0};
+      return raw_input(data, 0) != 100;
+    }`);
+});
