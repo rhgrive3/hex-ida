@@ -729,6 +729,49 @@ test('#10308 strict TU never accepts a presentation-only canonical cache', async
   assert.doesNotMatch(recovered.value.source,/434343|__builtin_trap/);
 });
 
+// REG-WORKER-NAME-SNAPSHOT-CANCEL (#10308): a selected-name callback can
+// retire the query synchronously. Don't keep reading the replaced symbol
+// owner, acquire the worker, or dispatch after its cancellation.
+test('REG-WORKER-NAME-SNAPSHOT-CANCEL: a retired query stops resolving names before RPC', async () => {
+  const model = arm64Model([
+    { mn:'bl', ops:'#0x11000', word:0x94000400 },
+    { mn:'bl', ops:'#0x12004', word:0x94000800 },
+    { mn:'ret', word:0xd65f03c0 },
+  ]);
+  for (const retireAt of [1, 2, 0]) {
+    const controller = new AbortController();
+    const reads = [], dispatched = [];
+    const client = {
+      async call(method, args, options) {
+        dispatched.push({method, names:args.directNames});
+        if (options.signal?.aborted) {
+          return {ok:false, error:{code:'aborted', reason:options.signal.reason}};
+        }
+        return {ok:true, value:{result:{pseudocode:'numeric', engine:'wasm'}}};
+      },
+    };
+    const pending = decompileOffThread(model, {
+      addr:BASE, primaryNameLimitForCalls:true, fileBytes:new Uint8Array(8),
+      symbolFor(addr) {
+        reads.push(addr);
+        if (reads.length === retireAt) controller.abort('replaced file');
+        return 'numeric_sample';
+      },
+    }, {client, signal:controller.signal});
+    if (retireAt) {
+      await assert.rejects(pending, {name:'AbortError', reason:'replaced file'});
+      assert.equal(reads.length, retireAt);
+      assert.equal(dispatched.length, 0);
+    } else {
+      await pending;
+      assert.equal(reads.length, 2);
+      assert.equal(dispatched.length, 1);
+      assert.equal(dispatched[0].method, 'decompile');
+      assert.deepEqual([...dispatched[0].names.keys()], reads);
+    }
+  }
+});
+
 test('an ARM64 worker rejection keeps the same cause and display reason', async () => {
   const {setMainThreadWasmGuard, disposeSharedEngineClient} = await import('../../js/platform/engine-worker-client.js');
   try {

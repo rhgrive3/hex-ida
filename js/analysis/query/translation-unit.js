@@ -2948,13 +2948,33 @@ export function buildCTranslationUnit(functions, options = {}) {
       }
       if (!selected && TU_LIBRARY_HEADERS.has(name)) {
         headers.add(TU_LIBRARY_HEADERS.get(name));
-        if (name === '_setjmp') {
+        // REG-TU-JUMP-IMPORT-ABI (#10308, practical-faithful-tu.test.mjs):
+        // the ISO header does not override contradictory producer evidence.
+        // A setjmp call typed as double/no args was wrongly certified through
+        // its public spelling, although the same _setjmp record was refused.
+        // Apply the same objection to all admitted jump entry points.
+        if (name === '_setjmp' || name === 'setjmp' || name === 'longjmp') {
+          const jump = name === 'longjmp';
           const args = call.prototype ? prototypeArguments(call.prototype) : null;
           const type = call.prototype?.returnType ?? call.prototype?.type;
-          if (!/\b_?setjmp\s*\(/.test(declarationBearingText(strippedByIndex[fn.index])) ||
-              (args && args.length !== 1) || call.prototype?.returnsValue === false ||
-              call.prototype?.variadic || (type && !/^(int|int32_t|int32)$/.test(type))) {
-            unresolvedRows.push(unresolved('unresolved-jump-context', fn.name, 'unverified-setjmp-import'));
+          const body = declarationBearingText(strippedByIndex[fn.index]);
+          const renderedCall = jump ? /\blongjmp\s*\(/.test(body) : /\b_?setjmp\s*\(/.test(body);
+          const incompatibleResult = jump
+            ? call.prototype?.returnsValue === true || (type && type !== 'void')
+            : call.prototype?.returnsValue === false || (type && !/^(int|int32_t|int32)$/.test(type));
+          // Both the environment pointer and the status integer use GP
+          // arguments. An explicit scalar FP type is contradictory even
+          // at the right arity; do not infer the type of an unknown carrier.
+          const incompatibleArgument = args?.some(arg => {
+            const types = typeof arg === 'string' ? [arg] : [arg?.type, arg?.cType];
+            return types.some(t => typeof t === 'string' &&
+              /^(?:float|double|long double|__fp16|__float128|_Float(?:16|32|64|128)x?|float(?:16|32|64|128)(?:_t)?)$/.test(
+                t.replace(/\b(?:const|volatile|restrict)\b/g, '').trim().replace(/\s+/g, ' ')));
+          });
+          if (!renderedCall || (args && args.length !== (jump ? 2 : 1)) ||
+              call.prototype?.variadic || incompatibleResult || incompatibleArgument) {
+            unresolvedRows.push(unresolved('unresolved-jump-context', fn.name,
+              jump ? 'unverified-longjmp-import' : 'unverified-setjmp-import'));
           }
         }
         continue;

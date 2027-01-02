@@ -2369,6 +2369,23 @@ test('PR10308-BSS-DYNAMIC certifies only a uniquely and completely mapped dynami
   const { wasmElfLocalBssSizes } = await import('../js/core/hex-engine-bridge.js');
   const query = ({buf}) => wasmElfLocalBssSizes(buf, [0x20060n], {engineOnly:true}).get(0x20060n);
   assert.equal(query(bssDynamicFixture()), 1024, 'ordinary verified RELA outside BSS');
+  const reordered = bssDynamicFixture();
+  [9, 24, 7, 0x180, 8, 24, 0, 0].forEach((v,i) => reordered.put(0x1a0 + i*8, v));
+  assert.equal(query(reordered), 1024, 'unique tags may appear in another order');
+  // Zero is a legitimate metadata value, not a sentinel for "unseen".
+  // A repeated recognized tag must never select one of multiple tables.
+  for (const pairs of [
+    [7, 0, 7, 0x180, 8, 24, 9, 24],
+    [7, 0x180, 7, 0, 8, 24, 9, 24],
+    [7, 0x180, 8, 0, 8, 24, 9, 24],
+    [7, 0x180, 8, 24, 8, 0, 9, 24],
+  ]) {
+    const f = bssDynamicFixture();
+    f.put(f.ph + 32, 80); f.put(f.ph + 40, 80);
+    [...pairs, 0, 0].forEach((v,i) => f.put(0x1a0 + i*8, v));
+    assert.equal(query(f), undefined, 'repeated tags: ' + pairs.join(','));
+  }
+
   for (const [name, mutate] of [
     ['offset points at unrelated DT_NULL bytes', ({ph,put}) => {
       // The runtime table still advertises an unmapped relocation range.

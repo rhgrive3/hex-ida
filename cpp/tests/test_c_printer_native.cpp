@@ -6168,6 +6168,85 @@ int main(void) {
   }
 }
 
+// PR10308-EXTERNAL-FRAME-MEMBER: a byte frame reinterpreted as an
+// external record still inherits the selected member's volatile qualifier.
+// Read the selected machine-width value, not a whole containing object.
+static void test_external_scalar_member_qualifiers() {
+  static uint8_t storage[512 * 1024];
+  for (bool indirect : {false, true}) {
+    std::string bodies;
+    for (bool nested : {false, true}) {
+      hex::Arena a;
+      init_arena(storage, sizeof(storage), a);
+      CAstBuilder b(&a);
+      const auto u = CType::u(32), bytes = CType::ptr_to(CType::u(8));
+      const auto box = CType::struct_t("Box", 1), inner = CType::struct_t("S");
+      CDecl locals[] = {b.make_decl("box", box), b.make_decl("stack_frame[48]", CType::u(8))};
+      auto* root = b.make_var("box", box);
+      auto* frame = b.make_var("stack_frame", bytes);
+      const auto member_type = indirect ? CType::ptr_to(u) : u;
+      auto* field = nested ? b.make_field(b.make_field(root, "s", true, inner), "hi", false, member_type)
+                           : b.make_field(root, "direct", true, member_type);
+      auto* read = indirect ? b.make_deref(field) : field;
+      CExpr* args[] = {frame};
+      auto* publish = b.make_call("publish", args, 1, CType::void_t());
+      publish->call_sig = b.make_func_sig(CType::void_t(), &bytes, 1);
+      CStmt* body[] = {b.make_assign(root, b.make_cast(box, frame)), b.make_expr_stmt(publish),
+                       b.make_expr_stmt(read), b.make_return(read)};
+      CFuncAst f{};
+      f.name = nested ? "read_nested" : "read_direct";
+      f.locals = locals; f.local_count = 2;
+      f.ret_type = u; f.body = b.make_block(body, 4);
+      const auto out = print_c_function(a, f);
+      assert(out.ok && !contains(out.text, "__builtin_memmove"));
+      assert(contains(out.text, nested ? "__builtin_offsetof(struct Box, s.hi)"
+                                      : "__builtin_offsetof(struct Box, direct)"));
+      bodies += out.text;
+    }
+    for (const char* type : {"volatile uint32_t", "uint32_t", "const volatile uint16_t",
+                             "const unsigned char"}) {
+      std::string code = "#include <stdint.h>\nstruct S { ";
+      code += type; if (indirect) code += "*";
+      code += " hi; uint32_t filler[7]; };\nstruct Box { struct S s; ";
+      code += type; if (indirect) code += "*";
+      code += " direct; };\n"; code += bodies;
+      const auto dir = native_exec::make_workspace("hex-member-qual-");
+      assert(!dir.empty());
+      const auto input = (dir / "read.c").string(), ir = (dir / "read.ll").string();
+      { std::ofstream out(input); out << code; assert(out.good()); }
+      const char* const flags[] = {"clang", "-std=c11", "-O2", "-S", "-emit-llvm", input.c_str(), "-o", ir.c_str(), nullptr};
+      assert(run_argv_wait(flags) == 0);
+      std::ifstream in(ir);
+      const std::string llvm{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+      const bool observable = std::strstr(type, "volatile") != nullptr;
+      assert(count_occurrences(llvm.c_str(), "load volatile ") == (observable ? 4u : 0u));
+      assert(count_occurrences(llvm.c_str(), "load volatile i32") == (observable ? 4u : 0u));
+      in.close(); std::filesystem::remove_all(dir);
+      code += indirect ? R"(
+void publish(uint8_t *p) {
+  static uint32_t x = UINT32_C(0x87654321), y = UINT32_C(0xfedcba98);
+  uint32_t *px = &x, *py = &y;
+  __builtin_memcpy(p + __builtin_offsetof(struct Box, s.hi), &px, sizeof(px));
+  __builtin_memcpy(p + __builtin_offsetof(struct Box, direct), &py, sizeof(py));
+}
+)" : R"(
+  void publish(uint8_t *p) {
+    uint32_t x = UINT32_C(0x87654321), y = UINT32_C(0xfedcba98);
+    __builtin_memcpy(p + __builtin_offsetof(struct Box, s.hi), &x, 4);
+    __builtin_memcpy(p + __builtin_offsetof(struct Box, direct), &y, 4);
+  }
+  )";
+      code += R"(
+int main(void) {
+  return read_nested() != UINT32_C(0x87654321) || read_direct() != UINT32_C(0xfedcba98);
+}
+)";
+      for (const char* cc : {"gcc", "clang"})
+        assert(compile_and_run_c_cc(cc, code, "-O2", true, true));
+    }
+  }
+}
+
 // REG-FRAME-LVALUE. Preserve the identity of frame members and &*p,
 // including a reassigned parameter when there is no room for frame_defs.
 static void test_frame_lvalues() {
@@ -6492,6 +6571,7 @@ int main() {
   test_uxtw_slots();
   test_computed_word_slots();
   test_external_slot_after_frame_publication();
+  test_external_scalar_member_qualifiers();
   test_escaped_frame_accesses();
   test_frame_lvalues();
   test_compact_raw_words();

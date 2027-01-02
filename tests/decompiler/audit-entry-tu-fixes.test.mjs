@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.js';
+import { buildSemanticModel } from '../../js/blocks.js';
+import { getWasmCallCount, getFallbackCounts } from '../../js/core/wasm-telemetry.js';
 import { ScopedAnalysisService } from '../../js/analysis/query/scoped-service.js';
 import { decompile as legacyDecompile } from '../../js/decompile-legacy.js';
 import { closeFunctionOutput } from '../../js/decompiler/c-output-closure.js';
@@ -469,4 +471,87 @@ test('pointer slot copies survive faithful TU packaging', () => {
   assert.ok(result.ok, result.stderr);
   const unknown = buildCTranslationUnit([{signature, pseudocode:pseudocode.replace('__builtin_memmove', '__builtin_unknown_slot')}]);
   assert.ok(!unknown.source.includes('__builtin_unknown_slot(&dst'));
+});
+
+
+// REG-ARM64-STRICT-TU-ARCH (#10308): absent UI-store metadata is not
+// permission to satisfy an automatically requested native TU with a
+// presentation cache. The backend/model still identifies its architecture.
+test('strict TU derives ARM64 authority from the loaded producer without a UI store', async () => {
+  const base = 0x10000n;
+  const cached = {name:'sample', engine:'js', objcSyntax:'c', completeness:'complete',
+    pseudocode:'int sample(void)\n{\n    return 434343;\n}'};
+  function model(entries, architecture = 'arm64') {
+    const raw = entries.map(([word,mn,ops], row) => ({word,mn,ops,row,address:base + BigInt(4*row)}));
+    const result = buildSemanticModel(raw, {startRow:0, endRow:raw.length-1,
+      addr:base, arch:architecture, name:'sample',
+      rowOfAddress:addr => raw.find(r=>r.address===BigInt(addr))?.row ?? null,
+      addrOfRow:row => raw[row]?.address ?? null, symbolFor:()=>null});
+    raw.forEach((r,i) => { if(result.instructions[i]) result.instructions[i].word=r.word; });
+    result.arch = architecture;
+    delete result.blockOfRow;
+    return result;
+  }
+  function api(m, backendArch) {
+    return new AnalysisQueryAPI(createAppAnalysisQueryAdapter({
+      symbols:{gen:1,nameAt:()=>cached.name},
+      backend:{gen:1, binaryId:'bin_sha256_'+'a'.repeat(64), formatId:'elf',
+        ...(backendArch ? {platformInfo:{capability:{architecture:backendArch}}} : {})},
+      analyzeFunction:async()=>({model:m,startAddress:base,decompiler:cached,completeness:{complete:true}}),
+    }));
+  }
+  const bad = model([[0xffffffff,'udf',''],[0xfffffffe,'udf',''],[0xfffffffd,'udf',''],[0xd65f03c0,'ret','']]);
+  const good = model([[0x8b010000,'add','x0, x0, x1'],[0xd65f03c0,'ret','']]);
+  const fallback = () => getFallbackCounts()['decompile_result:js'] || 0;
+  const jsBefore = fallback();
+  for (const arch of ['arm64',undefined]) {
+    const rejected = api(bad,arch);
+    const snapshot = await rejected.snapshot();
+    // Manual compatibility route remains available.
+    const manual = await rejected.translationUnit(snapshot,[base],{autoWasm:false});
+    assert.match(manual.value.source,/return 434343;/);
+    await assert.rejects(rejected.translationUnit(snapshot,[base],{autoWasm:true}),
+      {code:'AUTO_WASM_REQUIRED',operation:'wasm_rejected'});
+    for (const key of ['architectureId','architecture','arch']) {
+      const conflict = await rejected.translationUnit(snapshot,[base],{autoWasm:true,[key]:'x86_64'});
+      assert.equal(conflict.status.completeness,'unsupported');
+      assert.equal(conflict.status.reason,'translation-unit-architecture-conflict');
+      assert.equal(conflict.value,null);
+    }
+    const accepted = api(good,arch);
+    const acceptedSnapshot = await accepted.snapshot();
+    // REG-ARM64-STRICT-TU-ABI: a valid model is necessary to show that
+    // an incompatible ILP32 override can otherwise produce complete C.
+    for (const key of ['architectureId','architecture','arch']) {
+      for (const override of ['arm64_32','unknown']) {
+        const conflict = await accepted.translationUnit(acceptedSnapshot,[base],{autoWasm:true,[key]:override});
+        assert.equal(conflict.status.completeness,'unsupported', key + ': ' + override);
+        assert.equal(conflict.status.reason,'translation-unit-architecture-conflict');
+        assert.equal(conflict.value,null);
+      }
+    }
+    for (const override of [undefined,'arm64','aarch64','arm64e']) {
+      const nativeBefore = getWasmCallCount('decompile_result_wasm');
+      const fresh = await accepted.translationUnit(acceptedSnapshot,[base],
+        {autoWasm:true,...(override ? {architectureId:override} : {})});
+      assert.equal(fresh.status.completeness,'complete', override);
+      assert.doesNotMatch(fresh.value.source,/434343|__builtin_trap/);
+      assert.ok(getWasmCallCount('decompile_result_wasm') > nativeBefore);
+    }
+  }
+  // Also refuse LP64 overrides for an actual ILP32 model; this does not
+  // require that the ILP32 native producer accepts the function itself.
+  const ilp32 = api(model([[0x8b010000,'add','x0, x0, x1'],[0xd65f03c0,'ret','']], 'arm64_32'), 'arm64_32');
+  const ilp32Snapshot = await ilp32.snapshot();
+  for (const override of ['arm64','aarch64','arm64e']) {
+    const conflict = await ilp32.translationUnit(ilp32Snapshot,[base],{autoWasm:true,architectureId:override});
+    assert.equal(conflict.status.completeness,'unsupported', override);
+    assert.equal(conflict.status.reason,'translation-unit-architecture-conflict');
+    assert.equal(conflict.value,null);
+  }
+  assert.equal(fallback(),jsBefore);
+  // Non-ARM64 explicit queries are not redirected to the ARM64 route.
+  const x86 = api({arch:'x86_64'},'x86_64');
+  const preserved = await x86.translationUnit(await x86.snapshot(),[base],{autoWasm:true});
+  assert.match(preserved.value.source,/return 434343;/);
 });

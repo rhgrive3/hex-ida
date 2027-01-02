@@ -876,11 +876,17 @@ int main(void) {
 )";
   source.close();
   assert(source.good());
-  const int status = std::system("cc -std=c11 -O2 -fstrict-aliasing -Werror=int-conversion "
-                                 "-Werror=return-type rounding.c -o rounding -lm && ./rounding");
+  // PR #10308: preserve the same single-compiler workflow as E2E.
+  // "cc" is not guaranteed to be installed beside gcc/clang.
+  const char* cc = native_exec::c_compiler();
+  const int compiled = cc ? native_exec::run_argv({cc, "-std=c11", "-O2", "-fstrict-aliasing",
+      "-Werror=int-conversion", "-Werror=return-type", "rounding.c", "-o", "rounding", "-lm", nullptr}) : -1;
+  const int ran = compiled == 0 ? native_exec::run_argv({"./rounding", nullptr}) : -1;
   fs::current_path(old);
   fs::remove_all(path);
-  assert(status == 0);
+  assert(cc && "rounding test requires a C compiler (CC, clang, gcc or cc)");
+  assert(compiled == 0);
+  assert(ran == 0);
 }
 
 // #10308 / REG-NEON-SCALAR-COPY: use the real emitted helpers on

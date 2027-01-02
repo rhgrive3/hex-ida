@@ -7948,8 +7948,30 @@ typedef struct {
   // The inferred pointer does not carry that information. Do not copy away
   // the access (or lose the byte frame's alignment and alias guarantees).
   static bool external_slot(const CExpr* e) {
-    return e && (e->kind == CEXPR_DEREF || e->kind == CEXPR_INDEX) && e->lhs &&
+    if (!e) return false;
+    // PR10308-EXTERNAL-FRAME-MEMBER: after box = (Box*)stack_frame,
+    // discarding box->s.hi (volatile uint32_t in the C declaration)
+    // must still read those four bytes. Generated frame members have
+    // known types; external member declarations may carry qualifiers.
+    if (e->kind == CEXPR_FIELD) return !(e->flags & kCExprFlagFrameMember);
+    return (e->kind == CEXPR_DEREF || e->kind == CEXPR_INDEX) && e->lhs &&
            e->lhs->kind == CEXPR_FIELD && !(e->lhs->flags & kCExprFlagFrameMember);
+  }
+
+  // Use the same complete designator as emit_member_address; the probe
+  // names the actual C member without reading the guest or constructing
+  // a containing-object value. byte_frame_address proved this root.
+  void emit_member_qualifier_operand(const CExpr* e) {
+    const auto* root = member_root(e);
+    if (!root) root = e;
+    const auto* element = indexed_element(root);
+    const auto* ptr = element ? element->lhs : member_pointer(root);
+    auto object = element ? element->type : ptr->type;
+    object.ptr_depth = 0u;
+    emit_c("((");
+    emit_type(CType::ptr_to(object));
+    emit_c(")0)->");
+    emit_designator(e, root);
   }
 
   // Pointer compatibility (unlike scalar compatibility) distinguishes
@@ -7958,8 +7980,23 @@ typedef struct {
   // pointee. All expressions involving the field are unevaluated.
   void emit_qualified_slot_pointer(const CExpr* e, const char* q, uint32_t depth) {
     emit_c("__builtin_choose_expr(__builtin_types_compatible_p(__typeof__(");
-    emit_expr(e->lhs, depth + 1u); emit_c("), "); emit_c(q); emit_c(" __typeof__(*(");
-    emit_expr(e->lhs, depth + 1u); emit_c(")) *), ("); emit_c(q);
+    if (e->kind == CEXPR_FIELD) {
+      emit_c("&("); emit_member_qualifier_operand(e); emit_c(")), ");
+      emit_c(q); emit_c(" __typeof__("); emit_member_qualifier_operand(e); emit_c(") *), (");
+    } else {
+      // A field loaded *from* the byte frame may itself be a pointer.
+      // The packed value access has the IR pointer type, so its typeof
+      // cannot witness the external pointee's qualifiers. The complete
+      // member designator still can.
+      const bool frame_member = byte_frame_address(e->lhs) != nullptr && e->lhs->kind == CEXPR_FIELD;
+      const auto operand = [&]() {
+        if (frame_member) emit_member_qualifier_operand(e->lhs);
+        else emit_expr(e->lhs, depth + 1u);
+      };
+      operand(); emit_c("), "); emit_c(q); emit_c(" __typeof__(*(");
+      operand(); emit_c(")) *), (");
+    }
+    emit_c(q);
     emit_c(" __typeof__("); emit_type(e->type); emit_c(")*)0, (");
     emit_type(CType::ptr_to(e->type)); emit_c(")0)");
   }

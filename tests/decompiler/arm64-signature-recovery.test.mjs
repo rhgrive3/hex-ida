@@ -52,7 +52,16 @@ async function verifyBlReturns(dir, cPath) {
       assert.ok(fn, `compiled function ${name} not found in ELF`);
       const { value } = await product.query.decompile(await product.query.snapshot(), fn.address);
       assert.equal(value.wasmAccelerated, true);
-      assert.equal(parseSignature(value.lines.find((l) => l.kind === 'sig').text).retType, ret);
+      const sig = parseSignature(value.lines.find((l) => l.kind === 'sig').text);
+      assert.equal(sig.retType, ret);
+      if (call === 'memcmp') {
+        assert.equal(sig.params.length, 3);
+        assert.match(sig.params[0], /^(?:const )?void\s*\*\s*a1$/);
+        assert.match(sig.params[1], /^(?:const )?void\s*\*\s*a2$/);
+      } else {
+        assert.equal(sig.params.length, call === 'strchr' ? 2 : 1);
+        assert.match(sig.params[0], /^const char\s*\*\s*a1$/);
+      }
       assert.match(value.pseudocode, new RegExp(`\\breturn ${call}\\(`));
       emitted.push(value.pseudocode);
     }
@@ -70,7 +79,7 @@ ${emitted.join('\n')}
 #undef strlen
 __SIZE_TYPE__ test_length(const char *s) { return *s == 'a' ? UINT64_MAX : 0; }
 int main(void) {
-  uintptr_t a = (uintptr_t)"a", b = (uintptr_t)"b";
+  char a[] = "a", b[] = "b";
   char *copy = func_duplicate((const char *)a);
   if (!copy || copy == (char *)a || *copy != 'a' || copy[1]) return 1;
   free(copy);

@@ -94,7 +94,6 @@ export async function decompileOffThread(model, opts = {}, rpcOpts = {}) {
   );
 
   if (useWorker && !isInEngineWorker()) {
-    const client = rpcOpts.client || getSharedEngineClient();
     // REG-FRAME-INPUT-RPC (arm64-signature-recovery.test.mjs). A
     // function cannot cross RPC. Capture the manual query's selected
     // direct names, including rejected aliases, without cloning the full
@@ -104,6 +103,9 @@ export async function decompileOffThread(model, opts = {}, rpcOpts = {}) {
         typeof opts.symbolFor === 'function' && opts.fileBytes instanceof Uint8Array &&
         Array.isArray(model?.instructions) && model.instructions.length <= 512) {
       for (const {target} of arm64WorkerCallTargets(model.instructions, opts.addr)) {
+        // REG-WORKER-NAME-SNAPSHOT-CANCEL (#10308): a callback may retire
+        // the query synchronously. Never read a later name from that owner.
+        if (signal?.aborted) throw new AbortError(signal.reason ?? 'aborted');
         if (directNames.has(target)) continue;
         try {
           const name = opts.symbolFor(target);
@@ -116,6 +118,10 @@ export async function decompileOffThread(model, opts = {}, rpcOpts = {}) {
         }
       }
     }
+    // A cancellation on the final lookup must also avoid acquiring a
+    // shared worker or sending a request (same regression).
+    if (signal?.aborted) throw new AbortError(signal.reason ?? 'aborted');
+    const client = rpcOpts.client || getSharedEngineClient();
     const res = await client.call('decompile', {
       ...(directNames.size ? {directNames} : {}),
       model,

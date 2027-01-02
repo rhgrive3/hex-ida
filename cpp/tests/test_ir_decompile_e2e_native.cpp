@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <optional>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -23,31 +25,66 @@ alignas(16) uint8_t g_e2e_out2[1024 * 1024];
 alignas(16) uint8_t g_e2e_scr1[4 * 1024 * 1024];
 alignas(16) uint8_t g_e2e_scr2[4 * 1024 * 1024];
 
-static int run_argv(const std::vector<const char*>& argv, bool quiet = false) {
-  const pid_t pid = fork();
-  if (pid < 0) return -1;
-  if (pid == 0) {
-    if (quiet && !std::freopen("/dev/null", "w", stderr)) _exit(127);
-    execvp(argv[0], const_cast<char* const*>(argv.data()));
-    _exit(127);
-  }
-  int status = 0;
-  if (waitpid(pid, &status, 0) < 0) return -1;
-  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
-// PR #10308 / 5120583485: both generated-C executions use the same
-// configured compiler, or any host compiler when cc is not an alias.
+using native_exec::run_argv;
 static const char* c_compiler() {
-  static const char* const cc = []() -> const char* {
-    if (const char* configured = std::getenv("CC"); configured && *configured)
-      return run_argv({configured, "--version", nullptr}) == 0 ? configured : nullptr;
-    for (const char* candidate : {"clang", "gcc", "cc"})
-      if (run_argv({candidate, "--version", nullptr}) == 0) return candidate;
-    return nullptr;
-  }();
+  static const char* const cc = native_exec::c_compiler();
   assert(cc && "generated-C tests require a C compiler (CC, clang, gcc or cc)");
   return cc;
+}
+
+// PR #10308: verify actual subprocess compiler discovery and workspace
+// ownership independently of the host's installed aliases. The generated-C
+// execution tests below still compile and run the real output.
+static void test_native_exec_environment() {
+  namespace fs = std::filesystem;
+  struct SavedEnv {
+    const char* key;
+    std::optional<std::string> value;
+    explicit SavedEnv(const char* name) : key(name) {
+      if (auto* old = std::getenv(key)) value = old;
+    }
+    ~SavedEnv() { if (value) setenv(key, value->c_str(), 1); else unsetenv(key); }
+  };
+  const auto root = native_exec::make_workspace("hex-native-exec-control-");
+  assert(!root.empty());
+  const auto explicit_dir = root / "explicit workspace";
+  const auto tmp = root / "alternate tmp";
+  const auto bin = root / "bin";
+  fs::create_directories(explicit_dir);
+  fs::create_directories(tmp);
+  fs::create_directories(bin);
+  {
+    SavedEnv saved_path("PATH"), saved_cc("CC"), saved_work("HEX_NATIVE_TEST_WORK_DIR"), saved_tmp("TMPDIR");
+    const int path_status = setenv("PATH", bin.c_str(), 1);
+    const int cc_status = unsetenv("CC");
+    assert(path_status == 0 && cc_status == 0 && !native_exec::c_compiler());
+    const auto fake = bin / "gcc";
+    std::ofstream sh(fake);
+    sh << "#!/bin/sh\n[ \"$1\" = --version ]\n";
+    sh.close();
+    assert(sh.good());
+    fs::permissions(fake, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec);
+    const auto* gcc = native_exec::c_compiler();
+    assert(gcc && std::strcmp(gcc, "gcc") == 0);
+    const int override_status = setenv("CC", fake.c_str(), 1);
+    assert(override_status == 0);
+    const auto* chosen = native_exec::c_compiler();
+    assert(chosen && chosen == fake.string());
+    const int missing_status = setenv("CC", "missing-compiler", 1);
+    assert(missing_status == 0 && !native_exec::c_compiler());
+    const int alt_status = setenv("TMPDIR", tmp.c_str(), 1);
+    const int work_status = setenv("HEX_NATIVE_TEST_WORK_DIR", explicit_dir.c_str(), 1);
+    assert(alt_status == 0 && work_status == 0);
+    const auto first = native_exec::make_workspace("first-");
+    assert(!first.empty() && first.parent_path() == explicit_dir);
+    const int missing_work = setenv("HEX_NATIVE_TEST_WORK_DIR", (root / "missing").c_str(), 1);
+    assert(missing_work == 0 && native_exec::make_workspace("must-not-fallback-").empty());
+    const int unset_status = unsetenv("HEX_NATIVE_TEST_WORK_DIR");
+    assert(unset_status == 0);
+    const auto second = native_exec::make_workspace("second-");
+    assert(!second.empty() && second.parent_path() == tmp);
+  }
+  fs::remove_all(root);
 }
 
 static bool is_caller_saved_gp(uint8_t reg) {
@@ -1170,6 +1207,7 @@ static void test_fp_reduction_views() {
 }  // namespace
 
 int main() {
+  test_native_exec_environment();
   test_fp_reduction_views();
   test_fp_cursor_return();
   uint32_t ok_cnt = 0u;

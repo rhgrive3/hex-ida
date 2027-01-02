@@ -426,6 +426,50 @@ test('REG-TU-JUMP-CONTEXT: keep unsupported setjmp expressions visible and expli
   assert.match(abi.source, /unverified-setjmp-import/);
 });
 
+test('REG-TU-JUMP-IMPORT-ABI: standard header cannot certify contradictory jump imports', t => {
+  const code = 'int resume(void)\n{\n    jmp_buf env;\n    if (setjmp(env)) return 1;\n    longjmp(env, 1);\n}';
+  const build = (...calls) => buildCTranslationUnit([makeFn(code, {
+    ir:{instructions:calls.map(([name, prototype], i) => makeCallIr(0x8000n + BigInt(i*4), name, prototype))},
+  })]);
+  const saved = {returnType:'int', returnsValue:true, args:[{type:'void*'}]};
+  const resumed = {returnType:'void', returnsValue:false, args:[{type:'void*'}, {type:'int'}]};
+  for (const [name, good, reason] of [
+    ['setjmp', saved, 'unverified-setjmp-import'],
+    ['_setjmp', saved, 'unverified-setjmp-import'],
+    ['longjmp', resumed, 'unverified-longjmp-import'],
+  ]) {
+    for (const bad of [
+      {...good, returnType:'double'},
+      {...good, args:[]},
+      {...good, variadic:true},
+      {...good, returnsValue:!good.returnsValue},
+      ...good.args.flatMap((_, i) => [
+        {...good, args:good.args.map((arg, j) => i === j ? {type:'double'} : arg)},
+        {...good, args:good.args.map((arg, j) => i === j ? {type:arg.type,cType:'volatile float'} : arg)},
+      ]),
+    ]) {
+      const unit = build([name,bad]);
+      assert.equal(unit.completeness, 'partial', name + ': ' + unit.source);
+      assert.equal(unit.functions[0].syntaxOnly, false, unit.source);
+      assert.ok(unit.unresolved.some(row => row.reason === reason), unit.source);
+      assert.ok(unit.source.includes('longjmp(env, 1);'));
+    }
+  }
+  // With compatible declarations, the real jump still returns twice.
+  const dir = mkdtempSync(join(tmpdir(), 'hex-jump-import-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  for (const entry of ['setjmp','_setjmp']) {
+    const unit = build([entry,saved],['longjmp',resumed]);
+    assert.equal(unit.completeness,'complete',unit.source);
+    for (const opt of ['-O0','-O2']) {
+      const exe = join(dir, entry + opt);
+      execFileSync(firstCCompiler(), ['-x','c','-std=c11',opt,'-Wall','-Wextra','-Werror','-','-o',exe],
+        {input:unit.source + 'int main(void) { return resume() != 1; }'});
+      execFileSync(exe);
+    }
+  }
+});
+
 test('REG-TU-JUMP-LIFETIME: shadowed or modified storage cannot certify returns-twice state', () => {
   const cases = [
     ['void *env', '{ jmp_buf env; (void)env; }\n    if (setjmp(env)) return 1;\n    return 0;', 'unverified-jump-buffer'],

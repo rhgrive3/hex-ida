@@ -401,6 +401,7 @@ bool ElfDisplayStrings::checked_dynamic_relas(uint64_t dynamic) {
   uint64_t dynamic_offset = 0;
   if (!mapped(get(dynamic + 16u), size, dynamic_offset) || dynamic_offset != off) return false;
   uint64_t tags[24]{};
+  uint32_t seen_tags = 0u;
   bool ended = false;
   for (uint64_t at = off; at < off + size; at += 16u) {
     const uint64_t tag = get(at);
@@ -410,7 +411,12 @@ bool ElfDisplayStrings::checked_dynamic_relas(uint64_t dynamic) {
         // PR10308-BSS-PACKED: the AArch64 AUTH_RELR table is not inspected.
         (tag >= 0x70000011u && tag <= 0x70000013u)) return false;
     if (tag == 2u || tag == 7u || tag == 8u || tag == 9u || tag == 20u || tag == 23u) {
-      if (tags[tag]) return false;
+      // PR10308-BSS-DYNAMIC: presence is independent of value. A zero
+      // first DT_RELA or DT_RELASZ followed by a second definition is
+      // just as ambiguous as the reverse ordering.
+      const uint32_t bit = 1u << tag;
+      if (seen_tags & bit) return false;
+      seen_tags |= bit;
       tags[tag] = get(at + 8u);
     }
   }

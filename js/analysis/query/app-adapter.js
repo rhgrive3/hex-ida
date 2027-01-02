@@ -3,7 +3,7 @@ import { isPlainObject } from '../../core/validation.js';
 import { queryAddress as addressOf } from '../../core/address.js';
 import { discoveryIncompleteReason } from '../../symbols.js';
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
-import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
+import { analyzeFunctionCached, resolvePointerBytes, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { prettyName } from '../../rtti.js';
 import { buildOverlay } from '../../narrate.js';
 import { engineRequired, getEngineMode, wasmObjcClassCallAbi, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
@@ -3377,8 +3377,9 @@ export function createAppAnalysisQueryAdapter(app) {
       // REG-ARM64-STRICT-CACHE: a saved display body carries no proof that
       // the native engine accepted the model with the requested options.
       const engineOnly = engineRequired(app);
-      const strictQuery = options.autoWasm === true &&
-        (supportsArm64SemanticAnalysis(architectureOf(app)) || architectureOf(app) === 'aarch64');
+      const appArchitecture = normalizeArchitectureId(architectureOf(app))
+        ?? architectureDecompilerOptions(app, null).architectureId;
+      const requestedArchitecture = normalizeArchitectureId(options.architectureId ?? options.architecture ?? options.arch);
       const functions = [];
       const completenesses = [];
       let functionReason = null;
@@ -3397,6 +3398,25 @@ export function createAppAnalysisQueryAdapter(app) {
         const address = addressOf(id) ?? result.value.startAddr ?? result.value.startAddress ?? null;
         const name = address == null ? null : symbolFor(address);
         const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : 'c';
+        // REG-ARM64-STRICT-TU-ARCH (#10308, audit-entry-tu-fixes.test.mjs):
+        // the adapter also supports an app without a store architecture.
+        // Its actual function model/backend can identify ARM64; a stale JS
+        // body must not become authoritative merely because the UI store is
+        // absent. A conflicting explicit override is not a downgrade path.
+        const model = result.value.model;
+        const modelArchitecture = normalizeArchitectureId(model?.architectureId ?? model?.architecture ?? model?.arch);
+        const producerArchitecture = architectureDecompilerOptions(app, model, result.value).architectureId;
+        const architectureWitnesses = [appArchitecture, modelArchitecture, producerArchitecture, requestedArchitecture].filter(Boolean);
+        const strictQuery = options.autoWasm === true && architectureWitnesses.some(supportsArm64SemanticAnalysis);
+        // REG-ARM64-STRICT-TU-ABI (#10308): ARM64 family membership is
+        // not an ABI witness. arm64_32 has 4-byte pointers; LP64 and arm64e
+        // have 8-byte pointers. Decline an incompatible explicit override
+        // before it can publish a complete body for the wrong data model.
+        if ((engineOnly || strictQuery) &&
+            (architectureWitnesses.some(arch => !supportsArm64SemanticAnalysis(arch)) ||
+             new Set(architectureWitnesses.map(arch => resolvePointerBytes(arch))).size > 1)) {
+          return unsupported(id, 'translation-unit-architecture-conflict');
+        }
         if ((engineOnly || strictQuery) && !result.value.model) {
           return unsupported(id, 'translation-unit-function-unavailable');
         }
