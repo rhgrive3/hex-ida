@@ -296,19 +296,23 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   // REG-JAN01-R43 (general-settings-reliability.browser): a saved desired
   // width can exceed the viewport's current adjustable maximum. Clamp the
   // rendered width, not the preference, and announce the actual width.
-  const widthLimit = () => Math.max(WIDTH_MIN, Math.min(WIDTH_MAX, Math.round(innerWidth * .45)));
+  // REG-DRAWER-WIDTH (source-list.browser): reusing a desktop width
+  // left only 40px of a phone uncovered. Reserve a quarter for dismissal.
+  const widthLimit = () => Math.max(WIDTH_MIN, Math.min(WIDTH_MAX, Math.floor(innerWidth * (wide.matches ? .45 : .75))));
   const clampWidth = width => Math.max(WIDTH_MIN, Math.min(widthLimit(), Math.round(width)));
   const apply = () => {
     const shown = list.open || !wide.matches;
     root.classList.toggle('nt-side-hidden', !shown);
     if (wide.matches) { side.hidden = !shown; side.inert = !shown; }
-    if (list.width == null) root.style.removeProperty('--nt-side-user'); else root.style.setProperty('--nt-side-user', clampWidth(list.width) + 'px');
+    const width = list.width ?? (wide.matches ? null : Math.min(300, innerWidth - 56));
+    if (width == null) root.style.removeProperty('--nt-side-user');
+    else root.style.setProperty('--nt-side-user', clampWidth(width) + 'px');
     root.classList.toggle('nt-map-off', !list.map);
     toggle.setAttribute('aria-expanded', String(list.open));
     toggle.title = (list.open ? pick('サイドバーを隠す', 'Hide sidebar') : pick('サイドバーを表示', 'Show sidebar')) + (/Mac|iP(ad|hone)/.test(navigator.platform) ? '（⌃⌘S）' : '（Ctrl+Alt+S）');
     toggle.setAttribute('aria-label', list.open ? pick('サイドバーを隠す', 'Hide sidebar') : pick('サイドバーを表示', 'Show sidebar'));
     edge.setAttribute('aria-valuemax', String(widthLimit()));
-    edge.setAttribute('aria-valuenow', String(side.offsetWidth || clampWidth(list.width ?? WIDTH_MIN)));
+    edge.setAttribute('aria-valuenow', String(side.offsetWidth || clampWidth(width ?? WIDTH_MIN)));
   };
   const setShown = (open, { animate = true } = {}) => {
     if (!wide.matches) return;
@@ -369,7 +373,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   };
   signal.addEventListener('abort', abortResize, { once: true });
   edge.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0 || !wide.matches || stopResize || !side.offsetWidth) return;
+    if (event.button !== 0 || stopResize || !side.offsetWidth) return;
     // REG-SOURCE-LIST-POINTER-LIFETIME (#10280): synthetic/lost pointers cannot own a resize.
     try { edge.setPointerCapture(event.pointerId); }
     catch {
@@ -416,11 +420,13 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     const by = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
     if (!by) return;
     event.preventDefault();
+    event.stopPropagation();
+    // A held key must not run straight to the width limit.
+    if (event.repeat || stopResize) return;
     const current = side.offsetWidth;
     if (current > 0 && clampWidth(current + by) !== current) setWidth(current + by);
   }, { signal });
   window.addEventListener('resize', () => {
-    if (!wide.matches) return;
     stopResize?.();
     apply();
   }, { signal, passive: true });
@@ -485,7 +491,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   };
   for (const node of [side, scrim]) {
     node.addEventListener('pointerdown', (event) => {
-      if (drawerOpen && event.isPrimary && event.pointerType !== 'mouse') push = { id: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp, by: 0, held: false };
+      if (event.target !== edge && drawerOpen && event.isPrimary && event.pointerType !== 'mouse') push = { id: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp, by: 0, held: false };
     }, { signal });
     node.addEventListener('pointermove', (event) => {
       if (!push || event.pointerId !== push.id || !drawerOpen) return;

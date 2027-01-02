@@ -2,7 +2,7 @@ import { capturePanelBinary } from './binary-snapshot.js';
 import { cxxVirtualCount } from '../../class-methods.js';
 import { prettyName } from '../../rtti.js';
 import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, serverDecisionNote, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
-import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
+import { Sheet, el, list, groupRow, tapRow, para, toast } from '../../ui.js';
 import { addrHex, clipAround, evidenceExcerpt } from '../../format.js';
 import { goalLabel } from '../../goals.js';
 import { recordPinpointEvidence } from '../../analysis/pinpoint-evidence-store.js';
@@ -70,7 +70,7 @@ function safeAddrHex(value) {
 }
 function reasonLabel(code) {
   const entry = Object.hasOwn(REASON_LABELS, code) ? REASON_LABELS[code] : null;
-  return entry ? pick(entry[0], entry[1]) : structuralReason(code, pick) || String(code ?? '');
+  return entry ? pick(entry[0], entry[1]) : structuralReason(code, pick) || (code ? pick('分類未確認の手がかり', String(code)) : '');
 }
 
 // REG-TYPE-TEXT (tests/ui/type-name-reason.test.mjs): the name of a C++ type is
@@ -1202,6 +1202,48 @@ export function showCandidates(app, goal, previousCount = null) {
         }
       }
       host.append(answer);
+    }
+    // Show the actual literal independently of the best function. The
+    // saved key in a reason is not itself proof of a string address.
+    // REG-LITERAL-PRIORITY (investigation-candidate-presentation): broad
+    // money synonyms filled the first three slots before the literal coin.
+    // Keep the real address. A substring is not a standalone literal.
+    const requested = String(goal.text || '').trim().toLowerCase();
+    const direct = new Map(), exact = new Map(), related = new Map();
+    const words = (goal.extraTerms || []).map(term => String(term.word ?? '').toLowerCase());
+    const order = label => {
+      const i = words.indexOf(label.toLowerCase());
+      return i < 0 ? Infinity : i;
+    };
+    for (const match of result.ranked?.matchedStrings || []) {
+      if (typeof match?.text !== 'string' || !match.text) continue;
+      const at = navigableAddress(match.addr);
+      if (at == null) continue;
+      const value = match.text.toLowerCase();
+      const term = String(match.term || '').toLowerCase();
+      if (value === requested) { direct.set(match.text, at); break; }
+      if (term && value === term) {
+        if (!exact.has(match.text)) {
+          exact.set(match.text, at);
+          if (exact.size > 3) {
+            const last = [...exact.keys()].sort((a,b) => order(a) - order(b)).pop();
+            exact.delete(last);
+          }
+        }
+      } else if (related.size < 3 && term && value.includes(term) && !referencedType(match.text)) {
+        const label = evidenceExcerpt(match.text, 72, term);
+        if (label && !related.has(label)) related.set(label, at);
+      }
+    }
+    const literals = direct.size ? direct : exact.size ? exact : related;
+    if (literals.size) {
+      const rows = list();
+      rows.append(groupRow(literals === related ? pick('関連語を含む文字列', 'Strings containing related terms') : pick('一致した文字列', 'Matching strings')));
+      for (const [literal, addr] of [...literals].sort(([a],[b]) => order(a) - order(b))) {
+        rows.append(tapRow(literal, {mono:true, sub:addrHex(addr),
+          onTap:() => openAddress(app, sheet, addr, isCurrentBinary)}));
+      }
+      host.append(rows);
     }
     // What is missing qualifies the answer and the list, so it stands between them.
     appendCompleteness(host, result, { app, previousCount, onContinue:actions.resume(result.context?.strings) });

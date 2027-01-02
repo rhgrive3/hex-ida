@@ -947,13 +947,23 @@ test('REG-SIDEBAR-ENTER-OWNER: editing during a pending Enter never navigates th
 });
 
 test('#10273: number rows identify an indexed owner without guessing through unknown bounds', async () => {
-  const { numericResultOwner } = await import('../js/ui/panels/search.js');
+  const { numericResultOwner, numericInstructionText } = await import('../js/ui/panels/search.js');
+  assert.equal(numericInstructionText({instruction:'MOVZ W3, #0x64 · MOVK W3, #0xff, LSL #16'}),
+    'MOVZ W3, #0x64 (100) · MOVK W3, #0xff (255), LSL #16');
+  assert.equal(numericInstructionText({instruction:'FMOV S2, #1.5'}), 'FMOV S2, #1.5');
+  assert.equal(numericInstructionText({text:'0x64'}), '0x64');
   const symbols = {functionAt:() => ({start:10n, end:14n}), nameAt:() => 'drawTable'};
   assert.match(numericResultOwner({symbols}, {addr:12n}), /drawTable/);
   assert.equal(numericResultOwner({symbols}, {addr:14n}), '');
   symbols.functionAt = () => ({start:10n, end:null});
   assert.equal(numericResultOwner({symbols}, {addr:12n}), '');
   assert.match(numericResultOwner({symbols}, {addr:10n}), /drawTable/);
+  symbols.functionAt = () => null;
+  symbols.functionStartAt = () => 10n;
+  const hit = {addr:12n, instruction:'MOVZ W3, #0x64'};
+  assert.match(numericResultOwner({symbols}, hit), /(?:推定|Likely).*drawTable/);
+  assert.equal(numericResultOwner({symbols}, {...hit, region:{exec:false}}), '');
+  assert.equal(numericResultOwner({symbols}, {addr:12n, text:'64 00 00 00'}), '');
 });
 
 test('#10273: named BL text uses the displayed index, keeps scope, pagination and incomplete coverage', async () => {

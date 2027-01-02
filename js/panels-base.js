@@ -22,7 +22,7 @@ import {
   Sheet, tagOpenSheet, el, button, list, groupRow, kvRow, tapRow, toast, reportAppearanceSave, copyText, alertDialog, menu,
   heading, para, codeBlock, noteBox, bullets, termChips, block, bigValue, disclosure, userError,
 } from './ui.js';
-import { addrHex, addrText, sizeText, parseAddress, parseHexPattern } from './format.js';
+import { addrHex, addrText, sizeText, parseAddress, parseHexPattern, evidenceExcerpt } from './format.js';
 import { rangeCopyMenu } from './rangecopy.js';
 import { askAiMenuItem, instructionAiItems, stringAiItems } from './ai/interaction/contextual.js';
 import { t, isJa, pick } from './i18n.js';
@@ -44,7 +44,7 @@ import {
   functionStory, blockTitle, blockHeading, blockSummary, roleTag, buildOverlay,
   confidenceText, evidenceText, describeValue,
 } from './narrate.js';
-import { classifyFeaturesAndEngineAsync } from './features.js';
+import { classifyFeaturesAndEngineAsync, featureLabelOf } from './features.js';
 import { createFeatureScanner } from './analysis/auto-summary-wasm.js';
 import { engineRequired, getEngineMode } from './core/hex-engine-bridge.js';
 import { SAMPLE_GUIDE } from './sample.js';
@@ -631,10 +631,8 @@ export function showFeatures(app) {
     bar.remove();
     body.replaceChildren();
 
-    if (index.engine) {
-      const nb = noteBox(index.engine.note);
-      body.append(nb);
-    }
+    // REG-ENGINE-MONO: a cached engine guess is not a category definition.
+    // Keep this list about the scanned strings and label it in the current language.
     status.textContent = pick(
       '知りたい機能を選ぶと、その機能に関係のありそうな言葉が並びます。' +
       '言葉を選ぶと、それを使っている場所＝その機能を担当している関数にたどり着けます。',
@@ -643,6 +641,12 @@ export function showFeatures(app) {
     const ul = list();
     status.textContent += ' ' + pick(index.count + ' 件の文字列を走査しました。同じ文字列が複数の分類に入るため、分類の合計は走査件数と異なることがあります。各分類は最大 200 件表示します。',
       index.count + ' strings scanned. Groups can overlap, so their counts may not add up to the scan total. Up to 200 shown per group.');
+    if (Number.isSafeInteger(index.classified)) {
+      const {count, classified, overlaps, metadataCount} = index;
+      body.append(para(pick(
+        `全 ${count + metadataCount} 件 ＝ 分類あり ${classified} 件 ＋ 分類なし ${count - classified} 件 ＋ メタデータ ${metadataCount} 件。分類別の合計には重複分 ${overlaps} 件を含みます。`,
+        `${count + metadataCount} total = ${classified} classified + ${count - classified} unclassified + ${metadataCount} metadata. Group counts include ${overlaps} extra matches.`), 'feature-totals'));
+    }
     if (index.partial) status.textContent += pick(' 走査途中の集計です。', ' Partial scan.');
     if (!index.features.length && !index.metadata.length) {
       ul.append(tapRow(pick(
@@ -652,11 +656,14 @@ export function showFeatures(app) {
         { disabled: true }));
     }
     for (const f of [...index.features, ...index.metadata]) {
-      ul.append(tapRow(f.label, {
-        right: featureCount(f),
-        sub: f.items.slice(0, 2).map((i) => '「' + trimText(i.text, 28) + '」').join('  '),
+      if (f === index.metadata[0]) ul.append(groupRow(pick('メタデータ（別集計）', 'Metadata (separate)')));
+      const row = tapRow(f.id ? featureLabelOf(f.id) : f.label, {
+        sub: featureCount(f),
         onTap: () => { sheet.close(); showFeatureWords(app, f); },
-      }));
+      });
+      const samples = f.items.slice(0, 2).map(i => '「' + trimText(i.text, 28) + '」').join('  ');
+      row.firstElementChild.append(el('span', 'sub', samples));
+      ul.append(row);
     }
     body.append(ul);
     body.append(para(pick(
@@ -712,7 +719,7 @@ function collectStrings(app, onProgress) { return app.ensureStrings(onProgress);
 
 /** ある機能に属する言葉の一覧。 */
 function showFeatureWords(app, feature) {
-  const sheet = new Sheet(feature.label);
+  const sheet = new Sheet(feature.id ? featureLabelOf(feature.id) : feature.label);
   if (feature.matched != null) sheet.body.append(el('div', 'hint', featureCount(feature)));
   if (feature.id?.startsWith('__objc_')) sheet.body.append(para(feature.id === '__objc_methname_unverified' ? '__objc_methname' : feature.id));
   else sheet.body.append(el('div', 'hint', pick(
@@ -3795,8 +3802,8 @@ const ACCURACY_NOTES = [
     note: 'リンカが残した表を読んでいます。',
     noteEn: 'Read directly from the linker import tables.' },
   { level: RELIABILITY.FACT, name: 'クラスとフィールドの表を読む', nameEn: 'Reading class and field tables', measured: '99.2%',
-    note: 'Objective-C の表がある場合のみ。C++ や Unity のアプリには、この表がありません。',
-    noteEn: 'Only when Objective-C metadata is present. C++ and Unity apps do not have this table.' },
+    note: 'この実行ファイルに Objective-C のメタデータがある場合に限ります。',
+    noteEn: 'Only available when the binary contains Objective-C metadata.' },
   { level: RELIABILITY.FACT, name: 'データの参照先を解く', nameEn: 'Resolving data references', measured: '99.1%',
     note: 'adrp + add の組を追っています。',
     noteEn: 'Resolved from adrp + add instruction pairs.' },
@@ -4112,7 +4119,7 @@ function renderAutoReport(app, sheet, body, report, region) {
     body.append(el('div', 'sec-title', pick('見つかった手がかり（言葉から）', 'Clues found (from text)')));
     const ul = list();
     for (const f of report.features.slice(0, 8)) {
-      ul.append(tapRow(f.label, {
+      ul.append(tapRow(f.id ? featureLabelOf(f.id) : f.label, {
         right: String(f.items.length),
         sub: f.items.slice(0, 2).map((i) => '「' + trimText(i.text, 24) + '」').join('  '),
         onTap: () => { sheet.close(); showFeatureWords(app, f); },
@@ -4627,7 +4634,7 @@ export function showCandidates(app, goal) {
       } else if (ranked.notes.includes('strings-unreferenced')) {
         why.push(pick('関係のありそうな文字列は ' + ranked.matchedStrings.length +
           ' 本ありましたが、それを参照している命令が見つかりませんでした。' +
-          '文字列が別の実行ファイル（Unity の il2cpp など）から使われている可能性があります。',
+          '別の実行ファイルから参照されている可能性があります。',
         'Matching text exists but nothing in this section references it — the code may live in another binary.'));
       }
       if (ranked.notes.includes('no-program-index')) {
@@ -4639,7 +4646,7 @@ export function showCandidates(app, goal) {
         const ul = list();
         ul.append(groupRow(pick('一致した言葉（参照元は不明）', 'Matching text (no references found)')));
         for (const s of ranked.matchedStrings.slice(0, 30)) {
-          ul.append(tapRow(trimText(s.text, 48), {
+          ul.append(tapRow(evidenceExcerpt(s.text, 48, s.term), {
             sub: addrHex(s.addr),
             onTap: () => { sheet.close(); showXrefs(app, s.addr); },
           }));
@@ -4765,7 +4772,7 @@ export function showCandidateWhy(app, cand, goal) {
     body.append(el('div', 'sec-title', pick('この関数が参照している言葉', 'Text this function references')));
     const sul = list();
     for (const s of cand.strings.slice(0, 10)) {
-      sul.append(tapRow(trimText(s.text, 48), {
+      sul.append(tapRow(evidenceExcerpt(s.text, 48, s.term), {
         sub: pick('文字列 ' + addrHex(s.addr) + ' を、' + addrHex(s.site) + ' の命令が参照',
           'text at ' + addrHex(s.addr) + ', referenced by the instruction at ' + addrHex(s.site)),
         onTap: () => {

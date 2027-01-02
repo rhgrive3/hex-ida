@@ -237,13 +237,13 @@ const STRINGS = {
     /* ── ジャンプ ── */
     'jump.title': 'アドレスへジャンプ',
     'jump.hint':
-      '指定なしは16進（例: 0x10000C448）、10進は #1234 または 1234d。base+offset（例: main+0x10）、シンボル名、またはブックマーク名で移動できます。' +
+      '指定なしは16進（例: 0x10000C448）、10進は #1234 または 1234d。base+offset（例: main+0x10）、シンボル名、一意のデマングル名、ブックマーク名で移動できます。' +
       '今のセクションは {from} 〜 {to} の範囲です。',
     'jump.group': 'よく使う移動先',
     'jump.sectionStart': 'このセクションの先頭',
     'jump.sectionEnd': 'このセクションの末尾',
     'jump.entry': 'エントリポイント',
-    'jump.invalid': '16進アドレス（例: 0x10000C448）、base+offset、シンボル名、またはブックマーク名を入力してください。',
+    'jump.invalid': '16進アドレス（例: 0x10000C448）、base+offset、シンボル名、またはブックマーク名を入力してください。デマングル名が重複する場合は引数の型も指定してください。',
 
     /* ── 検索 ── */
     'search.title': '検索',
@@ -762,12 +762,12 @@ const STRINGS = {
       '__cstring holds strings, __data holds writable values.',
 
     'jump.title': 'Go to Address',
-    'jump.hint': 'Bare addresses are hexadecimal (e.g. 0x10000C448); use #1234 or 1234d for decimal. Also accepts base+offset (e.g. main+0x10), symbol names, or bookmarks. This section covers {from} – {to}.',
+    'jump.hint': 'Bare addresses are hexadecimal (e.g. 0x10000C448); use #1234 or 1234d for decimal. Also accepts base+offset (e.g. main+0x10), symbol names, unique demangled names, or bookmarks. This section covers {from} – {to}.',
     'jump.group': 'JUMP TO',
     'jump.sectionStart': 'Start of section',
     'jump.sectionEnd': 'End of section',
     'jump.entry': 'Entry point',
-    'jump.invalid': 'Enter a hex address (e.g. 0x10000C448), base+offset, symbol name, or bookmark.',
+    'jump.invalid': 'Enter a hex address (e.g. 0x10000C448), base+offset, symbol name, or bookmark. Include parameter types for overloaded names.',
 
     'search.title': 'Search',
     'search.kind.asm': 'Instruction',
@@ -1085,8 +1085,9 @@ export function detectLang() {
   const list = (nav?.languages && nav.languages.length)
     ? nav.languages : [nav?.language || 'en'];
   for (const l of list) {
-    if (/^ja/i.test(l)) return 'ja';
-    if (/^en/i.test(l)) return 'en';
+    // T9-P2-6: "jam" and "enm" are unrelated to the supported ja/en tags.
+    const supported = normalizeLang(l);
+    if (supported) return supported;
   }
   return 'en';
 }

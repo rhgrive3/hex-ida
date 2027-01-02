@@ -4,16 +4,20 @@ import { prettyName } from '../../rtti.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, groupRow, tapRow, toast, alertDialog, userError } from "../../ui.js";
 import { addrHex, addrText, parseAddress, parseAddressExpr, parseHexPattern } from "../../format.js";
+import { numericResultOwner, numericInstructionText } from './search.js';
 import { numberQuery } from "../numeric-pattern.js";
 import { t, pick } from "../../i18n.js";
-import { queryStrings } from "../explorer-index.js";
+import { queryStrings, queryFunctionsFast, matchesDisplayName } from "../explorer-index.js";
 
 export function showJump(app) {
   const region = app.store.get("currentRegion");
   if (!region) return;
   let focusTimer = null;
+  let lookup = null;
+  const { isCurrentBinary } = capturePanelBinary(app);
   const sheet = new Sheet(t("jump.title"), {
     onClose: () => {
+      lookup?.abort();
       if (focusTimer != null) { clearTimeout(focusTimer); focusTimer = null; }
     },
   });
@@ -166,8 +170,31 @@ export function showJump(app) {
     return resolveSymbolOrBookmark(raw);
   }
 
-  function go() {
-    const v = resolveJumpTarget(input.value);
+  input.addEventListener('input', () => lookup?.abort());
+  async function go() {
+    lookup?.abort();
+    const query = input.value.trim();
+    let v = resolveJumpTarget(query);
+    if (v == null && query && app.symbols?.funcs?.length) {
+      const controller = lookup = new AbortController();
+      try {
+        const result = await queryFunctionsFast(app, query, {signal:controller.signal});
+        if (controller.signal.aborted || !isCurrentBinary() || input.value.trim() !== query) return;
+        // REG-DEMANGLED-JUMP: an omitted overload makes an apparent
+        // unique match unsafe. Compare aliases only on a complete page.
+        if (result.complete && result.total === result.items.length) {
+          const wanted = query.toLowerCase();
+          const hits = new Set();
+          for (const {name, addr, inferred} of result.items) {
+            if (!inferred && matchesDisplayName(name, wanted)) hits.add(addr);
+          }
+          if (hits.size === 1) v = hits.values().next().value;
+        }
+      } catch {
+        if (controller.signal.aborted) return;
+        recordFallback('navigation:demangled-jump');
+      }
+    }
     if (v == null) { toast(t("jump.invalid")); return; }
     sheet.close();
     if (!app.goToAddress(v, { announce: true })) return;
@@ -359,8 +386,8 @@ export function showSearch(app) {
       const end = Math.min(items.length, shown + PAGE);
       for (; shown < end; shown++) {
         const it = items[shown];
-        frag.append(tapRow(it?.addr != null ? addrText(it.addr) : "—", {
-          sub: it?.text ?? "",
+        frag.append(tapRow(it?.addr != null ? (kind === 'num' ? addrHex : addrText)(it.addr) : "—", {
+          sub: kind === 'num' ? [numericResultOwner(app, {...it, region}), numericInstructionText(it)].filter(Boolean).join(' · ') : it?.text ?? "",
           onTap: () => {
             sheet.close();
             if (it.addr != null && typeof app.goToAddress === "function") {

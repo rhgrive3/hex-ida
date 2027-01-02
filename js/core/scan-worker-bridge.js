@@ -8,3 +8,4 @@ export {
   wasmDecodeArm64Word, wasmDecodeArm64Batch,
   wasmScanArm64Branches, wasmScanArm64LoopKills,
 } from './hex-engine-bridge.js';
+export { moveWideText } from './worker-scans-wasm.js';

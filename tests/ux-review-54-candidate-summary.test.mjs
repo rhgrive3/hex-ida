@@ -190,6 +190,12 @@ test('buildGoalCandidateSummary: summarizes field read/sub/store in plain Japane
   setLang('ja');
 });
 
+test('REG-SCORE-EXCERPT: function summaries quote the same record as the candidate sheet', () => {
+  const summary = buildGoalCandidateSummary({goal:{id:'score'}, candidate:{addr:1n,
+    strings:['XscoreYYY'], reasons:[{code:'string-ref', detail:{text:'junk\0highScore\0another', term:'score'}}]}});
+  assert.deepEqual(summary.matchedStrings, ['…score…','highScore']);
+});
+
 test('buildGoalCandidateSummary: summarizes string refs, symbols, and pinpoint verdict', () => {
   setLang('ja');
   const summary = buildGoalCandidateSummary({

@@ -427,8 +427,23 @@ test('REG-DEMANGLED-JUMP: Enter only jumps to unambiguous display names', async 
     try {
       assert.deepEqual(await submit('Widget::tick'), ['/function/8192/pseudocode']);
       assert.deepEqual(await submit('Widget::tick()'), ['/function/8192/pseudocode']);
-      app.symbols.names[0] = '_ZN6Widget4tickEi';
+      assert.deepEqual(await submit('Widget :: tick( )'), ['/function/8192/pseudocode']);
+      // REG-QUALIFIED-JUMP: shortName drops the namespace, readableName
+      // keeps the argument list. A pasted qualified method may omit it.
+      app.symbols.names[1] = '_ZN6Widget4tickEii';
       app.symbols.gen = 1;
+      assert.deepEqual(await submit('Widget::tick(int,int)'), ['/function/8192/pseudocode']);
+      assert.deepEqual(await submit('Widget::tick(int, int)'), ['/function/8192/pseudocode']);
+      app.symbols.names[1] = '__ZN7cocos2d8Director11getInstanceEv';
+      app.symbols.gen++;
+      assert.deepEqual(await submit('cocos2d::Director::getInstance'), ['/function/8192/pseudocode']);
+      app.symbols.names[0] = '__ZN7cocos2d8Director11getInstanceEi';
+      app.symbols.gen++;
+      assert.deepEqual(await submit('cocos2d::Director::getInstance'), []);
+      assert.deepEqual(await submit('cocos2d::Director::getInstance(int)'), ['/function/4096/pseudocode']);
+      app.symbols.names[1] = '_ZN6Widget4tickEv';
+      app.symbols.names[0] = '_ZN6Widget4tickEi';
+      app.symbols.gen++;
       assert.deepEqual(await submit('Widget::tick'), []);
       assert.deepEqual(await submit('Widget::tick(int)'), ['/function/4096/pseudocode']);
       // PR #10307: template arguments disappear from the short name.

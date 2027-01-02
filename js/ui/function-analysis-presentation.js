@@ -1,5 +1,6 @@
 import { decompilerUncertainty, incompleteResult, resultAddress as normalizeAddressBigInt, unknownResult, verdictCertainty } from './unknown-result-display.js';
 import { pick } from '../i18n.js';
+import { evidenceExcerpt } from '../format.js';
 import { functionStory, patchImpactPreview } from '../narrate.js';
 import { shortName } from '../rtti.js';
 import { isStrippedFunctionName } from '../analysis/common/v6-auto-contracts.js';
@@ -980,8 +981,12 @@ function mergeFieldOperations(explicitList, inferredList) {
 function collectMatchedStrings({ candidate, pinpoint, pseudocode, disasm, goalKeywords }) {
   const out = [];
   const seen = new Set();
-  const add = (value) => {
-    const s = String(value || '').trim();
+  // Same evidence boundaries in the function workspace and in the
+  // investigation sheet. Keep the underlying string table unchanged.
+  const add = (value, term = '') => {
+    if (typeof value !== 'string') return;
+    const key = term || goalKeywords.find(word => value.toLowerCase().includes(word));
+    const s = evidenceExcerpt(value, 120, key).trim();
     if (!s || seen.has(s)) return;
     seen.add(s);
     out.push(s);
@@ -990,14 +995,14 @@ function collectMatchedStrings({ candidate, pinpoint, pseudocode, disasm, goalKe
   for (const list of [candidate?.strings, pinpoint?.top?.strings, pinpoint?.strings]) {
     if (!Array.isArray(list)) continue;
     for (const item of list) {
-      add(typeof item === 'string' ? item : item?.text);
+      add(typeof item === 'string' ? item : item?.text, item?.term);
     }
   }
   if (Array.isArray(candidate?.reasons)) {
     for (const reason of candidate.reasons) {
       if (reason && typeof reason === 'object' && reason.code === 'string-ref') {
         if (typeof reason.text === 'string') add(reason.text);
-        if (typeof reason.detail?.text === 'string') add(reason.detail.text);
+        if (typeof reason.detail?.text === 'string') add(reason.detail.text, reason.detail.term);
         if (Array.isArray(reason.detail?.strings)) {
           for (const s of reason.detail.strings) add(typeof s === 'string' ? s : s?.text);
         }

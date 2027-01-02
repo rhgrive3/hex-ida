@@ -306,11 +306,18 @@ for (const [engine, browser] of engines) {
       await page.waitForTimeout(400);
       // by hand
       const handle = (id) => editor.locator(`[data-id="${id}"] .nt-edit-handle`);
+      assert.equal(await handle('results').evaluate(node => getComputedStyle(node).touchAction), 'none');
+      const handleBox = async (id) => {
+        const box = await handle(id).boundingBox();
+        assert.ok(box, `the sidebar reorder handle for ${id} must be visible`);
+        assert.ok(box.width >= 44 && box.height >= 44, `the ${id} handle must be at least 44px on both axes`);
+        return box;
+      };
       // REG-SOURCE-LIST-POINTER-LIFETIME: a synthetic pointer never acquired capture.
       await handle('results').dispatchEvent('pointerdown', { pointerId: 12345, pointerType: 'mouse', button: 0, clientY: 42 });
       assert.equal(await editor.locator('.is-moving').count(), 0);
-      const start = await handle('results').boundingBox();
-      const target = await handle('investigate').boundingBox();
+      const start = await handleBox('results');
+      const target = await handleBox('investigate');
       await page.mouse.move(start.x + 20, start.y + 24);
       await page.mouse.down();
       await page.mouse.move(target.x + 20, target.y + 20, { steps: 8 });
@@ -339,7 +346,10 @@ for (const [engine, browser] of engines) {
       assert.equal(await page.locator('.nt-source .ui-nav-item[aria-current="page"]').textContent(), '設定');
       // 設定 asks for the editor with an event.
       await page.evaluate(() => document.dispatchEvent(new CustomEvent('hex:edit-sidebar')));
-      await editor.getByRole('button', { name: '既定に戻す' }).click();
+      await page.waitForFunction(() => document.activeElement?.matches('.nt-side-editor'));
+      const resetButton = editor.getByRole('button', { name: '既定に戻す' });
+      await resetButton.press('Enter');
+      assert.equal(await resetButton.evaluate(node => node === document.activeElement), true);
       assert.deepEqual((await placesShown(page)).slice(0, 4), ['調べる', 'コード', '索引', '結果']);
       assert.equal(await page.evaluate((key) => localStorage.getItem(key), KEY), null);
       await editor.locator('.sheet-done').click();
@@ -426,6 +436,28 @@ for (const [engine, browser] of engines) {
       await page.waitForTimeout(350);
       const source = page.locator('.nt-source');
       assert.equal(await source.evaluate((node) => Math.round(node.getBoundingClientRect().left)), 0);
+      const edge = source.locator('.nt-source-edge');
+      const drawerWidth = async () => {
+        const bounds = await source.boundingBox();
+        assert.ok(bounds, 'the open sidebar must be visible');
+        return bounds.width;
+      };
+      const before = await drawerWidth();
+      const grip = await edge.boundingBox();
+      assert.ok(grip, 'the sidebar must expose a resize handle');
+      assert.ok(grip.width >= 24);
+      await page.mouse.move(grip.x + grip.width / 2, grip.y + 100);
+      await page.mouse.down();
+      await page.mouse.move(grip.x + grip.width / 2 - 32, grip.y + 100, {steps:5});
+      await page.mouse.up();
+      assert.equal(await drawerWidth(), before - 32);
+      await edge.press('ArrowRight');
+      assert.equal(await drawerWidth(), before - 16);
+      await edge.dispatchEvent('keydown', { key:'ArrowRight', repeat:true });
+      assert.equal(await drawerWidth(), before - 16, 'REG-DRAWER-WIDTH: ignore auto-repeat');
+      for (let i = 0; i < 5; i++) await edge.press('ArrowRight');
+      assert.ok(await drawerWidth() <= Math.floor(page.viewportSize().width * .75));
+      assert.equal(Number(await edge.getAttribute('aria-valuenow')), await drawerWidth());
       const lefts = await page.evaluate(async () => {
         const node = document.querySelector('.nt-source');
         const seen = [];

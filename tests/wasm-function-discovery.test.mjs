@@ -548,6 +548,7 @@ test('classic worker number search preserves literals and excludes Mach-O data w
     })()`,w);
     for (const scan of scans.slice(0,2)) {
       assert.equal(scan.results[0].text, outOfSlice ? 'MOVZ + MOVK' : '00 00 80 52');
+      assert.equal(scan.results[0].instruction, outOfSlice ? 'MOVZ W0, #0x0 · MOVK W0, #0x5280, LSL #16' : undefined);
     }
     assert.equal(scans[2].results.some(h => h.text === 'MOVZ'), !outOfSlice);
   }

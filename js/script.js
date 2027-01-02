@@ -199,6 +199,7 @@ export function createApi(app, out, options = {}) {
   const signalOf = (context) => (isExecutionContext(context) && context.signal != null)
     ? context.signal
     : (options.signal ?? null);
+  const searchCollectedIndex = Symbol('searchCollectedIndex');
   const resolveExecution = (rawArgs, maxPositional) => {
     const args = Array.from(rawArgs);
     if (args.length > 0 && isHostExecutionContext(args[args.length - 1])) {
@@ -602,12 +603,12 @@ export function createApi(app, out, options = {}) {
 
     /* ── 文字列 ───────────────────────────────────────── */
 
-    /** 収集済みの文字列。引数なしで一覧、await hex.strings('coin') は findStrings と同じ上限付き検索。 */
+    /** 収集済みの文字列。引数なしで一覧、await hex.strings('coin') は必要に応じて収集し、結果件数を制限して返す。 */
     // REG-STRINGS-QUERY (tests/issue-5900-findstrings-cancellation.test.mjs):
     // keep strings() synchronous on the host. Filter queries before the RPC.
     strings(...rawArgs) {
       const { args } = resolveExecution(rawArgs, 2);
-      return args.length ? api.findStrings(...rawArgs) : app.stringIndex || [];
+      return args.length ? api.findStrings(searchCollectedIndex, ...rawArgs) : app.stringIndex || [];
     },
 
     async loadStrings(...rawArgs) {
@@ -616,9 +617,15 @@ export function createApi(app, out, options = {}) {
       return investigationServiceFor(app).collectStrings({ signal });
     },
 
-    /** 文字列を検索する。既定で最大10,000件を走査し、256件ごとにyieldする。 */
+    /** Script queries share the collected index. Standalone index scans remain bounded. */
     async findStrings(...rawArgs) {
+      // REG-STRING-RPC-PARITY (tests/sandbox.mjs): a script's findStrings
+      // missed matches beyond row 10,000. Keep the direct host budget (#5900)
+      // and cap explicit maxScanned budgets on either RPC (Track10-1).
+      const collected = rawArgs[0] === searchCollectedIndex;
+      if (collected) rawArgs.shift();
       const { args, context: trailingContext, hasHostContext } = resolveExecution(rawArgs, 2);
+      const full = collected || hasHostContext || typeof app.ensureStrings === 'function';
       let [query, limit = 200, userContext = null] = args;
       let userOptions = userContext;
       if (limit && typeof limit === 'object' && !Array.isArray(limit)) {
@@ -631,12 +638,18 @@ export function createApi(app, out, options = {}) {
       throwIfAborted(signal);
       const q = String(query ?? '').toLowerCase();
       const max = Math.max(1, Math.min(5000, Number(limit) || 200));
-      const source = app.stringIndex || (app.strings?.items) || [];
+      let source = app.stringIndex ?? app.strings?.items;
+      if (full && (!source || source.complete === false || (!source.length && source.complete !== true)) && typeof app.ensureStrings === 'function') {
+        source = await app.ensureStrings({signal, completeScan:true});
+        throwIfAborted(signal);
+      }
+      const missing = full && !source;
+      source ??= [];
       const results = [];
       const requestedScan = userOptions?.maxScanned ?? trailingContext?.maxScanned;
       const maxScanned = Number.isSafeInteger(requestedScan) && requestedScan > 0
         ? Math.min(MAX_STRING_SCAN, requestedScan)
-        : MAX_STRING_SCAN;
+        : full ? source.length : MAX_STRING_SCAN;
       const total = source.length;
       let scanned = 0;
       while (scanned < total && scanned < maxScanned) {
@@ -647,21 +660,21 @@ export function createApi(app, out, options = {}) {
           results.push(s);
           if (results.length >= max) break;
         }
-        if (scanned % 256 === 0) {
+        if (scanned % (full ? 1024 : 256) === 0) {
           // clock-ok: cooperative event-loop yield (never alters results)
           await new Promise((resolve) => setTimeout(resolve, 0));
           throwIfAborted(signal);
         }
       }
       throwIfAborted(signal);
-      const complete = scanned >= total;
+      const complete = scanned >= total && !missing && source.complete !== false;
       Object.assign(results, {
         complete,
         completeness: complete ? 'complete' : 'partial',
         scanned,
         total,
         capped: results.length >= max && total > results.length,
-        reason: complete ? null : (scanned >= maxScanned ? 'scan-budget-exhausted' : 'result-limit'),
+        reason: complete ? null : scanned >= total ? 'index-incomplete' : (scanned >= maxScanned ? 'scan-budget-exhausted' : 'result-limit'),
       });
       if (hasHostContext) markStringPage(results);
       return results;
