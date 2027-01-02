@@ -474,8 +474,8 @@ test('interactive x86_64 query sends the exact variable-width function to WASM',
   assert.equal(shown.value?.wasmAccelerated, true, JSON.stringify(shown.status));
   assert.equal(shown.completeness, 'partial');
   assert.equal(shown.status.reason, 'x86-display-experimental');
-  assert.match(shown.value.pseudocode, /int32 add\(uint64 a1, uint64 a2\)/);
-  assert.match(shown.value.pseudocode, /return a2 \+ a1;/);
+  assert.match(shown.value.pseudocode, /uint64 add\(uint64 a1, uint64 a2\)/);
+  assert.match(shown.value.pseudocode, /return \(uint64\)\(uint32\)\(a2 \+ a1\);/);
   assert.ok(shown.value.lines.some(line => line.addr === start));
   assert.equal(decodes, 1);
   // Display never becomes a semantic IR or export producer.

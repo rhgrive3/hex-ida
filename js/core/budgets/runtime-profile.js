@@ -9,6 +9,8 @@
  * plus JS Worker heap caps, HEX-DB shard/cache caps, and converger budgets.
  */
 
+import * as engineLoader from '../hex-engine-wasm.js';
+
 export const PROFILE_ID_MOBILE_256M = 0;
 export const PROFILE_ID_DESKTOP_HIGH = 1;
 
@@ -28,9 +30,9 @@ const GIB = 1024 * 1024 * 1024;
 // Keep the profile independent of the optional page broker. Importing
 // it here loads module 200 at startup (tests/issue-2622-startup-module-graph.mjs).
 export const WASM_MAX_MEMORY_BYTES = 80 * MIB;
-// REG-WASM-PROFILE (tests/wasm-memory-ceiling.test.mjs): the linked
-// memory section starts at 178 pages, before any dynamic arena growth.
-const WASM_INITIAL_MEMORY_BYTES = 178 * 64 * KIB;
+// REG-WASM-PROFILE (tests/wasm-memory-ceiling.test.mjs): older generated
+// loaders predate the metadata export and ship a 178-page engine.
+const WASM_INITIAL_MEMORY_BYTES = Reflect.get(engineLoader, 'HEX_ENGINE_INITIAL_MEMORY_BYTES') ?? 178 * 64 * KIB;
 export const HEX_FIXED_SLOTS_TOTAL_BYTES = 1024 * KIB; // Slots 0..4 = 1 MiB
 
 /**

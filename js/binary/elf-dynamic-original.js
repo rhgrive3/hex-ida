@@ -442,6 +442,7 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}, d
   }
   checkRiscvVariantCcTag(image, tags, relocs, symbols);
   attachAarch64StructuralPltResolver(r, tags, image, bits, relocs, jmprelDecodeComplete, symbols, symbolBudget);
+  attachX86_64StructuralPltResolver(r, tags, image, bits, relocs, symbols, symbolBudget);
 
   image.metadata.programDynamic = {
     entries: ordered.length,
@@ -717,6 +718,139 @@ function attachAarch64StructuralPltResolver(r, tags, image, bits, relocs, reloca
       versionLibrary: sym.versionLibrary ?? null,
       addressDomain: 'virtual',
     });
+  }
+}
+
+function attachX86_64StructuralPltResolver(r, tags, image, bits, relocs, symbols = [], symbolBudget = null) {
+  const isX86_64 = image?.metadata?.machine === 62 || image?.architecture === 'x86_64' || image?.arch === 'x86_64';
+  if (bits !== 64 || !isX86_64 || symbolBudget?.stopped) return;
+  const allRelocs = [...(Array.isArray(relocs) ? relocs : []), ...(Array.isArray(image?.relocations) ? image.relocations : [])];
+  if (!allRelocs.length) return;
+  const gotSlotToReloc = new Map();
+  for (const rel of allRelocs) {
+    if (!rel || (rel.type !== 7 && rel.type !== 6)) continue; // R_X86_64_JUMP_SLOT (7), R_X86_64_GLOB_DAT (6)
+    const symIdx = rel.symbolIndex ?? rel.symIndex;
+    const gotAddr = rel.address ?? rel.offset;
+    if (!Number.isSafeInteger(symIdx) || symIdx <= 0 || gotAddr == null) continue;
+    const slotKey = BigInt(gotAddr).toString();
+    if (!gotSlotToReloc.has(slotKey) || rel.type === 7) {
+      gotSlotToReloc.set(slotKey, { gotSlot: BigInt(gotAddr), symIndex: symIdx, type: rel.type });
+    }
+  }
+  if (!gotSlotToReloc.size) return;
+
+  const byIndex = new Map();
+  const addDynSymbol = (sym) => {
+    if (sym && Number.isSafeInteger(sym.index) && sym.index > 0 && !byIndex.has(sym.index)) {
+      byIndex.set(sym.index, sym);
+    }
+  };
+  for (const sym of symbols || []) addDynSymbol(sym);
+  for (const sym of image.symbols || []) {
+    if (sym?.source === 'dynsym' || sym?.source === 'PT_DYNAMIC') addDynSymbol(sym);
+  }
+  if (!byIndex.size) return;
+
+  // Prefer explicit PLT sections when present; fall back to executable PT_LOAD segments when sectionless.
+  const scanRanges = [];
+  const pltSections = (image.sections || []).filter((sec) => {
+    if (!sec || !sec.size || sec.address == null) return false;
+    const name = String(sec.name || '');
+    return (name === '.plt' || name === '.plt.sec' || name === '.plt.got')
+      && (sec.flags == null || (BigInt(sec.flags) & 0x4n) !== 0n);
+  });
+  if (pltSections.length > 0) {
+    // Prioritize .plt.sec before .plt so IBT/CET binaries map direct call targets first.
+    pltSections.sort((a, b) => {
+      const rank = (n) => (n === '.plt.sec' ? 0 : n === '.plt.got' ? 1 : 2);
+      return rank(String(a.name || '')) - rank(String(b.name || ''));
+    });
+    for (const sec of pltSections) {
+      const span = mappedELFFileSpanForVa(image, BigInt(sec.address), BigInt(sec.size));
+      if (span) scanRanges.push({ va: BigInt(sec.address), start: span.start, size: Number(sec.size), pltSec: true });
+    }
+  } else {
+    const maxExecScan = 16 * 1024 * 1024;
+    for (const seg of image.segments || []) {
+      if (!seg || !seg.exec || !seg.fileSize || seg.address == null) continue;
+      const sz = Math.min(Number(seg.fileSize), maxExecScan);
+      if (sz < 6) continue;
+      scanRanges.push({ va: BigInt(seg.address), start: Number(seg.fileOffset), size: sz, pltSec: false });
+    }
+  }
+
+  const existingPltStubs = new Set();
+  for (const sym of image.symbols || []) {
+    if (sym?.source === 'elf-plt-structure' && sym.address != null && sym.name) {
+      existingPltStubs.add(`${sym.address}:${sym.name}`);
+    }
+  }
+
+  const fileLen = Number(r?.length ?? r?.bytes?.length ?? image?.size ?? 0);
+  const resolvedSlots = new Set();
+  for (const range of scanRanges) {
+    if (symbolBudget?.stopped) break;
+    if (range.start < 0 || range.start >= fileLen) continue;
+    const end = Math.min(range.start + range.size, fileLen);
+    let p = range.start;
+    while (p + 6 <= end) {
+      if (symbolBudget?.stopped) break;
+      const b0 = r.u8(p);
+      let jmpOff = -1;
+      let stubSize = 16;
+      // Pattern 1: endbr64 (f3 0f 1e fa) + [bnd (f2)]? + jmp qword ptr [rip + disp32] (ff 25)
+      if (b0 === 0xf3 && p + 10 <= end && r.u8(p + 1) === 0x0f && r.u8(p + 2) === 0x1e && r.u8(p + 3) === 0xfa) {
+        if (r.u8(p + 4) === 0xff && r.u8(p + 5) === 0x25) {
+          jmpOff = p + 4;
+        } else if (p + 11 <= end && r.u8(p + 4) === 0xf2 && r.u8(p + 5) === 0xff && r.u8(p + 6) === 0x25) {
+          jmpOff = p + 5;
+        }
+      } else if (b0 === 0xf2 && p + 7 <= end && r.u8(p + 1) === 0xff && r.u8(p + 2) === 0x25) {
+        // Pattern 2: bnd jmp qword ptr [rip + disp32]
+        jmpOff = p + 1;
+      } else if (b0 === 0xff && r.u8(p + 1) === 0x25) {
+        // Pattern 3: classic jmp qword ptr [rip + disp32]
+        jmpOff = p;
+      }
+      if (jmpOff >= 0 && jmpOff + 6 <= end) {
+        const disp = r.i32(jmpOff + 2);
+        const ripAfter = range.va + BigInt((jmpOff + 6) - range.start);
+        const targetGot = BigInt.asUintN(64, ripAfter + BigInt(disp));
+        const rel = gotSlotToReloc.get(targetGot.toString());
+        if (rel) {
+          const entryVa = range.va + BigInt(p - range.start);
+          const sym = byIndex.get(rel.symIndex);
+          if (sym && sym.kind !== 'file' && typeof sym.name === 'string' && sym.name) {
+            const dedupeKey = `${entryVa}:${sym.name}`;
+            const slotKeyStr = targetGot.toString();
+            if (!existingPltStubs.has(dedupeKey) && (range.pltSec || !resolvedSlots.has(slotKeyStr))) {
+              if (symbolBudget && typeof symbolBudget.take === 'function' && !symbolBudget.take(1)) break;
+              existingPltStubs.add(dedupeKey);
+              resolvedSlots.add(slotKeyStr);
+              image.symbols.push({
+                name: sym.name,
+                address: entryVa,
+                size: BigInt(stubSize),
+                kind: 'stub',
+                stub: true,
+                binding: sym.binding ?? 'global',
+                defined: true,
+                sectionIndex: null,
+                source: 'elf-plt-structure',
+                symbolIndex: sym.index,
+                gotAddress: rel.gotSlot,
+                version: sym.version ?? null,
+                versionLibrary: sym.versionLibrary ?? null,
+                addressDomain: 'virtual',
+              });
+            }
+          }
+          p = jmpOff + 6;
+          continue;
+        }
+      }
+      p += 1;
+    }
   }
 }
 
