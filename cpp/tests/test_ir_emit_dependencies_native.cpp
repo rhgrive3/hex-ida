@@ -111,6 +111,11 @@ void run(IrV2OutputIntent mode) {
     check(name, elem, {"__hex_neon_fp_binop", "__hex_neon_fp_elem"}, {});
   emit(mode, "__hex_mask_u64", {load, 0x2e30a800, store, ret}, true);
   emit(mode, "__hex_a64_fp_to_int", {load, 0x4ea1b800, store, ret}, true);
+  // REG-FP-CONVERSION-SYMBOL. A scalar FCVTZS also needs the conversion
+  // helper. A function without a conversion may still use this name.
+  emit(mode, "__hex_a64_fp_to_int", {0x9e780000, ret}, true);
+  emit(mode, "__hex_a64_fp_to_int", {0x52800000, ret});
+  check("scalar_convert", {0x9e780000, ret}, {"__hex_a64_fp_to_int"}, {"__hex_neon_fp_unop"});
   check("HEX_A64_FP_TO_INT_VALUE", {load, 0x4ea1b800, store, ret}, {"__hex_a64_fp_to_int"}, {});
   emit(mode, "HEX_A64_NEON_FP_UNOP", elem); // unused guard does not hide a symbol
 
@@ -159,6 +164,7 @@ int main(void) {
   mul_elem(f, out);
   assert(out[0] == 4 && out[1] == -6 && !out[2] && !out[3]);
   int32_t ints[4];
+  assert(scalar_convert(-3.75) == -3);
   HEX_A64_FP_TO_INT_VALUE(f, ints);
   convert(f, ints);
   for (int i = 0; i < 4; ++i) assert(ints[i] == (int32_t)f[i]);

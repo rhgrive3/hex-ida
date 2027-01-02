@@ -15455,9 +15455,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         ++res.unhandled_op_count;
     if ((neon_helper_mask & kNeonTailBits.bit) && helper_conflict("__hex_mask_u64"))
       ++res.unhandled_op_count;
-    if ((neon_helper_mask & kNeonFpUnop.bit) && helper_conflict("__hex_a64_fp_to_int"))
-      ++res.unhandled_op_count;
   }
+  // REG-FP-CONVERSION-SYMBOL (test_ir_emit_dependencies_native):
+  // FCVTZS X0,D0 also emits this helper, even without a single NEON op.
+  if (func_ast.arm64_fp_to_int_helper && helper_conflict("__hex_a64_fp_to_int"))
+    ++res.unhandled_op_count;
   if (lctx.reads_tpidr_el0) {
     // REG-TPIDR-EL0. Never bind an MRS to a program symbol of the same name.
     if (helper_conflict("__hex_read_tpidr_el0") || helper_conflict("HEX_A64_TPIDR_EL0"))
