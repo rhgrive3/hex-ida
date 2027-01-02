@@ -666,6 +666,21 @@ test('REG-WASM-FRAME-INPUTS: a standalone shared writer preserves verified point
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'frame-inputs-'));
   t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
   const file = path.join(dir, 'cursor');
+  const parseDriver = [
+    'int main(void) {',
+    '    static const struct { char *input; int n; int expected[3]; } tests[] = {',
+    '        {"",0,{0,0,0}}, {"33",1,{33,0,0}}, {"31,9",2,{31,9,0}},',
+    '        {"0,-7,2147483647",3,{0,-7,2147483647}}, {"-2147483648",1,{-2147483647-1,0,0}},',
+    '        {"01,24,5",3,{1,24,5}}',
+    '    };',
+    '    for (unsigned i=0; i<sizeof(tests)/sizeof(tests[0]); ++i) {',
+    '        int n=-1; int *p=parse(tests[i].input,&n);',
+    '        if (n != tests[i].n || !p) return 1;',
+    '        for (int j=0; j<n; ++j) if (p[j]!=tests[i].expected[j]) return 2;',
+    '    }',
+    '    return 0;',
+    '}',
+  ].join('\n');
   // The two functions use the second argument differently. A scalar
   // used in a condition is not an output pointer.
   execFileSync('aarch64-linux-gnu-gcc', ['-O0','-fstack-protector-all','-x','c','-','-o',file], {input:`
@@ -710,8 +725,10 @@ test('REG-WASM-FRAME-INPUTS: a standalone shared writer preserves verified point
       }
       return results;
     }
-    int main(void) { int n; return parse("33", &n)[0]!=33 || n!=1; }
+    ${parseDriver}
   `});
+  // Verify actual original, not only the generated text.
+  execFileSync('qemu-aarch64',['-L','/usr/aarch64-linux-gnu',file]);
   const product = await openProduct(file);
   try {
     const page = await product.query.functions(await product.query.snapshot(), {}, {offset:0,limit:1000});
@@ -765,6 +782,18 @@ test('REG-WASM-FRAME-INPUTS: a standalone shared writer preserves verified point
         assert.ok(stale.lines[spill].source.addresses.length);
         stale.lines[spill].source.addresses.length = 0;
         assert.equal(standalonePointerView(stale), stale);
+        // Keep the raw attestation valid; malformed projected text or
+        // projected-only source provenance must independently fail closed.
+        const staleText = structuredClone(transfer);
+        staleText.ctx.frameInputs.view.pseudocode += '\nreturn 0;';
+        assert.equal(standalonePointerView(staleText),staleText);
+        const staleViewSource = structuredClone(transfer);
+        const projected = staleViewSource.ctx.frameInputs.view.lines[spill];
+        assert.ok(projected.source.addresses.length);
+        staleViewSource.ctx.frameInputs.view.lines[spill] = {...projected,
+          source:{...projected.source,addresses:projected.source.addresses.slice(1)}};
+        assert.deepEqual(staleViewSource.lines[spill].source.addresses,transfer.lines[spill].source.addresses);
+        assert.equal(standalonePointerView(staleViewSource),staleViewSource);
         const firstView = standalonePointerView(transfer);
         firstView.lines[spill].text = 'edited';
         firstView.lines[spill].source.addresses.length = 0;
@@ -803,9 +832,14 @@ test('REG-WASM-FRAME-INPUTS: a standalone shared writer preserves verified point
           setMainThreadWasmGuard(prev);
           await disposeSharedEngineClient();
         }
-        execFileSync('aarch64-linux-gnu-gcc', ['-O2','-Werror=int-conversion','-Werror=return-type','-x','c','-','-o',file+'.out'],
-          {input:c+'\nint main(void){ int n; int *p=parse("31,9",&n); return n!=2 || p[0]!=31 || p[1]!=9; }'});
-        execFileSync('qemu-aarch64',['-L','/usr/aarch64-linux-gnu',file+'.out']);
+        // Same independent count/value oracle as the original program,
+        // including empty input and signed integer boundaries.
+        for (const opt of ['-O0','-O2']) {
+          const executable = file + opt + '.out';
+          execFileSync('aarch64-linux-gnu-gcc', [opt,'-Werror=int-conversion','-Werror=return-type','-x','c','-','-o',executable],
+            {input:c+'\n'+parseDriver});
+          execFileSync('qemu-aarch64',['-L','/usr/aarch64-linux-gnu',executable]);
+        }
       } else {
         assert.match(linked.value.pseudocode, /void\* scaled\([^,]+, uint64_t a2\)/);
         assert.match(c, /void\* scaled\([^,]+, uint64_t a2\)/);
@@ -818,7 +852,142 @@ test('REG-WASM-FRAME-INPUTS: a standalone shared writer preserves verified point
     assert.equal(result.value.wasmAccelerated, true);
     assert.match(result.value.pseudocode, /void\* collect\(void \*a1, void \*a2\)/);
     assert.equal(result.value.lines.filter(l => l.text.includes('(uintptr_t)a')).length, 2);
+    // The standalone compatibility producer has no native standalone
+    // packaging result for this fixture. Its already-supported manual view
+    // now uses only the same exact input's complete native linked result.
+    // Count real native render invocations, not a mixed bridge metric that
+    // also includes unrelated BSS-size and display-string lookups.
+    const {createAppAnalysisQueryAdapter} = await import('../../js/analysis/query/app-adapter.js');
+    const {decompile, standalonePointerView} = await import('../../js/decompile.js');
+    const {resetHexEngineForTest} = await import('../../js/core/hex-engine-wasm.js');
+    const {value:{model}} = await createAppAnalysisQueryAdapter(product.app)
+      .functionById(await product.query.snapshot(),collect.address);
+    const options = {name:'collect',fileBytes:fs.readFileSync(file),
+      symbolFor:a=>product.app.symbols.nameAt(a)};
+    const nativeCalls = [];
+    const Native = WebAssembly.Instance;
+    const wrapper = t.mock.method(WebAssembly,'Instance',function(module,imports) {
+      const ex = new Native(module,imports).exports;
+      const exports = {...ex};
+      for (const key of ['hex_engine_decompile_arm64','hex_engine_decompile_arm64_elf_display']) {
+        if (typeof ex[key] === 'function') exports[key] = (...args) => {
+          nativeCalls.push(key);
+          return ex[key](...args);
+        };
+      }
+      return {exports};
+    });
+    resetHexEngineForTest();
+    try {
+      const raw = decompile(model,options);
+      assert.equal(raw.engine,'js');
+      assert.match(raw.pseudocode,/uint64 collect\(uint64 a1, uint64 a2\)/);
+      assert.equal(nativeCalls.length,2,'one rejected standalone render plus at most one linked native authority render');
+      const view = standalonePointerView(raw);
+      assert.match(view.pseudocode,/void \*collect\(void \*a1, void \*a2\)/);
+      assert.equal(standalonePointerView(structuredClone(raw)).pseudocode,view.pseudocode);
+      assert.match(raw.pseudocode,/uint64 collect\(uint64 a1, uint64 a2\)/);
+      const noAuthority = decompile(model,{...options,_engine:'js'});
+      assert.equal(standalonePointerView(noAuthority),noAuthority);
+      assert.equal(noAuthority.ctx?.frameInputs,undefined);
+      assert.equal(nativeCalls.length,2,'explicit JS-only request cannot obtain a new native proof');
+      for (const bad of [null,{}, {lines:[],pseudocode:'bad',signature:'bad'}]) {
+        const stale = structuredClone(raw);
+        stale.ctx.frameInputs.view = bad;
+        assert.equal(standalonePointerView(stale),stale,'invalid view cannot publish or throw');
+      }
+    } finally {
+      wrapper.mock.restore();
+      resetHexEngineForTest();
+    }
   } finally { await product.close(); }
+});
+
+// The old handcrafted direct/index graph predicates now use native machine
+// authority. These functions are source-known, compiled here, and their
+// original and emitted C execute the same bit/side-effect oracle.
+test('REG-NATIVE-POINTER-ORACLE: direct and indexed native roles preserve numerical output', {skip:!hasAArch64Gcc()}, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'native-pointer-oracle-'));
+  t.after(() => fs.rmSync(dir,{recursive:true,force:true}));
+  const code = [
+    '#include <stdint.h>',
+    'static unsigned char bytes[64];',
+    '__attribute__((noinline)) unsigned char *direct(const unsigned char *src, unsigned *out) {',
+    '    unsigned v=*src; bytes[0]=(unsigned char)v; *out=v; return bytes;',
+    '}',
+    '__attribute__((noinline)) unsigned char *indexed(const uint32_t *src, uint64_t i) {',
+    '    bytes[0]=(unsigned char)src[i]; return bytes;',
+    '}',
+  ].join('\n');
+  const driver = (indexedArg) => [
+    'int main(void) {',
+    '    for(unsigned i=0;i<256;i++) {',
+    '        unsigned char v=(unsigned char)i; unsigned out=0xDEAD;',
+    '        unsigned char *p=direct(&v,&out);',
+    '        if(p!=bytes || *p!=v || out!=i) return 1;',
+    '    }',
+    '    uint32_t values[8];',
+    '    for(unsigned n=0;n<64;n++) {',
+    '        for(unsigned i=0;i<8;i++) values[i]=n*0x1020304u+i*0x01020408u;',
+    '        values[0]=0; values[1]=UINT32_MAX; values[2]=0x80000000u;',
+    '        for(unsigned i=0;i<8;i++) {',
+    '            unsigned char *p=indexed('+indexedArg+',i);',
+    '            if(p!=bytes || *p!=(unsigned char)values[i]) return 2;',
+    '        }',
+    '    }',
+    '    return 0;',
+    '}',
+  ].join('\n');
+  const compile = (source,opt,executable) =>
+    execFileSync('aarch64-linux-gnu-gcc',[opt,'-fno-inline','-Werror=int-conversion','-Werror=return-type','-x','c','-','-o',executable],{input:source});
+  const run = executable => execFileSync('qemu-aarch64',['-L','/usr/aarch64-linux-gnu',executable]);
+  let originals = 0, generated = 0;
+  for (const opt of ['-O0','-O2']) {
+    const file = path.join(dir,'original'+opt);
+    compile(code+'\n'+driver('values'),opt,file);
+    run(file);
+    originals += 768;
+    const product = await openProduct(file);
+    try {
+      const snap = await product.query.snapshot();
+      const page = await product.query.functions(snap,{},{offset:0,limit:1000});
+      const emitted = [];
+      for (const name of ['direct','indexed']) {
+        const fn = page.value.find(f => f.name===name);
+        assert.ok(fn,name);
+        const query = async globalDataDisplay =>
+          (await product.query.decompile(snap,fn.address,{globalDataDisplay})).value;
+        const r = await query(false), linked = await query(true);
+        for (const output of [r,linked]) {
+          assert.equal(output.wasmAccelerated,true,output.pseudocode);
+          assert.equal(output.completeness,'complete',output.pseudocode);
+          assert.equal(output.lossReasons?.length ?? 0,0);
+          const signature = output.pseudocode.split('\n').find(l=>l.includes(' '+name+'('));
+          if (name==='direct') {
+            assert.match(signature,opt==='-O0'
+              ? /^void\* direct\(void\* a1, void\* a2\)$/
+              : /^void\* direct\(uint8_t\* a1, uint32_t\* a2\)$/);
+          } else {
+            // Existing native O0 keeps both as words; O2 proves the input
+            // base but not its independent numeric index. Do not fake proof.
+            assert.match(signature,opt==='-O0'
+              ? /^void\* indexed\(uint64_t a1, uint64_t a2\)$/
+              : /^void\* indexed\(uint32_t\* a1, uint64_t a2\)$/);
+          }
+        }
+        emitted.push(r.pseudocode);
+      }
+      for (const emittedOpt of ['-O0','-O2']) {
+        const executable = file+emittedOpt+'.out';
+        const arg = opt==='-O0' ? '(uintptr_t)values' : 'values';
+        compile(emitted.join('\n')+'\nunsigned char bytes[64];\n'+driver(arg),emittedOpt,executable);
+        run(executable);
+        generated += 768;
+      }
+    } finally { await product.close(); }
+  }
+  assert.equal(originals,1536);
+  assert.equal(generated,3072);
 });
 
 // REG-ELF-STACK-FAIL-PROTO. Observe the flags passed to the real engine,

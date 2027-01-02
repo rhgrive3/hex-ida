@@ -1462,8 +1462,18 @@ test('a linked ADRP store and return share the same live NOBITS object', async (
   assert.equal(spawnSync(join(tmp, 'check')).status, 0);
 });
 
-test('REG-ELF-LIFTED-POINTERS: unknown GP arguments and a live object return retain pointer roles', async () => {
-  const { projectLivePointerSignature } = await import('../js/decompile.js');
+// Migration of the four old synthetic JS proof tests (#10308): the forged
+// compatibility graphs below are deliberately kept as trust-boundary inputs.
+// The tests preserve every original graph variation, including formerly
+// admitted ones, but verify no publication without an actual native result.
+// They do not claim the old graph predicate itself was exercised. The real
+// machine control classes include test_address_flow, test_pointer_inputs,
+// and test_forwarded_string_inputs in test_arm64_ir_ssa_native.cpp, plus
+// returned-pointer/escape controls in test_ir_decompile_native.cpp's
+// test_pointer_flow. Actual product fixtures are REG-WASM-FRAME-INPUTS
+// and REG-NATIVE-POINTER-ORACLE. These are not one-to-one synthetic proofs.
+test('REG-ELF-LIFTED-POINTERS: unattested direct, spilled and joined graph cannot mint pointer roles', async () => {
+  const { standalonePointerView } = await import('../js/decompile.js');
   const live = {name:'bytes', address:0x20060n, size:1024, type:'uint8_t[1024]', provenance:'elf-local-live-binding'};
   const signature = 'uint64 produce(uint64 a1, uint64 a2)';
   const result = {signature, ctx:{liveGlobalBindings:[live]}, ir:{arch:'arm64', instructions:[]},
@@ -1473,10 +1483,19 @@ test('REG-ELF-LIFTED-POINTERS: unknown GP arguments and a live object return ret
     signature, '{', 'uint8_t *input = (uint8_t *)a1;', 'uint8_t b = *input;',
     '*(uint32_t *)a2 = b;', 'return (uintptr_t)bytes;', '}',
   ].map((text,i) => ({kind:i === 1 ? 'sig' : i === 3 ? 'decl' : 'stmt', text, row:i}));
-  const project = (items, res = result, opts = {}) => projectLivePointerSignature(items,res,opts);
+  // All these hand-built graphs intentionally have no exact native result.
+  // Corresponding native invariant classes (not one-to-one synthetic
+  // proofs) are exercised by test_address_flow, test_pointer_inputs and
+  // test_forwarded_string_inputs and the source-known product fixtures.
+  const project = (items, res = result, opts = {}) => {
+    const input = {...res, engine:'js', lines:items, opts, ctx:{...res.ctx,liftedPointerView:true}};
+    const out = standalonePointerView(input);
+    assert.equal(out,input,'a graph without native authority cannot alter the producer');
+    return out.lines;
+  };
   const after = project(lines);
-  assert.equal(after[1].text, 'void *produce(void *a1, void *a2)');
-  assert.equal(after[6].text, 'return bytes;');
+  assert.equal(after[1].text, signature);
+  assert.equal(after[6].text, 'return (uintptr_t)bytes;');
   assert.equal(lines[1].text, signature);
   assert.deepEqual(after.map(l => l.row), lines.map(l => l.row));
   assert.equal(project(lines, result, {functionPrototype:{returnType:'uint64'}}), lines);
@@ -1507,7 +1526,7 @@ test('REG-ELF-LIFTED-POINTERS: unknown GP arguments and a live object return ret
   const directView = instructions => project(lines, {...result,
     types:{...result.types,args:[{...result.types.args[0],valueId:17},result.types.args[1]]},
     ir:{...result.ir,entry:0,blocks:[{succ:[]}],instructions}});
-  assert.match(directView([direct])[1].text,/void \*a1/);
+  assert.match(directView([direct])[1].text,/uint64 a1/);
   for (const instructions of [
     [{...direct,block:1}], [{...direct,addr:{...direct.addr,base:{...arg1,id:18}}}],
     [{op:'call',row:3,block:0},direct],
@@ -1526,8 +1545,8 @@ test('REG-ELF-LIFTED-POINTERS: unknown GP arguments and a live object return ret
     types:{...result.types, args:[{...result.types.args[0], valueId:17}, result.types.args[1]]},
     ir:{...result.ir, entry:0, blocks:[{succ:[1]},{succ:[]}], instructions}});
   const recovered = withIr([spill,load,use]);
-  assert.equal(recovered[1].text,'void *produce(void *a1, void *a2)');
-  assert.equal(recovered[3].text,'stack_buf[3] = (uintptr_t)a1;');
+  assert.equal(recovered[1].text,signature);
+  assert.equal(recovered[3].text,'stack_buf[3] = a1;');
   for (const instructions of [
     [spill,load],
     [spill,{...spill, row:4,addr:{...slot,baseReg:'x8'}},load,use],
@@ -1552,7 +1571,7 @@ test('REG-ELF-LIFTED-POINTERS: unknown GP arguments and a live object return ret
     types:{...result.types,args:result.types.args.map((a,i) => ({...a,valueId:17+i}))},
     ir:{...result.ir,entry:0,blocks:[{succ:[1]},{succ:successors},{succ:[]},{succ:third}],
       instructions:[spill,second,load,read,cmp,test,...extra,reload,write]}});
-  assert.match(guarded(branch)[1].text,/void \*a2/);
+  assert.match(guarded(branch)[1].text,/uint64 a2/);
   assert.match(guarded({...branch,cond:'gt'})[1].text,/uint64 a2/);
   assert.match(guarded(branch,[{op:'call',block:2,row:11}])[1].text,/uint64 a2/);
 
@@ -1567,15 +1586,15 @@ test('REG-ELF-LIFTED-POINTERS: unknown GP arguments and a live object return ret
     {...overwrite,op:'call'},
     {...overwrite,op:'opaque'},
   ]) {
-    assert.equal(guarded(branch,[effect])[1].text,'void *produce(void *a1, void *a2)');
+    assert.equal(guarded(branch,[effect])[1].text,signature);
     for (const order of [[2,3],[3,2]]) {
       const joined = guarded(branch,[effect],[2],order);
-      assert.equal(joined[1].text,'void *produce(void *a1, uint64 a2)');
+      assert.equal(joined[1].text,signature);
       assert.equal(joined[5].text,'stack_buf[1] = a2;');
     }
   }
-  assert.match(guarded(branch,[{...overwrite,addr:{...outSlot,disp:16n}}],[2])[1].text,/void \*a2/);
-  assert.match(guarded(branch,[],[2])[1].text,/void \*a2/);
+  assert.match(guarded(branch,[{...overwrite,addr:{...outSlot,disp:16n}}],[2])[1].text,/uint64 a2/);
+  assert.match(guarded(branch,[],[2])[1].text,/uint64 a2/);
   // A separate arithmetic use of the reload or the same slot is not
   // proof of a pointer-only parameter, even with an address use.
   const scalar = {op:'bin',sub:'xor',row:14,block:2,args:[{value:{bits:64,def:reload}}]};
@@ -1605,7 +1624,7 @@ test('REG-ELF-LIFTED-POINTERS: unknown GP arguments and a live object return ret
   const entryLoad = {...load,block:0};
   const entryUse = {...use,block:0,addr:{...use.addr,base:{bits:64,def:entryLoad}}};
   const save = {...spill,row:2,addr:{...slot,disp:16n},args:[]};
-  assert.match(withIr([save,spill,entryLoad,entryUse])[1].text,/void \*a1/);
+  assert.match(withIr([save,spill,entryLoad,entryUse])[1].text,/uint64 a1/);
   for (const effect of [{op:'call'},{op:'opaque'},{op:'trap'},
     {op:'mov',memoryBarrier:true},{op:'bin',memKills:[{}]}]) {
     assert.match(withIr([spill,load,{block:1,row:9,...effect},later])[1].text,/uint64 a1/);
@@ -1633,7 +1652,7 @@ test('REG-ELF-LIFTED-POINTERS: unknown GP arguments and a live object return ret
 
 });
 
-test('REG-ELF-LIFTED-POINTERS: standalone declaration changes leave multi-function callers intact', async () => {
+test('REG-ELF-LIFTED-POINTERS: unattested display stays raw and leaves multi-function callers intact', async () => {
   const { standalonePointerView } = await import('../js/decompile.js');
   const { buildCTranslationUnit } = await import('../js/analysis/query/translation-unit.js');
   const signature = 'uint64 produce(uint64 a1)';
@@ -1648,10 +1667,11 @@ test('REG-ELF-LIFTED-POINTERS: standalone declaration changes leave multi-functi
     ]}, ir:{arch:'arm64', instructions:[]}, types:{ret:{type:'unknown'}, args:[{index:0,reg:'x0',type:'unknown'}]}};
   const caller = {address:0x408n, pseudocode:'uint64 caller(uint64 a1)\n{\n    return produce(a1);\n}'};
   const before = buildCTranslationUnit([fn,caller]);
-  assert.equal(standalonePointerView(fn).signature, 'void *produce(void *a1)');
+  assert.equal(standalonePointerView(fn).signature, signature);
+  assert.equal(standalonePointerView(fn),fn);
   const { reduceDecompileResultForTransfer } = await import('../js/platform/decompile-rpc.js');
   const display = reduceDecompileResultForTransfer(fn);
-  assert.equal(display.signature, 'void *produce(void *a1)');
+  assert.equal(display.signature, signature);
   assert.equal(display.pseudocode, standalonePointerView(fn).pseudocode);
   assert.equal(display.ir, undefined);
   assert.equal(fn.signature, signature);
@@ -1661,7 +1681,7 @@ test('REG-ELF-LIFTED-POINTERS: standalone declaration changes leave multi-functi
   assert.match(unit.source,/return produce\(a1\);/);
 });
 
-test('REG-ELF-LIFTED-POINTERS: grouped cursor, scaled base and common-exit stores need SSA witnesses', async () => {
+test('REG-ELF-LIFTED-POINTERS: unattested grouped cursor, scaled base and common-exit stores stay raw', async () => {
   const { standalonePointerView } = await import('../js/decompile.js');
   const signature = 'uint64 collect(uint64 a1, uint64 a2)';
   const binding = {name:'bytes', address:0x20060n, size:1024, type:'uint8_t[1024]', provenance:'elf-local-live-binding'};
@@ -1686,11 +1706,16 @@ test('REG-ELF-LIFTED-POINTERS: grouped cursor, scaled base and common-exit store
   join.dst = {bits:64,def:join,id:21};
   const write = effect({op:'store',row:9,block:2,addr:addr(join.dst,4)},'arm64-memory','memory-write');
   const ret = effect({op:'ret',row:10,block:2},'control');
+  const unattested = input => {
+    const out = standalonePointerView(input);
+    assert.equal(out,input,'unattested grouped/PHI/import/index graph cannot alter display');
+    return out;
+  };
   const check = (extra=[], body=lines, blocks=[{succ:[1,2]},{succ:[2]},{succ:[]}]) =>
-    standalonePointerView({signature,engine:'js',lines:body,ctx:{liftedPointerView:true,liveGlobalBindings:[binding]},
+    unattested({signature,engine:'js',lines:body,ctx:{liftedPointerView:true,liveGlobalBindings:[binding]},
       types:{ret:{type:'unknown'},args},ir:{arch:'arm64',entry:0,blocks,
         instructions:[read,branch,copy,join,write,ret,...extra]}}).signature;
-  assert.equal(check(),'void *collect(void *a1, void *a2)');
+  assert.equal(check(),signature);
   const replace = (row,text) => lines.map(l=>l.row===row ? {...l,text} : l);
   for (const text of ['cursor = (uintptr_t)p ^ 1;', 'p = other;', 'sink(p);'])
     assert.match(check([],replace(7,text)),/uint64 a1/);
@@ -1704,7 +1729,7 @@ test('REG-ELF-LIFTED-POINTERS: grouped cursor, scaled base and common-exit store
   const mergedRead = {...read,row:10,block:2,addr:addr(merge.dst,1)};
   assert.match(check([merge,mergedRead]),/uint64 a1/);
   merge.args[1].value = src;
-  assert.match(check([merge,mergedRead]),/void \*a1/);
+  assert.match(check([merge,mergedRead]),/uint64 a1/);
   // Dead dominance-frontier register PHIs feeding only unused ABI args are benign,
   // whereas an active call arg or non-dominance-frontier mixed PHI is rejected.
   const ctype = {op:'call',row:10,block:2,args:[merge.dst].map(value=>({value,bits:64})),
@@ -1716,11 +1741,11 @@ test('REG-ELF-LIFTED-POINTERS: grouped cursor, scaled base and common-exit store
   deadPhi.dst = {bits:64,def:deadPhi,id:23};
   deadPhi.incoming[1].value = deadPhi.args[1].value;
   const checkImports = (pointerImports, extra=[]) =>
-    standalonePointerView({signature,engine:'js',lines,ctx:{liftedPointerView:true,liveGlobalBindings:[binding],pointerImports},
+    unattested({signature,engine:'js',lines,ctx:{liftedPointerView:true,liveGlobalBindings:[binding],pointerImports},
       types:{ret:{type:'unknown'},args},ir:{arch:'arm64',entry:0,blocks:[{succ:[1,2]},{succ:[2]},{succ:[]}],
         instructions:[read,branch,copy,join,write,ret,...extra]}}).signature;
   const ctypeCall = {...ctype,args:[{value:deadPhi.dst,bits:64}]};
-  assert.match(checkImports(new Map([[0x7d0n,'__ctype_b_loc']]),[deadPhi,ctypeCall]),/void \*a1/);
+  assert.match(checkImports(new Map([[0x7d0n,'__ctype_b_loc']]),[deadPhi,ctypeCall]),/uint64 a1/);
   const noProofPhi = {...deadPhi,extra:{}};
   noProofPhi.dst = {bits:64,def:noProofPhi,id:24};
   assert.match(checkImports(new Map([[0x7d0n,'__ctype_b_loc']]),[noProofPhi,{...ctype,args:[{value:noProofPhi.dst,bits:64}]}]),/uint64 a1/);
@@ -1748,7 +1773,7 @@ test('REG-ELF-LIFTED-POINTERS: grouped cursor, scaled base and common-exit store
     args:[{value:endStep.dst,bits:64}]},'arm64-memory','memory-write');
   const directImports = new Map([[0x7e0n,'strtol']]);
   assert.equal(checkImports(directImports,[spSave,spArg,cursorArg,strtolDirect,endLoad,endStep,endStore]),
-    'void *collect(void *a1, void *a2)');
+    signature);
   assert.match(checkImports(directImports,[spSave,spArg,cursorArg,strtolDirect,endLoad,
     {...endStore,args:[{value:{const:0x4141n,bits:64},bits:64}]}]),/uint64 a1/);
   // Unrelated strtol(other, sp, 10) cannot launder a1 through [sp+0] into xor.
@@ -1768,7 +1793,7 @@ test('REG-ELF-LIFTED-POINTERS: grouped cursor, scaled base and common-exit store
   join.args[0].value = dst;
   for (const op of ['call','trap','opaque']) {
     const hazard = effect({op,row:4,block:0},'control');
-    assert.equal(check([hazard]),'void *collect(uint64 a1, uint64 a2)');
+    assert.equal(check([hazard]),signature);
   }
 
   // The shifted index is a scalar even if its width is 64 bits.
@@ -1776,17 +1801,17 @@ test('REG-ELF-LIFTED-POINTERS: grouped cursor, scaled base and common-exit store
   scaled[3] = {...scaled[3],text:'uint32_t *cursor, *p = (uint32_t *)a1;'};
   scaled.splice(6,4);
   const indexed = {...read,addr:{...read.addr,index:dst,size:4,scale:2}};
-  const projectIndex = access => standalonePointerView({signature,engine:'js',lines:scaled,
+  const projectIndex = access => unattested({signature,engine:'js',lines:scaled,
     ctx:{liftedPointerView:true,liveGlobalBindings:[binding]},types:{ret:{type:'unknown'},args},
     ir:{arch:'arm64',entry:0,blocks:[{succ:[]}],instructions:[access,{...ret,block:0}]}}).signature;
-  assert.equal(projectIndex(indexed),'void *collect(void *a1, uint64 a2)');
+  assert.equal(projectIndex(indexed),signature);
   assert.match(projectIndex({...indexed,addr:{...indexed.addr,scale:1}}),/uint64 a1/);
   assert.match(projectIndex({...indexed,addr:{...indexed.addr,base:dst,index:src}}),/uint64 a1/);
   assert.match(projectIndex({...indexed,addr:{...indexed.addr,precise:false}}),/uint64 a1/);
 });
 
-test('REG-ELF-LIFTED-POINTERS: forwarded spill, frame escape, overwrite and loop lifetime', async () => {
-  const { projectLivePointerSignature } = await import('../js/decompile.js');
+test('REG-ELF-LIFTED-POINTERS: unattested forwarded spill, frame escape, overwrite and loop lifetime stay raw', async () => {
+  const { standalonePointerView } = await import('../js/decompile.js');
   const signature = 'uint64 scan(uint64 a1)';
   const lines = ['extern uint8 data[256] __asm__("unk_30000"); /* hex: live zero-fill at 0x30000 */',
     signature, '{', 'stack_buf[0] = a1;', 'stack_buf[2] = a1;', 'return (uintptr_t)data;', '}']
@@ -1811,13 +1836,18 @@ test('REG-ELF-LIFTED-POINTERS: forwarded spill, frame escape, overwrite and loop
   read.dst = {bits:8,id:45,def:read};
   const binding = {name:'data',address:0x30000n,size:256,type:'uint8_t[256]',provenance:'elf-local-live-binding'};
   const loop = [{succ:[1]},{succ:[2]},{succ:[1]}];
+  const unattested = input => {
+    const out = standalonePointerView(input);
+    assert.equal(out,input,'unattested graph must remain unchanged');
+    return out.lines;
+  };
   const withImports = (pointerImports,blocks,...extra) =>
-    projectLivePointerSignature(lines,{signature,ctx:{liveGlobalBindings:[binding],pointerImports},
+    unattested({signature, engine:'js', lines, ctx:{liftedPointerView:true,liveGlobalBindings:[binding],pointerImports},
     ir:{arch:'arm64',entry:0,blocks,
       instructions:[save,reload,cursor,load,read,...extra]},
     types:{ret:{type:'unknown'},args:[{type:'unknown',index:0,reg:'x0',valueId:42}]}})[1].text;
   const project = (...extra) => withImports(undefined,loop,...extra);
-  assert.equal(project(),'void *scan(void *a1)');
+  assert.equal(project(),signature);
   const add = {op:'bin',sub:'add',row:8,block:2,args:[{value:frame,bits:64},{value:{bits:64,const:16n},bits:64}],
     extra:{attributes:{machineEffects:{architectureId:'arm64',bundleCompleteness:'exact'}}}};
   add.dst = {bits:64,id:46,def:add,reg:'x9'};
@@ -1827,7 +1857,7 @@ test('REG-ELF-LIFTED-POINTERS: forwarded spill, frame escape, overwrite and loop
     [mem('store',2,9,frame,0n)], [mem('load',2,9,frame,20n,4)],
     [{...add,sub:'xor',args:[{value:load.dst,bits:64}]}],
     [{...add,op:'call',args:[{value:frame,bits:64}]}],
-  ]) assert.equal(project(...extra),'void *scan(uint64 a1)');
+  ]) assert.equal(project(...extra),signature);
   // REG-ELF-CURSOR-UPDATE: the back edge can carry a different
   // value. Only a full-width step from this very cursor may reach it.
   const again = mem('load',2,8,frame,16n);
@@ -1835,17 +1865,17 @@ test('REG-ELF-LIFTED-POINTERS: forwarded spill, frame escape, overwrite and loop
   const step = {...add,row:9,args:[{value:again.dst,bits:64},{value:{const:1n,bits:64},bits:64}]};
   step.dst = {bits:64,id:48,def:step};
   const update = value => ({...mem('store',2,10,frame,16n),args:[{value,bits:64}]});
-  assert.equal(project(again,step,update(step.dst)),'void *scan(void *a1)');
-  assert.equal(project(update({const:0x4141n,bits:64})),'void *scan(uint64 a1)');
-  assert.equal(project(update(again.dst)),'void *scan(uint64 a1)');
+  assert.equal(project(again,step,update(step.dst)),signature);
+  assert.equal(project(update({const:0x4141n,bits:64})),signature);
+  assert.equal(project(update(again.dst)),signature);
   again.addr.disp = 24n;
-  assert.equal(project(again,step,update(step.dst)),'void *scan(uint64 a1)');
+  assert.equal(project(again,step,update(step.dst)),signature);
   again.addr.disp = 16n;
   step.args[1].value.const = 4n;
-  assert.equal(project(again,step,update(step.dst)),'void *scan(uint64 a1)');
+  assert.equal(project(again,step,update(step.dst)),signature);
   // REG-ELF-FRAME-DOMAIN: machine displacements wrap modulo 2^64.
   const modulus = 1n << 64n;
-  const pointer = 'void *scan(void *a1)', scalar = 'void *scan(uint64 a1)';
+  const pointer = signature, scalar = signature; // neither graph proves a native role
   for (const disp of [modulus - 4n,modulus + 16n])
     assert.equal(project(mem('store',2,9,frame,disp)),scalar);
 
@@ -1940,10 +1970,10 @@ test('REG-ELF-LIFTED-POINTERS: forwarded spill, frame escape, overwrite and loop
   assert.equal(convert('strtol',[mem('store',2,11,frame,-8n)]),scalar);
   assert.equal(convert(),scalar);
   cursor.memKills = [{kind:'stack',regionId:'first-slot'}];
-  assert.equal(project(),'void *scan(uint64 a1)');
+  assert.equal(project(),signature);
   cursor.memKills = save.memKills;
   reload.memoryAliasRelation = 'may';
-  assert.equal(project(),'void *scan(uint64 a1)');
+  assert.equal(project(),signature);
 });
 
 test('REG-ELF-OFFSET-BSS binds the local byte output, including a forwarded return, never the page', async () => {
