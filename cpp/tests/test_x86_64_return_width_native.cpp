@@ -82,6 +82,10 @@ void test_count_and_double_shift_guards() {
   CHECK(decomp(shift, sizeof(shift), flags).find("__dst >> (32 - __cnt)") != std::string::npos);
   shift[9] = 0x90;  // SETO: defined for count one, undefined for two.
   CHECK(!decomp(shift, sizeof(shift), flags).empty());
+  // REG-X87-CW-NARROW: fldcw [rdi]; fld tbyte [rsi]; fstp qword [rdx].
+  // Directed rounding of 1+2^-53 to binary64 cannot use the host default.
+  const uint8_t narrow[] = {0xd9,0x2f,0xdb,0x2e,0xdd,0x1a,0x31,0xc0,0xc3};
+  CHECK(decomp(narrow, sizeof(narrow), flags).empty());
   shift[7] = 2;
   CHECK(decomp(shift, sizeof(shift), flags).empty());
 }

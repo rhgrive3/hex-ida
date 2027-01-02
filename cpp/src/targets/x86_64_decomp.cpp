@@ -4529,6 +4529,8 @@ HexStatus try_emit_x86_64_general(
   bool uses_xmm_128 = false;
   bool uses_x87 = false;
   bool uses_x87_integer_store = false;
+  bool loads_x87_control = false;
+  bool narrows_x87 = false;
   bool uses_x87_m80 = false;
 
   for (uint32_t i = 0u; i < insn_count; ++i) {
@@ -4542,6 +4544,12 @@ HexStatus try_emit_x86_64_general(
     const HexX86Decoded& d = gi.d;
     if (gi.is_x87) {
       uses_x87 = true;
+      // REG-X87-CW-NARROW (return_width_native): FLDCW with round-up
+      // makes FSTP m64 of 1+2^-53 round above 1. The host cast has no
+      // access to the modeled control word. Decline across all CFG paths.
+      loads_x87_control |= gi.x87_kind == 18u && d.opcode == 0xd9u && (d.modrm & 0x38u) == 0x28u;
+      narrows_x87 |= (gi.x87_kind == 4u || gi.x87_kind == 15u) && d.op_size != 80u;
+      if (loads_x87_control && narrows_x87) return HEX_ERR_UNSUPPORTED;
       uses_x87_integer_store |= gi.x87_kind == 16u || gi.x87_kind == 23u;
       uses_x87_m80 |= d.op_size == 80u;
       uses_sse_fp = true;
@@ -4908,7 +4916,8 @@ HexStatus try_emit_x86_64_general(
       };
       if (d.opcode2 == 0x2au || d.opcode2 == 0x2cu || d.opcode2 == 0x2eu || d.opcode2 == 0x2fu ||
           d.opcode2 == 0x51u || d.opcode2 == 0x58u || d.opcode2 == 0x59u || d.opcode2 == 0x5au ||
-          d.opcode2 == 0x5cu || d.opcode2 == 0x5du || d.opcode2 == 0x5eu || d.opcode2 == 0x5fu) {
+          d.opcode2 == 0x5cu || d.opcode2 == 0x5du || d.opcode2 == 0x5eu || d.opcode2 == 0x5fu ||
+          d.opcode2 == 0xc2u) {
         uses_sse_fp = true;
       }
       if (d.opcode2 == 0x12u || d.opcode2 == 0x13u || d.opcode2 == 0x14u || d.opcode2 == 0x15u ||
@@ -4927,7 +4936,7 @@ HexStatus try_emit_x86_64_general(
           d.opcode2 == 0xf4u || d.opcode2 == 0xf5u || d.opcode2 == 0xf6u || d.opcode2 == 0xf8u ||
           d.opcode2 == 0xf9u || d.opcode2 == 0xfau || d.opcode2 == 0xfbu || d.opcode2 == 0xfcu ||
           d.opcode2 == 0xfdu || d.opcode2 == 0xfeu ||
-          d.opcode2 == 0x50u ||
+          d.opcode2 == 0x50u || (d.opcode2 == 0xc2u && gi.sse_pfx <= 1u) ||
           ((d.opcode2 == 0x10u || d.opcode2 == 0x11u || d.opcode2 == 0x28u || d.opcode2 == 0x29u ||
             d.opcode2 == 0x51u || d.opcode2 == 0x58u || d.opcode2 == 0x59u || d.opcode2 == 0x5cu ||
             d.opcode2 == 0x5du || d.opcode2 == 0x5eu || d.opcode2 == 0x5fu) &&
@@ -5048,7 +5057,15 @@ HexStatus try_emit_x86_64_general(
       uses_flags = true;
       // SETcc writes a 1-byte boolean scratch; do not treat it as reading a prior GPR parameter
       // (e.g. MinGW -O2 `sete r8b` must not shadow Win64 positional `xmm2`).
-      if (mod == 3u) mark_reg_write(phys_gpr_index(d, d.rm, 8u), gpr_used, gpr_written);
+      // REG-X86-SETCC-LIVE (arity_api_native): SETE r9b followed by
+      // MOV rax,r9 still needs incoming R9[63:8]. Declare but do not kill it.
+      if (mod == 3u) {
+        const uint8_t parent = phys_gpr_index(d, d.rm, 8u);
+        if (parent < 16u) {
+          gpr_used |= 1u << parent;
+          gpr_written |= 1u << parent;
+        }
+      }
       continue;
     }
 
@@ -7992,6 +8009,18 @@ HexStatus try_emit_x86_64_general(
     // SSE2
     if (is_sse2_insn(d)) {
       tb.put_indent(indent);
+      // REG-X86-SCALAR-LANES (ISA oracle addss_high, cmpss_high,
+      // movss_high): MOVQ after ADDSS must retain bits 63:32. Legacy
+      // scalar register writes also leave the separate high half alone.
+      auto scalar_dest = [&](uint8_t reg, bool preserve_high_word) {
+        tb.put_xmm(reg);
+        tb.put_str(" = ");
+        if (preserve_high_word) {
+          tb.put_str("(");
+          tb.put_xmm(reg);
+          tb.put_str(" & 0xffffffff00000000ULL) | ");
+        }
+      };
       if (d.opcode2 == 0x57u || d.opcode2 == 0xefu) {
         // xorps / xorpd / pxor
         if (mod == 3u && d.reg == d.rm) {
@@ -8034,21 +8063,31 @@ HexStatus try_emit_x86_64_general(
           tb.put_xmm(d.reg); tb.put_str(" = __s0; ");
           tb.put_xmm_hi(d.reg); tb.put_str(" = __s1; }\n");
         } else {
-          tb.put_xmm(d.reg);
-          tb.put_str(" = ");
-          if (mod == 3u) tb.put_xmm(d.rm);
-          else emit_mem_deref(tb, d, (d.op_size == 32u) ? 32u : 64u, globals, global_count);
+          const bool single = !is_128 && gi.sse_pfx == 3u;
+          scalar_dest(d.reg, mod == 3u && single);
+          if (mod == 3u) {
+            if (single) tb.put_str("(uint32)");
+            tb.put_xmm(d.rm);
+          } else {
+            emit_mem_deref(tb, d, single ? 32u : 64u, globals, global_count);
+            if (uses_xmm_128 && !is_128) {
+              tb.put_str("; ");
+              tb.put_xmm_hi(d.reg);
+              tb.put_str(" = 0");
+            }
+          }
           tb.put_str(";\n");
         }
       } else if (d.opcode2 == 0x11u || d.opcode2 == 0x29u || d.opcode2 == 0x7fu || d.opcode2 == 0xd6u) {
         // store
         const bool is_128 = (d.opcode2 == 0x7fu || (d.opcode2 != 0xd6u && gi.sse_pfx <= 1u));
         if (mod == 3u) {
-          tb.put_xmm(d.rm);
-          tb.put_str(" = ");
+          const bool single = d.opcode2 == 0x11u && gi.sse_pfx == 3u;
+          scalar_dest(d.rm, single);
+          if (single) tb.put_str("(uint32)");
           tb.put_xmm(d.reg);
           tb.put_str(";");
-          if (uses_xmm_128) {
+          if (uses_xmm_128 && (is_128 || d.opcode2 == 0xd6u)) {
             tb.put_str(" ");
             tb.put_xmm_hi(d.rm);
             if (d.opcode2 == 0xd6u) {
@@ -8161,8 +8200,8 @@ HexStatus try_emit_x86_64_general(
         }
       } else if (d.opcode2 == 0x2au) {
         const uint8_t iw = (d.op_size == 64u) ? 64u : 32u;
-        tb.put_xmm(d.reg);
-        tb.put_str(gi.sse_pfx == 3u ? " = __hex_f32_to_u64((float)(" : " = __hex_f64_to_u64((double)(");
+        scalar_dest(d.reg, gi.sse_pfx == 3u);
+        tb.put_str(gi.sse_pfx == 3u ? "__hex_f32_to_u64((float)(" : "__hex_f64_to_u64((double)(");
         tb.put_str(width_to_int_type(iw));
         tb.put_str(")");
         emit_rm_read(tb, d, iw, globals, global_count);
@@ -8186,14 +8225,14 @@ HexStatus try_emit_x86_64_general(
         }
         emit_gpr_write_suffix(tb, iw);
       } else if (d.opcode2 == 0x5au) {
-        tb.put_xmm(d.reg);
+        scalar_dest(d.reg, gi.sse_pfx == 2u);
         if (gi.sse_pfx == 3u) {
-          tb.put_str(" = __hex_f64_to_u64((double)__hex_u64_to_f32(");
+          tb.put_str("__hex_f64_to_u64((double)__hex_u64_to_f32(");
           if (mod == 3u) tb.put_xmm(d.rm);
           else { tb.put_str("(uint64)"); emit_mem_deref(tb, d, 32u, globals, global_count); }
           tb.put_str("));\n");
         } else {
-          tb.put_str(" = __hex_f32_to_u64((float)__hex_u64_to_f64(");
+          tb.put_str("__hex_f32_to_u64((float)__hex_u64_to_f64(");
           if (mod == 3u) tb.put_xmm(d.rm);
           else emit_mem_deref(tb, d, 64u, globals, global_count);
           tb.put_str("));\n");
@@ -8278,8 +8317,7 @@ HexStatus try_emit_x86_64_general(
           const char* fn_to = is_f32 ? "__hex_u64_to_f32(" : "__hex_u64_to_f64(";
           const char* fn_from = is_f32 ? "__hex_f32_to_u64(" : "__hex_f64_to_u64(";
           if (d.opcode2 == 0x51u) {
-            tb.put_xmm(d.reg);
-            tb.put_str(" = ");
+            scalar_dest(d.reg, is_f32);
             tb.put_str(fn_from);
             tb.put_str(is_f32 ? "__builtin_sqrtf(" : "__builtin_sqrt(");
             tb.put_str(fn_to);
@@ -8295,16 +8333,14 @@ HexStatus try_emit_x86_64_general(
             else if (is_f32) emit_xmm_mem_u32(tb, d, globals, global_count);
             else emit_xmm_mem_u64(tb, d, false, globals, global_count);
             tb.put_str("); ");
-            tb.put_xmm(d.reg);
-            tb.put_str(" = ");
+            scalar_dest(d.reg, is_f32);
             tb.put_str(fn_from);
             tb.put_str(d.opcode2 == 0x5du ? "(__a < __b) ? __a : __b" : "(__a > __b) ? __a : __b");
             tb.put_str("); }\n");
           } else {
             const char* op_s = (d.opcode2 == 0x58u) ? " + " : (d.opcode2 == 0x5cu) ? " - " :
                                (d.opcode2 == 0x59u) ? " * " : " / ";
-            tb.put_xmm(d.reg);
-            tb.put_str(" = ");
+            scalar_dest(d.reg, is_f32);
             tb.put_str(fn_from);
             tb.put_str(fn_to); tb.put_xmm(d.reg); tb.put_str(")");
             tb.put_str(op_s);
@@ -8449,10 +8485,10 @@ HexStatus try_emit_x86_64_general(
           else if (is_f32) { tb.put_str("(uint64)"); emit_mem_deref(tb, d, 32u, globals, global_count); }
           else emit_mem_deref(tb, d, 64u, globals, global_count);
           tb.put_str("); ");
-          tb.put_xmm(d.reg);
-          tb.put_str(" = ");
+          scalar_dest(d.reg, is_f32);
+          tb.put_str("(");
           tb.put_str(cond);
-          tb.put_str(is_f32 ? " ? 0xffffffffULL : 0ULL; }\n" : " ? ~0ULL : 0ULL; }\n");
+          tb.put_str(is_f32 ? " ? 0xffffffffULL : 0ULL); }\n" : " ? ~0ULL : 0ULL); }\n");
         }
       } else if (d.opcode2 == 0xd7u) {
         // pmovmskb r, xmm
@@ -10340,7 +10376,7 @@ int32_t hex_x86_64_infer_arity(
     }
   }
 
-  if (insn_count == 0u) return 0;
+  if (insn_count == 0u) return -1;
 
   auto find_pc_idx = [&](uint64_t pc) -> int32_t {
     uint32_t lo = 0u;
@@ -10378,6 +10414,12 @@ int32_t hex_x86_64_infer_arity(
 
     if ((d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u && mod != 3u &&
         (d.flags & HEX_X86_FLAG_RIP_REL) == 0u) {
+      // REG-X86-STACK-ARITY (arity_api_native): [rsp+8] on SysV and
+      // [rsp+40] on Win64 can be incoming arguments. Without a proven
+      // frame delta do not publish a register count as the complete arity.
+      const int64_t first_stack = abi_id == HEX_X86_ABI_MICROSOFT_X64 ? 40 : 8;
+      if ((d.rm == 4u || d.rm == 5u) &&
+          (d.index_reg != kRegNone || d.disp >= first_stack)) return -1;
       if (d.rm != kRegNone && d.rm < 16u) add_read(d.rm);
       if (d.index_reg != kRegNone && d.index_reg < 16u) add_read(d.index_reg);
     }
@@ -10435,7 +10477,7 @@ int32_t hex_x86_64_infer_arity(
     }
 
     if (is_setcc_insn(d)) {
-      if (mod == 3u) add_write(phys_gpr_index(d, d.rm, 8u));
+      // REG-X86-SETCC-LIVE: propagate a downstream use of the parent register.
       continue;
     }
 

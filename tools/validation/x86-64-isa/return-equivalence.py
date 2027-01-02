@@ -60,6 +60,9 @@ def run_formal_proofs():
         partial.append(z3.Concat(z3.Extract(63, w, a), narrow) ==
                        (a & ~mask) | (b & mask))
     check("P4_movsx_movzx_to_eax", z3.And(*extensions))
+    # Legacy scalar SSE keeps the upper dword of the low 64-bit lane.
+    partial.append(z3.Concat(z3.Extract(63, 32, a), z3.Extract(31, 0, b)) ==
+                   (a & 0xffffffff00000000) | (b & 0xffffffff))
     check("P5_partial_write", z3.And(*partial))
     check("P6_add32", z3.ZeroExt(32, x+y) == (zero + z3.ZeroExt(32, y)) & 0xffffffff)
     # Signed CDQ; IDIV, not an arbitrary EDX:EAX. Exclude both #DE cases.

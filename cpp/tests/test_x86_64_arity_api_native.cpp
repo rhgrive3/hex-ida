@@ -99,10 +99,24 @@ void test_win64_0_to_4_args() {
   CHECK(hex_x86_64_infer_arity(kW4, sizeof(kW4), HEX_X86_ABI_MICROSOFT_X64) == 4);
 }
 
+void test_stack_and_partial_liveins() {
+  // REG-X86-STACK-ARITY: a register-only count cannot describe these callees.
+  const uint8_t seventh[] = {0x48,0x8b,0x44,0x24,0x08,0xc3};
+  const uint8_t fifth[] = {0x48,0x8b,0x44,0x24,0x28,0xc3};
+  CHECK(hex_x86_64_infer_arity(seventh, sizeof(seventh), HEX_X86_ABI_SYSV_AMD64) == -1);
+  CHECK(hex_x86_64_infer_arity(fifth, sizeof(fifth), HEX_X86_ABI_MICROSOFT_X64) == -1);
+  // REG-X86-SETCC-LIVE: test edi,edi; sete r9b; mov rax,r9; ret.
+  const uint8_t high[] = {0x85,0xff,0x41,0x0f,0x94,0xc1,0x4c,0x89,0xc8,0xc3};
+  CHECK(hex_x86_64_infer_arity(high, sizeof(high), HEX_X86_ABI_SYSV_AMD64) == 6);
+  const uint8_t dead[] = {0x85,0xff,0x41,0x0f,0x94,0xc1,0x31,0xc0,0xc3};
+  CHECK(hex_x86_64_infer_arity(dead, sizeof(dead), HEX_X86_ABI_SYSV_AMD64) == 1);
+}
+
 }  // namespace
 
 int main() {
   test_invalid_inputs();
+  test_stack_and_partial_liveins();
   test_sysv_0_to_6_args();
   test_indirect_switch_case_livein();
   test_dominated_local_r9_not_param();
