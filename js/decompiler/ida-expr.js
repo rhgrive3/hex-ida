@@ -1886,6 +1886,10 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     return true;
   };
 
+  // #10314 REG-SIGN-PROMOTE-WRAP: a write can itself yield a value
+  // consumed by a wider operation, as in (x = a) + y for int64_t y.
+  const signWriteSafe = (path, it) => !reexecutable || (path.length === 2 && it.st.kind === 'expr');
+
   /* 1b. 32/64-bit locals and parameters read as signed become `int` / `__int64` when no unsigned-dependent use exists */
   {
     const uses = allUses;
@@ -1906,6 +1910,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           const parent0 = path[path.length - 2];
           if (!signPromotionSafe(path, env0, promotedEnv)) { ok = false; break; }
           if (isLhs(path)) {
+            if (!signWriteSafe(path, it)) { ok = false; break; }
             if (parent0.k === 'asg' && ['=', '+=', '-=', '*=', '&=', '|=', '^=', '<<='].includes(parent0.op)) continue;
             if ((parent0.k === 'un' || parent0.k === 'post') && (parent0.op === '++' || parent0.op === '--')) continue;
             ok = false;
@@ -1948,6 +1953,9 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
                 const ot = typeOf(other, env0);
                 if (!isInt(ot)) break;
                 if (ot.w > W) {
+                  // A later cut cannot undo sign extension. Even if the sum
+                  // remains int64_t, 0x80000000 + INT64_MIN can now overflow.
+                  if (reexecutable) break;
                   const cw = cutWidth(path, j, env0, it);
                   if (cw != null && cw <= W) safe = true;
                   break;
@@ -1983,6 +1991,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
               const ot = typeOf(other, env0);
               if (!isInt(ot)) break;
               if (ot.w > W) {
+                if (reexecutable) break;
                 const cw = cutWidth(path, j, env0, it);
                 if (cw != null && cw <= W) safe = true;
                 break;
@@ -2158,6 +2167,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       let ok = true;
       for (const { path, it } of list) {
         if (isLhs(path)) {
+          if (!signWriteSafe(path, it)) { ok = false; break; }
           const parent = path[path.length - 2];
           if (!(parent.k === 'asg' && parent.op === '=')) { ok = false; break; }
           continue;
@@ -2209,6 +2219,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         if (!signPromotionSafe(elemPath, env0, proposed)) return { safe: false, signed: 0 };
         const parent0 = elemPath[elemPath.length - 2];
         if (isLhs(elemPath)) {
+          if (!signWriteSafe(elemPath, it)) return { safe:false, signed:0 };
           if (parent0.k === 'asg' && ['=', '+=', '-=', '*=', '&=', '|=', '^=', '<<='].includes(parent0.op)) return { safe: true, signed: 0 };
           if ((parent0.k === 'un' || parent0.k === 'post') && (parent0.op === '++' || parent0.op === '--')) return { safe: true, signed: 0 };
           return { safe: false, signed: 0 };
@@ -2248,7 +2259,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
             if (['+', '-', '*', '&', '|', '^'].includes(node.op)) {
               const other = node.l === child ? node.r : node.l;
               const ot = typeOf(other, env0);
-              if (ot.k === 'unknown') {
+              if (!reexecutable && ot.k === 'unknown') {
                 const cw = cutWidth(elemPath, j, env0, it);
                 if (cw != null && cw <= 32) { safe = true; break; }
                 break;

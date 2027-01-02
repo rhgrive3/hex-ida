@@ -519,28 +519,51 @@ test('REG-SIGN-PROMOTE-WRAP: compound RHS and array updates retain unsigned eval
     'x[0] -= 1', 'x[0] *= 3', 'x[0] <<= 1', 'x[0] = x[0] + 1', 'x[0] = -x[0]']) {
     cases.push([32, ['uint32_t x[2];', 'x[0] = a;', update + ';', 'return (int32_t)x[0];']]);
   }
+  // #10314: with a=0x80000000 and b=INT64_MIN, x + b is a defined
+  // int64_t sum. Sign-extending x first overflows even though the operation
+  // type stays int64_t. Pick b separately so every original is defined.
+  for (const [expr, boundary] of [
+    ['x + b', 'INT64_MIN'], ['b - x', 'INT64_MAX'], ['x * b', '-INT64_C(4294967296)'],
+    ['-(x + b)', 'INT64_MIN + INT64_C(2147483648)'], ['(x | b) << 1', '0'],
+    ['(a ? x : b) + b', 'INT64_MIN'], ['(x ^ 1) + b', 'INT64_MIN'],
+    ['x + (uint64_t)b', '0'], ['(x = a) + b', 'INT64_MIN'],
+    // The high word also exposes an observable difference without UB.
+    ['((x = a) + (uint64_t)b) >> 32', '0'],
+  ]) {
+    for (const array of [false, true]) {
+      const decl = array ? ['uint32_t x[2];', 'x[0] = a;'] : ['uint32_t x = a;'];
+      const use = text => array ? text.replace(/\bx\b/g, 'x[0]') : text;
+      cases.push([32, [...decl, 'int32_t z;', use('z = ' + expr + ';'),
+        use('return (int32_t)x < 0 ? z : 0;')], false, boundary]);
+    }
+  }
+  cases.push([32, ['uint32_t x = a;', 'b += x;', 'return (int32_t)x < 0 ? (int32_t)b : 0;'], false, 'INT64_MIN']);
+  // Explicit same-width conversion establishes the intended signed value.
+  cases.push([32, ['uint32_t x = a;', 'return (int32_t)((int32_t)x + b);'], true, '0']);
   // A genuinely unsigned operation and a cast-only array remain promotable.
   cases.push([32, ['uint32_t x = a;', 'uint32_t y = b;', 'y += x;', 'return (int32_t)x < 0 ? 0 : y;'], true]);
   cases.push([32, ['uint32_t x[2];', 'x[0] = a;', 'return (int32_t)x[0];'], true]);
 
   for (const [mode, tidy] of [['js', tidyExpressions], ['wasm', tidyExpressionsWasm]]) {
-    const functions = [], checks = [];
-    for (const [index, [width, lines, canPromote]] of cases.entries()) {
-      const ret = `int${width}_t`, arg = `uint${width}_t`;
-      const signature = name => `${ret} ${name}${index}(${arg} a, ${ret} b)`;
+    const functions = [], checks = [], wideChecks = [];
+    for (const [index, [width, lines, canPromote, boundary]] of cases.entries()) {
+      const ret = `int${width}_t`, arg = `uint${width}_t`, bType = boundary ? 'int64_t' : ret;
+      const signature = name => `${ret} ${name}${index}(${arg} a, ${bType} b)`;
       const recs = lines.map(code => ({code, indent:1, blank:false, removed:false, cmt:''}));
-      const declRecs = recs.filter(r => /^u?int\d+_t \w+ =/.test(r.code));
+      const declRecs = recs.filter(r => /^u?int\d+_t \w+(?: =|;)/.test(r.code));
       const result = tidy({recs, declRecs, ret, sigRec:{code:signature('styled')},
-        params:new Map([['a',arg],['b',ret]]), reexecutable:true, useWasm:false}, {_engine:mode});
+        params:new Map([['a',arg],['b',bType]]), reexecutable:true, useWasm:false}, {_engine:mode});
       assert.notEqual(result, null, mode + ': ' + lines.join(' '));
       assert.match(recs[0].code, canPromote ? /^int x\b/ : /^uint(?:32|64)_t x\b/, mode + ': ' + lines.join(' '));
       functions.push(signature('raw') + ' { ' + lines.join(' ') + ' }',
         signature('styled') + ' { ' + recs.filter(r => !r.removed).map(r => r.code).join(' ') + ' }');
-      checks.push(`if (raw${index}(a, b) != styled${index}(a, b)) return ${index + 1};`);
+      const args = boundary ? `UINT32_C(0x80000000), ${boundary}` : 'a, b';
+      (boundary ? wideChecks : checks).push(`if (raw${index}(${args}) != styled${index}(${args})) return ${index + 1};`);
     }
     const source = `#include <stdint.h>
 ${functions.join('\n')}
 int main(void) {
+    ${wideChecks.join('\n')}
     int64_t edges[] = {INT64_MIN, INT32_MIN, -1, 0, 1, 2, INT32_MAX, UINT32_MAX, INT64_MAX};
     for (unsigned i=0; i<sizeof(edges)/sizeof(*edges); ++i)
       for (unsigned j=0; j<sizeof(edges)/sizeof(*edges); ++j) {
