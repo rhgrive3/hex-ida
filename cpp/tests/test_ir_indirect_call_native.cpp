@@ -1541,8 +1541,31 @@ static void test_round1_hardening_negative_controls() {
       }
     }
     CHECK(!found_tlv_rec);
+
+    // Recompile mode must also NOT emit BLR_CHKSTK_DARWIN even when chkstk_blr_pcs matches.
+    const uint64_t chk_pc = kBase + 4ULL;
+    uctx.chkstk_blr_pcs = &chk_pc;
+    uctx.chkstk_blr_count = 1u;
+    const uint32_t words_chkstk[3] = {
+        0xD2800209u,  // mov x9, #16
+        0xD63F0100u,  // blr x8 (at chk_pc)
+        0xD65F03C0u,  // ret
+    };
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaFunction fn_chk_rec{};
+    opts.check_executable_return_abi = true;
+    CHECK(build_arm64_ssa(arena, words_chkstk, 3u, kBase, &opts, &fn_chk_rec) == HEX_OK);
+    bool found_chkstk_rec = false;
+    for (uint32_t i = 0u; i < fn_chk_rec.num_insts; ++i) {
+      if (!fn_chk_rec.insts[i].dead && fn_chk_rec.insts[i].op == OP_ICALL &&
+          fn_chk_rec.insts[i].subop == BLR_CHKSTK_DARWIN) {
+        found_chkstk_rec = true;
+      }
+    }
+    CHECK(!found_chkstk_rec);
     uctx.reset();
   }
+
 }
 
 int main() {

@@ -2263,6 +2263,56 @@ static void test_round1_hardening_negative_controls() {
     const auto r = run_one(w, 3u);
     CHECK(!r.proven_gp_returns_x0);
   }
+
+  // 4) Darwin variadic non-Darwin gating negative control:
+  //    Under abi_profile == 1u (DARWIN_ARM64), `_printf` is registered in known callees
+  //    with reads = x0 only (0x1), so a wrapper calling `_printf` only forwards x0 (not x1).
+  //    Under abi_profile == 0u (AAPCS64), `_printf` must NOT get the Darwin register-only
+  //    variadic mask, so the wrapper's call to `_printf` remains unresolved and x1 is kept.
+  {
+    constexpr uint32_t save = 0xA9BF7BFDu;
+    constexpr uint32_t restore = 0xA8C17BFDu;
+    constexpr uint32_t ret = 0xD65F03C0u;
+    // caller at kVa: mov x0, #1; mov x1, #2; bl kVa+0x400; ret
+    const std::vector<uint32_t> caller = {
+        save,
+        0xD2800020u,      // mov x0, #1
+        0xD2800041u,      // mov x1, #2
+        bl(3u, 0x100u),   // bl kVa + 0x400
+        restore,
+        ret,
+    };
+    // callee at kVa+0x400: stp x29,x30,[sp,#-16]!; bl kVa+0x800 (_printf); ldp; ret
+    const std::vector<uint32_t> callee = {
+        save,
+        bl(1u, 0x100u),   // bl kVa + 0x800 (_printf)
+        restore,
+        ret,
+    };
+    CHECK(hex_engine_init() == HEX_OK);
+    auto run_prof = [&](uint32_t prof) {
+      hex_engine_scratch_reset();
+      hex_engine_user_ctx_reset();
+      CHECK(hex_engine_decompile_set_abi_profile(prof) == HEX_OK);
+      CHECK(hex_engine_user_ctx_add_name(kVa + 0x800u, "_printf", 7u) == HEX_OK);
+      auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(callee.size() * 4u));
+      CHECK(p != nullptr);
+      std::memcpy(p, callee.data(), callee.size() * 4u);
+      CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, callee.size()) == HEX_OK);
+      CHECK(hex_engine_decompile_arm64(caller.data(), caller.size(), kVa, "f", 1u,
+                                       HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_OK);
+      std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+      CHECK(hex_engine_decompile_set_abi_profile(0u) == HEX_OK);
+      hex_engine_user_ctx_reset();
+      hex_engine_scratch_reset();
+      return out;
+    };
+    const std::string out_darwin = run_prof(1u);
+    const std::string out_aapcs = run_prof(0u);
+    CHECK(out_darwin != out_aapcs);
+    CHECK(out_darwin.find("sub_100400(1)") != std::string::npos);
+    CHECK(out_aapcs.find("sub_100400(1)") == std::string::npos);
+  }
 }
 
 int main() {
