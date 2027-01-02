@@ -14897,6 +14897,135 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       !self_call_count && !recursive_entry && !config.objc_c_syntax)
     display_objc_void_method(func_ast, builder, name_table, input.user_ctx);
 
+  // REG-DWARF-GP-FORMAL-BITS: trusted signed declaration does not
+  // change the inferred unsigned register view. For MOV W0,W0; RET
+  // returning uint64_t, directly changing uint32_t a1 to int32_t a1
+  // exposes sign extension on -1 (0xffffffffffffffff instead of
+  // 0x00000000ffffffff). Preserve the body and initialize an equal-width
+  // unsigned alias: C conversion to unsigned is modulo 2^width for every
+  // admitted signed input. No arithmetic/SSA rewrite is involved.
+  const auto* decl = input.user_ctx;
+  if (decl && decl->integer_formal_count > 0u &&
+      decl->integer_formal_count == func_ast.param_count &&
+      func_ast.param_count <= 8u && !decl->var_type_count &&
+      !decl->var_rename_count && !decl->has_cxx_this_class() &&
+      // #10314 (test_integer_formal_raw_view): requesting C calls must
+      // still retain word_as_u's signed formal. Calls are excluded below.
+      !self_call_count && !recursive_entry &&
+      !input.hfa_count && !use_gp2_return && !resume_frame &&
+      !func_ast.arm64_frame_bytes && !func_ast.arm64_bridge_overrides &&
+      !func_ast.arm64_guard_frame_bytes && !func_ast.arm64_capture_x8 &&
+      !func_ast.arm64_x8_gp_inputs && !func_ast.arm64_entry_register_helper &&
+      !func_ast.arm64_entry_fp_register_helper &&
+      (!input.call_abi || input.call_abi->count == 0u)) {
+    bool admissible = true;
+    for (uint32_t i = 0; i < inst_count && admissible; ++i) {
+      const auto& ins = input.insts[i];
+      if (ins.dead) continue;
+      // This slice is a numeric leaf, not a frame adapter, aggregate ABI,
+      // external call, intrinsic or global-data projection.
+      if (ins.op == OP_ADDR_GLOBAL || ins.op == OP_CALL || ins.op == OP_TAILCALL ||
+          ins.op == OP_ICALL || ins.op == OP_SYS_INTRINSIC || ins.op == OP_NEON_INTRINSIC)
+        admissible = false;
+    }
+    uint32_t matched = 0u;
+    for (uint32_t i = 0; i < name_table.var_count && admissible; ++i) {
+      const auto& ve = name_table.vars[i];
+      if (ve.kind != IR_VAR_PARAM && ve.kind != IR_VAR_SWIFT_SPECIAL) continue;
+      if ((promote_sp || frame_size) && ve.inst_idx == entry_sp_id) continue;
+      if (ve.kind != IR_VAR_PARAM || ve.slot < kSlotX0 ||
+          ve.slot - kSlotX0 >= func_ast.param_count ||
+          ve.inst_idx >= inst_count || input.insts[ve.inst_idx].op != OP_PARAM ||
+          input.insts[ve.inst_idx].reg_class != REG_CLASS_GP ||
+          input.insts[ve.inst_idx].imm != ve.slot - kSlotX0) {
+        admissible = false;
+        break;
+      }
+      const uint32_t k = ve.slot - kSlotX0;
+      if ((matched & (1u << k)) || func_ast.params[k].name !=
+          hex::StringView(ve.final_name, ve.final_name_len)) {
+        admissible = false;
+        break;
+      }
+      matched |= 1u << k;
+    }
+    admissible = admissible && matched == ((1u << func_ast.param_count) - 1u);
+    uint32_t mask = 0u;
+    for (uint32_t k = 0; k < func_ast.param_count && admissible; ++k) {
+      const auto& ty = func_ast.params[k].type;
+      const auto kind = decl->integer_formal_kind[k];
+      const bool signed_type = (kind & 0x80u) != 0;
+      if (ty.ptr_depth || ty.is_const || ty.width_bits != (kind & 0x7fu) ||
+          (ty.kind != CTYPE_INT && ty.kind != CTYPE_UINT) ||
+          (!signed_type && ty.kind != CTYPE_UINT)) admissible = false;
+      else if (signed_type && ty.kind == CTYPE_UINT) mask |= 1u << k;
+    }
+    if (admissible && mask) {
+      // Collect potential name conflicts from the final AST, including
+      // any identifiers introduced by the display passes.
+      static constexpr const char* formals[] = {
+        "hex_formal_1","hex_formal_2","hex_formal_3","hex_formal_4",
+        "hex_formal_5","hex_formal_6","hex_formal_7","hex_formal_8"
+      };
+      auto conflicts = [&](hex::StringView name) {
+        for (uint32_t k = 0u; k < func_ast.param_count; ++k)
+          if ((mask & (1u << k)) && name == hex::StringView(formals[k], 12u)) return true;
+        return false;
+      };
+      uint32_t visits = 0u;
+      auto expr = [&](auto&& self, const CExpr* e, uint32_t depth) -> bool {
+        if (!e) return false;
+        if (++visits > 100000u || depth > 96u || conflicts(e->text)) return true;
+        if (self(self, e->lhs, depth + 1u) || self(self, e->rhs, depth + 1u) ||
+            self(self, e->third, depth + 1u)) return true;
+        for (uint32_t i = 0; e->args && i < e->arg_count; ++i)
+          if (self(self, e->args[i], depth + 1u)) return true;
+        return false;
+      };
+      auto stmt = [&](auto&& self, const CStmt* st, uint32_t depth) -> bool {
+        if (!st) return false;
+        if (++visits > 100000u || depth > 96u ||
+            expr(expr, st->cond, 0u) || expr(expr, st->expr, 0u) ||
+            expr(expr, st->rhs, 0u) ||
+            self(self, st->body, depth + 1u) || self(self, st->else_body, depth + 1u)) return true;
+        for (uint32_t i = 0; st->kind == CSTMT_BLOCK && st->stmts && i < st->stmt_count; ++i)
+          if (self(self, st->stmts[i], depth + 1u)) return true;
+        for (uint32_t i = 0; st->cases && i < st->case_count; ++i)
+          if (self(self, st->cases[i].body, depth + 1u)) return true;
+        return false;
+      };
+      for (uint32_t k = 0; k < func_ast.param_count; ++k)
+        if ((mask & (1u << k)) && name_table_has_name(&name_table, formals[k], 12u))
+          admissible = false;
+      for (uint32_t i = 0; i < func_ast.local_count && admissible; ++i)
+        if (conflicts(func_ast.locals[i].name) || expr(expr, func_ast.locals[i].init, 0u)) admissible = false;
+      if (admissible && !stmt(stmt, func_ast.body, 0u)) {
+        const uint32_t count = __builtin_popcount(mask);
+        CDecl* new_locals = builder.alloc_zero<CDecl>(func_ast.local_count + count);
+        if (!new_locals) { res.arena_oom = true; return res; }
+        uint32_t n = 0u;
+        for (uint32_t k = 0; k < func_ast.param_count; ++k) {
+          if (!(mask & (1u << k))) continue;
+          auto& p = func_ast.params[k];
+          const auto old = p;
+          const CType signed_ty = CType::i(static_cast<uint8_t>(old.type.width_bits));
+          const auto name = hex::StringView(formals[k], 12u);
+          CExpr* value = builder.make_var(name, signed_ty, old.source_addr, old.source_block);
+          CExpr* bits = value ? builder.make_cast(old.type, value, old.source_addr, old.source_block) : nullptr;
+          if (!bits) { res.arena_oom = true; return res; }
+          p = builder.make_decl(name, signed_ty, nullptr, {}, old.source_addr, old.source_block, true);
+          new_locals[n++] = builder.make_decl(old.name, old.type, bits, {}, old.source_addr, old.source_block, false);
+        }
+        // #10314 (test_integer_formal_oom): make_decl clones the names.
+        // Losing "a1" after a successful cast would print "uint32_t = ...".
+        if (builder.oom()) { res.arena_oom = true; return res; }
+        for (uint32_t i = 0; i < func_ast.local_count; ++i) new_locals[n++] = func_ast.locals[i];
+        func_ast.locals = new_locals;
+        func_ast.local_count = n;
+      }
+    }
+  }
+
   res.func_ast = func_ast;
   auto print_options = config.printer;
   print_options.compact_zero_tests = config.display_abi_gaps;

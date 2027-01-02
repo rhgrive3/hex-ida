@@ -153,3 +153,58 @@ test('REG-LATE-STRING: a cold or partial index is collected before filtering', a
     assert.equal(found.scanned, rows.length);
   }
 });
+
+test('REG-STRING-HYDRATION-BUDGET (#10313): explicit budget cannot request complete index hydration', async () => {
+  const { App } = await import('../js/app.js');
+  const { SANDBOX_EXECUTION_CONTEXT } = await import('../js/sandbox.js');
+  const host = { [SANDBOX_EXECUTION_CONTEXT]:true, signal:new AbortController().signal };
+  for (const method of ['findStrings','strings']) {
+    const start = Object.assign([{text:'needle'}], {complete:false, scannedBytes:10});
+    let pages = 0;
+    const app = {
+      stringIndex:start, ensureStrings:App.prototype.ensureStrings,
+      async continueStrings() {
+        pages++;
+        return this.stringIndex = Object.assign([...this.stringIndex,
+          ...Array.from({length:8000}, () => ({text:'unused'}))],
+          {complete:pages === 3, scannedBytes:10 + pages * 80000});
+      },
+    };
+    const {api} = createApi(app, () => {});
+    const result = await api[method]('needle', {maxScanned:1, limit:1}, host);
+    assert.equal(result.length, 1);
+    assert.equal(result[0].text, 'needle');
+    assert.equal(result.scanned, 1);
+    assert.equal(result.complete, false);
+    assert.equal(pages, 0, 'a matched prefix already meets the entire query budget');
+    const partial = await api[method]('unused', {maxScanned:500}, host);
+    assert.equal(partial.length, 0);
+    assert.equal(partial.scanned, 1);
+    assert.equal(partial.complete, false);
+    assert.equal(partial.reason, 'index-incomplete');
+    assert.equal(pages, 0, 'an incomplete prefix cannot implicitly authorize a full hydration');
+    const full = await api[method]('needle', 2, host);
+    assert.equal(full.complete, true);
+    assert.equal(full.scanned, 24001);
+    assert.equal(pages, 3, 'unbounded calls may complete the source');
+  }
+});
+
+test('REG-STRING-HYDRATION-BUDGET: cold explicitly budgeted requests collect a bounded initial batch', async () => {
+  for (const method of ['findStrings','strings']) {
+    let calls = 0;
+    const {api} = createApi({
+      async ensureStrings({completeScan}) {
+        calls++;
+        assert.notEqual(completeScan, true, 'explicit scan budget cannot authorize complete collection');
+        return Object.assign([{text:'one'}, {text:'two'}], {complete:false});
+      },
+    }, () => {});
+    const result = await api[method]('two', {maxScanned:1});
+    assert.equal(calls, 1);
+    assert.equal(result.length, 0);
+    assert.equal(result.scanned, 1);
+    assert.equal(result.complete, false);
+    assert.equal(result.reason, 'scan-budget-exhausted');
+  }
+});

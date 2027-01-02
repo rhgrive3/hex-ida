@@ -247,6 +247,7 @@ struct UserDecompileContext {
   // Function-level overrides.
   uint16_t func_name_len;
   uint16_t ret_type_len;
+
   char func_name[HEX_USER_CTX_SYMBOL_CAP];
   char ret_type[HEX_USER_CTX_TYPE_CAP];
 
@@ -297,6 +298,10 @@ struct UserDecompileContext {
   VarStructBinding static_var_structs_[HEX_USER_CTX_MAX_VAR_STRUCTS];
   CommentEntry static_comments_[HEX_USER_CTX_MAX_COMMENTS];
   CallProtoEntry static_call_protos_[HEX_USER_CTX_MAX_CALL_PROTOS];
+
+  // Verified source declaration, independent of inferred SSA value types.
+  uint8_t integer_formal_count;
+  uint8_t integer_formal_kind[8];   // width in bits, OR 0x80 for signed
 
   void reset();
   void init_with_arena(hex::Arena* arena);

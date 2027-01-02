@@ -93,8 +93,10 @@ static void verify_stack_promotion_and_typed_deref() {
     const HexStatus st = decompile_arm64_ir_v2(out, scr, in, &r);
     assert(st == HEX_OK);
     assert(r.text != nullptr && r.text_len > 0u);
-    assert(std::strstr(r.text, "uint32_t single_if_test(uint32_t a1)") != nullptr ||
-           std::strstr(r.text, "uint32_t single_if_test(uint64_t a1)") != nullptr);
+    // REG-GP-SPILL-SIGN: the untouched entry spill is consumed by a signed
+    // B.LE comparison at the same width. Require the inferred signed input;
+    // the raw W0 return carrier and stack promotion checks stay unchanged.
+    assert(std::strstr(r.text, "uint32_t single_if_test(int32_t a1)") != nullptr);
     assert(std::strstr(r.text, "\n    if (") != nullptr);
     assert(std::strstr(r.text, "*(a2") == nullptr);
     assert(std::strstr(r.text, "sv_4") != nullptr);
@@ -144,6 +146,29 @@ static void test_pr2_review_regressions() {
     assert(r.text != nullptr && r.text_len > 0u);
     return std::string(r.text, r.text_len);
   };
+
+  // REG-SPILL-POINTER-ROLE: GCC 14.2 -O2, volatile intptr_t copy=(intptr_t)p;
+  // return *p + (uint64_t)(copy/divisor). The conversion in the scalar branch
+  // does not change the incoming pointer role evidenced by the separate load.
+  const uint32_t direct_ptr[] = {0xd10043ffu, 0xf90007e0u, 0xf9400000u, 0xf94007e2u,
+      0x910043ffu, 0x9ac10c42u, 0x8b000040u, 0xd65f03c0u};
+  const uint32_t offset_ptr[] = {0xd10043ffu, 0xf90007e0u, 0x91002003u, 0xf94007e2u,
+      0x9ac10c42u, 0xf9400060u, 0x8b020000u, 0x910043ffu, 0xd65f03c0u};
+  const uint32_t copy_ptr[] = {0xd10043ffu, 0xf90007e0u, 0xaa0003e3u, 0xf94007e2u,
+      0x9ac10c42u, 0xf9400060u, 0x8b020000u, 0x910043ffu, 0xd65f03c0u};
+  const uint32_t independent[] = {0xd10043ffu, 0xf90007e1u, 0xf94007e3u, 0x9ac20c63u,
+      0xf9400000u, 0x8b030000u, 0x910043ffu, 0xd65f03c0u};
+  for (auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+    // A distinct signed parameter still gains its inferred sign next to a pointer.
+    assert(decomp(independent, 8u, 0x1000u, "independent", nullptr, intent)
+        .find("uint64_t* a1, int64_t a2, int64_t a3") != std::string::npos);
+    for (const auto& text : {
+        decomp(direct_ptr, 8u, 0x1000u, "direct_ptr", nullptr, intent),
+        decomp(offset_ptr, 9u, 0x1000u, "offset_ptr", nullptr, intent),
+        decomp(copy_ptr, 9u, 0x1000u, "copy_ptr", nullptr, intent)}) {
+      assert(text.find("uint64_t* a1, int64_t a2") != std::string::npos);
+    }
+  }
 
   // 1. PR #10061 Devin Bug #1: 32-bit cmp w0, w1 followed by 64-bit csel x0, x1, x2, lt; ret
   //    must NOT narrow x1 to 32-bit via join_pair (upper 32 bits of x1 preserved).

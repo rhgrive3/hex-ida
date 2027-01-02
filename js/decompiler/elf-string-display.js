@@ -443,6 +443,9 @@ export function projectElfStringDisplay(code, { image, bytes, strings, textConsu
   let ptrReturn = false;
   let inBody = false;
   const integerLocals = new Set();
+  const qLocals = new Set();
+  let stagedChecks = 0;
+  const qCopy = /^(\s*)__hex_a64_store_q\((\(void \*\)\(\(uint64_t\)\w+ \+ \d+\)), __hex_a64_load_q\(\(void \*\)\(\(uint64_t\)(unk_([a-fA-F0-9]{1,16})) \+ (\d{1,5})\)\)\);$/;
   for (let i = 0; i < lines.length; i++) {
     if (declarationRows.has(i)) continue;
     const line = lines[i];
@@ -450,6 +453,7 @@ export function projectElfStringDisplay(code, { image, bytes, strings, textConsu
     if (mask === '{' && i > 0) {
       inBody = true;
       integerLocals.clear();
+      qLocals.clear();
       ptrReturn = /^[\w ]+\*\s*[A-Za-z_]\w*\([^;]*\)$/.test(lines[i - 1]);
       continue;
     }
@@ -465,11 +469,39 @@ export function projectElfStringDisplay(code, { image, bytes, strings, textConsu
     }
     // REG-ELF-Q-COPY: a single Q load/store preserves exactly 16 bytes,
     // including NUL. Never manufacture padding from a shorter string.
-    const q = line === mask && /^(\s*)__hex_a64_store_q\((\(void \*\)\(\(uint64_t\)\w+ \+ \d+\)), __hex_a64_load_q\(\(void \*\)\(\(uint64_t\)(unk_([a-fA-F0-9]{1,16})) \+ (\d{1,5})\)\)\);$/.exec(mask);
+    let q = line === mask && qCopy.exec(mask);
+    let staged = false;
+    // PR10314-Q-COPY-STAGING (hex-ida-mcp): stricter integer forwarding
+    // can preserve an adjacent full-width Q load/store temporary.
+    // Join only the old exact qCopy spelling; keep stringAt and rootFor
+    // validation identical. The private temporary has one uninitialized
+    // top-level uint128 declaration, one complete definition, one complete use.
+    // Count original tokens (even comments may conservatively veto).
+    const qDecl = line === mask && /^    unsigned __int128 ([A-Za-z_]\w*);$/.exec(mask);
+    if (qDecl) qLocals.add(qDecl[1]);
+    if (!q && line === mask && stagedChecks < MAX_ADDRESS_CHECKS && i + 1 < lines.length) {
+      const load = /^(    )([A-Za-z_]\w*) = (__hex_a64_load_q\(.*\));$/.exec(mask);
+      const store = load && qLocals.has(load[2]) &&
+        /^(\s*)__hex_a64_store_q\((.*), ([A-Za-z_]\w*)\);$/.exec(lines[i + 1]);
+      if (store && store[1] === load[1] && store[3] === load[2]) {
+        const joined = qCopy.exec(store[1] + '__hex_a64_store_q(' + store[2] + ', ' + load[3] + ');');
+        if (joined) {
+          stagedChecks++;
+          const uses = new RegExp('\\b' + load[2] + '\\b', 'g');
+          // Exactly three matches anywhere in the original unit; a
+          // fourth, including a shadow or another read, leaves it alone.
+          if (uses.test(code) && uses.test(code) && uses.test(code) && !uses.test(code)) {
+            q = joined;
+            staged = true;
+          }
+        }
+      }
+    }
     if (q && rootFor.has(q[3])) {
       const va = BigInt('0x'+q[4]) + BigInt(q[5]);
       const text = stringAt(va);
       if (text && /^[ -~]{15}$/.test(text)) {
+        if (staged) lines[i++] = '';
         lines[i] = q[1] + '__builtin_memcpy(' + q[2] + ', ' + cStringLiteral(text) + ', 16); // source @ 0x' + va.toString(16);
         touched.add(rootFor.get(q[3]));
         continue;

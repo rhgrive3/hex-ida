@@ -80,6 +80,40 @@ static bool str_contains(const char* haystack, uint32_t len, const char* needle)
   return false;
 }
 
+static void test_integer_formal_raw_view() {
+  constexpr uint32_t words[] = {0x2a0003e0u, 0xd65f03c0u}; // mov w0,w0; ret
+  for (const uint8_t kind : {0u, 160u, 144u, 32u}) {
+    auto ctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    ctx->reset();
+    CHECK(ctx->set_func(nullptr, 0u, "uint64_t", 8u) == HEX_OK);
+    ctx->integer_formal_count = kind ? 1u : 0u;
+    ctx->integer_formal_kind[0] = kind;
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words; in.word_count = 2u; in.base_addr = kBase;
+    in.name = "word_as_u"; in.name_len = 9u;
+    in.output_intent = IrV2OutputIntent::Display;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.user_ctx = ctx.get();
+    IrV2Result r{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK);
+    CHECK(r.validate.ok && r.loss_flags == 0u);
+    if (kind == 160u) {
+      CHECK(str_contains(r.text, r.text_len, "(int32_t hex_formal_1)"));
+      CHECK(str_contains(r.text, r.text_len, "uint32_t a1 = (uint32_t)hex_formal_1;"));
+      ctx->objc_c_syntax = true;
+      out.init_fixed(g_out_buf2, sizeof(g_out_buf2));
+      scratch.init_fixed(g_scratch_buf2, sizeof(g_scratch_buf2));
+      IrV2Result c{};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &c) == HEX_OK);
+      CHECK(c.text_len == r.text_len && !std::memcmp(c.text, r.text, r.text_len));
+    } else CHECK(str_contains(r.text, r.text_len, "(uint32_t a1)"));
+    CHECK(str_contains(r.text, r.text_len, "return a1;"));
+  }
+}
+
 static void test_leaf_return_lanes() {
   // A64W-R3-001: mov x8,x0; add x0,x1,x0; eor x1,x1,x8; ret.
   const uint32_t pair[] = {0xaa0003e8u, 0x8b000020u, 0xca080021u, enc_ret()};
@@ -11557,6 +11591,7 @@ int main() {
   test_post_callargs_dce_dead_vs_live_x8_loop();
   test_recursive_call_uses_enclosing_arity();
   test_leaf_return_lanes();
+  test_integer_formal_raw_view();
   test_return_42();
   test_gpr2_return_pieces_use_one_proven_call();
   test_wide_wrapper_return_requires_both_ret_pieces();

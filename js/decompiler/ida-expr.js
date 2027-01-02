@@ -193,6 +193,134 @@ function literalType(text) {
   return res;
 }
 
+// Prove only the actual effective integer type of a parsed expression. Unlike
+// the display type heuristics, unknown names/calls and member types are not
+// evidence. LP64 integer promotions and usual arithmetic conversions apply.
+// REG-IDA-FORWARD-CONVERSION (#10314): *p at a uint32_t *p and si + 1
+// at int si can substitute a same-type assignment; u32 -> u64 cannot.
+export function provenForwardIntegerType(expr, destType, types, arrayTypes, returns) {
+  if (expr.length > 1024 || /\bvolatile\b/.test(expr)) return false;
+  // A cast or Boolean result may hide an unknown/volatile operand type.
+  for (const [name,type] of [...types,...arrayTypes]) {
+    if (/\bvolatile\b/.test(type) && hasIdent(expr,name)) return false;
+  }
+  // C's distinct long and long long have equal width under LP64. Keep
+  // rank families, including uncertain typedef families, separate.
+  const family = text => {
+    const t = text.replace(/\bconst\b/g,'').replace(/\s+/g,' ').trim();
+    if (/^(?:unsigned )?long(?: int)?$/.test(t)) return 'long';
+    if (/^(?:unsigned )?long long(?: int)?$/.test(t)) return 'long-long';
+    if (/^(?:u?int64(?:_t)?)$/.test(t)) return 'fixed64';
+    if (/^(?:unsigned )?__int64$|^_QWORD$/.test(t)) return 'ida64';
+    return t;
+  };
+  const declared = (text) => {
+    if (!text || /\bvolatile\b|^char$/.test(text.trim())) return UNKNOWN;
+    const type = parseType(text);
+    return isInt(type) && type.w === 64 ? {...type, family:family(text)} : type;
+  };
+  const computation = (a,b) => {
+    const type = arith(a,b);
+    if (!isInt(type) || type.w !== 64) return type;
+    if (a.w === 64 && b.w === 64 && a.family !== b.family) return UNKNOWN;
+    const f = a.w === 64 ? a.family : b.family;
+    return f ? {...type,family:f} : UNKNOWN;
+  };
+  const infer = (n, depth = 0) => {
+    if (!n || depth > 24) return UNKNOWN;
+    const get = x => infer(x, depth + 1);
+    switch (n.k) {
+      case 'num':
+        // Reject octal and unsuffixed values not representable in the C
+        // candidate types rather than relying on JS BigInt token coercion.
+        const lit = /^(0[xX][0-9a-fA-F]+|0|[1-9][0-9]*)([uU]?[lL]{0,2}|[lL]{1,2}[uU])$/.exec(n.text);
+        if (!lit) return UNKNOWN;
+        const val = BigInt(lit[1]);
+        if (val > 0xffffffffffffffffn || (!/^0x/i.test(lit[1]) && !/[uU]/.test(lit[2]) && val > 0x7fffffffffffffffn)) return UNKNOWN;
+        const type = literalType(n.text);
+        return isInt(type) && type.w === 64 ? {...type,family:/ll/i.test(lit[2]) ? 'long-long' : 'long'} : type;
+      case 'id': {
+        const elem = arrayTypes.get(n.name);
+        return elem ? declared(elem + ' *') : declared(types.get(n.name));
+      }
+      case 'cast': return declared(n.type);
+      case 'idx': {
+        const t = get(n.e);
+        return t.k === 'ptr' ? declared(t.to) : UNKNOWN;
+      }
+      case 'un': {
+        const t = get(n.e);
+        if (n.op === '*') return t.k === 'ptr' ? declared(t.to) : UNKNOWN;
+        if (n.op === '!') return t.k === 'unknown' || t.k === 'other' ? UNKNOWN : I32;
+        return ['+','-','~'].includes(n.op) && isInt(t) ? promote(t) : UNKNOWN;
+      }
+      case 'bin': {
+        const a = get(n.l), b = get(n.r);
+        if (CMP_LOGIC_OPS.has(n.op)) return [a,b].every(t=>['int','ptr','float'].includes(t.k)) ? I32 : UNKNOWN;
+        if (!isInt(a) || !isInt(b)) return UNKNOWN;
+        return n.op === '<<' || n.op === '>>' ? promote(a) : computation(a,b);
+      }
+      case 'tern': return computation(get(n.a),get(n.b));
+      case 'call': return n.f.k === 'id' && !types.has(n.f.name) && !arrayTypes.has(n.f.name) ? declared(returns.get(n.f.name)) : UNKNOWN;
+      default: return UNKNOWN;
+    }
+  };
+  try {
+    const t = infer(parseExpr(expr, name => types.has(name) || arrayTypes.has(name)));
+    const d = declared(destType);
+    if (!isInt(t) || !isInt(d) || t.w !== d.w || t.s !== d.s) return 0;
+    // 2: same C type family; 1: same complete value domain, but a
+    // rank-observing use must retain the destination declaration.
+    return t.w !== 64 || t.family === d.family ? 2 : 1;
+  } catch (err) {
+    if (!(err instanceof ParseError)) throw err;
+    return false;
+  }
+}
+
+// REG-IDA-FORWARD-EVALUATION (#10314): prove a read-only, unconditional
+// value use. A type match alone does not permit replacing an lvalue, an
+// unevaluated operand or changing the ordering of observations. For a
+// relocated call, every other operand must be a literal. A pure memory
+// read may also cross a local nonvolatile scalar read, never a global or
+// another memory read. Unknown syntax/declarations are not evidence.
+export function provenEvaluatedForwardUse(expr, name, types, returns, ordering, isAddressTaken) {
+  if (expr.length > 1024) return false;
+  const literal = (n, depth = 0) => n && depth <= 24 && (['num','fnum','str'].includes(n.k) ||
+    n.k === 'cast' && literal(n.e,depth+1) || n.k==='un' && ['+','-','~','!'].includes(n.op) && literal(n.e,depth+1));
+  const localScalar = n => n?.k==='id' && types.has(n.name) && !isAddressTaken(n.name) && !/\bvolatile\b/.test(types.get(n.name)) &&
+    ['int','ptr','float'].includes(parseType(types.get(n.name)).k);
+  // Even a pure expression must not move into an opaque sibling that can
+  // mutate the value it originally read. These are non-observing operands.
+  const other = n => literal(n) || ordering !== 'call' && localScalar(n) ||
+    ordering === 'pure' && pureValue(n);
+  const pureValue = (n, depth=0) => n && depth<=24 && (literal(n) || localScalar(n) ||
+    n.k==='cast' && pureValue(n.e,depth+1) || n.k==='un' && ['+','-','~','!'].includes(n.op) && pureValue(n.e,depth+1) ||
+    n.k==='bin' && !['&&','||'].includes(n.op) && pureValue(n.l,depth+1) && pureValue(n.r,depth+1));
+  const find = (n, depth = 0) => {
+    if (!n || depth > 24) return false;
+    const child = x => find(x,depth+1);
+    switch(n.k) {
+      case 'id': return n.name === name;
+      case 'cast': return child(n.e);
+      case 'un': return ['+','-','~','!','*'].includes(n.op) && child(n.e);
+      case 'bin': return !['&&','||'].includes(n.op) && ((child(n.l) && other(n.r)) || (child(n.r) && other(n.l)));
+      // A plain store to a named object assigns after its RHS evaluation.
+      // A compound store additionally reads the LHS; that read must be
+      // non-observing. Never substitute into an assignment's LHS.
+      case 'asg': return n.l.k==='id' && n.l.name !== name && child(n.r) && (n.op==='=' || other(n.l));
+      case 'idx': return (child(n.e) && other(n.i)) || (child(n.i) && other(n.e));
+      case 'call': {
+        if(n.f.k!=='id' || n.f.name.startsWith('__builtin_') || types.has(n.f.name) || !returns.get(n.f.name)) return false;
+        return n.args.some((arg,i)=>child(arg) && n.args.every((sibling,j)=>i===j || other(sibling)));
+      }
+      default: return false;
+    }
+  };
+  try { return find(parseExpr(expr,n=>types.has(n))); }
+  catch(err) { if (!(err instanceof ParseError)) throw err; return false; }
+}
+
 /* ── parser ────────────────────────────────────────────────────────────── */
 
 class ParseError extends Error {}
@@ -1733,6 +1861,35 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (!r32Progressed) break;
   }
 
+  // REG-SIGN-PROMOTE-WRAP (#10314, arm64-signature-recovery.test.mjs):
+  // the addition in y += x uses both operands' arithmetic conversions.
+  // typeOf(assignment) only gives y's storage type. Check every operation
+  // before the result is converted, for scalar and array element accesses.
+  const signPromotionSafe = (path, env, proposed) => {
+    if (!reexecutable) return true;
+    for (let j = 0; j + 1 < path.length; ++j) {
+      const node = path[j];
+      const compound = node.k === 'asg' && ['+=', '-=', '*='].includes(node.op);
+      if (j + 2 === path.length && (
+        (node.k === 'asg' && node.l === path[j + 1] && (compound || node.op === '<<=')) ||
+        ((node.k === 'un' || node.k === 'post') && ['++', '--'].includes(node.op))
+      )) return false;
+      const risky = compound || (node.k === 'bin' && ['+', '-', '*', '<<'].includes(node.op)) ||
+        (node.k === 'un' && node.op === '-');
+      if (!risky) continue;
+      const operationType = e => compound ? arith(typeOf(node.l, e), typeOf(node.r, e)) : typeOf(node, e);
+      const before = operationType(env);
+      const after = operationType(proposed);
+      if (compound && (!isInt(before) || !isInt(after))) return false;
+      if (isInt(before) && !before.s && (!isInt(after) || after.s)) return false;
+    }
+    return true;
+  };
+
+  // #10314 REG-SIGN-PROMOTE-WRAP: a write can itself yield a value
+  // consumed by a wider operation, as in (x = a) + y for int64_t y.
+  const signWriteSafe = (path, it) => !reexecutable || (path.length === 2 && it.st.kind === 'expr');
+
   /* 1b. 32/64-bit locals and parameters read as signed become `int` / `__int64` when no unsigned-dependent use exists */
   {
     const uses = allUses;
@@ -1746,11 +1903,14 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         const W = cur.w;
         const list = uses.get(name) ?? [];
         const env0 = envWith([]);
+        const promotedEnv = envWith([[name, intT(W, true)]]);
         let signedReads = 0;
         let ok = list.length > 0;
         for (const { path, it } of list) {
           const parent0 = path[path.length - 2];
+          if (!signPromotionSafe(path, env0, promotedEnv)) { ok = false; break; }
           if (isLhs(path)) {
+            if (!signWriteSafe(path, it)) { ok = false; break; }
             if (parent0.k === 'asg' && ['=', '+=', '-=', '*=', '&=', '|=', '^=', '<<='].includes(parent0.op)) continue;
             if ((parent0.k === 'un' || parent0.k === 'post') && (parent0.op === '++' || parent0.op === '--')) continue;
             ok = false;
@@ -1793,6 +1953,9 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
                 const ot = typeOf(other, env0);
                 if (!isInt(ot)) break;
                 if (ot.w > W) {
+                  // A later cut cannot undo sign extension. Even if the sum
+                  // remains int64_t, 0x80000000 + INT64_MIN can now overflow.
+                  if (reexecutable) break;
                   const cw = cutWidth(path, j, env0, it);
                   if (cw != null && cw <= W) safe = true;
                   break;
@@ -1828,6 +1991,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
               const ot = typeOf(other, env0);
               if (!isInt(ot)) break;
               if (ot.w > W) {
+                if (reexecutable) break;
                 const cw = cutWidth(path, j, env0, it);
                 if (cw != null && cw <= W) safe = true;
                 break;
@@ -2003,6 +2167,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       let ok = true;
       for (const { path, it } of list) {
         if (isLhs(path)) {
+          if (!signWriteSafe(path, it)) { ok = false; break; }
           const parent = path[path.length - 2];
           if (!(parent.k === 'asg' && parent.op === '=')) { ok = false; break; }
           continue;
@@ -2050,9 +2215,11 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         else walk(it.st.e);
       }
       const env0 = envWith([]);
-      const checkElemRead = (elemPath, it) => {
+      const checkElemRead = (elemPath, it, proposed) => {
+        if (!signPromotionSafe(elemPath, env0, proposed)) return { safe: false, signed: 0 };
         const parent0 = elemPath[elemPath.length - 2];
         if (isLhs(elemPath)) {
+          if (!signWriteSafe(elemPath, it)) return { safe:false, signed:0 };
           if (parent0.k === 'asg' && ['=', '+=', '-=', '*=', '&=', '|=', '^=', '<<='].includes(parent0.op)) return { safe: true, signed: 0 };
           if ((parent0.k === 'un' || parent0.k === 'post') && (parent0.op === '++' || parent0.op === '--')) return { safe: true, signed: 0 };
           return { safe: false, signed: 0 };
@@ -2092,7 +2259,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
             if (['+', '-', '*', '&', '|', '^'].includes(node.op)) {
               const other = node.l === child ? node.r : node.l;
               const ot = typeOf(other, env0);
-              if (ot.k === 'unknown') {
+              if (!reexecutable && ot.k === 'unknown') {
                 const cw = cutWidth(elemPath, j, env0, it);
                 if (cw != null && cw <= 32) { safe = true; break; }
                 break;
@@ -2190,15 +2357,16 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         let ok = true;
         let signedReads = 0;
         let dwordCasts = 0;
+        const proposed = envWith([[arrName, { k: 'ptr', to: 'int' }]]);
         for (const { path, it } of list) {
           const node = path[path.length - 1];
           const parent = path[path.length - 2];
           if (parent?.k === 'idx' && parent.e === node) {
-            const res = checkElemRead(path.slice(0, -1), it);
+            const res = checkElemRead(path.slice(0, -1), it, proposed);
             if (!res.safe) { ok = false; break; }
             signedReads += res.signed;
           } else if (parent?.k === 'un' && parent.op === '*') {
-            const res = checkElemRead(path.slice(0, -1), it);
+            const res = checkElemRead(path.slice(0, -1), it, proposed);
             if (!res.safe) { ok = false; break; }
             signedReads += res.signed;
           } else if (parent?.k === 'cast' && parseType(parent.type).k === 'ptr' && parseType(parent.type).to === '_DWORD') {

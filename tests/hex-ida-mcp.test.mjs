@@ -571,6 +571,10 @@ describe('Hex-IDA Local Stdio MCP Server (Track D)', () => {
       assert.match(result.pseudocode, /variadic arguments not fully verified/);
     };
     mustRemainUnknown({ allowLinkedStorageDisplay:false });
+    // A DWARF caller snapshot must not confer linked-storage display permission.
+    const functionPrototype = { dwarfIntegerFormals: {} };
+    mustRemainUnknown({ allowLinkedStorageDisplay:false, globalDataDisplay:false, functionPrototype });
+    assert.equal(emit({ functionPrototype })?.completeness, 'complete');
     // These non-canonical numbers coerce into valid uint32 words on a typed
     // copy. They are not file-byte identity evidence for the incoming sequence.
     mustRemainUnknown({ words:[words[0] + 0.5, ...words.slice(1)] });
@@ -1865,6 +1869,51 @@ it('REG-ELF-REL32-STRINGS: linked display uses validated string, input and calle
     assert.doesNotMatch(await view('passthrough', 'raw'), /return a1;/);
     assert.doesNotMatch(await view('choose', 'raw'), /strings_[0-9a-f]+\[/);
   });
+  // PR10314-Q-COPY-STAGING: the same exact immutable source and
+  // destination can arrive as a private 128-bit load/store pair.
+  // Keep the old byte-evidence proof, never infer an absolute pointer
+  // from another spelling or remove a live or narrower temporary.
+  const { projectElfStringDisplay } = await import('../js/decompiler/elf-string-display.js');
+  const { openBinary } = await import('../js/binary/index.js');
+  const exactImage = openBinary(bytes, { strings:true, _engine:'js' });
+  const qBacking = Array.from(bytes.subarray(0, 0x130), value =>
+    '0x' + value.toString(16).padStart(2, '0')).join(', ');
+  const load = '    tmp = __hex_a64_load_q((void *)((uint64_t)unk_200000 + 288));';
+  const store = '    __hex_a64_store_q((void *)((uint64_t)a1 + 8), tmp);';
+  const staged = [
+    '_Alignas(16) static const uint8_t unk_200000[304] = { ' + qBacking + ' };',
+    'void copy(void *a1)', '{', '    unsigned __int128 tmp;', load, store, '}',
+  ].join('\n');
+  const render = (code, image = exactImage, file = bytes) => projectElfStringDisplay(code,
+    { image, bytes:file, strings:image.strings });
+  const copyPattern = /__builtin_memcpy\(.*"abcdefghijklmno", 16\)/;
+  assert.match(render(staged), copyPattern);
+  for (const code of [
+    staged.replace(store, store + '\n    consume(tmp);'),
+    staged.replace(store, '    work();\n' + store),
+    staged.replace('    unsigned __int128 tmp;', '    {\n        unsigned __int128 tmp;\n    }'),
+    staged.replace('unsigned __int128 tmp;', 'uint64_t tmp;'),
+    staged.replace(store, store.replace('tmp', 'other')),
+    staged.replace(load, load.replace('unk_200000 + 288', 'unk_200000 + a2')),
+  ]) {
+    const view = render(code);
+    assert.doesNotMatch(view, copyPattern);
+    // The old independent address annotation may still apply to a
+    // load. Never discard either operation or its private carrier.
+    assert.match(view, /tmp = __hex_a64_load_q\(/);
+    assert.match(view, /__hex_a64_store_q\(.*,(?: tmp| other)\);/);
+    if (code.includes('consume(tmp)')) assert.match(view, /consume\(tmp\)/);
+    if (code.includes('work();')) assert.match(view, /work\(\);/);
+  }
+  const relocatedCopy = { ...exactImage, relocations:[...exactImage.relocations, { address:0x200120n, type:1031 }] };
+  assert.equal(render(staged, relocatedCopy), staged);
+  const writableCopy = { ...exactImage, sections:exactImage.sections.map(s =>
+    s.name === '.rodata' ? { ...s, perms:{ ...s.perms, write:true } } : s) };
+  assert.equal(render(staged, writableCopy), staged);
+  const nonNul = Buffer.from(bytes);
+  nonNul[0x12f] = 0x78;
+  assert.equal(render(staged, exactImage, nonNul), staged);
+
   // REG-ELF-RET-LOW (#10101). Same MOV and BL, but ADD consumes W1
   // instead of W0. No evidence remains that the empty leaf takes X0.
   const ignored = Buffer.from(bytes);

@@ -376,6 +376,7 @@ function computeUserFunctionPrototype(notesTypes, address, fallbackProto = null)
     delete base.signature;
   }
 
+  if (hasUser && base) delete base.dwarfIntegerFormals;
   return { hasUser, prototype: hasUser ? base : fallbackProto };
 }
 
@@ -385,6 +386,19 @@ export function hasUserFunctionPrototype(notesTypes, address) {
 
 export function resolveUserFunctionPrototype(notesTypes, address, fallbackProto = null) {
   return computeUserFunctionPrototype(notesTypes, address, fallbackProto).prototype;
+}
+
+// Alternate bytes and live patches cannot authenticate a source declaration
+// attached to the original symbol table, even if an overlay has the same extent.
+function queryFunctionPrototype(app, address, options) {
+  if (address == null) return null;
+  const fallback = app?.symbols?.functionPrototypeAt?.(address) ?? null;
+  const prototype = resolveUserFunctionPrototype(app?.notes?.types, address, fallback);
+  if (prototype?.dwarfIntegerFormals && (app?.patches?.size || options?.fileBytes || options?.bytes)) {
+    const { dwarfIntegerFormals: _omitted, ...others } = prototype;
+    return others;
+  }
+  return prototype;
 }
 
 function prototypeSignatureKey(proto) {
@@ -397,6 +411,7 @@ function prototypeSignatureKey(proto) {
     signature: proto.signature ?? null,
     params,
     ...(proto.dwarfIntResult ? { dwarfIntResult: proto.dwarfIntResult } : {}),
+    ...(proto.dwarfIntegerFormals ? { dwarfIntegerFormals: proto.dwarfIntegerFormals } : {}),
     ...(proto.dwarfRetX0 ? { dwarfRetX0: proto.dwarfRetX0 } : {}),
   });
 }
@@ -2407,7 +2422,7 @@ export function createAppAnalysisQueryAdapter(app) {
     const requestedCompleteness = budgeted || range.complete === false ? 'partial' : 'complete';
     const canonical = await app.backend.analyzeSemanticFunction({
       address:range.start, length, architecture, abiId:abi.abiId, platform:abi.platform, sliceIndex,
-      name:name ?? undefined, functionPrototype:resolveUserFunctionPrototype(app?.notes?.types, range.start, symbols?.functionPrototypeAt?.(range.start) ?? null),
+      name:name ?? undefined, functionPrototype:queryFunctionPrototype(app, range.start, options),
       dwarfTypes:symbols?.dwarfTypes?.size ? symbols.allDwarfTypes() : null,
       functionDwarfTypes:symbols?.functionDwarfTypesAt?.(range.start) ?? null,
       dwarfGlobals:symbols?.dwarfGlobals?.size ? symbols.allDwarfGlobals() : null,
@@ -3206,8 +3221,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : null;
       const address = addressOf(id) ?? result?.value?.startAddr ?? result?.value?.startAddress ?? null;
       const cachedDecompiler = result?.value?.decompiler ?? null;
-      const fallbackProto = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
-      const functionPrototype = address == null ? null : resolveUserFunctionPrototype(app?.notes?.types, address, fallbackProto);
+      const functionPrototype = queryFunctionPrototype(app, address, options);
       if (globalDisplay && !functionPrototype && !startPatchSize && address != null && requestedObjcSyntax !== 'c') {
         displayDeclaration = objcDeclaration(app, address, {allowReturnOnly:true});
       }
@@ -3488,8 +3502,7 @@ export function createAppAnalysisQueryAdapter(app) {
         const name = address == null ? null : symbolFor(address);
         const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : 'c';
         const cachedDecompiler = result.value.decompiler ?? null;
-        const fallbackProto = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
-        const functionPrototype = address == null ? null : resolveUserFunctionPrototype(app?.notes?.types, address, fallbackProto);
+        const functionPrototype = queryFunctionPrototype(app, address, options);
         let tuRebuildCacheMeta = null;
         let producer = null;
         if (

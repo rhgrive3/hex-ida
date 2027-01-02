@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { wasmDecompileArm64Function } from '../../js/core/hex-engine-bridge.js';
+import { liftReexecutableText } from '../../js/decompiler/ida-style.js';
 import { OP } from '../../js/ir.js';
 import { buildSemanticModel } from '../../js/blocks.js';
 import { abiAdapterForIr, buildIR } from '../../js/ir-core.js';
@@ -328,4 +329,255 @@ test('3. type-recovery: FP positional gaps, incoming x0 return, tail-call return
     instructions: [cmp, retIn],
   }, {});
   assert.notEqual(recInRet.ret.type, 'void', 'incoming x0 read and returned unmodified must not be void');
+});
+
+// REG-GP-RETURN-SIGN: infer the carrier interpretation from actual return
+// evidence rather than guessing sign from register width. The signature
+// remains width-exact, and mixed signed/unsigned exits retain the old fallback.
+test('REG-GP-RETURN-SIGN: scalar division and sign extension carry return sign evidence', () => {
+  const cases = [
+    ['sdiv32', [0x1ac10c00, 0xd65f03c0], 'int32_t'],
+    ['udiv32', [0x1ac10800, 0xd65f03c0], 'uint32_t'],
+    ['sdiv64', [0x9ac10c00, 0xd65f03c0], 'int64_t'],
+    ['udiv64', [0x9ac10800, 0xd65f03c0], 'uint64_t'],
+    ['sxtb32', [0x0b010000, 0x13001c00, 0xd65f03c0], 'int32_t'],
+    ['sxth32', [0x0b010000, 0x13003c00, 0xd65f03c0], 'int32_t'],
+    // Neither width alone, nor the presence of one signed operation is proof.
+    ['add32', [0x0b010000, 0xd65f03c0], 'uint32_t'],
+    ['add64', [0x8b010000, 0xd65f03c0], 'int64_t'],
+    ['mixed32', [0x34000060, 0x1ac10c00, 0xd65f03c0, 0x1ac10800, 0xd65f03c0], 'uint32_t'],
+  ];
+  for (const [name, words, expected] of cases) {
+    const result = wasmDecompileArm64Function({ words, baseAddr: 0x1000n, funcName: name,
+      engineOnly: true, allowHelperInlining: false });
+    assert.equal(result.completeness, 'complete', name);
+    assert.deepEqual(result.lossReasons, [], name);
+    const signature = result.pseudocode.split('\n').find(line => line.includes(name + '('));
+    assert.equal(parseSignature(signature.trim()).retType, expected, name);
+  }
+});
+
+test('REG-GP-RETURN-SIGN: declared signed and unsigned return contracts override the same signed division', () => {
+  // The very same machine operation can serve either declaration; a caller
+  // observing the promoted C result distinguishes -1 from 4294967295.
+  for (const expected of ['int32_t', 'uint32_t']) {
+    const name = 'explicit_sign';
+    const result = wasmDecompileArm64Function({
+      words: [0x1ac10c00, 0xd65f03c0], baseAddr: 0x1000n, funcName: name,
+      autoWasm: true, engineOnly: true, allowHelperInlining: false,
+      userOverlayOpts: { functionPrototype: { name, returnType: expected, params: [
+        { name: 'a1', type: 'int32_t' }, { name: 'a2', type: 'int32_t' },
+      ] } },
+    });
+    assert.equal(result.completeness, 'complete');
+    assert.deepEqual(result.lossReasons, []);
+    assert.equal(parseSignature(result.pseudocode.split('\n').find(line => line.includes(name + '('))).retType, expected);
+  }
+});
+
+
+// REG-GP-RETURN-SIGN: independently compiled GCC 14.2 AArch64 -O0 scalar
+// functions, b==0 (or signed MIN/-1) ? a : a/b or a%b. The compiler
+// reloads the same unmodified stack slot across disjoint exits. This is
+// distinct from the load after an intervening store and from a-q*c.
+test('REG-GP-RETURN-SIGN: matching memory SSA versions retain guarded quotient/remainder evidence', () => {
+  const cases = [
+    ['sdiv_guarded', [0xd10043ff, 0xb9000fe0, 0xb9000be1, 0xb9400be0, 0x7100001f, 0x54000180, 0xb9400fe1, 0x52b00000, 0x6b00003f, 0x54000081, 0xb9400be0, 0x3100041f, 0x540000a0, 0xb9400fe1, 0xb9400be0, 0x1ac00c20, 0x14000002, 0xb9400fe0, 0x910043ff, 0xd65f03c0], 'int32_t'],
+    ['udiv_guarded', [0xd10043ff, 0xf90007e0, 0xf90003e1, 0xf94003e0, 0xf100001f, 0x540000a0, 0xf94007e1, 0xf94003e0, 0x9ac00820, 0x14000002, 0xf94007e0, 0x910043ff, 0xd65f03c0], 'uint64_t'],
+    ['srem_guarded', [0xd10043ff, 0xb9000fe0, 0xb9000be1, 0xb9400be0, 0x7100001f, 0x540001e0, 0xb9400fe1, 0x52b00000, 0x6b00003f, 0x54000081, 0xb9400be0, 0x3100041f, 0x54000100, 0xb9400fe0, 0xb9400be1, 0x1ac10c02, 0xb9400be1, 0x1b017c41, 0x4b010000, 0x14000002, 0xb9400fe0, 0x910043ff, 0xd65f03c0], 'int32_t'],
+    ['urem_guarded', [0xd10043ff, 0xf90007e0, 0xf90003e1, 0xf94003e0, 0xf100001f, 0x54000100, 0xf94007e0, 0xf94003e1, 0x9ac10802, 0xf94003e1, 0x9b017c41, 0xcb010000, 0x14000002, 0xf94007e0, 0x910043ff, 0xd65f03c0], 'uint64_t'],
+    ['changed_slot', [0xd10043ff, 0xb9000fe0, 0xb9000be1, 0xb9400fe0, 0xb9400be1, 0x34000061, 0x1ac10c00, 0x14000003, 0xb9000fe2, 0xb9400fe0, 0x910043ff, 0xd65f03c0], 'uint32_t'],
+    ['mismatched_product', [0x1ac10c03, 0x1b027c63, 0x4b030000, 0xd65f03c0], 'uint32_t'],
+  ];
+  for (const [name, words, expected] of cases) {
+    const result = wasmDecompileArm64Function({ words, baseAddr: 0x1000n, funcName: name,
+      engineOnly: true, allowHelperInlining: false });
+    assert.equal(result.completeness, 'complete', name);
+    assert.deepEqual(result.lossReasons, [], name);
+    const signature = result.pseudocode.split('\n').find(line => line.includes(name + '('));
+    const parsed = parseSignature(signature.trim());
+    assert.equal(parsed.retType, expected, name);
+    if (name === 'sdiv_guarded' || name === 'srem_guarded')
+      assert.deepEqual(parsed.params.map(p => p.split(/\s+/)[0]), ['int32_t', 'int32_t'], name);
+    if (name === 'udiv_guarded' || name === 'urem_guarded')
+      assert.deepEqual(parsed.params.map(p => p.split(/\s+/)[0]), ['uint64_t', 'uint64_t'], name);
+  }
+});
+
+
+// A raw stack slot is not a signed declaration when later operations disagree
+// or an overlapping store replaces part of the incoming value.
+test('REG-GP-SPILL-SIGN: mixed sign and overwritten input do not seed signed entry types', () => {
+  const cases = [
+    ['mixed_spill', [0xd10043ff, 0xb9000fe0, 0xb9000be1, 0xb9400fe0, 0xb9400be1, 0x34000062, 0x1ac10c00, 0x14000002, 0x1ac10800, 0x910043ff, 0xd65f03c0], ['uint32_t', 'uint32_t']],
+    ['overlapping_spill', [0xd10043ff, 0xb9000fe0, 0xb9000be1, 0x390037e2, 0xb9400fe0, 0xb9400be1, 0x1ac10c00, 0x910043ff, 0xd65f03c0], ['uint32_t', 'int32_t']],
+  ];
+  for (const [name, words, expected] of cases) {
+    const result = wasmDecompileArm64Function({ words, baseAddr: 0x1000n, funcName: name,
+      engineOnly: true, allowHelperInlining: false });
+    assert.equal(result.completeness, 'complete', name);
+    assert.deepEqual(result.lossReasons, [], name);
+    const signature = result.pseudocode.split('\n').find(line => line.includes(name + '('));
+    const parsed = parseSignature(signature.trim());
+    assert.deepEqual(parsed.params.slice(0, 2).map(p => p.split(/\s+/)[0]), expected, name);
+  }
+});
+
+
+// REG-SIGN-PROMOTE-WRAP: the inferred signed parameter must not retype an
+// unsigned raw stack carrier used by CMN Wn,#1. The subsequent equality
+// cannot undo overflow. Exercise both the native and JS style paths through
+// compilation and independent signed division/remainder boundary oracles.
+test('REG-SIGN-PROMOTE-WRAP: generated C preserves the modulo guard after type inference', (t) => {
+  const cases = [
+    ['quotient_check', [0xd10043ff, 0xb9000fe0, 0xb9000be1, 0xb9400be0, 0x7100001f, 0x54000180, 0xb9400fe1, 0x52b00000, 0x6b00003f, 0x54000081, 0xb9400be0, 0x3100041f, 0x540000a0, 0xb9400fe1, 0xb9400be0, 0x1ac00c20, 0x14000002, 0xb9400fe0, 0x910043ff, 0xd65f03c0]],
+    ['remainder_check', [0xd10043ff, 0xb9000fe0, 0xb9000be1, 0xb9400be0, 0x7100001f, 0x540001e0, 0xb9400fe1, 0x52b00000, 0x6b00003f, 0x54000081, 0xb9400be0, 0x3100041f, 0x54000100, 0xb9400fe0, 0xb9400be1, 0x1ac10c02, 0xb9400be1, 0x1b017c41, 0x4b010000, 0x14000002, 0xb9400fe0, 0x910043ff, 0xd65f03c0]],
+  ];
+  const raw = cases.map(([name, words]) => {
+    const result = wasmDecompileArm64Function({words, baseAddr:0x1000n, funcName:name,
+      engineOnly:true, allowHelperInlining:false});
+    assert.equal(result.completeness, 'complete', name);
+    return result.pseudocode;
+  });
+  const wrapExprs = [
+    ['wrap_add', 'return (int32_t)(x + 1);'],
+    ['wrap_sub', 'return (int32_t)(x - 1);'],
+    ['wrap_mul', 'return (int32_t)(x * 3);'],
+    ['wrap_shift', 'return (int32_t)(x << 1);'],
+    ['wrap_neg', 'return (int32_t)(-x);'],
+    ['wrap_inc', 'x++;\n    return (int32_t)x;'],
+    ['wrap_compound', 'x -= 1;\n    return (int32_t)x;'],
+  ];
+  for (const [name, expr] of wrapExprs) raw.push(`#include <stdint.h>
+int32_t ${name}(int32_t a1)
+{
+    uint32_t x;
+    x = a1;
+    if ((int32_t)x == 0) {
+        return (int32_t)x;
+    }
+    ${expr}
+}`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-sign-wrap-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  for (const [mode, options] of [['native', {autoWasm:true}], ['js', {_engine:'js',useWasm:false}]]) {
+    const bodies = raw.map(code => liftReexecutableText(code, options).code);
+    const source = bodies.join('\n') + `
+#include <stdint.h>
+#include <limits.h>
+int main(void) {
+    int32_t edges[]={INT32_MIN,INT32_MIN+1,-100,-3,-2,-1,0,1,2,3,100,INT32_MAX-1,INT32_MAX};
+    for (unsigned i=0;i<sizeof(edges)/sizeof(*edges);i++)
+      for (unsigned j=0;j<sizeof(edges)/sizeof(*edges);j++) {
+        int32_t a=edges[i], b=edges[j];
+        int invalid = b==0 || (a==INT32_MIN && b==-1);
+        int32_t q=invalid?a:a/b, r=invalid?a:a%b;
+        if (quotient_check(a,b)!=q || remainder_check(a,b)!=r) return 1;
+      }
+    for (unsigned i=0;i<sizeof(edges)/sizeof(*edges);i++) {
+        int32_t a=edges[i];
+        uint32_t x=(uint32_t)a;
+        if ((uint32_t)wrap_add(a)!=(x?x+1u:0u) ||
+            (uint32_t)wrap_sub(a)!=(x?x-1u:0u) ||
+            (uint32_t)wrap_mul(a)!=x*3u ||
+            (uint32_t)wrap_shift(a)!=(x<<1u) ||
+            (uint32_t)wrap_neg(a)!=0u-x ||
+            (uint32_t)wrap_inc(a)!=(x?x+1u:0u) ||
+            (uint32_t)wrap_compound(a)!=(x?x-1u:0u)) return 2;
+    }
+    return 0;
+}
+`;
+    for (const opt of ['-O0', '-O2']) {
+      const exe = path.join(dir, mode + opt);
+      execFileSync(process.env.CC || 'cc', ['-std=gnu11', opt, '-fsanitize=undefined',
+        '-fno-sanitize-recover=undefined', '-x', 'c', '-', '-o', exe], {input:source});
+      execFileSync(exe, []);
+    }
+  }
+});
+
+// REG-SIGN-PROMOTE-WRAP (#10314): y += x must wrap for signed y=INT_MAX,
+// unsigned x=1. An array element at INT_MAX must wrap on ++ as well.
+// Call the expression pass directly so earlier copy propagation cannot
+// remove the scalar candidate before its arithmetic type is checked.
+test('REG-SIGN-PROMOTE-WRAP: compound RHS and array updates retain unsigned evaluation', async (t) => {
+  const {tidyExpressions} = await import('../../js/decompiler/ida-expr.js');
+  const {tidyExpressionsWasm} = await import('../../js/decompiler/ida-expr-wasm-bridge.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-sign-updates-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+
+  const cases = [];
+  for (const [width, element] of [[32, false], [64, false], [32, true]]) {
+    const x = element ? 'x[0]' : 'x';
+    const decl = element ? ['uint32_t x[2];', 'x[0] = a;'] : [`uint${width}_t x = a;`];
+    for (const op of ['+=', '-=', '*=']) {
+      cases.push([width, [...decl, `int${width}_t y = b;`, `y ${op} ${x};`, `return (int${width}_t)${x} < 0 ? 0 : y;`]]);
+    }
+  }
+  for (const update of ['++x[0]', 'x[0]++', '--x[0]', 'x[0]--', '++*x', 'x[0] += 1',
+    'x[0] -= 1', 'x[0] *= 3', 'x[0] <<= 1', 'x[0] = x[0] + 1', 'x[0] = -x[0]']) {
+    cases.push([32, ['uint32_t x[2];', 'x[0] = a;', update + ';', 'return (int32_t)x[0];']]);
+  }
+  // #10314: with a=0x80000000 and b=INT64_MIN, x + b is a defined
+  // int64_t sum. Sign-extending x first overflows even though the operation
+  // type stays int64_t. Pick b separately so every original is defined.
+  for (const [expr, boundary] of [
+    ['x + b', 'INT64_MIN'], ['b - x', 'INT64_MAX'], ['x * b', '-INT64_C(4294967296)'],
+    ['-(x + b)', 'INT64_MIN + INT64_C(2147483648)'], ['(x | b) << 1', '0'],
+    ['(a ? x : b) + b', 'INT64_MIN'], ['(x ^ 1) + b', 'INT64_MIN'],
+    ['x + (uint64_t)b', '0'], ['(x = a) + b', 'INT64_MIN'],
+    // The high word also exposes an observable difference without UB.
+    ['((x = a) + (uint64_t)b) >> 32', '0'],
+  ]) {
+    for (const array of [false, true]) {
+      const decl = array ? ['uint32_t x[2];', 'x[0] = a;'] : ['uint32_t x = a;'];
+      const use = text => array ? text.replace(/\bx\b/g, 'x[0]') : text;
+      cases.push([32, [...decl, 'int32_t z;', use('z = ' + expr + ';'),
+        use('return (int32_t)x < 0 ? z : 0;')], false, boundary]);
+    }
+  }
+  cases.push([32, ['uint32_t x = a;', 'b += x;', 'return (int32_t)x < 0 ? (int32_t)b : 0;'], false, 'INT64_MIN']);
+  // Explicit same-width conversion establishes the intended signed value.
+  cases.push([32, ['uint32_t x = a;', 'return (int32_t)((int32_t)x + b);'], true, '0']);
+  // A genuinely unsigned operation and a cast-only array remain promotable.
+  cases.push([32, ['uint32_t x = a;', 'uint32_t y = b;', 'y += x;', 'return (int32_t)x < 0 ? 0 : y;'], true]);
+  cases.push([32, ['uint32_t x[2];', 'x[0] = a;', 'return (int32_t)x[0];'], true]);
+
+  for (const [mode, tidy] of [['js', tidyExpressions], ['wasm', tidyExpressionsWasm]]) {
+    const functions = [], checks = [], wideChecks = [];
+    for (const [index, [width, lines, canPromote, boundary]] of cases.entries()) {
+      const ret = `int${width}_t`, arg = `uint${width}_t`, bType = boundary ? 'int64_t' : ret;
+      const signature = name => `${ret} ${name}${index}(${arg} a, ${bType} b)`;
+      const recs = lines.map(code => ({code, indent:1, blank:false, removed:false, cmt:''}));
+      const declRecs = recs.filter(r => /^u?int\d+_t \w+(?: =|;)/.test(r.code));
+      const result = tidy({recs, declRecs, ret, sigRec:{code:signature('styled')},
+        params:new Map([['a',arg],['b',bType]]), reexecutable:true, useWasm:false}, {_engine:mode});
+      assert.notEqual(result, null, mode + ': ' + lines.join(' '));
+      assert.match(recs[0].code, canPromote ? /^int x\b/ : /^uint(?:32|64)_t x\b/, mode + ': ' + lines.join(' '));
+      functions.push(signature('raw') + ' { ' + lines.join(' ') + ' }',
+        signature('styled') + ' { ' + recs.filter(r => !r.removed).map(r => r.code).join(' ') + ' }');
+      const args = boundary ? `UINT32_C(0x80000000), ${boundary}` : 'a, b';
+      (boundary ? wideChecks : checks).push(`if (raw${index}(${args}) != styled${index}(${args})) return ${index + 1};`);
+    }
+    const source = `#include <stdint.h>
+${functions.join('\n')}
+int main(void) {
+    ${wideChecks.join('\n')}
+    int64_t edges[] = {INT64_MIN, INT32_MIN, -1, 0, 1, 2, INT32_MAX, UINT32_MAX, INT64_MAX};
+    for (unsigned i=0; i<sizeof(edges)/sizeof(*edges); ++i)
+      for (unsigned j=0; j<sizeof(edges)/sizeof(*edges); ++j) {
+        uint64_t a = (uint64_t)edges[i];
+        int64_t b = edges[j];
+        ${checks.join('\n')}
+      }
+    return 0;
+}`;
+    for (const opt of ['-O0', '-O2']) {
+      const exe = path.join(dir, mode + opt);
+      execFileSync(process.env.CC || 'cc', ['-std=c11', opt, '-fsanitize=undefined',
+        '-fno-sanitize-recover=undefined', '-x', 'c', '-', '-o', exe], {input:source});
+      execFileSync(exe, []);
+    }
+  }
 });

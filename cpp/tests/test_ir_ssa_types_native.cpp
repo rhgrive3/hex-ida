@@ -2219,6 +2219,125 @@ void test_pr2_uniform_pointees_and_cmp_signedness() {
   }
 }
 
+// REG-SPILL-FLAG-EVIDENCE: a successful low-memory solve must not
+// interpret an unavailable terminator flag table as equality-only B.EQ.
+// CMP w2,w1; B.LO and SDIV w0,w2,w1 disagree about the untouched spill.
+// Find the minimum successful arena for this build rather than hardcoding
+// a platform-specific byte count. Returning HEX_ERR_OOM is never a pass.
+void test_spill_sign_budget_conflict() {
+  const uint32_t words[] = {0xd10043ffu, 0xb9000fe0u, 0xb9400fe2u, 0x6b01005fu,
+      0x54000063u, 0x1ac10c40u, 0x14000002u, 0x52800000u, 0x910043ffu, 0xd65f03c0u};
+  SsaHarness h;
+  h.build(words, 10u);
+  const uint32_t arg = h.gp_param(0u);
+  auto solve = [&](size_t bytes) {
+    TypeEnv env;
+    env.reset();
+    IrTypeMap map{};
+    h.result.init_fixed(h.result_buf.data(), h.result_buf.size());
+    h.scratch.init_fixed(h.scratch_buf.data(), bytes);
+    const HexStatus st = propagate_ssa_types(h.fn, env, h.result, h.scratch, &map);
+    if (st == HEX_ERR_OOM) return false;
+    assert(st == HEX_OK);
+    assert(is_kind(map, arg, TypeKind::UINT_N, 32u));
+    return true;
+  };
+  size_t lo = 1u, hi = h.scratch_buf.size();
+  assert(!solve(lo));
+  assert(solve(hi));
+  while (hi - lo > 1u) {
+    const size_t mid = lo + (hi - lo) / 2u;
+    if (solve(mid)) hi = mid;
+    else lo = mid;
+  }
+  assert(solve(hi));
+  assert(hi + h.fn.num_insts <= h.scratch_buf.size());
+  assert(solve(hi + h.fn.num_insts));
+  ++g_checks;
+}
+
+// REG-NARROW-SIGNED-SPILL: GCC -O0 signed char / short division
+// sign-extending the exact entry spill before arithmetic proves a signed
+// interpretation of that narrow carrier. A signed result after modular
+// arithmetic alone cannot prove input signedness.
+void test_narrow_signed_spills() {
+  const uint32_t sign8[] = {0xd10043ffu,0x39003fe0u,0x39003be1u,0x39c03fe1u,
+      0x39c03be0u,0x1ac00c20u,0x910043ffu,0xd65f03c0u};
+  const uint32_t sign16[] = {0xd10043ffu,0x79001fe0u,0x79001be1u,0x79c01fe1u,
+      0x79c01be0u,0x1ac00c20u,0x910043ffu,0xd65f03c0u};
+  const uint32_t extend8[] = {0xd10043ffu,0x39003fe0u,0x39403fe0u,0x13001c00u,
+      0x910043ffu,0xd65f03c0u};
+  const uint32_t ambiguous8[] = {0xd10043ffu,0x39003fe0u,0x39003be1u,0x39403fe1u,
+      0x39403be0u,0x0b000020u,0x12001c00u,0x13001c00u,0x910043ffu,0xd65f03c0u};
+  auto check = [&](const uint32_t* words,uint32_t count,TypeKind kind,uint16_t width,unsigned n) {
+    SsaHarness h;
+    h.build(words,count);
+    TypeEnv env;
+    env.reset();
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn,env,h.result,h.scratch,&map)==HEX_OK);
+    for(unsigned r=0;r<n;++r) assert(is_kind(map,h.gp_param(r),kind,width));
+    ++g_checks;
+  };
+  check(sign8,8u,TypeKind::INT_N,8u,2u);
+  check(sign16,8u,TypeKind::INT_N,16u,2u);
+  check(extend8,6u,TypeKind::INT_N,8u,1u);
+  check(ambiguous8,10u,TypeKind::UINT_N,8u,2u);
+  const uint32_t wider8[] = {0xd10043ffu,0x39003fe0u,0x39803fe1u,0x8b010000u,
+      0x910043ffu,0xd65f03c0u};
+  const uint32_t wider16[] = {0xd10043ffu,0x79001fe0u,0x79801fe1u,0x8b010000u,
+      0x910043ffu,0xd65f03c0u};
+  const uint32_t ptr8[] = {0xd10043ffu,0x39003fe0u,0x39803fe1u,0xf9400000u,
+      0x8b010000u,0x910043ffu,0xd65f03c0u};
+  const uint32_t overlap16[] = {0xd10043ffu,0x79001fe0u,0x39003fe1u,0x79c01fe0u,
+      0x910043ffu,0xd65f03c0u};
+  const uint32_t mixed8[] = {0xd10043ffu,0x39003fe0u,0x39c03fe1u,0x39403fe2u,
+      0x6b02003fu,0x5400006bu,0x13001c40u,0x14000002u,0x53001c20u,
+      0x910043ffu,0xd65f03c0u};
+  auto inferred = [&](const uint32_t* words, uint32_t count) {
+    SsaHarness h;
+    h.build(words,count);
+    TypeEnv env;
+    env.reset();
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn,env,h.result,h.scratch,&map)==HEX_OK);
+    return map.type_of(h.gp_param(0u));
+  };
+  // Never narrow an independently full-width value, including an address.
+  const auto w8 = inferred(wider8,6u), w16 = inferred(wider16,6u);
+  assert(w8.is_unknown() || w8.bit_width == 64u);
+  assert(w16.is_unknown() || w16.bit_width == 64u);
+  assert(inferred(ptr8,7u).kind == TypeKind::PTR);
+  assert(inferred(overlap16,6u).kind == TypeKind::UINT_N);
+  assert(inferred(mixed8,11u).kind == TypeKind::UINT_N);
+  const uint32_t mix_load8[] = {0xd10043ffu,0x39003fe0u,0x39403fe0u,
+      0x39c03fe1u,0x0b010000u,0x910043ffu,0xd65f03c0u};
+  const uint32_t mix_load16[] = {0xd10043ffu,0x79001fe0u,0x79401fe0u,
+      0x79c01fe1u,0x0b010000u,0x910043ffu,0xd65f03c0u};
+  assert(inferred(mix_load8,7u).kind == TypeKind::UINT_N);
+  assert(inferred(mix_load16,7u).kind == TypeKind::UINT_N);
+  // Unlike sign interpretation, the source declaration is not encoded.
+  // GCC emits identical STRB/LDRSB or STRH/LDRSH for signed inputs and
+  // unsigned inputs explicitly converted to signed. Respect metadata.
+  for (auto width : {8u, 16u}) {
+    UserDecompileContext uctx{};
+    uctx.reset();
+    const char* type = width == 8u ? "uint8_t" : "uint16_t";
+    assert(uctx.add_var_type("a1", 2u, type, static_cast<uint32_t>(strlen(type))) == HEX_OK);
+    SsaHarness h;
+    h.build(width == 8u ? sign8 : sign16, 8u);
+    TypeEnv env;
+    env.reset();
+    env.attach_user_context(&uctx);
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+    assert(is_kind(map, h.gp_param(0u), TypeKind::UINT_N, static_cast<uint16_t>(width)));
+    assert(map.source_of(h.gp_param(0u)) == TypeSource::USER_CONTEXT);
+    assert(is_kind(map, h.gp_param(1u), TypeKind::INT_N, static_cast<uint16_t>(width)));
+  }
+  ++g_checks;
+}
+
 void test_invalid_and_empty() {
   TypeEnv env;
   env.reset();
@@ -2269,6 +2388,8 @@ int main(void) {
   test_mixed_integer_pointees();
   test_pr2_uniform_pointees_and_cmp_signedness();
   test_invalid_and_empty();
+  test_narrow_signed_spills();
+  test_spill_sign_budget_conflict();
   printf("test_ir_ssa_types_native: ALL PASS (%u checks)\n", g_checks);
   return 0;
 }

@@ -66,6 +66,10 @@ struct IrV2Inputs {
   // Proven register/stack uses of direct callees, or null when unavailable.
   const Arm64CalleeReads* callee_reads = nullptr;
   uint32_t callee_reads_count = 0u;
+  // Request the unsigned W carrier for inferred-only signed 32-bit GP
+  // results, independently of Display/Recompile validation. Verified
+  // prototypes and explicit declarations still take precedence.
+  bool raw_gp_return_carrier = false;
 };
 
 struct IrV2Result {

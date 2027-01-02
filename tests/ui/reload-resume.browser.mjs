@@ -160,6 +160,102 @@ try {
   assert.equal(await page.evaluate(() => window.__app.startupRestoreReady), false);
   assert.equal(await page.evaluate(() => !!window.__app.store.get('fileInfo')), false);
   assert.equal(await page.locator('.ui-resume-note:not([hidden]), .ui-cache-resume').count(), 0);
+  // REG-RESUME-HISTORY-SKIP (#10314): the inherited Results route
+  // is unverified. Only a navigation after the offer started should win.
+  assert.equal(await page.evaluate(() => location.hash), '#/code');
+  for (const action of ['back', 'forward', 'hash']) {
+    await page.setInputFiles('#file-input', { name:sameName, mimeType:'application/octet-stream', buffer:bytes });
+    await settled();
+    await go('/settings');
+    await onScreen('settings');
+    await go('/results');
+    await onScreen('results');
+    if (action === 'forward') {
+      await page.evaluate(() => history.back());
+      await onScreen('settings');
+    }
+    await page.reload({ waitUntil:'domcontentloaded' });
+    const decline = offer.getByRole('button', {name:'開かない'});
+    await page.waitForSelector('.ui-screen-restoring');
+    await decline.focus();
+    await page.evaluate(direction => {
+      if (direction === 'hash') location.hash = '#/settings';
+      else if (direction === 'back') history.back();
+      else history.forward();
+    }, action);
+    const chosen = action === 'forward' ? 'results' : 'settings';
+    await onScreen(chosen);
+    const oldScope = await page.evaluate(() => history.state.hexFileScope);
+    await decline.click();
+    assert.equal(await page.evaluate(() => window.__app.startupRestoreReady), false);
+    const route = await page.evaluate(() => ({
+      hash:location.hash, depth:history.state.depth, view:history.state.viewState,
+      scope:history.state.hexFileScope, file:!!window.__app.store.get('fileInfo'),
+    }));
+    assert.equal(route.hash, '#/' + chosen, action);
+    assert.equal(route.depth, 0, action);
+    assert.equal(route.view, null, action);
+    assert.notEqual(route.scope, oldScope, action);
+    assert.equal(route.file, false, action);
+    await onScreen(chosen);
+  }
+  // REG-RESUME-ROUTE-LOCALE (#10313): Skip discards the old file
+  // history, not a newer explicitly chosen screen. Updating labels must
+  // preserve the paused choice and existing controls.
+  await page.setInputFiles('#file-input', { name:sameName, mimeType:'application/octet-stream', buffer:bytes });
+  await settled();
+  await go('/results');
+  await page.reload({waitUntil:'domcontentloaded'});
+  const skip = offer.getByRole('button', {name:'開かない'});
+  await skip.focus();
+  await go('/settings');
+  await onScreen('settings');
+  await skip.evaluate(node => { window.__resumeSkip = node; });
+  await page.evaluate(() => window.__app.setLanguage('en'));
+  assert.equal(await offer.getAttribute('aria-label'), 'Resume last file');
+  assert.equal(await offer.getByRole('button', {name:'Resume now'}).count(), 1);
+  assert.equal(await offer.getByRole('button', {name:'Skip'}).evaluate(node => window.__resumeSkip === node), true);
+  assert.match(await offer.innerText(), /Resume using cached data\?/);
+  await offer.getByRole('button', {name:'Skip'}).click();
+  assert.equal(await page.evaluate(() => window.__app.startupRestoreReady), false);
+  assert.equal(await page.evaluate(() => location.hash), '#/settings');
+  assert.equal(await page.evaluate(() => !!window.__app.store.get('fileInfo')), false);
+
+  // REG-RESUME-ROOT (#10313): actual component, synthetic legacy host with
+  // the same full-screen stacking and scoped CSS boundary as entry.js.
+  const legacy = await context.newPage();
+  await legacy.goto('http://127.0.0.1:' + server.address().port + '/js/state.js');
+  await legacy.clock.install();
+  await legacy.evaluate(async () => {
+    document.body.replaceChildren();
+    const host = document.createElement('div');
+    host.id = 'hex-userscript-host';
+    host.style.cssText = 'position:fixed;inset:0;z-index:2147483646;background:white;visibility:hidden';
+    host.setAttribute('aria-hidden', 'true');
+    document.documentElement.append(host);
+    (await import('/js/ui-root.js')).setUiRoot(host);
+    const style = document.createElement('style');
+    const css = await (await fetch('/css/screens/shell.css')).text();
+    style.textContent = '@scope (#hex-userscript-host){' + css + '}';
+    document.head.append(style);
+    const controller = new AbortController();
+    window.choice = (await import('/js/ui/cached-file-prompt.js')).offerCachedFile({
+      _lifecycleController:controller, store:{get(){}, subscribe(){return () => {};}},
+    }, 'sample.bin', (ja,en) => en);
+  });
+  const legacyOffer = legacy.locator('#hex-userscript-host .ui-cache-resume');
+  assert.equal(await legacyOffer.count(), 1, 'the banner belongs to the private UI host');
+  assert.equal(await legacyOffer.evaluate(node => getComputedStyle(node).position), 'fixed');
+  await legacy.clock.fastForward(6500);
+  assert.equal(await legacyOffer.count(), 1, 'hidden legacy host cannot consume the grace period');
+  await legacy.evaluate(() => {
+    const host = document.getElementById('hex-userscript-host');
+    host.style.visibility = 'visible';
+    host.removeAttribute('aria-hidden');
+  });
+  await legacyOffer.getByRole('button', {name:'Skip'}).click();
+  assert.equal(await legacy.evaluate(() => window.choice), false);
+  await legacy.close();
   console.log('reload-resume.browser: ok');
 } finally {
   await browser.close();

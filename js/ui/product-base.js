@@ -9724,7 +9724,12 @@ export function installProductUI(app, { beforeStart } = {}) {
      * function tab to another) keep their sheets; sheets opened after the
      * change (the sample guide) are not affected.
      */
-    onState: ({ current }) => {
+    onState: ({ current }, meta = {}) => {
+      // Results and other overrides bypass the base onRoute. Track committed
+      // history changes here, excluding the initial replacement on reload.
+      if (meta.historyNavigation && !meta.replace && screenRestore?.pending) {
+        screenRestore.historyNavigated(current.fullPath);
+      }
       const id = current?.route?.id || null;
       if (lastRouteId != null && id !== lastRouteId) {
         closeMenu();
