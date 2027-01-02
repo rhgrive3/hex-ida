@@ -511,7 +511,7 @@ class MachoDisplayImports {
     const bool sup2 = (name == "_objc_msgSendSuper2");
     if (!sup2 && name != "_objc_msgSend") return false;
     const uint32_t ordinal = bind & 0xffu;
-    if (!direct_library_[ordinal] ||
+    if (!ordinal || ordinal > 0xf0u || !direct_library_[ordinal] ||
         !corroborated(delta / 12u, uint32_t((addr - got_) / 8u), Objc, name, ordinal)) {
       return false;
     }
@@ -1684,6 +1684,10 @@ class MachoDisplayImports {
         clear_reg(d.rm);
         if (d.rn < 31 && ((w >> 23) & 3u) != 2u) clear_reg(d.rn);
         return true;
+      }
+      if (d.kind == DEC_MEM_LOAD && d.rn < 31u &&
+          (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX)) {
+        clear_reg(d.rn);
       }
       if (d.kind == DEC_MEM_STORE) {
         // Unsigned-offset load/store ((w & 0x3b000000) == 0x39000000) does not write back d.rn.
@@ -3070,6 +3074,10 @@ class MachoDisplayImports {
           if (d.rn < 31 && ((w >> 23) & 3u) != 2u) clear_r(d.rn);
           return true;
         }
+        if (d.kind == DEC_MEM_LOAD && d.rn < 31u &&
+            (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX)) {
+          clear_r(d.rn);
+        }
         if (d.kind == DEC_MEM_STORE) {
           if (collect && st.void_mask && (d.rd == 0 || d.rn == 0)) *seen_void_read |= st.void_mask;
           int16_t soff = 0;
@@ -3837,7 +3845,6 @@ class MachoDisplayImports {
     bool is_super2;
     uint64_t selref_va;
     uint64_t clsref_va;
-    bool is_superref;
   };
 
   uint32_t collect_direct_objc_sites(Caller caller, const Row* rows, uint32_t count,
@@ -4385,6 +4392,16 @@ class MachoDisplayImports {
           // SP modified (ADD/SUB SP or pre/post-indexed SP load/store): invalidate SP-relative state.
           for (uint32_t r = 0u; r < 31u; ++r) { is_sp_plus[r] = false; sp_off[r] = 0u; }
           stack_count = 0u;
+          // Writeback loads also replace their result registers (both for LDP).
+          if ((iw & 0x3b000000u) == 0x38000000u || (iw & 0x3a000000u) == 0x28000000u) {
+            DecInsn load{};
+            if (!decode_arm64_word(iw, ipc, caller.base, caller.count, &load)) {
+              for (uint32_t r = 0u; r < 31u; ++r) clear_reg(r);
+            } else if (load.kind == DEC_LDP || load.kind == DEC_MEM_LOAD) {
+              clear_reg(load.rd);
+              if (load.kind == DEC_LDP) clear_reg(load.rm);
+            }
+          }
           continue;
         }
         if ((iw & 0xffc00000u) == 0x91000000u) {  // ADD Xd, Xn, #uimm (sh=0)
@@ -4401,9 +4418,7 @@ class MachoDisplayImports {
           const uint32_t rd = iw & 31u, rm = (iw >> 16) & 31u;
           if (rd < 31u) {
             if (rm == 31u) {
-              clear_reg(rd);
-              is_sp_plus[rd] = true;
-              sp_off[rd] = 0u;
+              clear_reg(rd);  // MOV via ORR reads XZR, never SP.
             } else {
               has_page[rd] = has_page[rm];
               page[rd] = page[rm];
@@ -4483,13 +4498,13 @@ class MachoDisplayImports {
 
       if (slot_kind[1] != 1u) continue;  // x1 MUST be proven from __objc_selrefs
       if (!is_super2) {
-        out[found++] = {pc, dst, false, slot_va[1], slot_kind[0] == 2u ? slot_va[0] : 0u, false};
+        out[found++] = {pc, dst, false, slot_va[1], slot_kind[0] == 2u ? slot_va[0] : 0u};
       } else {
         if (!is_sp_plus[0]) continue;
         for (uint32_t s = 0u; s < stack_count; ++s) {
           if (stack_slots[s].off == sp_off[0] &&
               (stack_slots[s].kind == 2u || stack_slots[s].kind == 3u)) {
-            out[found++] = {pc, dst, true, slot_va[1], stack_slots[s].va, stack_slots[s].kind == 3u};
+            out[found++] = {pc, dst, true, slot_va[1], stack_slots[s].va};
             break;
           }
         }
@@ -5005,11 +5020,12 @@ class MachoDisplayImports {
         bool ok = false;
         const uint64_t cls_word = read_data_u64(sites[i].clsref_va, &ok);
         if (!ok) continue;
-        // _objc_msgSendSuper2: superrefs points to current class C; start lookup at C->superclass.
+        // Super2 starts at the superclass of the current class, whether
+        // the compiler loaded that class via a classref or a superref.
         uint64_t cur_word = cls_word;
-        bool skip_self = sites[i].is_superref;
         for (uint32_t depth = 0u; depth < 8u && cur_word; ++depth) {
           if (cur_word >> 63) {
+            if (!depth) break;  // Imported current class has no local superclass link.
             Library lib = Other;
             StringView owner{};
             if (decode_ext_class(cur_word, &lib, &owner)) {
@@ -5023,7 +5039,7 @@ class MachoDisplayImports {
           bool has_ext_super = false;
           uint64_t ext_super_word = 0u;
           bool need = false;
-          if (!skip_self) {
+          if (depth) {
             if (lookup_local_method(uint32_t(cur_word), false, sel,
                     &dp.argc, &dp.ret_kind, &dp.proto_flags, dp.arg_kinds,
                     &super_off, &has_ext_super, &ext_super_word, &need)) {
@@ -5054,7 +5070,6 @@ class MachoDisplayImports {
             } else if (sw && !(sw & 0x8007ffff00000000ull)) {
               super_off = uint32_t(sw);
             }
-            skip_self = false;
           }
           if (has_ext_super) cur_word = ext_super_word;
           else cur_word = super_off;

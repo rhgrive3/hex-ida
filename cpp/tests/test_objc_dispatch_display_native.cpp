@@ -1077,6 +1077,7 @@ void non_nullary_supplies_x1_stub() {
 void direct_objc_dispatch_proto_and_super2() {
   constexpr uint64_t base = 0x100000000ull;
   constexpr uint32_t size = 0x10000;
+  enum Variation { Normal, Bypass, PairLoad, PopPair, PopSingle, BadOrdinal, ImportedSelf, ZeroSelf, PrototypeOnly };
   struct DirectCase {
     const char* name;
     bool is_super2;
@@ -1089,11 +1090,12 @@ void direct_objc_dispatch_proto_and_super2() {
     bool manual = false;
     bool nslog = false;
     bool pair_overwrite = false;
+    Variation variation = Normal;
   };
   static constexpr DirectCase cases[] = {
       {"msgSend_class_proto", false, "class", nullptr, nullptr, false, false},
       {"msgSend_init_proto", false, "init", nullptr, nullptr, false, false},
-      {"msgSend_isEqual_proto", false, "isEqual:", nullptr, nullptr, false, true},
+      {"msgSend_isEqual_proto", false, "isEqual:", nullptr, nullptr, false, false},
       {"msgSend_fastenum_proto", false, "countByEnumeratingWithState:objects:count:", nullptr, nullptr, false, false},
       // REG-DISPLAY-REVIEW-SELECTOR: Clang accepts a root-class declaration
       // of -(double)valueForKey:(double)x. D0=1.0 must not turn into GP a3.
@@ -1103,16 +1105,37 @@ void direct_objc_dispatch_proto_and_super2() {
       // to test explicit override precedence even when inference would succeed.
       {"numeric_sdk_manual", false, "invocationWithMethodSignature:", "_OBJC_CLASS_$_NSInvocation",
        "/System/Library/Frameworks/Foundation.framework/Foundation", true, false, true, true},
+      {"numeric_proto_only", false, "invocationWithMethodSignature:", "_OBJC_CLASS_$_NSInvocation",
+       "/System/Library/Frameworks/Foundation.framework/Foundation", true, false, true, true, false, false, PrototypeOnly},
       {"nslog_constant", false, "unused", nullptr, nullptr, true, false, false, false, true, false},
       {"nslog_pair_overwrite", false, "unused", nullptr, nullptr, false, false, false, false, true, true},
+      {"nslog_bypass", false, "unused", nullptr, nullptr, false, false, false, false, true, false, Bypass},
       {"msgSend_description_neg", false, "description", nullptr, nullptr, false, false},
       {"msgSend_count_neg", false, "count", nullptr, nullptr, false, false},
       {"msgSend_textchecking_sdk", false, "regularExpressionCheckingResultWithRanges:count:regularExpression:",
        "_OBJC_CLASS_$_NSTextCheckingResult", "/System/Library/Frameworks/Foundation.framework/Foundation", true, false},
+      {"msgSend_isMainThread", false, "isMainThread", "_OBJC_CLASS_$_NSThread",
+       "/System/Library/Frameworks/Foundation.framework/Foundation", true, true},
       {"msgSend_invocation_sdk", false, "invocationWithMethodSignature:",
        "_OBJC_CLASS_$_NSInvocation", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", true, false},
+      {"msgSend_PairLoad", false, "invocationWithMethodSignature:",
+       "_OBJC_CLASS_$_NSInvocation", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+       false, false, false, false, false, false, PairLoad},
+      {"msgSend_PopPair", false, "invocationWithMethodSignature:",
+       "_OBJC_CLASS_$_NSInvocation", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+       false, false, false, false, false, false, PopPair},
+      {"msgSend_PopSingle", false, "invocationWithMethodSignature:",
+       "_OBJC_CLASS_$_NSInvocation", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+       false, false, false, false, false, false, PopSingle},
+      {"msgSend_BadOrdinal", false, "invocationWithMethodSignature:",
+       "_OBJC_CLASS_$_NSInvocation", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+       false, false, false, false, false, false, BadOrdinal},
       {"msgSendSuper2_init_pos", true, "init",
        "_OBJC_CLASS_$_NSObject", "/usr/lib/libobjc.A.dylib", true, false},
+      {"msgSendSuper2_imported_self", true, "init",
+       "_OBJC_CLASS_$_NSObject", "/usr/lib/libobjc.A.dylib", false, false, false, false, false, false, ImportedSelf},
+      {"msgSendSuper2_zero_self", true, "init",
+       "_OBJC_CLASS_$_NSObject", "/usr/lib/libobjc.A.dylib", false, false, false, false, false, false, ZeroSelf},
       {"msgSendSuper2_unknown_neg", true, "unknownLocalSelector:",
        "_OBJC_CLASS_$_NSObject", "/usr/lib/libobjc.A.dylib", false, false},
   };
@@ -1156,14 +1179,20 @@ void direct_objc_dispatch_proto_and_super2() {
       cmd += 80;
     };
 
-    segment("__TEXT", 0, 5, tc.nslog ? 5 : 4);
+    const bool local_self = tc.is_super2 && tc.variation != ImportedSelf;
+    segment("__TEXT", 0, 5, local_self ? 7 : tc.nslog ? 5 : 4);
     section("__text", 0x1000, 128, 0x80000400);
     put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
     section("__objc_stubs", 0x2200, 32, 0x80000400);
     section("__objc_methname", 0x2400, 128, 2);
     if (tc.nslog) section("__cstring", 0x2500, 64, 2);
 
-    segment("__DATA_CONST", 0x4000, 3, tc.nslog ? 2 : 1);
+    if (local_self) {
+      section("__objc_classname", 0x2600, 32, 2);
+      section("__objc_methlist", 0x2700, 32, 0);
+      section("__objc_methtype", 0x2800, 32, 2);
+    }
+    segment("__DATA_CONST", 0x4000, 3, tc.nslog || local_self ? 2 : 1);
     section("__got", 0x4100, 8, 6);
     if (tc.nslog) {
       section("__cfstring", 0x4200, 32, 0);
@@ -1171,10 +1200,15 @@ void direct_objc_dispatch_proto_and_super2() {
       wide(0x4218, 2); text(0x2500, "ok");
     }
 
-    segment("__DATA", 0x8000, 3, has_owner ? 2u : 1u);
+    if (local_self) section("__objc_classlist", 0x4200, 8, 0x10000000);
+    segment("__DATA", 0x8000, 3, local_self ? 4u : has_owner ? 2u : 1u);
     section("__objc_selrefs", 0x8100, 8, 0x10000005);
     if (has_owner) section("__objc_classrefs", 0x8108, 8, 0x10000000);
 
+    if (local_self) {
+      section("__objc_data", 0x8200, 40, 0);
+      section("__objc_const", 0x8300, 80, 0);
+    }
     segment("__LINKEDIT", 0xc000, 1, 0);
     put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24);
     text(cmd + 24, tc.nslog ? "/System/Library/Frameworks/Foundation.framework/Foundation" : "/usr/lib/libobjc.A.dylib"); cmd += 112;
@@ -1198,7 +1232,7 @@ void direct_objc_dispatch_proto_and_super2() {
     const char* stub_name = tc.nslog ? "_NSLog" : tc.is_super2 ? "_objc_msgSendSuper2" : "_objc_msgSend";
     const uint32_t name0_off = 0u;
     const uint32_t name1_off = uint32_t(std::strlen(stub_name)) + 1u;
-    put(0xc06c, (name0_off << 9) | 1u);
+    put(0xc06c, (name0_off << 9) | (tc.variation == BadOrdinal ? 255u : 1u));
     if (has_owner) put(0xc06c + 4, (name1_off << 9) | (owner_is_objc ? 1u : 2u));
     text(0xc000 + sym_off + name0_off, stub_name);
     if (has_owner) text(0xc000 + sym_off + name1_off, tc.owner);
@@ -1214,7 +1248,13 @@ void direct_objc_dispatch_proto_and_super2() {
     // __DATA.__objc_selrefs[0] -> rebase to 0x2400 (with chain next=2 if classrefs follows)
     wide(0x8100, 0x2400ull | (has_owner ? (2ull << 51) : 0ull));
     // __DATA.__objc_classrefs[0] -> bind import 1 (owner)
-    if (has_owner) wide(0x8108, (1ull << 63) | 1ull);
+    if (local_self) {
+      // REG-OBJC-SUPER2: the current class has a proven NSObject superclass.
+      wide(0x4100, (1ull << 63) | (64ull << 51));
+      wide(0x4200, 0x8200);
+      wide(0x8108, (64ull << 51) | 0x8200);
+      wide(0x8208, (1ull << 63) | 1ull);
+    } else if (has_owner) wide(0x8108, (1ull << 63) | 1ull);
 
     // Build caller at 0x100001000 (allocate from scratch arena for live_display_input):
     auto* code = static_cast<uint32_t*>(hex_engine_scratch_alloc(64));
@@ -1234,12 +1274,16 @@ void direct_objc_dispatch_proto_and_super2() {
       }
       if (tc.numeric) code[n++] = 0x1e6e1000u; // FMOV D0,#1.0
       if (tc.nslog) {
+        if (tc.variation == Bypass) code[n++] = 0xb4000062u; // CBZ X2, call
         code[n] = adrp(0x1000u + n * 4u, 0x4000u, 0u); ++n;
         code[n++] = 0x91080000u; // ADD X0,X0,#0x200
         if (tc.pair_overwrite) code[n++] = 0xa9400041u; // LDP X1,X0,[X2]
       } else {
         code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
         code[n++] = 0xf9408101u; // ldr x1, [x8, #0x100] (__objc_selrefs[0])
+        if (tc.variation == PairLoad) code[n++] = 0xa94007e9u; // LDP X9,X1,[SP]
+        if (tc.variation == PopPair) code[n++] = 0xa8c107e9u; // LDP X9,X1,[SP],#16
+        if (tc.variation == PopSingle) code[n++] = 0xf84107e1u; // LDR X1,[SP],#16
       }
       code[n] = bl_to(n, 0x2000u); ++n; // bl _objc_msgSend
       code[n++] = 0xa8c17bfdu; // ldp x29, x30, [sp], #16
@@ -1249,9 +1293,9 @@ void direct_objc_dispatch_proto_and_super2() {
       code[n++] = 0xa9017bfdu; // stp x29, x30, [sp, #16]
       code[n++] = 0x910043fdu; // add x29, sp, #16
       code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
-      code[n++] = 0xf9408508u; // ldr x8, [x8, #0x108] (__objc_classrefs[0] = NSObject)
+      code[n++] = 0xf9408508u; // ldr x8, [x8, #0x108] (current class)
       code[n++] = 0xa90023e0u; // stp x0, x8, [sp, #0] (objc_super{self, class})
-      code[n++] = 0x910003e0u; // mov x0, sp
+      code[n++] = tc.variation == ZeroSelf ? 0xaa1f03e0u : 0x910003e0u; // MOV X0,XZR or SP
       code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
       code[n++] = 0xf9408101u; // ldr x1, [x8, #0x100] (__objc_selrefs[0])
       code[n] = bl_to(n, 0x2000u); ++n; // bl _objc_msgSendSuper2
@@ -1287,7 +1331,7 @@ void direct_objc_dispatch_proto_and_super2() {
     assert(pos == psize);
     if (tc.manual) {
       const uint8_t args[] = {PK_PTR, PK_PTR, PK_DOUBLE};
-      assert(hex_engine_user_ctx_add_name(base + 0x2000, "_objc_msgSend", 13) == HEX_OK);
+      if (tc.variation != PrototypeOnly) assert(hex_engine_user_ctx_add_name(base + 0x2000, "_objc_msgSend", 13) == HEX_OK);
       assert(hex_engine_user_ctx_add_call_proto(base + 0x2000, 3, RET_DOUBLE, 0u, args, 3) == HEX_OK);
     }
     const auto st = hex_engine_decompile_arm64_macho_display(
@@ -1297,12 +1341,14 @@ void direct_objc_dispatch_proto_and_super2() {
     const std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
     if (tc.numeric) {
       assert(out.find("1.0") != std::string::npos);
-      if (tc.manual) assert(out.find("extern double _objc_msgSend") != std::string::npos);
+      if (tc.manual) assert(out.find(tc.variation == PrototypeOnly ? "extern double sub_100002000(" : "extern double _objc_msgSend(") != std::string::npos);
     }
-    (void)tc.expect_bool_ret;
+    assert((out.find("extern uint8_t _objc_msgSend(") != std::string::npos) == tc.expect_bool_ret);
+    if (tc.expect_bool_ret) assert(out.find("return (uint8_t)_objc_msgSend(") != std::string::npos);
+    if (tc.expect_resolved == bool(flags & 2u)) fprintf(stderr, "%s flags=%u\n", tc.name, flags);
     if (tc.expect_resolved) {
       assert((flags & 2u) == 0u);
-      assert(out.find(stub_name) != std::string::npos);
+      assert(out.find(tc.variation == PrototypeOnly ? "sub_100002000" : stub_name) != std::string::npos);
     } else {
       assert((flags & 2u) != 0u);
     }
@@ -1313,8 +1359,9 @@ void w4_return_class_propagation() {
   // Verify return-class propagation through _objc_retainAutoreleasedReturnValue
   // using a minimal Mach-O fixture with two __objc_stubs (factory + instance).
   const auto run_case = [](const char* owner, const char* factory_sel, const char* inst_sel,
-                           bool override_arc, bool expect_resolved) {
+                           bool override_arc, bool expect_resolved, bool writeback = false) {
     hex_engine_user_ctx_reset();
+    hex_engine_scratch_reset();
     constexpr uint64_t base = 0x100000000ull;
     constexpr uint32_t size = 0x10000;
     auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
@@ -1322,13 +1369,16 @@ void w4_return_class_propagation() {
     std::memset(f, 0, size);
     auto put = [&](uint32_t at, uint32_t v) { std::memcpy(f + at, &v, 4); };
     auto wide = [&](uint32_t at, uint64_t v) { std::memcpy(f + at, &v, 8); };
-    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s) + 1); };
-    put(0, 0xfeedfacf); put(4, 0x0100000c); put(12, 2); put(16, 7);
+    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s)); };
+    put(0, 0xfeedfacf); put(4, 0x0100000c); put(12, 2); put(16, 7); put(24, 0x80);
     uint32_t cmd = 32;
     auto segment = [&](const char* name, uint32_t vm, uint32_t nsec, uint32_t prot) {
       put(cmd, 0x19); put(cmd + 4, 72 + 80 * nsec); text(cmd + 8, name);
       wide(cmd + 24, base + vm); wide(cmd + 32, 0x4000); wide(cmd + 40, vm); wide(cmd + 48, 0x4000);
-      put(cmd + 56, prot); put(cmd + 60, prot); put(cmd + 64, nsec); cmd += 72;
+      put(cmd + 56, prot); put(cmd + 60, prot); put(cmd + 64, nsec);
+      if (vm == 0x4000u) put(cmd + 68, 16);
+      for (uint32_t i = 0; i < nsec; ++i) text(cmd + 72 + 80 * i + 16, name);
+      cmd += 72;
     };
     auto section = [&](const char* name, uint32_t at, uint32_t len, uint32_t kind) {
       text(cmd, name); wide(cmd + 32, base + at); wide(cmd + 40, len);
@@ -1344,8 +1394,8 @@ void w4_return_class_propagation() {
     segment("__DATA", 0x8000, 2, 3);
     section("__objc_selrefs", 0x80f8, 16, 0x10000005);
     section("__objc_classrefs", 0x8108, 16, 0x10000000);
-    segment("__LINKEDIT", 0xc000, 1, 0);
-    for (const auto* lib : {"/usr/lib/libobjc.A.dylib", "/System/Library/Frameworks/Foundation.framework/Foundation"}) {
+    segment("__LINKEDIT", 0xc000, 0, 1);
+    for (const auto* lib : {"/usr/lib/libobjc.A.dylib", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"}) {
       put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24); text(cmd + 24, lib); cmd += 112;
     }
     put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 256);
@@ -1362,11 +1412,11 @@ void w4_return_class_propagation() {
     text(0xc078, "_objc_msgSend");
     text(0xc078 + 16, owner);
     text(0xc078 + 64, "_objc_retainAutoreleasedReturnValue");
-    wide(0x4100, 1ull << 63);
+    wide(0x4100, (1ull << 63) | (2ull << 51));
     wide(0x4108, (1ull << 63) | 2ull);
     wide(0x80f8, (2ull << 51) | 0x2460);
     wide(0x8100, (2ull << 51) | 0x2400);
-    wide(0x8108, (1ull << 63) | (2ull << 51) | 1);
+    wide(0x8108, (1ull << 63) | 1);
     text(0x2400, factory_sel);
     text(0x2460, inst_sel);
     // Stubs: 0x2000 -> _objc_retainAutoreleasedReturnValue, 0x2200 -> factory, 0x2220 -> instance
@@ -1376,16 +1426,8 @@ void w4_return_class_propagation() {
     put(0x2220, 0xd0000021); put(0x2224, 0xf9407c21);
     put(0x2228, 0xd0000010); put(0x222c, 0xf9408210); put(0x2230, 0xd61f0200);
 
-    auto bind_stub = [&](uint64_t va, const char* nm, uint8_t pflags) {
-      assert(hex_engine_user_ctx_add_name(va, nm, std::strlen(nm)) == HEX_OK);
-      const uint8_t k = 1;
-      assert(hex_engine_user_ctx_add_call_proto(va, 1, 1, pflags, &k, 1) == HEX_OK);
-    };
-    const std::string f_name = std::string("_objc_msgSend$") + factory_sel;
-    const std::string i_name = std::string("_objc_msgSend$") + inst_sel;
-    bind_stub(base + 0x2000, "_objc_retainAutoreleasedReturnValue", override_arc ? 0u : 2u);
-    bind_stub(base + 0x2200, f_name.c_str(), 2u);
-    bind_stub(base + 0x2220, i_name.c_str(), 2u);
+    bind(base + 0x2000, "_objc_retainAutoreleasedReturnValue", 1, override_arc ? 0u : 2u);
+    bind(base + 0x2220, (std::string("_objc_msgSend$") + inst_sel).c_str(), 1);
 
     // Build caller:
     //   STP X20, X19, [SP, #-32]!
@@ -1404,12 +1446,16 @@ void w4_return_class_propagation() {
     //   LDP X29, X30, [SP, #16]
     //   LDP X20, X19, [SP], #32
     //   RET
-    uint32_t words[32]{}, n = 0;
+    // REG-OBJC-W4: the caller must be live scratch and match the image bytes.
+    auto* words = static_cast<uint32_t*>(hex_engine_scratch_alloc(32 * sizeof(uint32_t)));
+    assert(words);
+    uint32_t n = 0;
     words[n++] = 0xa9be4ff4u;
     words[n++] = 0xa9017bfdu;
     words[n++] = 0xaa0003f3u;
     words[n++] = 0xf0000020u; // ADRP X0, +0x7000 -> 0x100008000
     words[n++] = 0xf9408400u; // LDR X0, [X0, #0x108]
+    if (writeback) words[n++] = 0xf8408409u; // LDR X9,[X0],#8 invalidates the classref
     words[n] = 0x94000000u | (0x480u - n); ++n; // BL 0x2200
     words[n] = 0x94000000u | (0x400u - n); ++n; // BL 0x2000
     words[n++] = 0xaa0003f4u; // MOV X20, X0
@@ -1423,11 +1469,13 @@ void w4_return_class_propagation() {
     words[n++] = 0xa8c24ff4u;
     words[n++] = 0xd65f03c0u;
 
+    std::memcpy(f + 0x1000, words, n * sizeof(uint32_t));
     auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33 * 8));
     auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
     assert(data && plan);
     uint32_t used = 0;
     for (unsigned i = 0; i <= 8; ++i) {
+      std::memset(plan, 0, 33 * 8);
       const auto more = i ? hex_engine_macho_selector_ranges(words, n, base + 0x1000, f, size, data, used, plan)
                           : hex_engine_macho_display_ranges(words, n, base + 0x1000, f, size, plan);
       if (!more) break;
@@ -1440,13 +1488,15 @@ void w4_return_class_propagation() {
       }
       assert(used == end);
     }
+    assert(used > 0u);
     const char* method = "-[W4Owner test]";
     assert(hex_engine_decompile_arm64_macho_display(words, n, base + 0x1000, method, std::strlen(method),
         display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
     const auto loss = hex_engine_decompile_get_loss_flags();
     const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
     if (expect_resolved) {
-      assert(c.find(factory_sel) != std::string::npos);
+      assert((loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) == 0u);
+      assert(c.find("extern void* objc_0000000100002200_dictionary(void*);") != std::string::npos);
       if (std::strcmp(inst_sel, "setObject:forKeyedSubscript:") == 0)
         assert(c.find("setObject:self forKeyedSubscript:self];") != std::string::npos);
       else if (std::strcmp(inst_sel, "removeObjectForKey:") == 0)
@@ -1460,6 +1510,7 @@ void w4_return_class_propagation() {
   run_case("_OBJC_CLASS_$_NSMutableDictionary", "dictionary", "setObject:forKeyedSubscript:", false, true);
   // Positive: NSMutableDictionary +dictionary -> removeObjectForKey:
   run_case("_OBJC_CLASS_$_NSMutableDictionary", "dictionary", "removeObjectForKey:", false, true);
+  run_case("_OBJC_CLASS_$_NSMutableDictionary", "dictionary", "removeObjectForKey:", false, false, true);
   // Negative: user-overridden _objc_retainAutoreleasedReturnValue must block propagation
   run_case("_OBJC_CLASS_$_NSMutableDictionary", "dictionary", "setObject:forKeyedSubscript:", true, false);
   // Negative: wrong receiver class (NSString does not respond to removeObjectForKey:)
